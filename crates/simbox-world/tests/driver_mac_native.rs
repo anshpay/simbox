@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![forbid(unsafe_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,28 +43,20 @@ fn seg(s: &str) -> SafeSegment {
 
 /// Minimal valid 1x1 RGB RFC 2083 PNG (signature + IHDR + IDAT + IEND).
 fn valid_png_bytes() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    // IHDR (13 bytes): 1x1, 8-bit, RGB (color_type=2), deflate=0, filter=0, interlace=0
-    let ihdr: [u8; 13] = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-    // IDAT (minimal payload)
-    push_png_chunk(
-        &mut out,
-        b"IDAT",
-        &[0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
-    );
-    // IEND (0 bytes)
-    push_png_chunk(&mut out, b"IEND", &[]);
-    out
+    vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 96, 0, 0, 0,
+        4, 0, 1, 246, 23, 56, 85, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
 }
 
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    out.extend_from_slice(&[0u8; 4]); // placeholder CRC
-}
+// Binary plist containing only CFBundleIdentifier = com.example.my_app_v2.
+const BINARY_PLIST: &[u8] = &[
+    98, 112, 108, 105, 115, 116, 48, 48, 209, 1, 2, 95, 16, 18, 67, 70, 66, 117, 110, 100, 108,
+    101, 73, 100, 101, 110, 116, 105, 102, 105, 101, 114, 95, 16, 21, 99, 111, 109, 46, 101, 120,
+    97, 109, 112, 108, 101, 46, 109, 121, 95, 97, 112, 112, 95, 118, 50, 8, 11, 32, 0, 0, 0, 0, 0,
+    0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 56,
+];
 
 #[derive(Clone, Debug)]
 struct FakeDevice {
@@ -80,6 +73,7 @@ struct MockState {
     xcodebuild_version: Option<String>,
     runtimes_json: String,
     devices: Vec<FakeDevice>,
+    invalid_inventory_after: Option<&'static str>,
     container_path: Option<PathBuf>,
     terminate_not_running: bool,
     screenshot_bytes: Option<Vec<u8>>,
@@ -106,6 +100,7 @@ impl MockState {
             sysctl,
             xcodebuild_version: Some("Xcode 27.2\nBuild version 27B50\n".into()),
             runtimes_json: r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","platform":"iOS","isAvailable":true}]}"#.into(),
+            invalid_inventory_after: None,
             devices: vec![FakeDevice {
                 udid: UDID_PRIMARY.into(),
                 name: "iPhone-16-Pro".into(),
@@ -196,6 +191,31 @@ impl ToolRunner for MockRunner {
         };
 
         match prog.as_str() {
+            "plutil" => {
+                assert_eq!(
+                    spec.args,
+                    [
+                        "-extract",
+                        "CFBundleIdentifier",
+                        "raw",
+                        "-expect",
+                        "string",
+                        "-n",
+                        "-o",
+                        "-",
+                        "-"
+                    ]
+                );
+                let xml = format!(
+                    "<plist><dict><key>CFBundleIdentifier</key><string>{BUNDLE_UNDERSCORE}</string></dict></plist>"
+                );
+                match spec.stdin.as_deref() {
+                    Some(bytes) if bytes == BINARY_PLIST || bytes == xml.as_bytes() => {
+                        Ok(ok(BUNDLE_UNDERSCORE.into()))
+                    }
+                    _ => Ok(fail(1, "missing or invalid CFBundleIdentifier")),
+                }
+            }
             "sysctl" => {
                 let key = spec.args.get(1).map(String::as_str).unwrap_or("");
                 if let Some(val) = st.sysctl.get(key) {
@@ -215,7 +235,17 @@ impl ToolRunner for MockRunner {
                 let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
                 match args.as_slice() {
                     ["simctl", "list", "runtimes", "--json"] => Ok(ok(st.runtimes_json.clone())),
-                    ["simctl", "list", "devices", "--json"] => Ok(ok(st.devices_json())),
+                    ["simctl", "list", "devices", "--json"] => {
+                        if let Some(command) = st.invalid_inventory_after
+                            && st
+                                .calls
+                                .iter()
+                                .any(|(_, args)| args.get(1).is_some_and(|arg| arg == command))
+                        {
+                            return Ok(ok("invalid JSON".into()));
+                        }
+                        Ok(ok(st.devices_json()))
+                    }
                     ["simctl", "boot", udid] => {
                         if let Some(dev) = st.devices.iter_mut().find(|d| d.udid == *udid) {
                             if dev.state == "Booted" {
@@ -763,6 +793,7 @@ fn restore_applies_tcc_permissions_and_enforces_strict_mode() {
     assert!(res.permissions.failed.contains_key("camera"));
     assert!(res.warnings.iter().any(|w| w.contains("non-transactional")));
 
+    fs::write(container.join("Documents/a.txt"), b"changed").unwrap();
     // Strict mode fails closed with CommandFailed when any TCC service fails.
     let err = driver
         .restore(
@@ -778,6 +809,11 @@ fn restore_applies_tcc_permissions_and_enforces_strict_mode() {
         )
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::CommandFailed);
+    assert!(err.ownership_unconfirmed);
+    assert_eq!(
+        fs::read(container.join("Documents/a.txt")).unwrap(),
+        b"hello"
+    );
 }
 
 #[test]
@@ -1083,4 +1119,123 @@ fn ambiguous_display_name_and_live_symlink_restore_are_refused() {
     assert_eq!(sym_restore_err.code, DriverErrorCode::ContainerViolation);
     // Outside dir was never modified
     assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+}
+
+#[test]
+fn install_requires_a_verified_bundle_identifier() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockRunner::new(MockState::genuine_apple_silicon());
+    let driver = darwin_driver(runner.clone(), tmp.path());
+    let app = tmp.path().join("Test.app");
+    fs::create_dir(&app).unwrap();
+    let info = app.join("Info.plist");
+    let install = |expected| driver.install_app(&primary_selector(), &app, Some(expected), TIMEOUT);
+    let reject = || {
+        assert_eq!(
+            install(BUNDLE_UNDERSCORE).unwrap_err().code,
+            DriverErrorCode::InvalidArtifact
+        )
+    };
+    reject();
+    fs::write(&info, "<plist><dict/></plist>").unwrap();
+    reject();
+    fs::File::create(&info)
+        .unwrap()
+        .set_len(simbox_world::drivers::MAX_SIMSTATE_JSON_BYTES + 1)
+        .unwrap();
+    reject();
+    fs::write(&info, BINARY_PLIST).unwrap();
+    assert_eq!(
+        install("com.other.app").unwrap_err().code,
+        DriverErrorCode::InvalidArtifact
+    );
+    assert!(
+        !runner
+            .calls()
+            .iter()
+            .any(|(_, args)| args.get(1).is_some_and(|arg| arg == "install"))
+    );
+    install(BUNDLE_UNDERSCORE).unwrap();
+}
+
+#[test]
+fn corrupt_chunk_crcs_preserve_the_previous_screenshot() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockRunner::new(MockState::genuine_apple_silicon());
+    let driver =
+        darwin_driver(runner.clone(), tmp.path()).with_screenshot_tmp_dir(tmp.path().join("shots"));
+    let dest = tmp.path().join("screen.png");
+    fs::write(&dest, b"previous").unwrap();
+    let png = valid_png_bytes();
+    // Last CRC byte of IHDR, IDAT and IEND respectively.
+    for index in [32, png.len() - 13, png.len() - 1] {
+        let mut corrupt = png.clone();
+        corrupt[index] ^= 1;
+        runner.state.lock().unwrap().screenshot_bytes = Some(corrupt);
+        let err = driver
+            .screenshot(&primary_selector(), &dest, TIMEOUT)
+            .unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::InvalidArtifact);
+        assert_eq!(fs::read(&dest).unwrap(), b"previous");
+    }
+}
+
+#[test]
+fn confirmed_operator_device_cannot_be_destroyed() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockRunner::new(MockState::genuine_apple_silicon());
+    let driver = darwin_driver(runner.clone(), tmp.path());
+    let err = driver
+        .teardown(&TeardownRequest {
+            selector: primary_selector(),
+            mode: TeardownMode::DestroyDisposable,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+    assert!(!err.ownership_unconfirmed);
+    assert!(
+        !runner.calls().iter().any(|(_, args)| matches!(
+            args.get(1).map(String::as_str),
+            Some("shutdown" | "delete")
+        ))
+    );
+}
+
+#[test]
+fn inventory_errors_only_require_reconciliation_after_teardown_effects() {
+    for (mode, after, uncertain) in [
+        (TeardownMode::Stop, "list", false),
+        (TeardownMode::Stop, "shutdown", true),
+        (TeardownMode::DestroyDisposable, "delete", true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut state = MockState::genuine_apple_silicon();
+        state.devices[0].state = "Booted".into();
+        state.invalid_inventory_after = Some(after);
+        let driver = darwin_driver(MockRunner::new(state), tmp.path());
+        let selector = if mode == TeardownMode::DestroyDisposable {
+            let name = seg("disposable");
+            let identity = driver
+                .clone_simulator(&primary_selector(), &name, TIMEOUT)
+                .unwrap();
+            DeviceSelector {
+                name,
+                expected_identity: Some(identity),
+            }
+        } else {
+            primary_selector()
+        };
+        let err = driver
+            .teardown(&TeardownRequest {
+                selector,
+                mode,
+                require_confirmed_identity: true,
+                timeout: TIMEOUT,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::CommandFailed);
+        assert_eq!(err.ownership_unconfirmed, uncertain, "after {after}");
+    }
 }

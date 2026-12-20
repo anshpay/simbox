@@ -5,6 +5,8 @@
 //! capture/restore via `WorldStore`, RFC 2083 PNG screenshot verification, and
 //! identity-safe teardown.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -278,9 +280,16 @@ impl MacNativeDriver {
                 )
             });
         }
-        if let Ok(mut owned) = self.owned_disposables.lock() {
-            owned.insert(cloned_udid.to_ascii_uppercase());
-        }
+        self.owned_disposables
+            .lock()
+            .map_err(|_| DriverError {
+                ownership_unconfirmed: true,
+                ..DriverError::new(
+                    DriverErrorCode::UnconfirmedEffect,
+                    "could not register cloned simulator",
+                )
+            })?
+            .insert(cloned_udid.to_ascii_uppercase());
         Ok(DeviceIdentity::CoreSimulator {
             device_name: disposable_name.clone(),
             udid: cloned_udid,
@@ -352,6 +361,59 @@ impl MacNativeDriver {
             max_stdout_bytes,
             max_stderr_bytes: MAX_SHORT_OUTPUT_BYTES,
         })
+    }
+
+    fn verify_bundle_id(&self, app: &Path, expected: &str, deadline: Instant) -> DriverResult<()> {
+        let root = cow::directory(app, false).map_err(|e| DriverError {
+            source: Some(Box::new(e)),
+            ..DriverError::new(
+                DriverErrorCode::InvalidArtifact,
+                "could not open app bundle",
+            )
+        })?;
+        let bytes = read_bounded_regular(
+            &root,
+            OsStr::new("Info.plist"),
+            super::MAX_SIMSTATE_JSON_BYTES,
+        )
+        .map_err(|e| DriverError {
+            code: DriverErrorCode::InvalidArtifact,
+            ..e
+        })?;
+        // Decode binary and XML plists from the bounded, no-follow read. -n suppresses
+        // the trailing newline so the identifier can be compared byte for byte.
+        let output = self.runner.run(&CommandSpec {
+            program: "/usr/bin/plutil".into(),
+            args: [
+                "-extract",
+                "CFBundleIdentifier",
+                "raw",
+                "-expect",
+                "string",
+                "-n",
+                "-o",
+                "-",
+                "-",
+            ]
+            .map(String::from)
+            .into(),
+            env_overrides: BTreeMap::new(),
+            stdin: Some(bytes),
+            max_stdin_bytes: super::MAX_SIMSTATE_JSON_BYTES as usize,
+            timeout: remaining(deadline)?,
+            max_stdout_bytes: 255,
+            max_stderr_bytes: MAX_SHORT_OUTPUT_BYTES,
+        })?;
+        if output.status_code != Some(0)
+            || output.stdout_truncated
+            || output.stdout != expected.as_bytes()
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::InvalidArtifact,
+                format!("could not verify Info.plist CFBundleIdentifier against '{expected}'"),
+            ));
+        }
+        Ok(())
     }
 
     fn list_sim_devices(&self, xcrun: &Path, deadline: Instant) -> DriverResult<Vec<SimDevice>> {
@@ -761,8 +823,11 @@ impl WorldDriver for MacNativeDriver {
         if let Some(bid) = expected_bundle_id {
             validate_ios_bundle_id(bid)?;
         }
-        let resolved_app = validate_app_bundle(artifact_path, expected_bundle_id)?;
+        let resolved_app = validate_app_bundle(artifact_path)?;
         let xcrun = self.require_ready_xcrun(deadline)?;
+        if let Some(expected) = expected_bundle_id {
+            self.verify_bundle_id(&resolved_app, expected, deadline)?;
+        }
         let resolved = self.resolve_device(&xcrun, selector, deadline)?;
         let output = self.run_cmd(
             &xcrun,
@@ -957,6 +1022,7 @@ impl WorldDriver for MacNativeDriver {
             }
             if req.strict_permissions && !permissions.failed.is_empty() {
                 return Err(DriverError {
+                    ownership_unconfirmed: true,
                     hint: Some(
                         "One or more simctl privacy updates failed after container restore.".into(),
                     ),
@@ -1021,6 +1087,18 @@ impl WorldDriver for MacNativeDriver {
         let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
         let identity = resolved.identity(&req.selector);
 
+        if req.mode == TeardownMode::DestroyDisposable
+            && !self
+                .owned_disposables
+                .lock()
+                .is_ok_and(|owned| owned.contains(&resolved.udid.to_ascii_uppercase()))
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "refusing to destroy a simulator without registered clone ownership",
+            ));
+        }
+
         // Shutdown step.
         let shutdown_out = self
             .run_cmd(
@@ -1061,7 +1139,12 @@ impl WorldDriver for MacNativeDriver {
 
         match req.mode {
             TeardownMode::Stop => {
-                let post_devices = self.list_sim_devices(&xcrun, deadline)?;
+                let post_devices =
+                    self.list_sim_devices(&xcrun, deadline)
+                        .map_err(|e| DriverError {
+                            ownership_unconfirmed: true,
+                            ..e
+                        })?;
                 let still_running = post_devices
                     .iter()
                     .find(|d| d.udid.eq_ignore_ascii_case(&resolved.udid))
@@ -1104,7 +1187,12 @@ impl WorldDriver for MacNativeDriver {
                     })?;
                 require_success(&del_out, "simctl delete", true)?;
 
-                let post_devices = self.list_sim_devices(&xcrun, deadline)?;
+                let post_devices =
+                    self.list_sim_devices(&xcrun, deadline)
+                        .map_err(|e| DriverError {
+                            ownership_unconfirmed: true,
+                            ..e
+                        })?;
                 let still_present = post_devices
                     .iter()
                     .any(|d| d.udid.eq_ignore_ascii_case(&resolved.udid));
@@ -1586,10 +1674,7 @@ fn rewrite_darwin_alias(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn validate_app_bundle(
-    artifact_path: &Path,
-    expected_bundle_id: Option<&str>,
-) -> DriverResult<PathBuf> {
+fn validate_app_bundle(artifact_path: &Path) -> DriverResult<PathBuf> {
     validate_host_path(artifact_path, "app bundle path")?;
     let ext = artifact_path
         .extension()
@@ -1625,25 +1710,6 @@ fn validate_app_bundle(
     }
     // Verify no internal symlinks escape the canonical .app bundle root.
     verify_bundle_containment(&canonical)?;
-
-    if let Some(expected) = expected_bundle_id {
-        let info_plist = canonical.join("Info.plist");
-        if let Ok(meta) = fs::symlink_metadata(&info_plist)
-            && meta.file_type().is_file()
-            && meta.len() <= super::MAX_SIMSTATE_JSON_BYTES
-            && let Ok(bytes) = fs::read(&info_plist)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-            && let Some(found_bid) = extract_xml_plist_string(text, "CFBundleIdentifier")
-            && found_bid != expected
-        {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                format!(
-                    "Info.plist CFBundleIdentifier '{found_bid}' does not match expected '{expected}'"
-                ),
-            ));
-        }
-    }
 
     Ok(canonical)
 }
@@ -1783,14 +1849,6 @@ fn read_preferences_plist(
     };
     let parsed = parse_simple_xml_plist_dict(text)?;
     Ok((Some(parsed), vec![]))
-}
-
-fn extract_xml_plist_string(xml: &str, key: &str) -> Option<String> {
-    let needle = format!("<key>{key}</key>");
-    let after_key = xml.split_once(&needle)?.1;
-    let after_open = after_key.split_once("<string>")?.1;
-    let value = after_open.split_once("</string>")?.0;
-    Some(unescape_xml(value))
 }
 
 fn parse_simple_xml_plist_dict(xml: &str) -> DriverResult<BTreeMap<String, serde_json::Value>> {
@@ -2209,6 +2267,14 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
             return Err(DriverError::new(
                 DriverErrorCode::InvalidArtifact,
                 "truncated PNG chunk payload",
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&data[pos + 4..data_end]);
+        if data[data_end..crc_end] != crc.sum().to_be_bytes() {
+            return Err(DriverError::new(
+                DriverErrorCode::InvalidArtifact,
+                "PNG chunk CRC mismatch",
             ));
         }
         let payload = &data[data_start..data_end];
