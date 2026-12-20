@@ -1969,3 +1969,21 @@ mod container {
         Ok((manifest, stats))
     }
 }
+
+#[test]
+fn default_registry_includes_each_local_backend_once() {
+    let registry = DriverRegistry::default_local();
+    let backends: Vec<_> = registry
+        .drivers
+        .iter()
+        .map(|driver| driver.backend())
+        .collect();
+    assert_eq!(backends.len(), 3);
+    for backend in [
+        BackendKind::Android,
+        BackendKind::LinuxX86Sim,
+        BackendKind::MacNative,
+    ] {
+        assert!(backends.contains(&backend));
+    }
+}

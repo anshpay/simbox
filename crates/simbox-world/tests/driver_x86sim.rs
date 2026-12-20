@@ -131,6 +131,7 @@ struct MockSignaler {
     recorded: Mutex<Vec<(u32, ProcessSignal)>>,
     honor_stop: AtomicBool,
     fail_resume: AtomicBool,
+    reparenting: AtomicBool,
     deny_kill: AtomicU32,
     deny_pin: AtomicBool,
     reuse_on_pin: AtomicBool,
@@ -146,6 +147,7 @@ impl MockSignaler {
             recorded: Mutex::new(Vec::new()),
             honor_stop: AtomicBool::new(honor_stop),
             fail_resume: AtomicBool::new(false),
+            reparenting: AtomicBool::new(false),
             deny_kill: AtomicU32::new(0),
             deny_pin: AtomicBool::new(false),
             reuse_on_pin: AtomicBool::new(false),
@@ -153,6 +155,17 @@ impl MockSignaler {
             exit_before_stop: AtomicU32::new(0),
             interrupt_before_stop: AtomicU32::new(0),
         })
+    }
+
+    // Arm before dispatch so even a worker descheduled before its first
+    // filesystem operation owns the fake process tree until it publishes it.
+    fn begin_reparenting(self: &Arc<Self>) -> Arc<Self> {
+        self.reparenting.store(true, Ordering::SeqCst);
+        self.clone()
+    }
+
+    fn finish_reparenting(&self) {
+        self.reparenting.store(false, Ordering::SeqCst);
     }
 
     fn recorded(&self) -> Vec<(u32, ProcessSignal)> {
@@ -184,6 +197,10 @@ struct MockPin<'a>(&'a MockSignaler, u32);
 impl PinnedProcess for MockPin<'_> {
     fn signal(&self, sig: ProcessSignal) -> io::Result<()> {
         let MockPin(signaler, pid) = *self;
+        if sig == ProcessSignal::Kill && signaler.reparenting.load(Ordering::SeqCst) {
+            // The driver can retry with its retained pins after command completion.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if sig == ProcessSignal::Stop
             && signaler.interrupt_before_stop.load(Ordering::SeqCst) == pid
         {
@@ -2213,7 +2230,7 @@ impl Fixture {
             bundle_id: BUNDLE_ID.into(),
             epoch_ms: 1,
             device_snapshot_tag: None,
-            quiesce_timeout: Duration::from_millis(150),
+            quiesce_timeout: Duration::from_secs(2),
             timeout: TIMEOUT,
         };
         Self {
@@ -2426,7 +2443,8 @@ fn unreadable_events_roll_back_and_keep_unconfirmed_record() {
 
 #[test]
 fn failed_resume_after_stop_timeout_keeps_recovery_record() {
-    let f = Fixture::new("running");
+    let mut f = Fixture::new("running");
+    f.request.quiesce_timeout = Duration::from_millis(150);
     f.add_process();
     f.signaler.honor_stop.store(false, Ordering::SeqCst);
     f.signaler.fail_resume.store(true, Ordering::SeqCst);
@@ -2875,10 +2893,12 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
     let path = proc.join("46002/stat");
     let stat = fs::read_to_string(&path).unwrap();
     fs::write(&path, stat.replace(") R 1 ", ") R 46001 ")).unwrap();
+    let signaler = f.signaler.begin_reparenting();
     let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         if spec.args[0] == "stop" {
             fs::remove_dir_all(proc.join("46001")).unwrap();
             fs::write(&path, &stat).unwrap();
+            signaler.finish_reparenting();
             return ok_text("stopped");
         }
         let state = if proc.join("46001").exists() {
@@ -3039,7 +3059,7 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
             f.add_process();
             let proc = f.env.proc_root.clone();
             add_worker(&proc, 46001, 46002);
-            let signaler = f.signaler.clone();
+            let signaler = f.signaler.begin_reparenting();
             let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
                 if spec.args[1] == "list" {
                     return ok_json(
@@ -3060,10 +3080,12 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
                     // The first kill attempt can fail while the command is still running.
                     // Only the retained handle can finish cleanup after the deadline.
                     signaler.deny_kill.store(46002, Ordering::SeqCst);
+                    signaler.finish_reparenting();
                     thread::sleep(spec.timeout);
                     signaler.deny_kill.store(0, Ordering::SeqCst);
                     return Err(DriverErrorCode::Timeout);
                 }
+                signaler.finish_reparenting();
                 let mut out = ok_text("")?;
                 out.status_code = Some(1);
                 out.stderr = b"failed after root exit".to_vec();
@@ -3103,6 +3125,7 @@ fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
         add_worker(&proc, 46001, 46002);
         add_worker(&proc, 46001, 46003);
         f.signaler.deny_kill.store(46002, Ordering::SeqCst);
+        let signaler = f.signaler.begin_reparenting();
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args[1] != "list" {
                 fs::remove_dir_all(proc.join("46001")).unwrap();
@@ -3111,6 +3134,7 @@ fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
                     let stat = fs::read_to_string(&path).unwrap();
                     fs::write(path, stat.replace(") T 46001 ", ") T 1 ")).unwrap();
                 }
+                signaler.finish_reparenting();
                 return Err(DriverErrorCode::CommandFailed);
             }
             let state = if proc.join("46001").exists() {
@@ -3222,8 +3246,11 @@ fn interrupted_teardown_blocks_clearance_until_reparented_worker_exits() {
             X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false))
         };
         let req = f.teardown(mode);
+        // An interrupted command never publishes a completed reparenting phase.
+        let signaler = f.signaler.begin_reparenting();
         let interrupted =
             catch_unwind(AssertUnwindSafe(|| new_driver().teardown(&req))).unwrap_err();
+        signaler.finish_reparenting();
         assert_eq!(
             interrupted.downcast_ref::<&str>(),
             Some(&"interrupted after root exit")
