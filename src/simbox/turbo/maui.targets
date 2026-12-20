@@ -1,0 +1,7 @@
+<Project>
+  <!-- x86Sim invokes dotnet build with one iOS RID. Narrow the outer build and
+       restore to iOS while leaving referenced projects and inner builds alone. -->
+  <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(SimboxMauiProject)' and '$(SimboxMauiFramework)' != ''">
+    <TargetFrameworks>$(SimboxMauiFramework)</TargetFrameworks>
+  </PropertyGroup>
+</Project>

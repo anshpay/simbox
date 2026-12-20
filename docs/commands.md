@@ -1027,6 +1027,40 @@ Print Swift-expression lldb and iPhoneOS SDK path.
 
 - `--timeout` `TIMEOUT`: Timeout in seconds (default: 30).
 
+#### `simbox dev maui setup`
+
+Install .NET and the MAUI iOS workload in x86Sim's private SDK.
+
+- `--timeout` `TIMEOUT`: Timeout in seconds (default: 1800).
+
+#### `simbox dev maui build`
+
+Build a .NET MAUI app for the arm64 iOS simulator.
+
+- `--timeout` `TIMEOUT`: Timeout in seconds (default: 1800).
+- `project` (optional): MAUI app directory or .csproj (default: current directory).
+- `--device` `DEVICE`: Target iOS simulator name.
+- `--release`: Use Release configuration.
+
+#### `simbox dev maui run`
+
+Build, install and launch a .NET MAUI app.
+
+- `--timeout` `TIMEOUT`: Timeout in seconds (default: 1800).
+- `project` (optional): MAUI app directory or .csproj (default: current directory).
+- `--device` `DEVICE`: Target iOS simulator name.
+- `--start`: Start the simulator if off.
+- `--release`: Use Release configuration.
+
+#### `simbox dev maui test`
+
+Launch a .NET MAUI app and check that it stays running.
+
+- `--timeout` `TIMEOUT`: Timeout in seconds (default: 1800).
+- `project` (optional): MAUI app directory or .csproj (default: current directory).
+- `--device` `DEVICE`: Target iOS simulator name.
+- `--start`: Start the simulator if off.
+
 #### `simbox dev flutter build`
 
 Build a Flutter release device .ipa or debug simulator .app.

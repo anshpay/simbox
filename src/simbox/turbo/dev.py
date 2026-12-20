@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import ensure_free_disk_space
 from simbox.core.validate import has_control_chars
 from simbox.errors import HostCheckError
 from simbox.native import (
@@ -43,6 +45,7 @@ from simbox.turbo.freeze import (
     validate_value_text,
     validate_xcode_target_name,
 )
+from simbox.turbo.maui import inspect_maui_project, install_maui_workload, managed_sdk
 from simbox.turbo.runtime import TurboRuntimeBase
 
 _MAX_PASSTHROUGH_ARGS = MAX_PASSTHROUGH_ARGS
@@ -380,6 +383,59 @@ class TurboDevMixin(TurboRuntimeBase):
         if background:
             args.append("--bg")
         return self._run(args, timeout=timeout).strip()
+
+    def dev_maui_setup(self, *, timeout: float = 1800.0) -> str:
+        """Install the MAUI iOS workload into x86Sim's SDK under one deadline."""
+        deadline = time.monotonic() + _validate_timeout(timeout)
+        env = _merged_child_env(self._effective_env())
+        sdk = managed_sdk(env)
+        try:
+            ensure_free_disk_space(sdk, 2 * 1024**3)
+        except OSError as exc:
+            raise HostCheckError(f"Cannot check disk space for {sdk}: {exc}") from exc
+        setup = self.dev_setup("dotnet", timeout=deadline - time.monotonic())
+        workload = install_maui_workload(sdk, env, deadline - time.monotonic())
+        return f"{setup}\n{workload}".strip()
+
+    def dev_maui(
+        self,
+        action: str,
+        project: Path | str = ".",
+        *,
+        device: str | None = None,
+        start: bool = False,
+        release: bool = False,
+        timeout: float = 1800.0,
+    ) -> tuple[bool, str]:
+        """Build, launch or smoke-test a MAUI app without changing its project file."""
+        if action not in ("build", "run", "test"):
+            raise HostCheckError(f"Invalid MAUI action: {action!r}")
+        if (action == "build" and start) or (action == "test" and release):
+            raise HostCheckError(f"Conflicting options for dev maui {action}")
+        app = inspect_maui_project(project)
+        client = TurboDevMixin(
+            binary_path=self.binary,
+            paths=self._paths,
+            env_overrides=app.build_environment(self._effective_env() or {}),
+        )
+        directory = app.file.parent
+        if action == "build":
+            return True, client.dev_build(
+                directory,
+                device=device,
+                platform_name="ios" if device is None else None,
+                release=release,
+                timeout=timeout,
+            )
+        if action == "run":
+            return True, client.dev_run(
+                directory,
+                device=device,
+                start=start,
+                release=release,
+                timeout=timeout,
+            )
+        return client.dev_test(directory, device=device, start=start, timeout=timeout)
 
     def dev_new(
         self,

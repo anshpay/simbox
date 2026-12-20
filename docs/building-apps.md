@@ -67,6 +67,38 @@ simulator won't enable those [Flutter build modes](https://docs.flutter.dev/test
 Use a physical iPhone with Flutter's profile mode to measure performance. Debug timings
 on x86Sim can't predict release performance.
 
+## Build and run a .NET MAUI app
+
+Use a trusted MAUI app with an explicit iOS target, such as `net10.0-ios`, and
+`<UseMaui>true</UseMaui>` in its project file. Install the build tools above
+and use an [x86Sim release with .NET support](https://github.com/x86sim/x86sim/blob/80e1a9cea72e442dba0dbb2b0d568c026f8f1b3b/docs/BUILDING-APPS.md).
+Then run these commands from the folder containing the app's single `.csproj`.
+
+```bash
+simbox dev maui setup
+simbox dev maui build . --release
+simbox dev maui run . --device iphone --start
+simbox dev maui test . --device iphone
+```
+
+Setup downloads x86Sim's private .NET SDK and iOS workload, then installs
+`maui-ios` in that SDK. It leaves your system SDK alone. Use a project version
+compatible with the managed SDK and the installed Apple SDK. Read the
+[licensing notice](../NOTICE.md) before using Apple software.
+
+Build, run and test also accept a path like `src/MyApp/MyApp.csproj`. For a
+multi-target project Simbox selects its single literal iOS framework for
+MSBuild restore and build without editing the project. It leaves referenced
+projects unchanged. Frameworks computed from imported props need an explicit
+target in the app project. Use a dedicated app folder so x86Sim can identify it.
+
+x86Sim builds with NativeAOT for `iossimulator-arm64` under
+`bin/<configuration>/<framework>/iossimulator-arm64/`. Check dependencies for
+trimming and NativeAOT compatibility. Run rebuilds, installs and launches the
+app. Test checks that the app stays running after launch. Run your .NET unit
+tests separately. From Rider or Visual Studio you can use the same CLI commands
+in a Linux terminal. This workflow provides no managed debugger or Hot Reload.
+
 ## Run private iOS QA from a Linux controller
 
 For private CI, keep Xcode, Apple runtimes, test products and signing keys on a

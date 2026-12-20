@@ -70,6 +70,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "simbox" = ["py.typed"]
 "simbox.guest" = ["*.sh"]
+"simbox.turbo" = ["maui.targets"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

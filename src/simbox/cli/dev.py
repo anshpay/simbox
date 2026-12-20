@@ -319,6 +319,33 @@ def register_dev_parsers(
         "--timeout", type=float, default=None, help="Timeout in seconds (default: 30)."
     )
 
+    maui = dev_sub.add_parser("maui", help="Build and run .NET MAUI apps on iOS simulators.")
+    maui_sub = maui.add_subparsers(dest="maui_cmd", required=True)
+    for action, help_text in (
+        ("setup", "Install .NET and the MAUI iOS workload in x86Sim's private SDK."),
+        ("build", "Build a .NET MAUI app for the arm64 iOS simulator."),
+        ("run", "Build, install and launch a .NET MAUI app."),
+        ("test", "Launch a .NET MAUI app and check that it stays running."),
+    ):
+        command = maui_sub.add_parser(action, parents=[json_parent], help=help_text)
+        command.add_argument("--timeout", type=float, help="Timeout in seconds (default: 1800).")
+        if action == "setup":
+            command.set_defaults(apple_notice=True)
+            continue
+        command.add_argument(
+            "project",
+            nargs="?",
+            default=".",
+            help="MAUI app directory or .csproj (default: current directory).",
+        )
+        command.add_argument("--device", help="Target iOS simulator name.")
+        if action != "build":
+            command.add_argument("--start", action="store_true", help="Start the simulator if off.")
+        if action != "test":
+            command.add_argument(
+                "--release", action="store_true", help="Use Release configuration."
+            )
+
     # dev flutter (build / ship)
     dev_fl = dev_sub.add_parser("flutter", help="Build and ship Flutter iOS apps on Linux.")
     dev_fl_sub = dev_fl.add_subparsers(dest="dev_flutter_cmd", required=True)
@@ -702,6 +729,27 @@ def handle_dev_command(
                 _print_output(msg)
             return 0
         raise SimboxError(f"Unhandled dev device subcommand: {sub!r}")
+
+    if cmd == "maui":
+        action = args.maui_cmd
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
+        if action == "setup":
+            msg = client.dev_maui_setup(timeout=eff_timeout)
+            passed = True
+        else:
+            passed, msg = client.dev_maui(
+                action,
+                _require_path(args.project, "project"),
+                device=resolve_native_device_arg(args.device, config=config),
+                start=getattr(args, "start", False),
+                release=getattr(args, "release", False),
+                timeout=eff_timeout,
+            )
+        if args.json:
+            _print_json({"ok": passed, "action": action, "output": msg})
+        else:
+            _print_output(msg)
+        return 0 if passed else 1
 
     if cmd == "flutter":
         sub = args.dev_flutter_cmd
