@@ -25,7 +25,10 @@ use serde::{
 };
 use simbox_kernel::{
     MonotonicGen, SafeSegment, Sha256Digest,
-    lease::{Cooling, Evidence, FileJournal, LeaseFencingTable, LeaseGrant, Observation, Released},
+    lease::{
+        Cooling, Evidence, FileJournal, LeaseFencingTable, LeaseGrant, Observation, Released,
+        SlotState,
+    },
     provenance::{BackendKind, StepKind},
 };
 
@@ -406,8 +409,13 @@ impl MacNativeDriver {
         Ok(identity)
     }
 
-    fn verify_binding(&self, dir: &File, identity: &DeviceIdentity) -> DriverResult<()> {
-        let bytes = read_bounded_regular(dir, "binding.json".as_ref(), 4096)?;
+    fn verify_binding(
+        &self,
+        dir: &File,
+        name: &str,
+        identity: &DeviceIdentity,
+    ) -> DriverResult<()> {
+        let bytes = read_bounded_regular(dir, name.as_ref(), 4096)?;
         let binding: (SafeSegment, DeviceIdentity) =
             serde_json::from_slice(&bytes).map_err(|_| {
                 DriverError::new(
@@ -422,6 +430,17 @@ impl MacNativeDriver {
             ));
         }
         Ok(())
+    }
+
+    fn verify_clone_record(&self, dir: &File, identity: &DeviceIdentity) -> DriverResult<bool> {
+        let retired = retired_binding(dir)?;
+        let name = if retired {
+            "deleted.json"
+        } else {
+            "binding.json"
+        };
+        self.verify_binding(dir, name, identity)?;
+        Ok(retired)
     }
 
     /// Open the existing journal only. A missing, locked or damaged journal
@@ -463,8 +482,24 @@ impl MacNativeDriver {
         }
         let journal = FileJournal::lock(file, super::MAX_SIMSTATE_JSON_BYTES)
             .map_err(|e| super::map_lease_err(&e))?;
-        self.verify_binding(&dir, identity)?;
+        let retired = self.verify_clone_record(&dir, identity)?;
         let table = LeaseFencingTable::open(slot, journal).map_err(|e| super::map_lease_err(&e))?;
+        // Replay converts interrupted Cooling to Recovering. Never reopen a
+        // completed deletion as an idle slot, even if its UDID reappears.
+        if retired
+            && !matches!(
+                table
+                    .snapshot()
+                    .map_err(|e| super::map_lease_err(&e))?
+                    .state,
+                SlotState::Recovering(_)
+            )
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::LeaseFenced,
+                "clone has been retired",
+            ));
+        }
         let binding = SlotBinding {
             node_id: self.id.clone(),
             backend: self.backend(),
@@ -1320,7 +1355,7 @@ impl WorldDriver for MacNativeDriver {
                     "clone name changed",
                 ));
             }
-            self.verify_binding(binding, &identity)?;
+            self.verify_binding(binding, "binding.json", &identity)?;
         }
 
         // Shutdown step.
@@ -1451,18 +1486,37 @@ impl WorldDriver for MacNativeDriver {
         let devices = self.list_sim_devices(&xcrun, deadline)?;
 
         let observation = match &selector.expected_identity {
-            Some(DeviceIdentity::CoreSimulator { device_name, udid }) => {
+            Some(identity @ DeviceIdentity::CoreSimulator { device_name, udid }) => {
                 if device_name != &selector.name || !is_canonical_uuid(udid) {
                     return Err(DriverError::new(
                         DriverErrorCode::IdentityMismatch,
                         "selector expected_identity does not match selector name or canonical UDID",
                     ));
                 }
-                match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid)) {
-                    Some(dev) if &dev.safe_name() == device_name => {
-                        state_to_observation(&dev.state)
+                let device = devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid));
+                // Clone slots are keyed by uppercase UDID. Fail closed if their
+                // journal disappears or changes while the coordinator is live.
+                let retired = if slot.as_str() == udid.to_ascii_uppercase() {
+                    let dir = cow::subdir(&self.lease_directory(false)?, slot.as_str().as_ref())?;
+                    self.verify_clone_record(&dir, identity)?
+                } else {
+                    false
+                };
+                if retired {
+                    if device.is_some() {
+                        return Err(DriverError::new(
+                            DriverErrorCode::LeaseFenced,
+                            "retired clone UDID reappeared",
+                        ));
                     }
-                    _ => Observation::Unknown,
+                    Observation::AllEffectsCleared
+                } else {
+                    match device {
+                        Some(dev) if &dev.safe_name() == device_name => {
+                            state_to_observation(&dev.state)
+                        }
+                        _ => Observation::Unknown,
+                    }
                 }
             }
             Some(_) => {
@@ -1767,6 +1821,14 @@ fn resolve_device_from_list(
                 ),
             )
         }),
+    }
+}
+
+fn retired_binding(dir: &File) -> io::Result<bool> {
+    match cow::kind(dir, "deleted.json".as_ref()) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -2184,7 +2246,21 @@ fn move_root(from: &File, source: &str, to: &File, target: &str, exchange: bool)
 
 // Stay relative to the pinned parent even if a path component is replaced.
 // Refuse mounts and excessive nesting instead of traversing an unbounded tree.
-fn remove_stage(parent: &File, name: &OsStr, inode: u64, depth: u8) -> io::Result<()> {
+const CLEANUP_DEPTH: u8 = 128;
+
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    Check,
+    Remove,
+}
+
+fn walk_stage(
+    parent: &File,
+    name: &OsStr,
+    inode: u64,
+    depth: u8,
+    mode: CleanupMode,
+) -> io::Result<()> {
     let dir = cow::subdir(parent, name)?;
     let meta = dir.metadata()?;
     if depth == 0 || meta.ino() != inode || meta.dev() != parent.metadata()?.dev() {
@@ -2193,13 +2269,15 @@ fn remove_stage(parent: &File, name: &OsStr, inode: u64, depth: u8) -> io::Resul
     for child in cow::names(&dir)? {
         let stat = rfs::statat(&dir, &child, AtFlags::SYMLINK_NOFOLLOW)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            remove_stage(&dir, &child, stat.st_ino, depth - 1)?;
-        } else {
+            walk_stage(&dir, &child, stat.st_ino, depth - 1, mode)?;
+        } else if matches!(mode, CleanupMode::Remove) {
             rfs::unlinkat(&dir, &child, AtFlags::empty())?;
         }
     }
     cow::ensure_owned(parent, name, &dir)?;
-    rfs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    if matches!(mode, CleanupMode::Remove) {
+        rfs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    }
     Ok(())
 }
 
@@ -2261,9 +2339,13 @@ impl Container {
                     rfs::unlinkat(&self.root, name.as_str(), AtFlags::REMOVEDIR)
                         .map_err(io::Error::from)?;
                 }
-                SwapPhase::Cleanup { inode } => {
-                    remove_stage(&self.root, name.as_ref(), inode, 128)?
-                }
+                SwapPhase::Cleanup { inode } => walk_stage(
+                    &self.root,
+                    name.as_ref(),
+                    inode,
+                    CLEANUP_DEPTH,
+                    CleanupMode::Remove,
+                )?,
                 SwapPhase::Pending { .. } => {
                     return Err(DriverError::new(
                         DriverErrorCode::UnconfirmedEffect,
@@ -2300,6 +2382,29 @@ impl Container {
                 ));
             }
         };
+        // A displaced root becomes a child of the stage. Reserve one level
+        // for that stage and pin the checked inodes through the exchanges.
+        let mut originals = [None; 3];
+        for (i, &(leaf, _)) in ROOTS.iter().enumerate() {
+            let parent = if i == 0 { &self.root } else { &library };
+            originals[i] = directory_inode(parent, leaf)?;
+            if let Some(inode) = originals[i] {
+                walk_stage(
+                    parent,
+                    leaf.as_ref(),
+                    inode,
+                    CLEANUP_DEPTH - 1,
+                    CleanupMode::Check,
+                )
+                .map_err(|e| DriverError {
+                    source: Some(Box::new(e)),
+                    ..DriverError::new(
+                        DriverErrorCode::ContainerViolation,
+                        "displaced restore root cannot be cleaned safely",
+                    )
+                })?;
+            }
+        }
         let mut record = SwapRecord {
             nonce: rand::random(),
             phase: SwapPhase::Creating,
@@ -2320,10 +2425,9 @@ impl Container {
             let mut stats = CopyStats::default();
             let mut slots = [SwapSlot::default(); 3];
             for (i, &(leaf, relative)) in ROOTS.iter().enumerate() {
-                let parent = if i == 0 { &self.root } else { &library };
                 let dest = cow::mkdir(&stage, format!("slot{i}").as_ref())?;
                 slots[i] = SwapSlot {
-                    original: directory_inode(parent, leaf)?,
+                    original: originals[i],
                     replacement: dest.metadata()?.ino(),
                 };
                 match cow::descend(&decoded, Path::new(relative)) {
@@ -2535,7 +2639,8 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
     let mut pos = 8usize;
     let mut passes = Vec::new();
     let mut compressed = Vec::new();
-    let mut seen_ihdr = false;
+    let mut header = None;
+    let mut seen_plte = false;
     let mut seen_idat = false;
     let mut idat_finished = false;
     let mut seen_iend = false;
@@ -2585,7 +2690,7 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
         }
         let payload = &data[data_start..data_end];
 
-        if !seen_ihdr {
+        if header.is_none() {
             if chunk_type != b"IHDR" || len != 13 {
                 return Err(DriverError::new(
                     DriverErrorCode::InvalidArtifact,
@@ -2618,8 +2723,29 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
                 ));
             }
             passes = png_passes(width, height, bit_depth, color_type, interlace)?;
-            seen_ihdr = true;
+            header = Some((color_type, bit_depth));
+        } else if chunk_type == b"PLTE" {
+            if seen_plte
+                || seen_idat
+                || matches!(header, Some((0 | 4, _)))
+                || len == 0
+                || !len.is_multiple_of(3)
+                || len > 768
+                || matches!(header, Some((3, depth)) if len > 3 * (1usize << depth))
+            {
+                return Err(DriverError::new(
+                    DriverErrorCode::InvalidArtifact,
+                    "invalid or misplaced PNG palette",
+                ));
+            }
+            seen_plte = true;
         } else if chunk_type == b"IDAT" {
+            if matches!(header, Some((3, _))) && !seen_plte {
+                return Err(DriverError::new(
+                    DriverErrorCode::InvalidArtifact,
+                    "indexed PNG requires a palette before IDAT",
+                ));
+            }
             if idat_finished {
                 return Err(DriverError::new(
                     DriverErrorCode::InvalidArtifact,
@@ -2642,7 +2768,7 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
             }
             // Reject unknown critical chunks (uppercase first byte / bit 5 clear).
             let is_critical = (chunk_type[0] & 0x20) == 0;
-            if is_critical && chunk_type != b"PLTE" {
+            if is_critical {
                 return Err(DriverError::new(
                     DriverErrorCode::InvalidArtifact,
                     "PNG contains unknown critical chunk",
@@ -2652,7 +2778,7 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
         pos = crc_end;
     }
 
-    if !seen_ihdr || !seen_idat || !seen_iend {
+    if header.is_none() || !seen_idat || !seen_iend {
         return Err(DriverError::new(
             DriverErrorCode::InvalidArtifact,
             "PNG missing required IHDR, IDAT, or IEND chunk",

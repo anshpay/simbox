@@ -1757,16 +1757,17 @@ fn zlib(raw: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
+    let mut crc = flate2::Crc::new();
+    crc.update(kind);
+    crc.update(bytes);
+    png.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    png.extend_from_slice(kind);
+    png.extend_from_slice(bytes);
+    png.extend_from_slice(&crc.sum().to_be_bytes());
+}
+
 fn png_with_idat(width: u32, height: u32, adam7: bool, compressed: &[u8]) -> Vec<u8> {
-    fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
-        let mut crc = flate2::Crc::new();
-        crc.update(kind);
-        crc.update(bytes);
-        png.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        png.extend_from_slice(kind);
-        png.extend_from_slice(bytes);
-        png.extend_from_slice(&crc.sum().to_be_bytes());
-    }
     let mut png = valid_png_bytes()[..8].to_vec();
     let mut header = width.to_be_bytes().to_vec();
     header.extend_from_slice(&height.to_be_bytes());
@@ -1818,4 +1819,153 @@ fn screenshot_requires_exact_zlib_stream_and_valid_adam7_scanlines() {
             .code,
         DriverErrorCode::InvalidArtifact
     );
+}
+
+#[test]
+fn interrupted_clone_deletion_reconciles_only_with_absent_retired_udid() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockRunner::new(MockState::genuine_apple_silicon());
+    let driver = darwin_driver(runner.clone(), tmp.path());
+    let name = seg("disposable");
+    let id = driver
+        .clone_simulator(&primary_selector(), &name, TIMEOUT)
+        .unwrap();
+    let selector = DeviceSelector {
+        name,
+        expected_identity: Some(id.clone()),
+    };
+    let clone = {
+        let mut state = runner.state.lock().unwrap();
+        state.devices[1].state = "Booted".into();
+        state.devices[1].clone()
+    };
+    let lease = driver.open_clone_lease(&id).unwrap();
+    let owner = RunId::new("owner").unwrap();
+    let grant = lease
+        .coordinator()
+        .acquire_leased(&driver, &selector, owner.clone(), deadline())
+        .unwrap();
+    lease
+        .cool_and_teardown(grant, &destroy_request(selector.clone()))
+        .unwrap();
+    drop(lease);
+
+    // Reconstruct the durable prefix immediately before FinishCool.
+    let dir = tmp.path().join("leases/local-mac-native").join(UDID_CLONE);
+    let log = dir.join("transitions");
+    let records = fs::read_to_string(&log).unwrap();
+    let (prefix, last) = records.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains("finish_cool"));
+    fs::write(&log, format!("{prefix}\n")).unwrap();
+    let recovered = driver.open_clone_lease(&id).unwrap();
+    assert_eq!(
+        recovered.coordinator().snapshot().unwrap().state,
+        SlotState::Recovering(owner.clone())
+    );
+    drop(recovered);
+    let recovered = driver.open_clone_lease(&id).unwrap();
+    let coordinator = recovered.coordinator();
+    runner.state.lock().unwrap().devices.push(clone.clone());
+    assert!(
+        coordinator
+            .reconcile_recovering(&driver, &selector, deadline())
+            .is_err()
+    );
+    runner.state.lock().unwrap().devices.pop();
+    coordinator
+        .reconcile_recovering(&driver, &selector, deadline())
+        .unwrap();
+    assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
+    runner.state.lock().unwrap().devices.push(clone);
+    assert!(
+        coordinator
+            .acquire_leased(&driver, &selector, owner, deadline())
+            .is_err()
+    );
+    drop(recovered);
+    assert!(dir.join("deleted.json").exists());
+    assert!(driver.open_clone_lease(&id).is_err());
+}
+
+#[test]
+fn restore_refuses_overdeep_displaced_tree_before_exchange_and_can_retry() {
+    let tmp = TempDir::new().unwrap();
+    let (root, store, _, driver) = container_fixture(&tmp);
+    let capture = driver.capture(&store, &capture_request()).unwrap();
+    let request = RestoreRequest {
+        selector: primary_selector(),
+        bundle_id: BUNDLE_UNDERSCORE.into(),
+        snapshot_digest: capture.snapshot_digest,
+        strict_permissions: false,
+        quiesce_timeout: TIMEOUT,
+        timeout: TIMEOUT,
+    };
+    let docs = root.join("Documents");
+    let original = docs.metadata().unwrap().ino();
+    fs::write(docs.join("item"), "live").unwrap();
+    // The stage and Documents consume two of the 128 cleanup levels.
+    let deepest = docs.join("d/".repeat(127));
+    fs::create_dir_all(&deepest).unwrap();
+    assert_eq!(
+        driver.restore(&store, &request).unwrap_err().code,
+        DriverErrorCode::ContainerViolation
+    );
+    assert_eq!(docs.metadata().unwrap().ino(), original);
+    assert_eq!(fs::read(docs.join("item")).unwrap(), b"live");
+    fs::remove_dir(deepest).unwrap();
+    driver.restore(&store, &request).unwrap();
+    assert_eq!(fs::read(docs.join("item")).unwrap(), b"old");
+}
+
+#[test]
+fn screenshot_enforces_palette_size_order_and_color_type_before_publication() {
+    let tmp = TempDir::new().unwrap();
+    let runner = MockRunner::new(MockState::genuine_apple_silicon());
+    let driver =
+        darwin_driver(runner.clone(), tmp.path()).with_screenshot_tmp_dir(tmp.path().join("shots"));
+    let dest = tmp.path().join("screen.png");
+    let publish = |color: u8, depth: u8, palettes: &[usize], late: bool| {
+        let mut png = valid_png_bytes()[..8].to_vec();
+        chunk(
+            &mut png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, depth, color, 0, 0, 0],
+        );
+        for &size in palettes {
+            chunk(&mut png, b"PLTE", &vec![0; size]);
+        }
+        let bytes = match color {
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 1,
+        };
+        chunk(&mut png, b"IDAT", &zlib(&vec![0; bytes + 1]));
+        if late {
+            chunk(&mut png, b"PLTE", &[0; 3]);
+        }
+        chunk(&mut png, b"IEND", &[]);
+        runner.state.lock().unwrap().screenshot_bytes = Some(png);
+        driver.screenshot(&primary_selector(), &dest, TIMEOUT)
+    };
+    publish(2, 8, &[768], false).unwrap();
+    publish(3, 1, &[6], false).unwrap();
+    let previous = fs::read(&dest).unwrap();
+    for (color, depth, sizes, late) in [
+        (3, 1, &[][..], false),
+        (3, 1, &[0], false),
+        (3, 1, &[4], false),
+        (3, 1, &[9], false),
+        (2, 8, &[771], false),
+        (3, 1, &[3, 3], false),
+        (2, 8, &[], true),
+        (0, 8, &[3], false),
+        (4, 8, &[3], false),
+    ] {
+        assert_eq!(
+            publish(color, depth, sizes, late).unwrap_err().code,
+            DriverErrorCode::InvalidArtifact
+        );
+        assert_eq!(fs::read(&dest).unwrap(), previous);
+    }
 }
