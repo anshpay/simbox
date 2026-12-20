@@ -4,7 +4,7 @@
 
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     os::unix::fs::{FileExt, MetadataExt},
     path::Path,
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use super::{
 const COPIED: u64 = 1 << 63;
 const OFFSET: u64 = 0x00ff_ffff_ffff_fe00;
 const ZERO: u64 = 1;
+const MAX_PIN_PASSES: usize = 3;
 
 // Fixed-width, big-endian fields. Offsets below are local to the structure.
 fn field<const N: usize>(buf: &[u8], at: usize) -> DriverResult<[u8; N]> {
@@ -34,7 +35,7 @@ fn u64_at(buf: &[u8], at: usize) -> DriverResult<u64> {
 
 struct Reader<'a> {
     file: &'a File,
-    len: u64,
+    meta: Metadata,
     deadline: Instant,
 }
 
@@ -46,7 +47,7 @@ impl<'a> Reader<'a> {
         }
         Ok(Self {
             file,
-            len: meta.len(),
+            meta,
             deadline,
         })
     }
@@ -55,7 +56,7 @@ impl<'a> Reader<'a> {
         remaining_budget(self.deadline, Duration::MAX)?;
         if offset
             .checked_add(buf.len() as u64)
-            .is_none_or(|end| end > self.len)
+            .is_none_or(|end| end > self.meta.len())
         {
             return Err(invalid());
         }
@@ -101,7 +102,7 @@ impl<'a> Reader<'a> {
         let off = u64_at(&h, 8)?;
         let len = u32_at(&h, 16)? as u64;
         let end = if len == 0 {
-            if off != 0 {
+            if off != 0 || paired.is_some() {
                 return Err(invalid());
             }
             cluster as usize
@@ -119,13 +120,15 @@ impl<'a> Reader<'a> {
             verify_backing(Path::new(name), expected)?;
             off as usize
         };
-        let qcow_base = backing_format(&first[start..end], len > 0)?;
+        let backing = backing_format(&first[start..end])?;
+        if backing.is_some() != paired.is_some() {
+            return Err(invalid());
+        }
         Ok(Header {
             version,
             cluster,
             size,
-            qcow_base,
-            has_backing: len != 0,
+            backing,
             count: u32_at(&h, 60)?,
             table: u64_at(&h, 64)?,
         })
@@ -207,9 +210,15 @@ fn verify_backing(path: &Path, expected: &Path) -> DriverResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum BackingFormat {
+    Raw,
+    Qcow2,
+}
+
 // Header extensions are padded to eight bytes. Only understand an explicit
 // backing format and the descriptive feature-name table.
-fn backing_format(mut bytes: &[u8], has_backing: bool) -> DriverResult<bool> {
+fn backing_format(mut bytes: &[u8]) -> DriverResult<Option<BackingFormat>> {
     let mut format = None;
     while !bytes.is_empty() {
         let kind = u32_at(bytes, 0)?;
@@ -219,10 +228,10 @@ fn backing_format(mut bytes: &[u8], has_backing: bool) -> DriverResult<bool> {
         match kind {
             0 if length == 0 => break,
             0x6803_f857 if length.is_multiple_of(48) => (),
-            0xe279_2aca if has_backing && format.is_none() => {
+            0xe279_2aca if format.is_none() => {
                 format = Some(match value {
-                    b"raw" => false,
-                    b"qcow2" => true,
+                    b"raw" => BackingFormat::Raw,
+                    b"qcow2" => BackingFormat::Qcow2,
                     _ => return Err(invalid()),
                 })
             }
@@ -232,15 +241,14 @@ fn backing_format(mut bytes: &[u8], has_backing: bool) -> DriverResult<bool> {
             .get(length.next_multiple_of(8)..)
             .ok_or_else(invalid)?;
     }
-    Ok(format.unwrap_or(false))
+    Ok(format)
 }
 
 struct Header {
     version: u32,
     cluster: u64,
     size: u64,
-    qcow_base: bool,
-    has_backing: bool,
+    backing: Option<BackingFormat>,
     count: u32,
     table: u64,
 }
@@ -276,6 +284,8 @@ impl Snapshot {
         }
         hash.update(self.size.to_be_bytes());
         hash.update(self.vm_size.to_be_bytes());
+        // QEMU caches this address even when it rewrites the snapshot directory.
+        hash.update(self.l1.to_be_bytes());
         hash.update(self.entries.to_be_bytes());
         let mut l1 = vec![0; h.cluster as usize];
         let mut l2 = vec![0; h.cluster as usize];
@@ -293,6 +303,17 @@ impl Snapshot {
                 let off = pointer & !COPIED;
                 h.check_cluster(off)?;
                 r.read(off, &mut l2)?;
+                // QEMU recomputes COPIED from refcounts on snapshot delete
+                // and goto. Only allocated L2 entries can carry that hint.
+                for mapping in l2.as_chunks_mut::<8>().0 {
+                    let value = u64::from_be_bytes(*mapping);
+                    if value & COPIED != 0 {
+                        if value & OFFSET == 0 {
+                            return Err(invalid());
+                        }
+                        *mapping = (value & !COPIED).to_be_bytes();
+                    }
+                }
                 hash.update(&l2);
                 for &mapping in l2.as_chunks::<8>().0 {
                     let value = u64::from_be_bytes(mapping);
@@ -301,11 +322,7 @@ impl Snapshot {
                     }
                     // A zero cluster with an allocation still owns its bytes.
                     // Leave compressed/reserved bits set for check_cluster.
-                    let flags = if h.version == 3 {
-                        COPIED | ZERO
-                    } else {
-                        COPIED
-                    };
+                    let flags = if h.version == 3 { ZERO } else { 0 };
                     let off = value & !flags;
                     h.check_cluster(off)?;
                     r.read(off, &mut data)?;
@@ -324,12 +341,56 @@ pub(super) fn pin(
     tag: &SafeSegment,
     deadline: Instant,
 ) -> DriverResult<Sha256Digest> {
-    let r = Reader::new(overlay, deadline)?;
-    let h = r.header(Some(path))?;
     let backing = Reader::new(base, deadline)?;
+    stable_digest(overlay, deadline, |reader| {
+        snapshot_digest(reader, &backing, path, tag)
+    })
+}
+
+fn stable_digest(
+    overlay: &File,
+    deadline: Instant,
+    mut hash: impl FnMut(&Reader<'_>) -> DriverResult<Sha256Digest>,
+) -> DriverResult<Sha256Digest> {
+    let mut reader = Reader::new(overlay, deadline)?;
+    let mut previous = None;
+    for _ in 0..MAX_PIN_PASSES {
+        remaining_budget(deadline, Duration::MAX)?;
+        let digest = hash(&reader)?;
+        let next = Reader::new(overlay, deadline)?;
+        let (before, after) = (&reader.meta, &next.meta);
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || after.len() < before.len()
+            || after.modified()? < before.modified()?
+        {
+            return Err(invalid());
+        }
+        remaining_budget(deadline, Duration::MAX)?;
+        // The active tree can keep changing while a saved tree stays fixed.
+        // Use the post-read metadata as the starting point of the next pass.
+        if (before.len() == after.len() && before.modified()? == after.modified()?)
+            || previous == Some(digest)
+        {
+            return Ok(digest);
+        }
+        previous = Some(digest);
+        reader = next;
+    }
+    Err(invalid())
+}
+
+fn snapshot_digest(
+    r: &Reader<'_>,
+    backing: &Reader<'_>,
+    path: &Path,
+    tag: &SafeSegment,
+) -> DriverResult<Sha256Digest> {
+    let h = r.header(Some(path))?;
     let mut magic = [0; 4];
     backing.read(0, &mut magic)?;
-    if h.qcow_base {
+    let format = h.backing.ok_or_else(invalid)?;
+    if matches!(format, BackingFormat::Qcow2) {
         // API 35 can ship a standalone QCOW2 userdata-qemu.img. Permit
         // only this explicitly typed leaf, never a second backing edge.
         let leaf = backing.header(None)?;
@@ -348,15 +409,63 @@ pub(super) fn pin(
     let mut hash = Sha256::new();
     hash.update(h.version.to_be_bytes());
     hash.update(h.cluster.trailing_zeros().to_be_bytes());
-    hash.update([h.has_backing as u8, h.qcow_base as u8]);
-    snapshot.hash(&r, &h, &mut hash)?;
-    remaining_budget(deadline, Duration::MAX)?;
+    hash.update([match format {
+        BackingFormat::Raw => 0,
+        BackingFormat::Qcow2 => 1,
+    }]);
+    snapshot.hash(r, &h, &mut hash)?;
     Ok(Sha256Digest::from_bytes(hash.finalize().into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_growth_requires_consecutive_matching_pins() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let digest = Sha256Digest::of(b"saved");
+        let pinned = stable_digest(file.as_file(), deadline, |reader| {
+            file.as_file().set_len(reader.meta.len() + 1)?;
+            Ok(digest)
+        })
+        .unwrap();
+        assert_eq!(pinned, digest);
+        assert_eq!(file.as_file().metadata().unwrap().len(), 2);
+
+        let mut passes = 0;
+        let unstable = stable_digest(file.as_file(), deadline, |reader| {
+            passes += 1;
+            file.as_file().set_len(reader.meta.len() + 1)?;
+            Ok(Sha256Digest::of(&[(passes % 2) as u8]))
+        });
+        assert_eq!(passes, MAX_PIN_PASSES);
+        assert_eq!(
+            unstable.unwrap_err().code,
+            super::super::DriverErrorCode::CapabilityUnsupported
+        );
+    }
+
+    #[test]
+    fn new_hard_link_invalidates_even_matching_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("overlay");
+        let file = File::create(&overlay).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = stable_digest(&file, deadline, |reader| {
+            if reader.meta.len() == 0 {
+                file.set_len(1)?;
+            } else {
+                std::fs::hard_link(&overlay, dir.path().join("alias"))?;
+            }
+            Ok(Sha256Digest::of(b"saved"))
+        });
+        assert_eq!(
+            result.unwrap_err().code,
+            super::super::DriverErrorCode::CapabilityUnsupported
+        );
+    }
 
     #[test]
     fn backing_path_cannot_hide_an_external_link_behind_parent_steps() {

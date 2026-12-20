@@ -2039,19 +2039,31 @@ impl AndroidDriver {
         if !has_ram {
             return Err(unsupported_checkpoint());
         }
+        // Finish the potentially long whole-file hashes before reading any
+        // live overlay. Keep the backing descriptors open through verification.
+        let mut disks = Vec::with_capacity(pairs.len());
         for path in &pairs {
             let name = path
                 .file_name()
                 .and_then(OsStr::to_str)
                 .ok_or_else(unsupported_checkpoint)?;
-            let overlay_name = format!("{name}.qcow2");
             let base = cow::regular(&avd, name.as_ref())?;
-            let overlay = cow::regular(&avd, overlay_name.as_ref())?;
             let before = base.metadata()?;
-            let internal = qcow2::pin(&overlay, &base, path, tag, deadline)?;
             let backing = checkpoint_digest(base.try_clone()?, deadline, false)?;
+            disks.push((path, name, base, before, backing));
+        }
+        for (path, name, base, before, backing) in disks {
+            let overlay_name = format!("{name}.qcow2");
+            let overlay = cow::regular(&avd, overlay_name.as_ref())?;
+            let internal = qcow2::pin(&overlay, &base, path, tag, deadline)?;
             let after = base.metadata()?;
-            if before.len() != after.len() || before.modified()? != after.modified()? {
+            if before.nlink() != 1
+                || after.nlink() != 1
+                || before.dev() != after.dev()
+                || before.ino() != after.ino()
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+            {
                 return Err(unsupported_checkpoint());
             }
             cow::ensure_owned(&avd, name.as_ref(), &base)?;

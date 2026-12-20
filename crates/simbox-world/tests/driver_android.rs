@@ -2626,7 +2626,10 @@ fn overlay_bytes(backing: &str, tag: &str) -> Vec<u8> {
     for n in 0..10 {
         b[3 * CLUSTER + 2 * n + 1] = 1;
     }
-    b[160..160 + backing.len()].copy_from_slice(backing.as_bytes());
+    if !backing.is_empty() {
+        b[104..115].copy_from_slice(b"\xe2\x79\x2a\xca\0\0\0\x03raw");
+        b[160..160 + backing.len()].copy_from_slice(backing.as_bytes());
+    }
     let record = &mut b[4 * CLUSTER..5 * CLUSTER];
     record[12..14].copy_from_slice(&1u16.to_be_bytes());
     record[14..16].copy_from_slice(&(tag.len() as u16).to_be_bytes());
@@ -2665,6 +2668,8 @@ fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
     let req = restore_request(cap.snapshot_digest);
     let mut live = fs::read(&overlay).unwrap();
     live[9 * CLUSTER] ^= 1;
+    // Deleting a shared snapshot can update COPIED in a surviving L2.
+    live[6 * CLUSTER] ^= 0x80;
     live.extend([0xbb; CLUSTER]);
     live[8 * CLUSTER..8 * CLUSTER + 8].copy_from_slice(&(10u64 * 512).to_be_bytes());
     fs::write(&overlay, live).unwrap();
@@ -2700,6 +2705,98 @@ fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
 }
 
 #[test]
+fn quick_boot_rejects_relocated_saved_l1_before_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
+    let cap = driver
+        .capture(&store, &capture_request(Some("paired")))
+        .unwrap();
+    let mut bytes = fs::read(&overlay).unwrap();
+    let new_l1 = bytes.len() as u64;
+    bytes.extend_from_within(5 * CLUSTER..6 * CLUSTER);
+    bytes[4 * CLUSTER..4 * CLUSTER + 8].copy_from_slice(&new_l1.to_be_bytes());
+    // The running emulator still holds the old L1 offset.
+    bytes[5 * CLUSTER..5 * CLUSTER + 8].fill(0);
+    fs::write(&overlay, bytes).unwrap();
+    assert_eq!(
+        driver
+            .restore(&store, &restore_request(cap.snapshot_digest))
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .any(|a| a == "load")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quick_boot_rechecks_saved_cluster_changed_during_restore_hash() {
+    use rustix::fs::inotify;
+    use std::{mem::MaybeUninit, os::unix::fs::FileExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
+    let mut bytes = fs::read(&overlay).unwrap();
+    // The first mapping reads cluster 7 exactly once. Give the writer a long
+    // tail of reads of a different cluster without allocating a large image.
+    bytes[4 * CLUSTER..4 * CLUSTER + 8].copy_from_slice(&(11 * CLUSTER as u64).to_be_bytes());
+    bytes[4 * CLUSTER + 8..4 * CLUSTER + 12].copy_from_slice(&512u32.to_be_bytes());
+    bytes.extend((9 * CLUSTER as u64).to_be_bytes().repeat(CLUSTER / 8));
+    bytes.extend((6 * CLUSTER as u64).to_be_bytes());
+    bytes.extend((10 * CLUSTER as u64).to_be_bytes().repeat(511));
+    fs::write(&overlay, bytes).unwrap();
+    let cap = driver
+        .capture(&store, &capture_request(Some("paired")))
+        .unwrap();
+
+    let watch =
+        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, &overlay, inotify::WatchFlags::ACCESS).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&overlay).unwrap();
+    // Make the write visible even on filesystems with coarse timestamps.
+    writer
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let change = thread::spawn(move || {
+        let mut buf = [MaybeUninit::uninit(); 512];
+        let mut events = inotify::Reader::new(watch, &mut buf);
+        let end = deadline();
+        // Two header reads, two snapshot record reads, L1, L2 and data.
+        // Events can coalesce, so eight notifications put us past cluster 7.
+        for _ in 0..8 {
+            while let Err(e) = events.next() {
+                assert_eq!(e, rustix::io::Errno::AGAIN);
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+        }
+        writer.write_all_at(&[0x55], (7 * CLUSTER) as u64).unwrap();
+    });
+    let result = driver.restore(&store, &restore_request(cap.snapshot_digest));
+    change.join().unwrap();
+    assert_eq!(result.unwrap_err().code, DriverErrorCode::InvalidArtifact);
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .any(|a| a == "load")
+    );
+}
+
+#[test]
 fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
     for version in [2, 3] {
         let tmp = tempfile::tempdir().unwrap();
@@ -2710,7 +2807,8 @@ fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
         let mut b = overlay_bytes(base.to_str().unwrap(), "paired");
         b[7] = version;
         if version == 2 {
-            b[72..104].fill(0);
+            b.copy_within(104..120, 72);
+            b[88..120].fill(0);
             b[6 * CLUSTER + 15] = 0;
         } else {
             // The emulator explicitly names the format of its userdata base.
@@ -2764,6 +2862,10 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
         "stray-ram",
         "external-data",
         "unknown-extension",
+        "missing-format",
+        "duplicate-format",
+        "unsupported-format",
+        "missing-backing",
         "backing-overflow",
         "l1",
         "l2",
@@ -2827,6 +2929,13 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
             "stray-ram" => fs::write(avd.join("ram.bin.dirty"), b"ram").unwrap(),
             "external-data" => b[104..108].copy_from_slice(b"DATA"),
             "unknown-extension" => b[104] = 42,
+            "missing-format" => b[104..120].fill(0),
+            "duplicate-format" => b.copy_within(104..120, 120),
+            "unsupported-format" => b[112..115].copy_from_slice(b"qed"),
+            "missing-backing" => {
+                b[8..20].fill(0);
+                b[104..120].fill(0);
+            }
             "backing-overflow" => b[8..16].copy_from_slice(&(u64::MAX - 7).to_be_bytes()),
             "snapshot-overlay" => fs::write(avd.join("snapshots/paired/data.qcow2"), &b).unwrap(),
             "l1" => b[4 * CLUSTER + 5] = 1,
