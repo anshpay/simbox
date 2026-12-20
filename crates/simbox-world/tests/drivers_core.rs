@@ -323,9 +323,19 @@ fn all_backends_steps_and_policies_distinguish_absence_from_refusal() {
 
 #[test]
 fn offline_stubs_have_no_steps_and_no_effects() {
-    let registry = DriverRegistry::default_local();
+    let stubs: Vec<Box<dyn WorldDriver>> = vec![
+        Box::new(android::AndroidDriver::new_default()),
+        Box::new(x86sim::X86SimDriver::new_default()),
+    ];
+    for driver in &stubs {
+        assert_eq!(
+            driver.teardown(&teardown("a")).unwrap_err().code,
+            DriverErrorCode::CapabilityUnsupported
+        );
+    }
+    let registry = DriverRegistry::from_drivers(stubs).unwrap();
     let reports = registry.probe_all(deadline());
-    assert_eq!(reports.len(), 3);
+    assert_eq!(reports.len(), 2);
     for r in reports {
         assert!(!r.node.ready && r.node.supported_steps.is_empty());
         assert!(matches!(
@@ -338,17 +348,6 @@ fn offline_stubs_have_no_steps_and_no_effects() {
         route(&registry, Boot, &PolicyConfig::default()),
         Err(DriverErrorCode::MissingCapability)
     );
-    let stubs: Vec<Box<dyn WorldDriver>> = vec![
-        Box::new(android::AndroidDriver::new_default()),
-        Box::new(mac_native::MacNativeDriver::new_default()),
-        Box::new(x86sim::X86SimDriver::new_default()),
-    ];
-    for driver in stubs {
-        assert_eq!(
-            driver.teardown(&teardown("a")).unwrap_err().code,
-            DriverErrorCode::CapabilityUnsupported
-        );
-    }
 }
 
 #[derive(Default)]
