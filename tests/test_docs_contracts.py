@@ -413,19 +413,16 @@ class TestDocsContracts:
                         f"{snippet!r} (exit={exc.code})"
                     )
 
-            # Validate the JSON MCP config block and Codex CLI registration example.
+            # Check the manual examples independently of the agent prompt.
             json_blocks = _extract_fenced_blocks(text, frozenset({"json"}))
-            assert json_blocks, f"Missing JSON MCP config snippet in {doc_path.name}"
-            mcp_cfg = json.loads(json_blocks[0])
-            assert mcp_cfg == {
-                "mcpServers": {
-                    "simbox": {
-                        "command": "simbox",
-                        "args": ["mcp"],
-                    }
+            shell_blocks = _extract_fenced_blocks(text, frozenset({"bash"}))
+            for index, binary in enumerate(("simbox", "simbox-v2")):
+                assert json.loads(json_blocks[index]) == {
+                    "mcpServers": {"simbox": {"command": binary, "args": ["mcp"]}}
                 }
-            }
-            assert "codex mcp add simbox -- simbox mcp" in text
+                registration = f"codex mcp add simbox -- {binary} mcp"
+                assert registration in prompt
+                assert any(registration in block.splitlines() for block in shell_blocks)
 
         assert prompts[README_PATH.name] == prompts[getting_started.name], (
             "Agent setup prompt in README.md and docs/getting-started.md must stay in sync"

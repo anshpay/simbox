@@ -27,7 +27,10 @@ Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
      `simbox_shrink`, and `simbox_bisect`).
    - Run an offline smoke test in a temporary folder: `simbox init-spec` and
      `simbox verify --spec example.simspec --world example.simspec.world --json`.
-   - If this host received the Python-only wheel, run the offline workflow check
+   - If the wheel is Python-only but `simbox-v2` is installed, register
+     `simbox-v2 mcp` (Codex: `codex mcp add simbox -- simbox-v2 mcp`). Check
+     the same 13 tools and run both smoke commands above with `simbox-v2`.
+   - If only the Python CLI is available, run the offline workflow check
      in a temporary folder instead: `simbox fabric init` and
      `simbox workflow run verify-pr --json` (and note if I can build `simbox-v2`
      from source with Cargo for native MCP support).
@@ -42,7 +45,9 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-Want to register the MCP server manually?
+**Register MCP manually**
+
+Use the following examples if the platform wheel provides `simbox mcp`. For a Python-only wheel with a separate native binary, use the `simbox-v2` examples below.
 
 **For JSON-based MCP clients (Claude Code, Cursor, Windsurf, Gemini, etc.):**
 
@@ -61,6 +66,27 @@ Want to register the MCP server manually?
 
 ```bash
 codex mcp add simbox -- simbox mcp
+```
+
+**Python-only wheel with a source-built or standalone binary**
+
+On Linux ARM64, musl, or older glibc, `simbox` still runs the Python CLI after you build `simbox-v2`. Use the native executable for MCP. If your agent can't find it on `PATH`, replace `simbox-v2` with its absolute path.
+
+```json
+{
+  "mcpServers": {
+    "simbox": {
+      "command": "simbox-v2",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For Codex, run this command instead of the platform wheel command.
+
+```bash
+codex mcp add simbox -- simbox-v2 mcp
 ```
 
 ## Install manually
