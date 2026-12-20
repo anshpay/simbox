@@ -947,6 +947,22 @@ fn artifact_size(file: &File, max: u64) -> Result<u64> {
     Ok(size)
 }
 
+// Upstream replay/replay.c defines REPLAY_VERSION. EVENT_END follows the
+// shutdown causes in replay/replay-internal.h, so 7.2 added snapshot-load
+// and changed EVENT_END without bumping REPLAY_VERSION.
+fn replay_format(qemu_version: &str) -> Option<(u32, u8)> {
+    let release = qemu_version.strip_prefix("QEMU emulator version ")?;
+    let mut parts = release.split(['.', ' ']);
+    match (parts.next()?, parts.next()?) {
+        ("5", "2") | ("6", "0" | "1" | "2") | ("7", "0") => Some((0x00e0_200a, 0x20)),
+        ("7", "1") => Some((0x00e0_200c, 0x26)),
+        ("7", "2") | ("8" | "9" | "10", "0" | "1" | "2") => Some((0x00e0_200c, 0x27)),
+        ("11", "0") => Some((0x00e0_200d, 0x27)),
+        ("11", "1") => Some((0x00e0_200e, 0x27)),
+        _ => None,
+    }
+}
+
 // replay_finish() appends EVENT_END, then seeks back to write REPLAY_VERSION.
 // QEMU can exit successfully after a write error. Check both markers on the
 // pinned file without moving its cursor or decoding the intervening events.
@@ -959,14 +975,7 @@ fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Resu
     }
     deadline.remaining()?;
     file.read_exact_at(&mut header, 0)?;
-    // QEMU replay/replay-internal.h numbers EVENT_END after all shutdown
-    // causes. QEMU 7.2 added snapshot-load without bumping the log version.
-    let event_end = match be_u32(&header, 0)? {
-        0x00e0_200a => 0x20, // QEMU 5.2–7.0
-        0x00e0_200c if qemu_version.starts_with("QEMU emulator version 7.1.") => 0x26,
-        0x00e0_200c..=0x00e0_200e => 0x27, // QEMU 7.2–11.1
-        _ => return Err(Error::InvalidImage),
-    };
+    let version = be_u32(&header, 0)?;
     // The recorder seeks over the reserved field in a freshly created file.
     if be_u64(&header, 4)? != 0 {
         return Err(Error::InvalidImage);
@@ -975,7 +984,15 @@ fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Resu
     let mut last = [0];
     file.read_exact_at(&mut last, size - 1)?;
     deadline.remaining()?;
-    if last != [event_end] {
+    let format = (version, last[0]);
+    let compatible = match replay_format(qemu_version) {
+        Some(expected) => format == expected,
+        None => matches!(
+            format,
+            (0x00e0_200a, 0x20) | (0x00e0_200c, 0x26) | (0x00e0_200c..=0x00e0_200e, 0x27)
+        ),
+    };
+    if !compatible {
         return Err(Error::InvalidImage);
     }
     Ok(())
@@ -1310,16 +1327,18 @@ impl Controller {
         .wait(deadline)?;
         let initial = StagedArtifact::open(dir, SNAPSHOT)?;
         QcowReader::new(&initial.file, deadline)?.validate(false)?;
+        let log = cow::create_file(dir, LOG.as_ref())?;
         initial.verify_entry(dir)?;
         boot.verify_entry(dir)?;
         let checkpoints = self.run(dir, args, config.shift, config.checkpoints, None, deadline)?;
         source_state.verify(&source)?;
         boot.verify_entry(dir)?;
-        // QEMU writes in place. Refresh metadata on the original descriptor
-        // so a replacement at the staged name cannot become the new baseline.
+        // QEMU writes both outputs in place. Refresh metadata on the original
+        // descriptors so replacements cannot become the new baseline.
         let snapshot = StagedArtifact::pin(SNAPSHOT, initial.file)?;
         snapshot.verify_entry(dir)?;
-        let log = StagedArtifact::open(dir, LOG)?;
+        let log = StagedArtifact::pin(LOG, log)?;
+        log.verify_entry(dir)?;
         if boot.digest(MAX_BOOT, deadline)? != firmware {
             return Err(Error::InputChanged);
         }
@@ -1590,8 +1609,13 @@ mod tests {
         let deadline = Deadline(Instant::now() + Duration::from_secs(5));
         for (release, version, end) in [
             ("5.2.0", 0x00e0_200au32, 0x20),
+            ("6.2.0", 0x00e0_200a, 0x20),
+            ("7.0.0", 0x00e0_200a, 0x20),
             ("7.1.0", 0x00e0_200c, 0x26),
             ("7.2.0", 0x00e0_200c, 0x27),
+            ("8.1.0", 0x00e0_200c, 0x27),
+            ("9.0.0", 0x00e0_200c, 0x27),
+            ("10.2.0 (distribution build)", 0x00e0_200c, 0x27),
             ("11.0.0", 0x00e0_200d, 0x27),
             ("11.1.3", 0x00e0_200e, 0x27),
         ] {
@@ -1599,6 +1623,16 @@ mod tests {
             file.write_all_at(&version.to_be_bytes(), 0).unwrap();
             file.write_all_at(&[end], 12).unwrap();
             check_replay_log(&file, &qemu, deadline).unwrap();
+            check_replay_log(&file, "QEMU emulator version fixture", deadline).unwrap();
+            let incompatible = if version == 0x00e0_200e {
+                "QEMU emulator version 11.0.0"
+            } else {
+                "QEMU emulator version 11.1.3"
+            };
+            assert!(matches!(
+                check_replay_log(&file, incompatible, deadline),
+                Err(Error::InvalidImage)
+            ));
             file.write_all_at(&[end ^ 1], 12).unwrap();
             assert!(matches!(
                 check_replay_log(&file, &qemu, deadline),

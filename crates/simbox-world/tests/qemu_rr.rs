@@ -47,7 +47,7 @@ case "$1 ${2:-}" in
 "-accel help") echo tcg; exit ;;
 "-machine help") echo pc; exit ;;
 "-help "*) echo '-icount [shift=N,rr=record|replay,rrfile=log,rrsnapshot=name]'; exit ;;
-"--version "*) echo 'QEMU emulator version fixture'; exit ;;
+"--version "*) echo 'QEMU emulator version 11.1.3'; exit ;;
 esac
 case "$*" in
   *rr=record,*) mode=record; cp "$0.recorded" disk.qcow2; cp "$0.log" events.rr ;;
@@ -292,6 +292,11 @@ fn recording_rejects_a_replaced_snapshot_even_with_identical_bytes() {
 }
 
 #[test]
+fn recording_rejects_a_replaced_log_even_with_identical_bytes() {
+    reject_recording_mutation("cp events.rr replacement && mv replacement events.rr");
+}
+
+#[test]
 fn recording_rejects_hard_linked_outputs() {
     for name in ["boot.bin", "disk.qcow2", "events.rr"] {
         reject_recording_mutation(&format!("ln {name} ../alias"));
@@ -299,20 +304,24 @@ fn recording_rejects_hard_linked_outputs() {
 }
 
 #[test]
-fn incomplete_logs_are_never_published_or_launched_even_with_matching_digests() {
+fn invalid_logs_are_never_published_or_launched_even_with_matching_digests() {
     let (tmp, vm) = fixture();
     let tool = tmp.path().join("qemu-system-x86_64");
     let mut zero_version = FINALIZED_LOG.to_vec();
     let mut unknown_version = FINALIZED_LOG.to_vec();
+    let mut incompatible_version = FINALIZED_LOG.to_vec();
     let mut reserved = FINALIZED_LOG.to_vec();
     put_u32(&mut zero_version, 0, 0);
     put_u32(&mut unknown_version, 0, 0x00e0_200f);
+    // QEMU 11.0 has the same EVENT_END as 11.1, but a different header.
+    put_u32(&mut incompatible_version, 0, 0x00e0_200d);
     reserved[11] = 1;
     let bad_logs: &[&[u8]] = &[
         b"rr\n",
         &FINALIZED_LOG[..12],
         &zero_version,
         &unknown_version,
+        &incompatible_version,
         &reserved,
         &FINALIZED_LOG[..FINALIZED_LOG.len() - 1],
         &[FINALIZED_LOG, b"\0"].concat(),
