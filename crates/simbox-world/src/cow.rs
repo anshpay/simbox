@@ -13,6 +13,7 @@ use std::{
 };
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simbox_kernel::Sha256Digest;
 
@@ -45,6 +46,60 @@ const SEARCH: OFlags = {
 pub enum CloneMethod {
     Reflink,
     Copy,
+}
+
+/// Explicit copy policy threaded into `WorldStore::open_with_copy_mode` and `cow::clone_into`
+/// (Stage 1). CLI/test harnesses map `SIMBOX_FORCE_COPY=1` to `CopyMode::ForceCopy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyMode {
+    #[default]
+    Auto,
+    ForceCopy,
+}
+
+/// Serializable observed copy strategy aggregated from `cow::clone_into` (`world.rs:454`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyStrategy {
+    Reflink,
+    Copy,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyStats {
+    pub reflink_files: usize,
+    pub copy_files: usize,
+}
+
+impl CopyStats {
+    pub fn record(&mut self, method: CloneMethod) {
+        match method {
+            CloneMethod::Reflink => self.reflink_files += 1,
+            CloneMethod::Copy => self.copy_files += 1,
+        }
+    }
+
+    pub fn strategy(&self) -> Option<CopyStrategy> {
+        match (self.reflink_files, self.copy_files) {
+            (0, 0) => None,
+            (_, 0) => Some(CopyStrategy::Reflink),
+            (0, _) => Some(CopyStrategy::Copy),
+            (_, _) => Some(CopyStrategy::Mixed),
+        }
+    }
+}
+
+impl CopyMode {
+    pub fn from_env() -> Self {
+        if std::env::var_os("SIMBOX_FORCE_COPY").as_deref() == Some(OsStr::new("1")) {
+            Self::ForceCopy
+        } else {
+            Self::Auto
+        }
+    }
 }
 
 /// The destination was installed, but a directory sync failed.
@@ -494,21 +549,23 @@ fn publish(from: &File, old: &OsStr, to: &File, new: &OsStr, directory: bool) ->
     ))
 }
 
-pub(crate) type Transfer = fn(&File, &File, &OsStr, bool) -> io::Result<(File, CloneMethod)>;
+pub(crate) type Transfer = fn(&File, &File, &OsStr, CopyMode) -> io::Result<(File, CloneMethod)>;
 
 pub(crate) fn clone_into(
     src: &File,
     dest: &File,
     name: &OsStr,
-    accelerate: bool,
+    mode: CopyMode,
 ) -> io::Result<(File, CloneMethod)> {
     #[cfg(target_os = "macos")]
-    if accelerate && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok() {
+    if mode == CopyMode::Auto
+        && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok()
+    {
         return Ok((regular(dest, name)?, CloneMethod::Reflink));
     }
     let out = create_file(dest, name)?;
     #[cfg(target_os = "linux")]
-    if accelerate && fs::ioctl_ficlone(&out, src).is_ok() {
+    if mode == CopyMode::Auto && fs::ioctl_ficlone(&out, src).is_ok() {
         return Ok((out, CloneMethod::Reflink));
     }
     out.set_len(0)?;
@@ -580,7 +637,7 @@ fn clone_file_with(
     let (parent, name) = split(dest)?;
     let stage = Stage::new(&parent)?;
     let tmp = OsStr::new("data");
-    let (out, method) = clone_into(&src, &stage.dir, tmp, true)?;
+    let (out, method) = clone_into(&src, &stage.dir, tmp, CopyMode::from_env())?;
     let current = src.metadata()?;
     if prior.len() != current.len()
         || prior.ctime() != current.ctime()
@@ -652,7 +709,14 @@ pub fn clone_tree_cow(source: impl AsRef<Path>, dest: impl AsRef<Path>) -> io::R
     }
     let mut stage = Stage::new(&out)?;
     let mut budget = MAX_ENTRIES;
-    clone_children(&src, &stage.dir, 0, &mut budget, &OpenFiles::current()?)?;
+    clone_children(
+        &src,
+        &stage.dir,
+        0,
+        &mut budget,
+        &OpenFiles::current()?,
+        CopyMode::from_env(),
+    )?;
     set_mode(&stage.dir, src.metadata()?.mode())?;
     stage.publish(name)
 }
@@ -663,6 +727,7 @@ fn clone_children(
     depth: usize,
     budget: &mut usize,
     protected: &OpenFiles,
+    mode: CopyMode,
 ) -> io::Result<()> {
     if depth > 256 {
         return Err(invalid("tree too deep"));
@@ -675,12 +740,12 @@ fn clone_children(
             FileType::Directory => {
                 let dir = subdir(src, &name)?;
                 let child = mkdir(out, &name)?;
-                clone_children(&dir, &child, depth + 1, budget, protected)?;
+                clone_children(&dir, &child, depth + 1, budget, protected, mode)?;
                 set_mode(&child, dir.metadata()?.mode())?;
             }
             FileType::RegularFile => {
                 let file = open_source(src, &name, protected)?;
-                let (child, _) = clone_into(&file, out, &name, true)?;
+                let (child, _) = clone_into(&file, out, &name, mode)?;
                 set_mode(&child, file.metadata()?.mode())?;
             }
             _ => return Err(invalid("symlink or special file in tree")),
@@ -783,14 +848,16 @@ mod tests {
         let parent = directory(tmp.path(), false).unwrap();
         std::fs::write(tmp.path().join("src"), b"prior").unwrap();
         let src = regular(&parent, "src".as_ref()).unwrap();
-        let (out, method) = clone_into(&src, &parent, "copy".as_ref(), false).unwrap();
+        let (out, method) =
+            clone_into(&src, &parent, "copy".as_ref(), CopyMode::ForceCopy).unwrap();
         assert_eq!(method, CloneMethod::Copy);
         assert_eq!(std::fs::read(tmp.path().join("copy")).unwrap(), b"prior");
         out.set_len(1).unwrap();
         assert_eq!(src.metadata().unwrap().len(), 5);
 
         let empty = create_file(&parent, "empty".as_ref()).unwrap();
-        let (out, method) = clone_into(&empty, &parent, "empty-copy".as_ref(), false).unwrap();
+        let (out, method) =
+            clone_into(&empty, &parent, "empty-copy".as_ref(), CopyMode::ForceCopy).unwrap();
         assert_eq!(method, CloneMethod::Copy);
         assert_eq!(out.metadata().unwrap().len(), 0);
     }

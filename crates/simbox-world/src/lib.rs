@@ -9,6 +9,7 @@ mod cassette;
 pub mod clock;
 pub mod cow;
 pub mod crash;
+pub mod drivers;
 pub mod fault_proxy;
 mod faults;
 mod manifest;
@@ -16,6 +17,7 @@ mod open_files;
 pub mod world;
 
 pub use clock::VirtualClock;
+pub use cow::{CopyMode, CopyStats, CopyStrategy};
 pub use crash::{CrashPlan, CrashPrefix};
 pub use fault_proxy::{Cassette, Event, Fault, FaultControl, FaultProxy, Fired, TimelineEvent};
 pub use world::{WorldFork, WorldSnapshot, WorldStore};

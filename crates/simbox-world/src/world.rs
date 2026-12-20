@@ -18,7 +18,7 @@ use simbox_kernel::{SafeSegment, Sha256Digest};
 
 pub use crate::manifest::{Entry, Manifest};
 use crate::{
-    cow, invalid,
+    CopyMode, CopyStats, cow, invalid,
     manifest::{MANIFEST_LIMIT, WORLD_LIMIT},
     open_files::OpenFiles,
 };
@@ -35,6 +35,7 @@ pub struct WorldSnapshot {
 pub struct WorldFork {
     path: PathBuf,
     stage: cow::Stage,
+    pub copy_stats: CopyStats,
     // Preserve the public display string. Only the validated private digest
     // can establish lineage when this handle is captured again.
     pub parent_digest: String,
@@ -209,6 +210,7 @@ impl Image {
 pub struct WorldStore {
     root: PathBuf,
     snapshots: File,
+    copy_mode: CopyMode,
     forks: File,
     cache: Mutex<Arc<Cache>>,
     transfer: cow::Transfer,
@@ -233,6 +235,14 @@ fn verify(data: &File, manifest: &Manifest, cache: &Cache) -> io::Result<Cache> 
 impl WorldStore {
     /// Use a dedicated store outside the application tree.
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_copy_mode(root, CopyMode::from_env())
+    }
+
+    pub fn copy_mode(&self) -> CopyMode {
+        self.copy_mode
+    }
+
+    pub fn open_with_copy_mode(root: impl AsRef<Path>, copy_mode: CopyMode) -> io::Result<Self> {
         let dir = cow::directory(root.as_ref(), true)?;
         let root = root.as_ref().canonicalize()?;
         let child = |name: &str| match cow::mkdir(&dir, name.as_ref()) {
@@ -240,6 +250,7 @@ impl WorldStore {
             result => result,
         };
         let store = Self {
+            copy_mode,
             snapshots: child("snapshots")?,
             forks: child("forks")?,
             root,
@@ -255,7 +266,7 @@ impl WorldStore {
     /// handle, including crash prefixes. Existing snapshots are still reused.
     #[must_use]
     pub fn with_full_copy(mut self) -> Self {
-        self.transfer = |src, dest, name, _| cow::clone_into(src, dest, name, false);
+        self.copy_mode = CopyMode::ForceCopy;
         self
     }
 
@@ -289,18 +300,35 @@ impl WorldStore {
         epoch_ms: i64,
         metadata: BTreeMap<String, String>,
     ) -> io::Result<WorldSnapshot> {
+        self.snap_with_metadata_and_stats(path, epoch_ms, metadata)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Per-operation counts stay outside snapshot identity. Reusing a verified
+    /// snapshot performs no clones and returns zero counts.
+    pub fn snap_with_metadata_and_stats(
+        &self,
+        path: impl AsRef<Path>,
+        epoch_ms: i64,
+        metadata: BTreeMap<String, String>,
+    ) -> io::Result<(WorldSnapshot, CopyStats)> {
         self.capture(path.as_ref(), epoch_ms, metadata, None, File::sync_all)
     }
 
     /// Capture an owned, quiescent fork and record its immutable parent.
     pub fn snap_fork(&self, fork: &WorldFork, epoch_ms: i64) -> io::Result<WorldSnapshot> {
-        self.capture(
-            fork.path(),
-            epoch_ms,
-            BTreeMap::new(),
-            Some(fork),
-            File::sync_all,
-        )
+        self.snap_fork_with_metadata(fork, epoch_ms, BTreeMap::new())
+    }
+
+    /// Bind driver metadata to a captured fork without sacrificing verified lineage.
+    pub fn snap_fork_with_metadata(
+        &self,
+        fork: &WorldFork,
+        epoch_ms: i64,
+        metadata: BTreeMap<String, String>,
+    ) -> io::Result<WorldSnapshot> {
+        self.capture(fork.path(), epoch_ms, metadata, Some(fork), File::sync_all)
+            .map(|(snapshot, _)| snapshot)
     }
 
     fn capture(
@@ -310,7 +338,7 @@ impl WorldStore {
         metadata: BTreeMap<String, String>,
         fork: Option<&WorldFork>,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
-    ) -> io::Result<WorldSnapshot> {
+    ) -> io::Result<(WorldSnapshot, CopyStats)> {
         self.check_storage()?;
         if metadata.len() > 1024
             || metadata
@@ -367,7 +395,7 @@ impl WorldStore {
                 drop(encoded);
                 let manifest = self.inspect(&digest)?;
                 image.recheck_source()?;
-                return Ok(WorldSnapshot { digest, manifest });
+                return Ok((WorldSnapshot { digest, manifest }, CopyStats::default()));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
@@ -375,7 +403,7 @@ impl WorldStore {
         let (_guard, mut stage) = cow::Stage::for_store(&self.snapshots)?;
         encoded.write(&stage.dir)?;
         let tree = cow::mkdir(&stage.dir, "data".as_ref())?;
-        assemble(&tree, image.layout(), true, self.transfer)?;
+        let stats = assemble(&tree, image.layout(), true, self.transfer, self.copy_mode)?;
         let stamps = verify(&tree, &image.manifest, &Cache::new())?;
         image.recheck_source()?;
         cow::set_mode(&stage.dir, 0o500)?;
@@ -392,10 +420,13 @@ impl WorldStore {
             }
             Err(e) => return Err(e),
         }
-        Ok(WorldSnapshot {
-            digest,
-            manifest: image.manifest,
-        })
+        Ok((
+            WorldSnapshot {
+                digest,
+                manifest: image.manifest,
+            },
+            stats,
+        ))
     }
 
     pub fn inspect(&self, digest: &str) -> io::Result<Manifest> {
@@ -450,12 +481,13 @@ impl WorldStore {
         let label = label.as_str();
         self.check_storage()?;
         let (_guard, mut stage) = cow::Stage::for_store(&self.forks)?;
-        assemble(&stage.dir, layout, false, self.transfer)?;
+        let copy_stats = assemble(&stage.dir, layout, false, self.transfer, self.copy_mode)?;
         self.check_storage()?;
         stage.publish(label.as_ref())?;
         Ok(WorldFork {
             path: self.root.join("forks").join(label),
             stage,
+            copy_stats,
             parent_digest: source.id.to_string(),
             parent: source.id,
             epoch_ms: source.manifest.epoch_ms,
@@ -468,7 +500,9 @@ fn assemble(
     layout: Layout<'_>,
     seal: bool,
     transfer: cow::Transfer,
-) -> io::Result<()> {
+    mode: CopyMode,
+) -> io::Result<CopyStats> {
+    let mut stats = CopyStats::default();
     let mut directories = Vec::new();
     for (path, material) in layout {
         let parent = cow::parent(root, &path)?;
@@ -483,7 +517,13 @@ fn assemble(
             let src = material.source.file(&entry.path)?;
             // Truncated WALs need a writable handle. Use the original
             // exclusive creation descriptor even on APFS, never reopen by name.
-            let (out, _) = transfer(&src, &parent, name, material.truncate.is_none())?;
+            let mode = if material.truncate.is_some() {
+                CopyMode::ForceCopy
+            } else {
+                mode
+            };
+            let (out, method) = transfer(&src, &parent, name, mode)?;
+            stats.record(method);
             material.source.check_file(&entry.path, &src)?;
             if let Some(len) = material.truncate {
                 out.set_len(len)?;
@@ -494,7 +534,8 @@ fn assemble(
     for (path, mode) in directories.into_iter().rev() {
         cow::set_mode(&cow::descend(root, &path)?, mode)?;
     }
-    cow::set_mode(root, if seal { 0o500 } else { 0o700 })
+    cow::set_mode(root, if seal { 0o500 } else { 0o700 })?;
+    Ok(stats)
 }
 
 #[test]
