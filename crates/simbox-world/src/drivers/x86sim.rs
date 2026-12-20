@@ -23,10 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::{
-    fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags},
-    process::{Pid, Signal, kill_process},
-};
+use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags};
+#[cfg(target_os = "linux")]
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use simbox_kernel::{
     MonotonicGen, SafeSegment,
@@ -64,7 +63,17 @@ const SUPPORTED_STEPS: &[StepKind] = &[
 /// `(pid, starttime_ticks)` `SIGSTOP`/`SIGCONT` and `SIGTERM`/`SIGKILL` paths
 /// hermetically without signaling live host PIDs.
 pub trait ProcessSignaler: Send + Sync {
-    fn signal(&self, pid: u32, sig: ProcessSignal) -> io::Result<()>;
+    /// Bind the task before the driver validates its identity. Never fall back to kill(pid).
+    fn pin(&self, proc_root: &Path, pid: u32) -> io::Result<Box<dyn PinnedProcess + '_>>;
+}
+
+pub trait PinnedProcess {
+    fn signal(&self, sig: ProcessSignal) -> io::Result<()>;
+}
+
+struct PinnedTask<'a> {
+    identity: BoundPid,
+    handle: Box<dyn PinnedProcess + 'a>,
 }
 
 /// Subset of POSIX signals used by `X86SimDriver` for scoped simulator control.
@@ -80,7 +89,20 @@ pub enum ProcessSignal {
 pub struct OsProcessSignaler;
 
 impl ProcessSignaler for OsProcessSignaler {
-    fn signal(&self, pid: u32, sig: ProcessSignal) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    fn pin(&self, _: &Path, _: u32) -> io::Result<Box<dyn PinnedProcess + '_>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pin(&self, proc_root: &Path, pid: u32) -> io::Result<Box<dyn PinnedProcess + '_>> {
+        if proc_root != Path::new("/proc")
+            || std::fs::read_link("/proc/self")? != Path::new(&std::process::id().to_string())
+        {
+            return Err(invalid_io(
+                "procfs must describe the caller's PID namespace",
+            ));
+        }
         let raw = i32::try_from(pid).map_err(|_| invalid_io("PID out of i32 range"))?;
         let Some(target) = Pid::from_raw(raw) else {
             return Err(invalid_io("refusing invalid PID 0"));
@@ -88,13 +110,20 @@ impl ProcessSignaler for OsProcessSignaler {
         if pid <= 1 || pid == std::process::id() {
             return Err(invalid_io("refusing to signal init or self"));
         }
+        Ok(Box::new(pidfd_open(target, PidfdFlags::empty())?))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PinnedProcess for std::os::fd::OwnedFd {
+    fn signal(&self, sig: ProcessSignal) -> io::Result<()> {
         let native = match sig {
             ProcessSignal::Stop => Signal::STOP,
             ProcessSignal::Cont => Signal::CONT,
             ProcessSignal::Term => Signal::TERM,
             ProcessSignal::Kill => Signal::KILL,
         };
-        kill_process(target, native).map_err(io::Error::from)
+        pidfd_send_signal(self, native).map_err(io::Error::from)
     }
 }
 
@@ -436,12 +465,7 @@ impl X86SimDriver {
             });
         }
         // Reject duplicate UUID claims across the entire inventory first.
-        let mut uuid_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for row in rows {
-            if let Some(u) = row.uuid.as_deref() {
-                *uuid_counts.entry(u).or_insert(0) += 1;
-            }
-        }
+        let uuid_counts = uuid_counts(rows);
         if let Some(exp) = &expected
             && uuid_counts.get(exp.uuid.as_str()).copied().unwrap_or(0) > 1
         {
@@ -468,10 +492,14 @@ impl X86SimDriver {
 
         let matched = if let Some(exp) = &expected {
             // Check by UUID first, then check name conflict.
-            let uuid_match = rows
-                .iter()
-                .find(|r| r.uuid.as_deref() == Some(exp.uuid.as_str()));
+            let uuid_match = rows.iter().find(|r| r.uuid_claims.contains(&exp.uuid));
             if let Some(row) = uuid_match {
+                if row.uuid_claims.len() > 1 {
+                    return Err(DriverError::new(
+                        DriverErrorCode::IdentityAmbiguous,
+                        "conflicting inventory row claims the expected UUID",
+                    ));
+                }
                 if row.name != exp.device_name {
                     return Err(DriverError::new(
                         DriverErrorCode::IdentityMismatch,
@@ -487,7 +515,7 @@ impl X86SimDriver {
                     code: DriverErrorCode::IdentityMismatch,
                     message: format!(
                         "device '{}' now has UUID {:?}, expected '{}'",
-                        selector.name, name_row.uuid, exp.uuid
+                        selector.name, name_row.uuid_claims, exp.uuid
                     ),
                     hint: Some(
                         "Refusing to operate on a replacement simulator with a different UUID."
@@ -515,7 +543,7 @@ impl X86SimDriver {
             row
         };
 
-        if matched.conflicting_uuid {
+        if matched.uuid_claims.len() > 1 {
             return Err(DriverError::new(
                 DriverErrorCode::IdentityAmbiguous,
                 format!(
@@ -524,7 +552,7 @@ impl X86SimDriver {
                 ),
             ));
         }
-        let uuid = matched.uuid.clone().ok_or_else(|| {
+        let uuid = matched.uuid().cloned().ok_or_else(|| {
             DriverError::new(
                 DriverErrorCode::IdentityMismatch,
                 format!("x86sim device '{}' lacks a canonical UUID", selector.name),
@@ -587,6 +615,22 @@ impl X86SimDriver {
             runtime: matched.runtime.clone(),
             frozen_record,
         })
+    }
+
+    fn teardown_inventory_cleared(
+        &self,
+        rows: &[InventoryRow],
+        device: &ResolvedDevice,
+        deleted: bool,
+    ) -> bool {
+        let bound = DeviceSelector {
+            name: device.device_name.clone(),
+            expected_identity: Some(device.identity.clone()),
+        };
+        match self.resolve_target_device(rows, &bound, &FreezeJournalScan::default()) {
+            Ok(found) => !deleted && found.state == "stopped",
+            Err(err) => err.code == DriverErrorCode::DeviceNotFound,
+        }
     }
 
     fn open_contained_app_container(
@@ -660,6 +704,7 @@ impl X86SimDriver {
             device_dir: device_dir.to_path_buf(),
             mode: FreezeBackend::PidSignal,
             cgroup_rel: None,
+            cgroup_id: None,
             pids: Vec::new(),
             frozen: true,
             ownership_unconfirmed: false,
@@ -746,22 +791,8 @@ impl X86SimDriver {
     ) -> DriverResult<()> {
         let uuid = &record.uuid;
         let device_dir = &record.device_dir;
-        // Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
-        for entry in cow::names(cg_dir).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "failed to inspect device cgroup directory",
-            )
-        })? {
-            if matches!(cow::kind(cg_dir, &entry), Ok(FileType::Directory)) {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "refusing to freeze cgroup containing descendant sub-cgroups",
-                ));
-            }
-        }
-
+        let meta = cg_dir.metadata()?;
+        record.cgroup_id = Some((meta.dev(), meta.ino()));
         let initial_pids = self.verify_cgroup_procs(cg_dir, uuid, device_dir)?;
         if initial_pids.is_empty() {
             return Err(DriverError::new(
@@ -791,7 +822,9 @@ impl X86SimDriver {
             });
         if let Err(err) = result {
             // Roll back on the pinned descriptor even if the path was replaced.
-            let rollback = write_cgroup_freeze(cg_dir, false)
+            let rollback = self
+                .verify_recorded_group(cg_dir, record)
+                .and_then(|()| write_cgroup_freeze(cg_dir, false))
                 .and_then(|()| self.wait_for_cgroup(cg_dir, false, deadline));
             return Err(self.after_rollback(record, err, rollback));
         }
@@ -832,6 +865,22 @@ impl X86SimDriver {
         uuid: &str,
         device_dir: &Path,
     ) -> DriverResult<Vec<BoundPid>> {
+        // Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
+        for entry in cow::names(cg_dir).map_err(|e| DriverError {
+            source: Some(Box::new(e)),
+            ..DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "failed to inspect device cgroup directory",
+            )
+        })? {
+            if cow::kind(cg_dir, &entry)? == FileType::Directory {
+                return Err(DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    "refusing to control cgroup containing descendant sub-cgroups",
+                ));
+            }
+        }
+
         let raw = read_anchored_file(cg_dir, OsStr::new("cgroup.procs"), MAX_PROC_FILE_BYTES)
             .map_err(|e| DriverError {
                 source: Some(Box::new(e)),
@@ -846,7 +895,7 @@ impl X86SimDriver {
                 "non-UTF-8 content in cgroup.procs",
             )
         })?;
-        let mut verified = Vec::new();
+        let mut members = BTreeSet::new();
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -858,25 +907,57 @@ impl X86SimDriver {
                     format!("invalid PID '{trimmed}' in cgroup.procs"),
                 )
             })?;
-            let bound = self.verify_pid_ownership(pid, uuid, device_dir)?.ok_or_else(|| {
-                DriverError {
-                    code: DriverErrorCode::QuiescenceFailed,
-                    message: format!(
-                        "refusing to freeze cgroup containing unverified or foreign PID {pid}"
-                    ),
-                    hint: Some(
-                        "Ensure each x86sim instance runs in a dedicated cgroup isolated from host processes."
-                            .into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                }
-            })?;
-            verified.push(bound);
+            members.insert(pid);
         }
-        verified.sort();
-        verified.dedup();
+        let verified = self.discover_bound_pids(uuid, device_dir)?;
+        if !members.iter().copied().eq(verified.iter().map(|bp| bp.pid)) {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "cgroup.procs does not exactly match the verified simulator process tree",
+            ));
+        }
         Ok(verified)
+    }
+
+    fn verify_recorded_group(&self, dir: &File, record: &FreezeRecord) -> DriverResult<()> {
+        let meta = dir.metadata()?;
+        if record.cgroup_id != Some((meta.dev(), meta.ino()))
+            || record.pids.is_empty()
+            || self.verify_cgroup_procs(dir, &record.uuid, &record.device_dir)? != record.pids
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "device cgroup identity or membership changed since freeze",
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_recorded_group(&self, record: &FreezeRecord) -> DriverResult<File> {
+        let name = format!("simbox-x86sim-{}", record.uuid);
+        if record.cgroup_rel.as_ref() != Some(&name) {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "freeze record cgroup_rel does not match bound UUID",
+            ));
+        }
+        let root = self.resolve_cgroup_user_root().ok_or_else(|| {
+            DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "delegated cgroup root unavailable",
+            )
+        })?;
+        let dir = cow::subdir(&cow::directory(&root, false)?, name.as_ref()).map_err(|e| {
+            DriverError {
+                source: Some(Box::new(e)),
+                ..DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    "cannot open recorded device cgroup",
+                )
+            }
+        })?;
+        self.verify_recorded_group(&dir, record)?;
+        Ok(dir)
     }
 
     fn freeze_via_sigstop(
@@ -894,22 +975,26 @@ impl X86SimDriver {
                     "no verified bound simulator PIDs found for SIGSTOP quiescence",
                 ));
             }
-            let mut newly_signaled = false;
-            for bp in &discovered {
-                if let std::collections::btree_map::Entry::Vacant(entry) = paused.entry(bp.pid)
-                    && self.verify_pid_ownership(bp.pid, uuid, device_dir)? == Some(*bp)
-                {
-                    if let Err(err) = self.cfg.signaler.signal(bp.pid, ProcessSignal::Stop) {
-                        return Err(DriverError {
+            let new_tasks: Vec<_> = discovered
+                .iter()
+                .copied()
+                .filter(|bp| !paused.contains_key(&bp.pid))
+                .collect();
+            let newly_signaled = !new_tasks.is_empty();
+            if newly_signaled {
+                let pinned = self.pin_bound_pids(&new_tasks, uuid, device_dir)?;
+                for task in pinned {
+                    let bp = task.identity;
+                    task.handle
+                        .signal(ProcessSignal::Stop)
+                        .map_err(|err| DriverError {
                             source: Some(Box::new(err)),
                             ..DriverError::new(
                                 DriverErrorCode::QuiescenceFailed,
                                 format!("failed to send SIGSTOP to bound PID {}", bp.pid),
                             )
-                        });
-                    }
-                    entry.insert(*bp);
-                    newly_signaled = true;
+                        })?;
+                    paused.insert(bp.pid, bp);
                 }
             }
 
@@ -939,7 +1024,7 @@ impl X86SimDriver {
                 let all_tracked = rescan
                     .iter()
                     .all(|bp| paused.get(&bp.pid).is_some_and(|p| p == bp));
-                if all_tracked {
+                if all_tracked && !rescan.is_empty() && rescan.len() == paused.len() {
                     return Ok(());
                 }
             }
@@ -967,68 +1052,39 @@ impl X86SimDriver {
     }
 
     fn thaw_record(&self, record: &FreezeRecord, timeout: Duration) -> DriverResult<()> {
-        let deadline = Instant::now() + timeout;
+        self.resume_record(record, Instant::now() + timeout)
+            .map_err(unconfirmed)
+    }
+
+    fn resume_record(&self, record: &FreezeRecord, deadline: Instant) -> DriverResult<()> {
+        if record.pids.is_empty() {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "freeze record has no bound processes",
+            ));
+        }
         match record.mode {
             FreezeBackend::CgroupV2 => {
-                let cg_rel = record.cgroup_rel.as_deref().ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "cgroup v2 freeze record missing cgroup_rel",
-                    )
-                })?;
-                if cg_rel != format!("simbox-x86sim-{}", record.uuid) {
+                let cg_dir = self.open_recorded_group(record)?;
+                if read_cgroup_frozen(&cg_dir)? != Some(true) {
                     return Err(DriverError::new(
-                        DriverErrorCode::IdentityMismatch,
-                        "freeze record cgroup_rel does not match bound UUID",
+                        DriverErrorCode::QuiescenceFailed,
+                        "recorded cgroup is not frozen",
                     ));
                 }
-                let Some(cg_root) = self.resolve_cgroup_user_root() else {
-                    return Err(DriverError {
-                        ownership_unconfirmed: true,
-                        ..DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            "delegated cgroup v2 root unavailable during thaw",
-                        )
-                    });
-                };
-                let cg_root_fd = cow::directory(&cg_root, false).map_err(|e| DriverError {
-                    ownership_unconfirmed: true,
-                    source: Some(Box::new(e)),
-                    ..DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "failed to open cgroup root during thaw",
-                    )
-                })?;
-                match cow::subdir(&cg_root_fd, cg_rel.as_ref()) {
-                    Ok(cg_dir) => {
-                        write_cgroup_freeze(&cg_dir, false)?;
-                        self.wait_for_cgroup(&cg_dir, false, deadline)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(DriverError {
-                        ownership_unconfirmed: true,
-                        source: Some(Box::new(e)),
-                        ..DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            "failed to open device cgroup during thaw",
-                        )
-                    }),
-                }
+                write_cgroup_freeze(&cg_dir, false)?;
+                self.wait_for_cgroup(&cg_dir, false, deadline)?;
+                self.verify_recorded_group(&cg_dir, record)
             }
             FreezeBackend::PidSignal => {
-                // Attempt every resume even if one process cannot be reached.
+                let pinned = self.pin_bound_pids(&record.pids, &record.uuid, &record.device_dir)?;
                 let mut failure = None;
-                for bp in &record.pids {
-                    let resumed = self
-                        .verify_pid_ownership(bp.pid, &record.uuid, &record.device_dir)
-                        .and_then(|current| {
-                            if current == Some(*bp) {
-                                self.cfg.signaler.signal(bp.pid, ProcessSignal::Cont)?;
-                            }
-                            Ok(())
-                        });
-                    if let Err(err) = resumed {
-                        failure = Some(err);
+                for task in pinned {
+                    if let Err(err) = task.handle.signal(ProcessSignal::Cont) {
+                        failure = Some(DriverError::new(
+                            DriverErrorCode::QuiescenceFailed,
+                            format!("failed to resume bound PID {}: {err}", task.identity.pid),
+                        ));
                     }
                 }
                 if let Some(mut err) = failure {
@@ -1069,100 +1125,119 @@ impl X86SimDriver {
         }
     }
 
-    fn verify_pid_ownership(
-        &self,
-        pid: u32,
-        uuid: &str,
-        device_dir: &Path,
-    ) -> DriverResult<Option<BoundPid>> {
-        if pid <= 1 || pid == std::process::id() {
-            return Ok(None);
-        }
-        let Some(stat) = self.read_proc_stat(pid)? else {
-            return Ok(None);
-        };
-        if stat.state == 'Z' || stat.state == 'X' {
-            return Ok(None);
-        }
-        let Ok(proc_fd) = cow::directory(&self.cfg.proc_root, false) else {
-            return Ok(None);
-        };
-        let pid_str = pid.to_string();
-        let Ok(pid_fd) = cow::subdir(&proc_fd, pid_str.as_ref()) else {
-            return Ok(None);
-        };
-        let cmdline = read_anchored_file(&pid_fd, OsStr::new("cmdline"), MAX_PROC_FILE_BYTES)
-            .unwrap_or_default();
-        let environ = read_anchored_file(&pid_fd, OsStr::new("environ"), MAX_PROC_FILE_BYTES)
-            .unwrap_or_default();
-
-        let uuid_lower = uuid.to_ascii_lowercase();
-        let dev_dir_bytes = device_dir.as_os_str().as_bytes();
-        let matches_identity = |value: &[u8]| {
-            value.eq_ignore_ascii_case(uuid_lower.as_bytes())
-                || (!dev_dir_bytes.is_empty() && value == dev_dir_bytes)
-        };
-        let matches_arg = cmdline.split(|b| *b == 0).skip(1).any(|arg| {
-            matches_identity(arg)
-                || [b"--dir=".as_slice(), b"--device-dir=", b"--uuid="]
-                    .iter()
-                    .any(|prefix| arg.strip_prefix(*prefix).is_some_and(matches_identity))
-        });
-        let matches_env = environ.split(|b| *b == 0).any(|entry| {
-            [
-                b"X86SIM_DEVICE_UUID=".as_slice(),
-                b"X86SIM_DEVICE_DIR=",
-                b"SIMULATOR_UDID=",
-            ]
-            .iter()
-            .any(|prefix| entry.strip_prefix(*prefix).is_some_and(matches_identity))
-        });
-        if !matches_arg && !matches_env {
-            return Ok(None);
-        }
-        // Reject contradictory UUID metadata in cmdline/environ so a foreign
-        // simulator sharing a prefix never matches.
-        if has_conflicting_uuid(&cmdline, &uuid_lower)
-            || has_conflicting_uuid(&environ, &uuid_lower)
-        {
-            return Ok(None);
-        }
-
-        // Re-read stat to guarantee starttime did not roll over while inspecting.
-        let Some(stat2) = self.read_proc_stat(pid)? else {
-            return Ok(None);
-        };
-        if stat2.starttime_ticks != stat.starttime_ticks {
-            return Ok(None);
-        }
-
-        Ok(Some(BoundPid {
-            pid,
-            starttime_ticks: stat.starttime_ticks,
-        }))
-    }
-
     fn discover_bound_pids(&self, uuid: &str, device_dir: &Path) -> DriverResult<Vec<BoundPid>> {
         let proc_fd = cow::directory(&self.cfg.proc_root, false)?;
-        let entries = cow::names(&proc_fd)?;
-        let mut found = Vec::new();
-        for name in entries {
-            let Some(s) = name.to_str() else {
+        let binary = rfs::stat(self.require_binary()?).map_err(io::Error::from)?;
+        let mut children: BTreeMap<u32, Vec<BoundPid>> = BTreeMap::new();
+        let mut pending = Vec::new();
+        for name in cow::names(&proc_fd)? {
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
-            if !s.bytes().all(|b| b.is_ascii_digit()) {
+            if pid <= 1 || (self.cfg.proc_root == Path::new("/proc") && pid == std::process::id()) {
                 continue;
             }
-            let Ok(pid) = s.parse::<u32>() else {
+            let Some(stat) = self.read_proc_stat(pid)? else {
                 continue;
             };
-            if let Some(bound) = self.verify_pid_ownership(pid, uuid, device_dir)? {
-                found.push(bound);
+            if matches!(stat.state, 'Z' | 'X') {
+                continue;
+            }
+            let task = BoundPid {
+                pid,
+                starttime_ticks: stat.starttime_ticks,
+            };
+            children.entry(stat.parent).or_default().push(task);
+
+            // argv[0], comm and inherited environment alone cannot authenticate a root.
+            // Follow only the kernel's exe link and compare to the configured executable.
+            let Ok(dir) = cow::subdir(&proc_fd, &name) else {
+                continue;
+            };
+            if !rfs::statat(&dir, "exe", AtFlags::empty())
+                .is_ok_and(|exe| (exe.st_dev, exe.st_ino) == (binary.st_dev, binary.st_ino))
+            {
+                continue;
+            }
+            if process_claim(&dir, uuid, device_dir)? == DeviceClaim::Matches {
+                pending.push(task);
             }
         }
-        found.sort();
-        found.dedup();
-        Ok(found)
+
+        // A worker can exec a different program and discard all device markers.
+        // Follow parent edges only from authenticated roots, checking both generations.
+        let mut found = BTreeSet::new();
+        while let Some(task) = pending.pop() {
+            if !found.insert(task) {
+                continue;
+            }
+            for child in children.remove(&task.pid).unwrap_or_default() {
+                if child.starttime_ticks >= task.starttime_ticks
+                    && self.read_proc_stat(child.pid)?.is_some_and(|s| {
+                        s.parent == task.pid && s.starttime_ticks == child.starttime_ticks
+                    })
+                {
+                    let dir = cow::subdir(&proc_fd, child.pid.to_string().as_ref())?;
+                    if process_claim(&dir, uuid, device_dir)? == DeviceClaim::Conflicts {
+                        return Err(DriverError::new(
+                            DriverErrorCode::IdentityAmbiguous,
+                            "simulator descendant claims a different device",
+                        ));
+                    }
+                    pending.push(child);
+                }
+            }
+            if !self.read_proc_stat(task.pid)?.is_some_and(|s| {
+                s.starttime_ticks == task.starttime_ticks && !matches!(s.state, 'Z' | 'X')
+            }) {
+                return Err(DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    "simulator process changed during discovery",
+                ));
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    // Pin the whole cohort before rechecking the tree. A parent may exit on TERM,
+    // so keep the same handles for its descendants through escalation.
+    fn pin_bound_pids(
+        &self,
+        pids: &[BoundPid],
+        uuid: &str,
+        device_dir: &Path,
+    ) -> DriverResult<Vec<PinnedTask<'_>>> {
+        if pids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handles = pids
+            .iter()
+            .map(|&identity| {
+                let handle = self
+                    .cfg
+                    .signaler
+                    .pin(&self.cfg.proc_root, identity.pid)
+                    .map_err(|err| DriverError {
+                        source: Some(Box::new(err)),
+                        ..DriverError::new(
+                            DriverErrorCode::QuiescenceFailed,
+                            format!(
+                                "cannot pin simulator PID {} for safe signaling",
+                                identity.pid
+                            ),
+                        )
+                    })?;
+                Ok(PinnedTask { identity, handle })
+            })
+            .collect::<DriverResult<Vec<_>>>()?;
+        let current = self.discover_bound_pids(uuid, device_dir)?;
+        if pids.iter().any(|bp| current.binary_search(bp).is_err()) {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "simulator PID identity or starttime changed after pinning",
+            ));
+        }
+        Ok(handles)
     }
 
     fn read_proc_stat(&self, pid: u32) -> DriverResult<Option<ProcStat>> {
@@ -1255,39 +1330,8 @@ impl X86SimDriver {
         }
         match record.mode {
             FreezeBackend::CgroupV2 => {
-                let cg_rel = record.cgroup_rel.as_deref().ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "frozen record missing cgroup_rel",
-                    )
-                })?;
-                if cg_rel != format!("simbox-x86sim-{}", record.uuid) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::IdentityMismatch,
-                        "freeze record cgroup_rel does not match bound UUID",
-                    ));
-                }
-                let cg_root = self.resolve_cgroup_user_root().ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "delegated cgroup v2 root unavailable for frozen device verification",
-                    )
-                })?;
-                let root_fd = cow::directory(&cg_root, false).map_err(|e| DriverError {
-                    source: Some(Box::new(e)),
-                    ..DriverError::new(DriverErrorCode::QuiescenceFailed, "cannot open cgroup root")
-                })?;
-                let cg_dir = cow::subdir(&root_fd, cg_rel.as_ref()).map_err(|e| DriverError {
-                    source: Some(Box::new(e)),
-                    ..DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "cannot open device cgroup",
-                    )
-                })?;
-                if read_cgroup_frozen(&cg_dir)? != Some(true)
-                    || self.verify_cgroup_procs(&cg_dir, &record.uuid, &record.device_dir)?
-                        != record.pids
-                {
+                let cg_dir = self.open_recorded_group(record)?;
+                if read_cgroup_frozen(&cg_dir)? != Some(true) {
                     return Err(DriverError::new(
                         DriverErrorCode::QuiescenceFailed,
                         "frozen device cgroup is no longer in 'frozen 1' state",
@@ -1318,31 +1362,50 @@ impl X86SimDriver {
         }
     }
 
-    fn reap_remaining_bound_pids(&self, uuid: &str, device_dir: &Path) -> DriverResult<()> {
-        let pids = self.discover_bound_pids(uuid, device_dir)?;
-        if pids.is_empty() {
-            return Ok(());
-        }
-        for bp in &pids {
-            if self.verify_pid_ownership(bp.pid, uuid, device_dir)? == Some(*bp) {
-                let _ = self.cfg.signaler.signal(bp.pid, ProcessSignal::Term);
+    fn pin_for_teardown(&self, device: &ResolvedDevice) -> DriverResult<Vec<PinnedTask<'_>>> {
+        let pids = self.discover_bound_pids(&device.uuid, &device.device_dir)?;
+        self.pin_bound_pids(&pids, &device.uuid, &device.device_dir)
+    }
+
+    fn task_alive(&self, task: &PinnedTask<'_>) -> DriverResult<bool> {
+        Ok(self.read_proc_stat(task.identity.pid)?.is_some_and(|stat| {
+            stat.starttime_ticks == task.identity.starttime_ticks
+                && !matches!(stat.state, 'Z' | 'X')
+        }))
+    }
+
+    fn reap_remaining_bound_pids(
+        &self,
+        pinned: &[PinnedTask<'_>],
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        for sig in [ProcessSignal::Term, ProcessSignal::Kill] {
+            for task in pinned {
+                if self.task_alive(task)? {
+                    Self::remaining(deadline)?;
+                    task.handle.signal(sig)?;
+                }
+            }
+            let until = deadline.min(Instant::now() + STOP_GRACE_PERIOD);
+            for task in pinned {
+                while self.task_alive(task)? {
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    thread::sleep(
+                        self.cfg
+                            .freeze_poll_interval
+                            .min(until.saturating_duration_since(Instant::now())),
+                    );
+                }
             }
         }
-        let grace_deadline = Instant::now() + STOP_GRACE_PERIOD;
-        while Instant::now() < grace_deadline {
-            let remaining = self.discover_bound_pids(uuid, device_dir)?;
-            if remaining.is_empty() {
-                return Ok(());
-            }
-            thread::sleep(
-                self.cfg
-                    .freeze_poll_interval
-                    .min(grace_deadline.saturating_duration_since(Instant::now())),
-            );
-        }
-        for bp in self.discover_bound_pids(uuid, device_dir)? {
-            if self.verify_pid_ownership(bp.pid, uuid, device_dir)? == Some(bp) {
-                let _ = self.cfg.signaler.signal(bp.pid, ProcessSignal::Kill);
+        for task in pinned {
+            if self.task_alive(task)? {
+                return Err(DriverError::new(
+                    DriverErrorCode::UnconfirmedEffect,
+                    "cannot confirm exit of a pinned simulator process",
+                ));
             }
         }
         Ok(())
@@ -1542,16 +1605,10 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, timeout)?;
         let freeze_scan = scan_freeze_journal_locked(&self.freeze_dir(), deadline)?;
 
-        let mut uuid_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for row in &rows {
-            if let Some(u) = row.uuid.as_ref() {
-                *uuid_counts.entry(u.clone()).or_insert(0) += 1;
-            }
-        }
-
+        let uuid_counts = uuid_counts(&rows);
         let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(uuid) = row.uuid.clone() else {
+        for row in &rows {
+            let Some(uuid) = row.uuid().cloned() else {
                 continue;
             };
             let Ok(device_dir) = self.validate_device_dir_path(&row.name, &row.device_dir) else {
@@ -1559,8 +1616,8 @@ impl WorldDriver for X86SimDriver {
             };
             let frozen = freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen)
                 || row.state.eq_ignore_ascii_case("frozen");
-            let ownership_unconfirmed = row.conflicting_uuid
-                || (frozen && !freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen))
+            let ownership_unconfirmed = (frozen
+                && !freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen))
                 || uuid_counts.get(uuid.as_str()).copied().unwrap_or(0) > 1
                 || freeze_scan
                     .records
@@ -1569,12 +1626,12 @@ impl WorldDriver for X86SimDriver {
                 || freeze_scan.incomplete;
             records.push(DeviceRecord {
                 identity: DeviceIdentity::X86Sim {
-                    device_name: row.name,
+                    device_name: row.name.clone(),
                     uuid,
                     device_dir,
                 },
                 state: normalize_device_state(&row.state, frozen),
-                runtime: row.runtime,
+                runtime: row.runtime.clone(),
                 ownership_unconfirmed,
             });
         }
@@ -1643,15 +1700,65 @@ impl WorldDriver for X86SimDriver {
         match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
             Ok(resolved) => {
                 if resolved.state == "frozen" {
-                    if let Some(rec) = &resolved.frozen_record {
+                    let rec = resolved.frozen_record.as_ref().ok_or_else(|| {
+                        DriverError::new(DriverErrorCode::QuiescenceFailed, "missing freeze record")
+                    })?;
+                    // Recovery may have already resumed this exact group and lost
+                    // the inventory acknowledgement. Do not claim a second thaw.
+                    let already_resumed = rec.mode == FreezeBackend::CgroupV2
+                        && freeze_scan.has_intent_for(&rec.uuid)
+                        && read_cgroup_frozen(&self.open_recorded_group(rec).map_err(unconfirmed)?)
+                            .map_err(unconfirmed)?
+                            == Some(false);
+                    if !already_resumed {
                         write_thaw_intent(&freeze_dir, &rec.uuid)?;
-                        self.thaw_record(rec, Self::remaining(deadline)?)?;
-                        clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
+                        self.thaw_record(rec, Self::remaining(deadline).map_err(unconfirmed)?)?;
                     }
+                    // The surviving journal masks inventory state as frozen. Check the raw
+                    // inventory against the original binding before removing recovery evidence.
+                    let post = self
+                        .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
+                        .map_err(unconfirmed)?;
+                    let bound = DeviceSelector {
+                        name: resolved.device_name.clone(),
+                        expected_identity: Some(resolved.identity.clone()),
+                    };
+                    let confirmed = self
+                        .resolve_target_device(&post, &bound, &FreezeJournalScan::default())
+                        .map_err(unconfirmed)?;
+                    let live = self
+                        .discover_bound_pids(&rec.uuid, &rec.device_dir)
+                        .map_err(unconfirmed)?;
+                    let mut running = false;
+                    for task in &rec.pids {
+                        if live.binary_search(task).is_ok()
+                            && self
+                                .read_proc_stat(task.pid)
+                                .map_err(unconfirmed)?
+                                .is_some_and(|stat| {
+                                    stat.starttime_ticks == task.starttime_ticks
+                                        && !matches!(stat.state, 'Z' | 'X' | 'T' | 't')
+                                })
+                        {
+                            running = true;
+                            break;
+                        }
+                    }
+                    if confirmed.state != "running" || !running {
+                        return Err(unconfirmed(DriverError::new(
+                            DriverErrorCode::UnconfirmedEffect,
+                            "cannot confirm a running bound simulator after thaw",
+                        )));
+                    }
+                    clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                     return Ok(BootOutcome {
                         identity: resolved.identity,
-                        transition: LifecycleTransition::Thawed,
-                        ownership_confirmed: true,
+                        transition: if already_resumed {
+                            LifecycleTransition::AlreadyRunning
+                        } else {
+                            LifecycleTransition::Thawed
+                        },
+                        ownership_confirmed: !already_resumed,
                         duration_ms: elapsed_ms(started),
                         warnings,
                     });
@@ -1919,9 +2026,9 @@ impl WorldDriver for X86SimDriver {
         // Acquire and hold quiescence continuously across container scan, plist
         // parse, sibling staging, AND `WorldStore::snap_with_metadata_and_stats`.
         let quiesce_budget = req.quiesce_timeout.min(Self::remaining(deadline)?);
-        let (mut quiesce_guard, mut warnings) =
-            self.acquire_quiescence(&resolved, quiesce_budget)?;
+        let (quiesce_guard, mut warnings) = self.acquire_quiescence(&resolved, quiesce_budget)?;
 
+        quiesce_guard.run(|| {
         let mut limitations =
             vec!["TCC privacy permissions are not enforced by linux-x86sim".into()];
         if self.resolve_cgroup_user_root().is_none() {
@@ -1962,7 +2069,6 @@ impl WorldDriver for X86SimDriver {
             )
         })?;
 
-        quiesce_guard.finish()?;
         Ok(CaptureOutcome {
             snapshot_digest,
             epoch_ms: req.epoch_ms,
@@ -1977,6 +2083,7 @@ impl WorldDriver for X86SimDriver {
             excluded_paths: manifest.excluded_paths,
             limitations,
             warnings,
+        })
         })
     }
 
@@ -2078,26 +2185,27 @@ impl WorldDriver for X86SimDriver {
 
         // Quiesce simulator across the atomic container swap.
         let quiesce_budget = req.quiesce_timeout.min(Self::remaining(deadline)?);
-        let (mut quiesce_guard, q_warnings) = self.acquire_quiescence(&resolved, quiesce_budget)?;
+        let (quiesce_guard, q_warnings) = self.acquire_quiescence(&resolved, quiesce_budget)?;
         warnings.extend(q_warnings);
 
-        // Atomically swap staged sibling into `<device_dir>/app-state/<bundle_id>`.
-        let swap_warnings =
-            atomic_swap_container(&app_state_fd, &app_state_path, &stage_name, &req.bundle_id)?;
-        warnings.extend(swap_warnings);
-        // Swap committed and cleaned up (or reported warning); disarm temp cleanup.
-        stage_cleanup.disarmed = true;
+        quiesce_guard.run(|| {
+            // Atomically swap staged sibling into `<device_dir>/app-state/<bundle_id>`.
+            let swap_warnings =
+                atomic_swap_container(&app_state_fd, &app_state_path, &stage_name, &req.bundle_id)?;
+            warnings.extend(swap_warnings);
+            // Swap committed and cleaned up (or reported warning); disarm temp cleanup.
+            stage_cleanup.disarmed = true;
 
-        quiesce_guard.finish()?;
-        Ok(RestoreOutcome {
-            identity: resolved.identity,
-            files_restored: stats.files,
-            total_bytes: stats.bytes,
-            copy_stats: stats.copy_stats,
-            copy_strategy: stats.copy_stats.strategy(),
-            defaults_written,
-            permissions,
-            warnings,
+            Ok(RestoreOutcome {
+                identity: resolved.identity,
+                files_restored: stats.files,
+                total_bytes: stats.bytes,
+                copy_stats: stats.copy_stats,
+                copy_strategy: stats.copy_stats.strategy(),
+                defaults_written,
+                permissions,
+                warnings,
+            })
         })
     }
 
@@ -2238,6 +2346,7 @@ impl WorldDriver for X86SimDriver {
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
                 }
                 if !was_stopped {
+                    let pinned = self.pin_for_teardown(&resolved)?;
                     let out = self
                         .run_x86sim(
                             &binary,
@@ -2260,23 +2369,23 @@ impl WorldDriver for X86SimDriver {
                             source: None,
                         });
                     }
-                    self.reap_remaining_bound_pids(&resolved.uuid, &resolved.device_dir)?;
+                    self.reap_remaining_bound_pids(&pinned, deadline)
+                        .map_err(unconfirmed)?;
                 }
 
                 // Post-teardown verification: BOTH live inventory AND complete freeze journal scan.
-                let post_rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
-                let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
-                let still_active_in_inv = post_rows.iter().any(|r| {
-                    r.uuid.as_deref() == Some(resolved.uuid.as_str())
-                        && !matches!(
-                            normalize_device_state(&r.state, false).as_str(),
-                            "stopped" | "offline"
-                        )
-                });
+                let post_rows = self
+                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
+                    .map_err(unconfirmed)?;
+                let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
+                let still_active_in_inv =
+                    !self.teardown_inventory_cleared(&post_rows, &resolved, false);
                 let still_in_journal = post_scan.incomplete
                     || post_scan.records.contains_key(&resolved.uuid)
                     || post_scan.has_intent_for(&resolved.uuid);
-                let live_pids = self.discover_bound_pids(&resolved.uuid, &resolved.device_dir)?;
+                let live_pids = self
+                    .discover_bound_pids(&resolved.uuid, &resolved.device_dir)
+                    .map_err(unconfirmed)?;
                 let cleared = !still_active_in_inv && !still_in_journal && live_pids.is_empty();
 
                 Ok(TeardownOutcome {
@@ -2301,6 +2410,7 @@ impl WorldDriver for X86SimDriver {
                     self.thaw_record(rec, Self::remaining(deadline)?)?;
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
                 }
+                let pinned = self.pin_for_teardown(&resolved)?;
                 let out = self
                     .run_x86sim(
                         &binary,
@@ -2329,17 +2439,20 @@ impl WorldDriver for X86SimDriver {
                         source: None,
                     });
                 }
-                self.reap_remaining_bound_pids(&resolved.uuid, &resolved.device_dir)?;
+                self.reap_remaining_bound_pids(&pinned, deadline)
+                    .map_err(unconfirmed)?;
 
-                let post_rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
-                let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
-                let still_present = post_rows
-                    .iter()
-                    .any(|r| r.uuid.as_deref() == Some(resolved.uuid.as_str()));
+                let post_rows = self
+                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
+                    .map_err(unconfirmed)?;
+                let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
+                let still_present = !self.teardown_inventory_cleared(&post_rows, &resolved, true);
                 let still_in_journal = post_scan.incomplete
                     || post_scan.records.contains_key(&resolved.uuid)
                     || post_scan.has_intent_for(&resolved.uuid);
-                let live_pids = self.discover_bound_pids(&resolved.uuid, &resolved.device_dir)?;
+                let live_pids = self
+                    .discover_bound_pids(&resolved.uuid, &resolved.device_dir)
+                    .map_err(unconfirmed)?;
                 let cleared = !still_present && !still_in_journal && live_pids.is_empty();
 
                 Ok(TeardownOutcome {
@@ -2439,6 +2552,21 @@ struct QuiescenceGuard<'a> {
 }
 
 impl QuiescenceGuard<'_> {
+    // All ordinary exits, including early errors, go through explicit cleanup.
+    // Drop is only a last resort during unwinding.
+    fn run<T>(mut self, operation: impl FnOnce() -> DriverResult<T>) -> DriverResult<T> {
+        let result = operation();
+        match (result, self.finish()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(cleanup)) => Err(unconfirmed(cleanup)),
+            (Err(mut err), Err(cleanup)) => {
+                err.message
+                    .push_str(&format!("; temporary thaw failed: {cleanup}"));
+                Err(unconfirmed(err))
+            }
+        }
+    }
+
     fn finish(&mut self) -> DriverResult<()> {
         let Some(mut record) = self.temporary_freeze.take() else {
             return Ok(());
@@ -2481,11 +2609,26 @@ struct X86SimIdentityParts {
 
 struct InventoryRow {
     name: SafeSegment,
-    uuid: Option<String>,
-    conflicting_uuid: bool,
+    uuid_claims: BTreeSet<String>,
     device_dir: PathBuf,
     state: String,
     runtime: Option<String>,
+}
+
+impl InventoryRow {
+    fn uuid(&self) -> Option<&String> {
+        self.uuid_claims
+            .first()
+            .filter(|_| self.uuid_claims.len() == 1)
+    }
+}
+
+fn uuid_counts(rows: &[InventoryRow]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for claim in rows.iter().flat_map(|row| &row.uuid_claims) {
+        *counts.entry(claim.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 struct ResolvedDevice {
@@ -2537,6 +2680,8 @@ struct FreezeRecord {
     device_dir: PathBuf,
     mode: FreezeBackend,
     cgroup_rel: Option<String>,
+    // Missing on older records, which cannot authorize a cgroup write.
+    cgroup_id: Option<(u64, u64)>,
     pids: Vec<BoundPid>,
     frozen: bool,
     ownership_unconfirmed: bool,
@@ -2557,6 +2702,7 @@ impl FreezeJournalScan {
 
 struct ProcStat {
     state: char,
+    parent: u32,
     starttime_ticks: u64,
 }
 
@@ -2590,6 +2736,11 @@ fn default_x86sim_data_dir() -> PathBuf {
             .join("x86sim");
     }
     PathBuf::from("/tmp/x86sim")
+}
+
+fn unconfirmed(mut err: DriverError) -> DriverError {
+    err.ownership_unconfirmed = true;
+    err
 }
 
 fn invalid_io(msg: &'static str) -> io::Error {
@@ -2759,6 +2910,61 @@ fn normalize_device_state(raw: &str, frozen: bool) -> String {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum DeviceClaim {
+    Matches,
+    Conflicts,
+    Unmarked,
+}
+
+fn process_claim(pid_dir: &File, uuid: &str, device_dir: &Path) -> DriverResult<DeviceClaim> {
+    let cmdline = read_anchored_file(pid_dir, OsStr::new("cmdline"), MAX_PROC_FILE_BYTES)?;
+    let environ = read_anchored_file(pid_dir, OsStr::new("environ"), MAX_PROC_FILE_BYTES)?;
+    let dir = device_dir.as_os_str().as_bytes();
+    let mut matched = false;
+    let mut args = cmdline.split(|b| *b == 0).skip(1);
+    while let Some(arg) = args.next() {
+        let valid = match arg {
+            b"--uuid" => args
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case(uuid.as_bytes())),
+            b"--dir" | b"--device-dir" => args.next() == Some(dir),
+            _ if arg.starts_with(b"--uuid=") => arg[7..].eq_ignore_ascii_case(uuid.as_bytes()),
+            _ if arg.starts_with(b"--dir=") => &arg[6..] == dir,
+            _ if arg.starts_with(b"--device-dir=") => &arg[13..] == dir,
+            _ => continue,
+        };
+        if !valid {
+            return Ok(DeviceClaim::Conflicts);
+        }
+        matched = true;
+    }
+    for entry in environ.split(|b| *b == 0) {
+        let Some(split) = entry.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let value = &entry[split + 1..];
+        let valid = match &entry[..split] {
+            b"X86SIM_DEVICE_UUID" | b"SIMULATOR_UDID" => {
+                value.eq_ignore_ascii_case(uuid.as_bytes())
+            }
+            b"X86SIM_DEVICE_DIR" => value == dir,
+            _ => continue,
+        };
+        if !valid {
+            return Ok(DeviceClaim::Conflicts);
+        }
+        matched = true;
+    }
+    Ok(if !matched {
+        DeviceClaim::Unmarked
+    } else if has_conflicting_uuid(&cmdline, uuid) || has_conflicting_uuid(&environ, uuid) {
+        DeviceClaim::Conflicts
+    } else {
+        DeviceClaim::Matches
+    })
+}
+
 fn has_conflicting_uuid(blob: &[u8], expected_lower: &str) -> bool {
     let text = String::from_utf8_lossy(blob);
     let bytes = text.as_bytes();
@@ -2791,10 +2997,12 @@ fn parse_proc_stat(text: &str) -> Option<ProcStat> {
     let rest = text.get(rparen + 1..)?.trim_start();
     let mut fields = rest.split_ascii_whitespace();
     let state = fields.next()?.chars().next()?;
-    // Field 3 is index 0 (`state`), so field 22 (`starttime`) is 19 tokens later.
-    let starttime_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    let parent = fields.next()?.parse().ok()?;
+    // After field 4 (ppid), skip fields 5..=21 to reach starttime.
+    let starttime_ticks = fields.nth(17)?.parse::<u64>().ok()?;
     Some(ProcStat {
         state,
+        parent,
         starttime_ticks,
     })
 }
@@ -3122,13 +3330,6 @@ fn parse_inventory_json(raw: &str, devices_root: &Path) -> DriverResult<Vec<Inve
         let Some(p) = entry.as_object() else {
             continue;
         };
-        let Some(raw_name) = p.get("name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Ok(name) = SafeSegment::new(raw_name) else {
-            continue;
-        };
-
         let mut uuid_candidates = BTreeSet::new();
         for key in ["uuid", "udid", "device_uuid", "id", "device_id"] {
             if let Some(val) = p.get(key).and_then(serde_json::Value::as_str)
@@ -3137,11 +3338,18 @@ fn parse_inventory_json(raw: &str, devices_root: &Path) -> DriverResult<Vec<Inve
                 uuid_candidates.insert(u);
             }
         }
-        let conflicting_uuid = uuid_candidates.len() > 1;
-        let uuid = if uuid_candidates.len() == 1 {
-            uuid_candidates.into_iter().next()
-        } else {
-            None
+        let Some(name) = p
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| SafeSegment::new(raw).ok())
+        else {
+            if !uuid_candidates.is_empty() {
+                return Err(DriverError::new(
+                    DriverErrorCode::IdentityAmbiguous,
+                    "unnamed or invalid inventory row claims a device UUID",
+                ));
+            }
+            continue;
         };
 
         let device_dir = match p
@@ -3168,8 +3376,7 @@ fn parse_inventory_json(raw: &str, devices_root: &Path) -> DriverResult<Vec<Inve
 
         rows.push(InventoryRow {
             name,
-            uuid,
-            conflicting_uuid,
+            uuid_claims: uuid_candidates,
             device_dir,
             state,
             runtime,
