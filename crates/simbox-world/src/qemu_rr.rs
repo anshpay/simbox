@@ -350,26 +350,56 @@ fn command(binary: &Path) -> Command {
 }
 
 // A socketpair keeps the monitor private and avoids pathname races and
-// sun_path length limits. Refresh the deadline even on partial frames.
+// sun_path length limits. Use nonblocking I/O with explicit deadline polling
+// because Darwin returns EINVAL from setsockopt(SO_RCVTIMEO/SO_SNDTIMEO) once
+// a short-lived child closes its end of the AF_UNIX socketpair.
 struct Channel {
     stream: UnixStream,
     deadline: Deadline,
 }
 
+impl Channel {
+    fn new(stream: UnixStream, deadline: Deadline) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self { stream, deadline })
+    }
+
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            self.deadline.remaining()?;
+            match self.stream.write(buf) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.deadline.pause()?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Read for Channel {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self
-            .deadline
-            .remaining()
-            .map_err(|_| io::ErrorKind::TimedOut)?;
-        self.stream.set_read_timeout(Some(remaining))?;
-        self.stream.read(buf)
+        loop {
+            self.deadline
+                .remaining()
+                .map_err(|_| io::ErrorKind::TimedOut)?;
+            match self.stream.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.deadline.pause().map_err(|_| io::ErrorKind::TimedOut)?;
+                }
+                result => return result,
+            }
+        }
     }
 }
 
 fn capture(binary: &Path, args: &[&str], deadline: Deadline) -> Result<String> {
     deadline.remaining()?;
     let (stream, writer) = UnixStream::pair()?;
+    let channel = Channel::new(stream, deadline)?;
     let mut process = Process(
         command(binary)
             .args(args)
@@ -377,9 +407,7 @@ fn capture(binary: &Path, args: &[&str], deadline: Deadline) -> Result<String> {
             .spawn()?,
     );
     let mut out = String::new();
-    Channel { stream, deadline }
-        .take(256 * 1024)
-        .read_to_string(&mut out)?;
+    channel.take(256 * 1024).read_to_string(&mut out)?;
     if out.len() == 256 * 1024 {
         return Err(Error::Protocol);
     }
@@ -411,10 +439,7 @@ impl Qmp {
         let mut data = json!({"execute":name, "arguments":args, "id":self.id}).to_string();
         data.push_str("\r\n");
         let channel = self.reader.get_mut();
-        channel
-            .stream
-            .set_write_timeout(Some(channel.deadline.remaining()?))?;
-        channel.stream.write_all(data.as_bytes())?;
+        channel.write_all(data.as_bytes())?;
         loop {
             let mut response = self.frame()?;
             if let Some(event) = response["event"].as_str() {
@@ -752,6 +777,7 @@ impl Controller {
         use std::os::fd::OwnedFd;
         deadline.remaining()?;
         let (stream, socket) = UnixStream::pair()?;
+        let channel = Channel::new(stream, deadline)?;
         let mut process = Process(
             staged(&self.binary, dir)?
                 .args(args)
@@ -760,7 +786,7 @@ impl Controller {
                 .spawn()?,
         );
         let mut qmp = Qmp {
-            reader: BufReader::new(Channel { stream, deadline }),
+            reader: BufReader::new(channel),
             id: 0,
             events: vec![],
         };
