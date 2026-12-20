@@ -13,8 +13,10 @@ such as `--verbose` and `--quiet` go before the subcommand: `simbox --verbose up
 Included automatically in the `0.2.2` platform wheel (`uv tool install simbox==0.2.2`) on Linux
 x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and macOS (Apple Silicon & Intel), and in
 standalone release binaries (`simbox-v2`). Linux ARM64, musl, and older glibc distros receive
-the Python-only wheel. Run `simbox help` to list native commands or `simbox <command> --help`
-for flags. Full guide: [crates/simbox-cli/README.md](../crates/simbox-cli/README.md).
+the Python-only wheel. Run `simbox help` to list native commands or `simbox help <command>`
+for flags (use `simbox help verify` for native `.simspec` verification flags, since
+`simbox verify --help` dispatches to the Python CLI on mixed wheels). Full guide:
+[crates/simbox-cli/README.md](../crates/simbox-cli/README.md).
 
 Verification commands accept `--json`, which writes compact JSON to stdout and suppresses the
 human stderr summary (without `--json`, human `PASS`/`FAIL` summaries print to stderr). `simbox
@@ -37,7 +39,7 @@ Exposes **13 tools**:
   `path_prefix`, `method`, `count`, `seed`, `epoch_ms`, `fault`).
 - `clock_advance`: Advance the logical HTTP clock if `expected_ms` matches
   (`expected_ms`, `millis`).
-- `fault_events`: Read recorded HTTP and fault events after an optional `cursor`.
+- `fault_events`: Read recorded HTTP and fault events (optional `cursor`).
 - `fault_replay`: Switch the active proxy to offline cassette replay and return its endpoint.
 - `fault_stop`: Stop and release the active proxy.
 - `simbox_diff`: Find the first semantic difference between two directories (`world_a`, `world_b`).

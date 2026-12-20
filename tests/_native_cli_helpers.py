@@ -66,6 +66,26 @@ _CHAOS_BOUNDARIES: frozenset[str] = frozenset(
 )
 
 
+class _StoreTrueOnceAction(argparse.Action):
+    """Reject duplicate boolean flags across root and subcommand parsers, matching Clap."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        seen_attr = f"_seen_{self.dest}"
+        if getattr(namespace, seen_attr, False):
+            parser.error(f"argument {option_string or self.dest} cannot be used multiple times")
+        setattr(namespace, seen_attr, True)
+        setattr(namespace, self.dest, True)
+
+
 class _StoreOnceAction(argparse.Action):
     """Reject duplicate occurrences of scalar flags, matching Clap's default ArgAction::Set."""
 
@@ -111,13 +131,13 @@ def _parse_u32(raw: str) -> int:
 
 
 def _parse_socket_addr(raw: str) -> str:
-    """Validate Rust std::net::SocketAddr syntax (IPv4:port or [IPv6]:port)."""
+    """Validate Rust loopback std::net::SocketAddr syntax with a nonzero port."""
     if raw.startswith("["):
         host_part, sep, port_str = raw[1:].partition("]:")
-        if not sep:
-            raise argparse.ArgumentTypeError(f"invalid SocketAddr: {raw!r}")
+        if not sep or "%" in host_part:
+            raise argparse.ArgumentTypeError(f"invalid IPv6 SocketAddr: {raw!r}")
         try:
-            ipaddress.IPv6Address(host_part)
+            addr: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv6Address(host_part)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"invalid IPv6 SocketAddr: {raw!r}") from exc
     else:
@@ -125,13 +145,15 @@ def _parse_socket_addr(raw: str) -> str:
         if not sep:
             raise argparse.ArgumentTypeError(f"invalid SocketAddr: {raw!r}")
         try:
-            ipaddress.IPv4Address(host_part)
+            addr = ipaddress.IPv4Address(host_part)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"invalid IPv4 SocketAddr: {raw!r}") from exc
+    if not addr.is_loopback:
+        raise argparse.ArgumentTypeError(f"upstream must be a loopback address: {raw!r}")
     if not _UINT_RE.match(port_str):
         raise argparse.ArgumentTypeError(f"invalid port in SocketAddr: {raw!r}")
     port = int(port_str, 10)
-    if not (0 <= port <= 65535):
+    if not (1 <= port <= 65535):
         raise argparse.ArgumentTypeError(f"port out of range in SocketAddr: {raw!r}")
     return raw
 
@@ -209,7 +231,7 @@ def _expand_native_argv(argv: Sequence[str]) -> list[str]:
 def build_native_parser() -> argparse.ArgumentParser:
     """Build a strict argparse mirror of crates/simbox-cli/src/lib.rs."""
     json_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    json_parent.add_argument("--json", action="store_true", default=False)
+    json_parent.add_argument("--json", action=_StoreTrueOnceAction, default=argparse.SUPPRESS)
 
     root = argparse.ArgumentParser(prog="simbox", parents=[json_parent], allow_abbrev=False)
     sub = root.add_subparsers(dest="command", required=True)
@@ -281,6 +303,33 @@ def build_native_parser() -> argparse.ArgumentParser:
     return root
 
 
+def _reject_unquoted_hyphen_values(
+    expanded: Sequence[str], parser: argparse.ArgumentParser
+) -> None:
+    """Mirror Clap rejecting separate hyphen-prefixed option values (e.g. --epoch-ms -1)."""
+    scalar_opts = {
+        "--epoch-ms",
+        "--label",
+        "--upstream",
+        "--fault",
+        "--path-prefix",
+        "--method",
+        "--count",
+        "--seed",
+        "--spec",
+        "--spec-sha256",
+        "--world",
+        "--before",
+        "--from",
+        "--trace",
+        "--retries",
+        "--history",
+    }
+    for idx, tok in enumerate(expanded):
+        if tok in scalar_opts and idx + 1 < len(expanded) and expanded[idx + 1].startswith("-"):
+            parser.error(f"unexpected argument {expanded[idx + 1]!r} after {tok}")
+
+
 def parse_simbox_argv(
     argv: Sequence[str],
     *,
@@ -290,9 +339,13 @@ def parse_simbox_argv(
     """Parse ``simbox`` argv using the exact Rust-vs-Python dispatch rule."""
     if is_native_simbox_argv(argv):
         parser = build_native_parser() if native_parser is None else native_parser
-        parsed = parser.parse_args(_expand_native_argv(argv))
-        if parsed.command == "help" and getattr(parsed, "json", False):
-            parser.error("help does not accept --json")
+        expanded = _expand_native_argv(argv)
+        if sum(1 for tok in expanded if tok == "--json") > 1:
+            parser.error("argument --json cannot be used multiple times")
+        _reject_unquoted_hyphen_values(expanded, parser)
+        parsed = parser.parse_args(expanded)
+        if not hasattr(parsed, "json"):
+            parsed.json = False
         if parsed.command == "equiv" and parsed.spec is None and parsed.spec_sha256 is not None:
             parser.error("--spec-sha256 requires --spec")
         if parsed.command == "shrink" and not (1 <= parsed.retries <= 10):

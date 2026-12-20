@@ -6,7 +6,7 @@ Start with one command — it checks what is missing and tells you the exact nex
 simbox status
 ```
 
-Need more detail? Run `simbox native status` for simulators, `simbox doctor` for macOS VMs, or put `--verbose` before any command (for example, `simbox --verbose start`).
+Need more detail? Run `simbox native status` for simulators, `simbox doctor` for macOS VMs, or put `--verbose` before any Python command (for example, `simbox --verbose start`; native Rust commands do not accept `--verbose`).
 
 ## Installing & MCP
 
@@ -24,9 +24,9 @@ The native Rust commands are shipped in the `0.2.2` platform wheel for **Linux x
   uv tool install --reinstall simbox==0.2.2
   ```
 
-- If you are on **Linux ARM64, musl, or an older glibc distro** (such as Ubuntu 22.04 or Debian 12 — check `ldd --version`), PyPI supplies the Python-only universal wheel and reinstalling will not add the native commands. Build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) or use the offline Python workflow commands (`simbox fabric init` / `simbox workflow run verify-pr`).
+- If you are on **Linux ARM64, musl, or an older glibc distro** (such as Ubuntu 22.04 or Debian 12 — check `ldd --version`), PyPI supplies the Python-only universal wheel and reinstalling will not add the native commands. Clone the repo and build the separate `simbox-v2` executable from source with Cargo (`git clone https://github.com/anshpay/simbox.git && cd simbox && cargo install --path crates/simbox-cli --locked --bin simbox-v2`), then run `simbox-v2 help` and register `simbox-v2 mcp` (because `simbox` still runs the Python CLI) — or use the offline Python workflow commands (`simbox fabric init` / `simbox workflow run verify-pr`).
 
-Run `simbox help` to confirm whether native commands are active.
+On platform wheels, run `simbox help` to confirm native commands are active (on source builds, run `simbox-v2 help`).
 
 ### `No matching distribution found` or a Python version error
 

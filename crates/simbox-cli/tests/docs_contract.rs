@@ -15,7 +15,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_simbox-v2");
 #[cfg(not(feature = "standalone"))]
 const BIN: &str = env!("CARGO_BIN_EXE_simbox");
 
-type ToolSpec = (String, Vec<String>);
+struct ToolSpec {
+    name: String,
+    required: BTreeSet<String>,
+    optional: BTreeSet<String>,
+}
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn repo_root() -> TestResult<PathBuf> {
@@ -61,7 +66,7 @@ fn live_mcp_tools() -> TestResult<Vec<ToolSpec>> {
             .as_str()
             .ok_or("tool missing string name")?
             .to_owned();
-        let required = tool["inputSchema"]["required"]
+        let required: BTreeSet<String> = tool["inputSchema"]["required"]
             .as_array()
             .map(|items| {
                 items
@@ -71,16 +76,106 @@ fn live_mcp_tools() -> TestResult<Vec<ToolSpec>> {
                     .collect()
             })
             .unwrap_or_default();
-        out.push((name, required));
+        let all_props: BTreeSet<String> = tool["inputSchema"]["properties"]
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        let optional = all_props.difference(&required).cloned().collect();
+        out.push(ToolSpec {
+            name,
+            required,
+            optional,
+        });
     }
     Ok(out)
 }
 
+fn extract_backticks(s: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('`') {
+            out.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_doc_mcp_params(desc: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let Some(open) = desc.rfind('(') else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let Some(close) = desc[open..].find(')') else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let inner = &desc[open + 1..open + close];
+    if let Some((req_part, opt_part)) = inner.split_once("optional ") {
+        (extract_backticks(req_part), extract_backticks(opt_part))
+    } else {
+        (extract_backticks(inner), BTreeSet::new())
+    }
+}
+
+fn parse_clap_long_flags(help_text: &str) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    let Some(start) = help_text.find("Options:\n") else {
+        return flags;
+    };
+    let after = &help_text[start + "Options:\n".len()..];
+    for line in after.lines() {
+        if line.trim().is_empty() {
+            break;
+        }
+        for token in line.split_whitespace() {
+            if let Some(rest) = token.strip_prefix("--") {
+                let name = rest.trim_end_matches([',', ':']);
+                if !name.is_empty() && !matches!(name, "help" | "version" | "json") {
+                    flags.insert(format!("--{name}"));
+                }
+                break;
+            }
+        }
+    }
+    flags
+}
+
+fn extract_quickstart_commands(markdown: &str) -> Vec<Vec<String>> {
+    let mut in_bash = false;
+    let mut block: Vec<String> = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if !in_bash {
+            if trimmed == "```bash" {
+                in_bash = true;
+                block.clear();
+            }
+            continue;
+        }
+        if trimmed == "```" {
+            in_bash = false;
+            if block.iter().any(|l| l == "simbox init-spec") {
+                return block
+                    .iter()
+                    .filter(|l| l.starts_with("simbox "))
+                    .map(|l| l.split_whitespace().map(str::to_owned).collect())
+                    .collect();
+            }
+            continue;
+        }
+        block.push(trimmed.to_owned());
+    }
+    Vec::new()
+}
+
 #[test]
-fn mcp_tools_list_matches_documentation() -> Result<(), Box<dyn std::error::Error>> {
+fn mcp_tools_list_matches_documentation() -> TestResult {
     let root = repo_root()?;
     let live = live_mcp_tools()?;
-    let live_names: Vec<String> = live.iter().map(|(name, _)| name.clone()).collect();
+    let live_names: Vec<String> = live.iter().map(|t| t.name.clone()).collect();
     let unique: BTreeSet<&String> = live_names.iter().collect();
     assert_eq!(
         unique.len(),
@@ -100,7 +195,7 @@ fn mcp_tools_list_matches_documentation() -> Result<(), Box<dyn std::error::Erro
     let mut current: Option<(String, String)> = None;
     for line in mcp_section.lines() {
         if let Some(rest) = line.strip_prefix("- `")
-            && let Some((name, desc)) = rest.split_once("`:")
+            && let Some((name, desc)) = rest.split_once("`: ")
         {
             if let Some(prev) = current.take() {
                 documented.push(prev);
@@ -124,16 +219,21 @@ fn mcp_tools_list_matches_documentation() -> Result<(), Box<dyn std::error::Erro
     );
 
     let doc_map: BTreeMap<String, String> = documented.into_iter().collect();
-    for (name, required) in &live {
+    for tool in &live {
         let desc = doc_map
-            .get(name)
-            .ok_or_else(|| format!("missing description for {name}"))?;
-        for param in required {
-            assert!(
-                desc.contains(&format!("`{param}`")),
-                "docs/commands.md entry for MCP tool `{name}` omits required parameter `{param}`"
-            );
-        }
+            .get(&tool.name)
+            .ok_or_else(|| format!("missing description for {}", tool.name))?;
+        let (doc_required, doc_optional) = parse_doc_mcp_params(desc);
+        assert_eq!(
+            doc_required, tool.required,
+            "docs/commands.md required params for MCP tool `{}` drifted from live schema",
+            tool.name
+        );
+        assert_eq!(
+            doc_optional, tool.optional,
+            "docs/commands.md optional params for MCP tool `{}` drifted from live schema",
+            tool.name
+        );
     }
 
     for rel in ["README.md", "docs/getting-started.md"] {
@@ -149,7 +249,7 @@ fn mcp_tools_list_matches_documentation() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn documented_native_subcommands_and_flags_match_clap() -> Result<(), Box<dyn std::error::Error>> {
+fn documented_native_subcommands_and_flags_match_clap() -> TestResult {
     let root = repo_root()?;
     let commands_md = fs::read_to_string(root.join("docs/commands.md"))?;
     let start = commands_md
@@ -161,7 +261,7 @@ fn documented_native_subcommands_and_flags_match_clap() -> Result<(), Box<dyn st
         .ok_or("missing Global options boundary in docs/commands.md")?;
     let native_section = &after[..end];
 
-    let mut documented_flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut documented_flags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut current_cmd: Option<String> = None;
     for line in native_section.lines() {
         if let Some(rest) = line.strip_prefix("### simbox ") {
@@ -175,17 +275,17 @@ fn documented_native_subcommands_and_flags_match_clap() -> Result<(), Box<dyn st
             if !flag_token.is_empty()
                 && let Some(flags) = documented_flags.get_mut(cmd)
             {
-                flags.push(format!("--{flag_token}"));
+                flags.insert(format!("--{flag_token}"));
             }
         }
     }
 
-    let root_help = Command::new(BIN).arg("--help").output()?;
+    let root_help = Command::new(BIN).arg("help").output()?;
     assert!(root_help.status.success());
     let root_help_text = std::str::from_utf8(&root_help.stdout)?;
     let cmds_start = root_help_text
         .find("Commands:\n")
-        .ok_or("missing Commands section in --help")?;
+        .ok_or("missing Commands section in help")?;
     let cmds_after = &root_help_text[cmds_start + "Commands:\n".len()..];
     let mut live_verbs = BTreeSet::new();
     for line in cmds_after.lines() {
@@ -200,14 +300,14 @@ fn documented_native_subcommands_and_flags_match_clap() -> Result<(), Box<dyn st
     let doc_verbs: BTreeSet<String> = documented_flags.keys().cloned().collect();
     assert_eq!(
         doc_verbs, live_verbs,
-        "documented native subcommands in docs/commands.md must match live Clap --help"
+        "documented native subcommands in docs/commands.md must match live Clap help"
     );
 
-    for (verb, flags) in &documented_flags {
+    for (verb, doc_flags) in &documented_flags {
         let args: &[&str] = if verb == "help" {
             &["help"]
         } else {
-            &[verb.as_str(), "--help"]
+            &["help", verb.as_str()]
         };
         let help = Command::new(BIN).args(args).output()?;
         assert!(
@@ -217,47 +317,65 @@ fn documented_native_subcommands_and_flags_match_clap() -> Result<(), Box<dyn st
             help.status.code()
         );
         let help_text = std::str::from_utf8(&help.stdout)?;
-        for flag in flags {
-            assert!(
-                help_text.contains(flag),
-                "documented flag `{flag}` for `simbox {verb}` missing from live --help"
-            );
-        }
+        let live_flags = if verb == "help" {
+            BTreeSet::new()
+        } else {
+            parse_clap_long_flags(help_text)
+        };
+        assert_eq!(
+            doc_flags, &live_flags,
+            "documented flags for `simbox {verb}` in docs/commands.md must exactly match live Clap help"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn documented_native_quickstart_executes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+fn documented_native_quickstart_executes_cleanly() -> TestResult {
+    let root = repo_root()?;
+    let readme_cmds = extract_quickstart_commands(&fs::read_to_string(root.join("README.md"))?);
+    let getting_started_cmds =
+        extract_quickstart_commands(&fs::read_to_string(root.join("docs/getting-started.md"))?);
+    assert_eq!(
+        readme_cmds, getting_started_cmds,
+        "README.md and docs/getting-started.md native quickstarts must stay in sync"
+    );
+    assert_eq!(
+        readme_cmds.len(),
+        2,
+        "expected init-spec and verify commands in native quickstart: {readme_cmds:?}"
+    );
+
     let tmp = tempfile::tempdir()?;
     let simbox_home = tmp.path().join("home");
     let work = tmp.path().join("demo");
     fs::create_dir(&work)?;
 
+    let init_args = &readme_cmds[0][1..];
     let init = Command::new(BIN)
         .current_dir(&work)
         .env("SIMBOX_HOME", &simbox_home)
-        .arg("init-spec")
+        .args(init_args)
         .output()?;
     assert!(
         init.status.success(),
-        "init-spec failed: {}",
+        "documented quickstart `{}` failed: {}",
+        readme_cmds[0].join(" "),
         String::from_utf8_lossy(&init.stderr)
     );
 
+    let verify_args = &readme_cmds[1][1..];
     let verify_json = Command::new(BIN)
         .current_dir(&work)
         .env("SIMBOX_HOME", &simbox_home)
-        .args([
-            "verify",
-            "--spec",
-            "example.simspec",
-            "--world",
-            "example.simspec.world",
-            "--json",
-        ])
+        .args(verify_args)
         .output()?;
-    assert!(verify_json.status.success());
+    assert!(
+        verify_json.status.success(),
+        "documented quickstart `{}` failed: {}",
+        readme_cmds[1].join(" "),
+        String::from_utf8_lossy(&verify_json.stderr)
+    );
     assert!(
         verify_json.stderr.is_empty(),
         "--json mode should not print human summary to stderr"
@@ -265,22 +383,46 @@ fn documented_native_quickstart_executes_cleanly() -> Result<(), Box<dyn std::er
     let parsed: Value = serde_json::from_slice(&verify_json.stdout)?;
     assert_eq!(parsed["passed"], true);
 
+    let verify_human_args: Vec<&str> = verify_args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--json")
+        .collect();
     let verify_human = Command::new(BIN)
         .current_dir(&work)
         .env("SIMBOX_HOME", &simbox_home)
-        .args([
-            "verify",
-            "--spec",
-            "example.simspec",
-            "--world",
-            "example.simspec.world",
-        ])
+        .args(&verify_human_args)
         .output()?;
     assert!(verify_human.status.success());
     assert!(verify_human.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&verify_human.stderr).contains("PASS"),
         "non-JSON verify should print PASS summary to stderr"
+    );
+
+    // Exercise the documented failure check: flip /sync/enabled to false.
+    let settings_path = work.join("example.simspec.world/settings.json");
+    let settings_text = fs::read_to_string(&settings_path)?;
+    let mut settings: Value = serde_json::from_str(&settings_text)?;
+    settings["sync"]["enabled"] = Value::Bool(false);
+    fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+
+    let verify_fail = Command::new(BIN)
+        .current_dir(&work)
+        .env("SIMBOX_HOME", &simbox_home)
+        .args(verify_args)
+        .output()?;
+    assert_eq!(
+        verify_fail.status.code(),
+        Some(1),
+        "expected exit 1 after setting /sync/enabled to false"
+    );
+    let failed_json: Value = serde_json::from_slice(&verify_fail.stdout)?;
+    assert_eq!(failed_json["passed"], false);
+    assert!(
+        String::from_utf8_lossy(&verify_fail.stdout).contains("/sync/enabled"),
+        "expected /sync/enabled JSON Pointer in failure output: {}",
+        String::from_utf8_lossy(&verify_fail.stdout)
     );
     Ok(())
 }

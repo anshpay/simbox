@@ -469,16 +469,33 @@ class TestDocsContracts:
         parsed_ipv6 = parse_simbox_argv(["chaos", "--upstream", "[::1]:9000", "--cmd", "true"])
         assert parsed_ipv6.upstream == "[::1]:9000"
 
+        parsed_global_json = parse_simbox_argv(["--json", "mcp"])
+        assert parsed_global_json.command == "mcp"
+        assert parsed_global_json.json is True
+
+        parsed_json_help = parse_simbox_argv(["--json", "help"])
+        assert parsed_json_help.command == "help"
+        assert parsed_json_help.json is True
+
+        parsed_neg_epoch = parse_simbox_argv(["snap", "dir", "--epoch-ms=-1"])
+        assert parsed_neg_epoch.epoch_ms == -1
+
         for bad_argv in (
             ["fork", "0" * 64],  # missing --label
             ["mcp", "--bogus-flag"],
             ["mcp", "--js"],  # abbreviated --json rejected (allow_abbrev=False)
+            ["mcp", "--json", "--json"],  # duplicate --json
+            ["--json", "mcp", "--json"],  # duplicate --json across root and subcommand
             ["help", "--json"],  # help does not accept --json
             ["verify", "--world", "dir"],  # missing --spec
             ["snap", "dir", "--epoch", "1"],  # abbreviated long option
             ["snap", "dir", "--epoch-ms", "2", "--epoch-ms", "3"],  # duplicate scalar flag
+            ["snap", "/does-not-exist", "--epoch-ms", "-1"],  # separate negative token
             ["snap", "dir", "--epoch-ms", str(1 << 63)],  # i64 overflow
             ["chaos", "--upstream", "invalid", "--cmd", "true"],  # invalid SocketAddr
+            ["chaos", "--upstream", "127.0.0.1:0", "--cmd", "true"],  # zero port
+            ["chaos", "--upstream", "192.0.2.1:8000", "--cmd", "true"],  # non-loopback
+            ["chaos", "--upstream", "[::1%eth0]:9000", "--cmd", "true"],  # IPv6 scope
             ["chaos", "--upstream", "127.0.0.1:9000", "--count", "0", "--cmd", "true"],
             [
                 "chaos",

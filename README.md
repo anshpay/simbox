@@ -169,7 +169,7 @@ Your agent can build, launch, inspect, and debug mobile apps without you clickin
 
 - **See the screen as structured text:** `simbox native snapshot iphone --text` labels every button and field (`@e3`, `@e7`), so agents tap and type reliably instead of guessing pixel coordinates.
 - **Simulate real failures:** Mock any API endpoint (`simbox turbo net mock-add iphone https://api.example.com/v1 --status 500`), toggle dark mode (`simbox turbo env iphone --appearance dark`), fold an iPhone Duo (`simbox native fold duo --posture half`), or run real `XCTest` suites (`simbox dev test . --device iphone --xctest`).
-- **Verify Android builds too:** Run `simbox verify --platform android --backend android --app ./app.apk --json` to install, launch, and compare Android APKs alongside iOS checks.
+- **Verify Android builds too:** Differential Android verification compares an APK across at least two eligible Android nodes — pair an enrolled remote Android worker (`--console-url` + `SIMBOX_AUTH_TOKEN`) alongside a local emulator and run `simbox verify --platform android --backend android --app ./app.apk --console-url https://console.example.org --json`.
 - **Keep simulators warm at 0% CPU:** `simbox turbo freeze iphone` pauses a simulator in memory and `simbox turbo thaw iphone` wakes it in under a second. macOS VMs do the same via `simbox vm standby mymac` and `simbox vm wake mymac --wait-ssh`.
 - **Machine-readable everywhere:** Add `--json` to almost any command for clean structured output, and use `simbox interop` to connect with `agent-device`, `simlock`, `Maestro`, and `xtool`.
 
@@ -338,7 +338,7 @@ simbox fabric up --console-url https://console.example.org
 simbox fabric down --console-url https://console.example.org
 ```
 
-You can also compare live app launches across devices with `simbox verify --bundle-id com.example.MyApp` (works with Android APKs too). See [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for which backends support each workflow.
+You can also compare live iOS app launches across two or more eligible devices with `simbox verify --bundle-id com.example.MyApp` (defaults to iOS; for Android APKs, pass `--platform android --backend android --app ./app.apk` with at least two eligible Android nodes, e.g. via `--console-url` and `SIMBOX_AUTH_TOKEN`). See [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for which backends support each workflow.
 
 ## Documentation
 
@@ -438,7 +438,7 @@ simbox serve check
 simbox serve start --host 127.0.0.1 --port 8080 --auto-token
 ```
 
-Read the generated sign-in token privately from `$SIMBOX_HOME/deploy-token` (default `~/.local/share/simbox/deploy-token`) in your own terminal — never print it in a shared agent chat.
+Read the generated sign-in token privately from `$SIMBOX_HOME/deploy-token` (default `~/.local/share/simbox/deploy-token`) in your own terminal — never print it in a shared agent chat. If `SIMBOX_AUTH_TOKEN` is already set in your environment, it takes precedence over `--auto-token`, so the generated token file may be absent or stale.
 
 See [`deploy/README.md`](deploy/README.md) for all providers, environment variables, and the security model.
 
