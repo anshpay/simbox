@@ -726,45 +726,61 @@ impl<'a> QcowReader<'a> {
         if vm < MIGRATION_HEADER.len() as u64 {
             return Err(Error::InvalidImage);
         }
-        // QEMU places VM state at the next L1 boundary after the guest disk.
-        // check_l1 already bounded this index in the snapshot's own table.
+        // VM state starts at the next L1 boundary after the disk. check_l1
+        // bounded the entire range in this snapshot's table.
         let cluster = layout.cluster;
-        let start = layout.disk.next_multiple_of(layout.coverage());
-        let l1_index = start / layout.coverage();
-        let l2_index = (start / cluster) % (cluster / layout.l2_entry_size);
-        let mut pointer = [0; 8];
-        self.read(l1 + l1_index * 8, &mut pointer)?;
-        let l2 = self.mapped_cluster(u64::from_be_bytes(pointer), cluster)?;
-        let mut entry = [0; 16];
-        self.read(
-            l2 + l2_index * layout.l2_entry_size,
-            &mut entry[..layout.l2_entry_size as usize],
-        )?;
-        let descriptor = be_u64(&entry, 0)?;
-        let bitmap = be_u64(&entry, 8)?;
-        if descriptor & COMPRESSED != 0 {
-            if bitmap != 0 || descriptor & COPIED != 0 {
-                return Err(Error::InvalidImage);
+        let entry_size = layout.l2_entry_size;
+        let mut l1_offset = l1 + layout.disk.div_ceil(layout.coverage()) * 8;
+        let mut remaining = vm;
+        let mut table = Vec::new();
+        while remaining != 0 {
+            let mut entry = [0; 8];
+            self.read(l1_offset, &mut entry)?;
+            let l2 = self.mapped_cluster(u64::from_be_bytes(entry), cluster)?;
+            let bytes = (remaining.div_ceil(cluster) * entry_size).min(cluster);
+            table.resize(bytes as usize, 0);
+            self.read(l2, &mut table)?;
+            for entry in table.chunks_exact(entry_size as usize) {
+                self.deadline.remaining()?;
+                let used = remaining.min(cluster);
+                self.check_vm_cluster(entry, cluster, used, remaining == vm)?;
+                remaining -= used;
             }
-            return self.check_compressed_vm_state(descriptor, cluster);
-        }
-        if layout.l2_entry_size == 16 {
-            // Low 32 bits allocate subclusters, high 32 bits mark zeroes.
-            let zero = bitmap >> 32;
-            if bitmap & 1 == 0 || bitmap & zero != 0 {
-                return Err(Error::InvalidImage);
-            }
-        }
-        let data = self.mapped_cluster(descriptor, cluster)?;
-        let mut header = [0; 8];
-        self.read(data, &mut header)?;
-        if &header != MIGRATION_HEADER {
-            return Err(Error::InvalidImage);
+            l1_offset += 8;
         }
         Ok(())
     }
 
-    fn check_compressed_vm_state(&self, descriptor: u64, cluster: u64) -> Result<()> {
+    fn check_vm_cluster(&self, entry: &[u8], cluster: u64, used: u64, first: bool) -> Result<()> {
+        let descriptor = be_u64(entry, 0)?;
+        let extended = entry.len() == 16;
+        let bitmap = if extended { be_u64(entry, 8)? } else { 0 };
+        if descriptor & COMPRESSED != 0 {
+            if bitmap != 0 || descriptor & COPIED != 0 {
+                return Err(Error::InvalidImage);
+            }
+            return self.check_compressed_vm_state(descriptor, cluster, first);
+        }
+        if extended {
+            // The final cluster may use only a prefix of its 32 subclusters.
+            // Low bits allocate subclusters, high bits mark explicit zeroes.
+            let required = (1u64 << used.div_ceil(cluster / 32)) - 1;
+            if bitmap & required != required || bitmap & (bitmap >> 32) != 0 {
+                return Err(Error::InvalidImage);
+            }
+        }
+        let data = self.mapped_cluster(descriptor, cluster)?;
+        if first {
+            let mut header = [0; 8];
+            self.read(data, &mut header)?;
+            if &header != MIGRATION_HEADER {
+                return Err(Error::InvalidImage);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_compressed_vm_state(&self, descriptor: u64, cluster: u64, first: bool) -> Result<()> {
         // QCOW2 encodes the number of additional 512-byte sectors above
         // the unaligned byte offset. Only the default raw deflate is enabled.
         let shift = 62 - (cluster.ilog2() - 8);
@@ -784,7 +800,7 @@ impl<'a> QcowReader<'a> {
         self.deadline.remaining()?;
         if status != flate2::Status::StreamEnd
             || decoder.total_out() != cluster
-            || !data.starts_with(MIGRATION_HEADER)
+            || (first && !data.starts_with(MIGRATION_HEADER))
         {
             return Err(Error::InvalidImage);
         }
@@ -1265,7 +1281,10 @@ impl Controller {
         let checkpoints = self.run(dir, args, config.shift, config.checkpoints, None, deadline)?;
         source_state.verify(&source)?;
         boot.verify_entry(dir)?;
-        let snapshot = StagedArtifact::open(dir, SNAPSHOT)?;
+        // QEMU writes in place. Refresh metadata on the original descriptor
+        // so a replacement at the staged name cannot become the new baseline.
+        let snapshot = StagedArtifact::pin(SNAPSHOT, initial.file)?;
+        snapshot.verify_entry(dir)?;
         let log = StagedArtifact::open(dir, LOG)?;
         if boot.digest(MAX_BOOT, deadline)? != firmware {
             return Err(Error::InputChanged);

@@ -279,6 +279,11 @@ fn replaced_staged_firmware_is_rejected_even_with_identical_bytes() {
 }
 
 #[test]
+fn recording_rejects_a_replaced_snapshot_even_with_identical_bytes() {
+    reject_recording_mutation("cp disk.qcow2 replacement && mv replacement disk.qcow2");
+}
+
+#[test]
 fn recording_rejects_hard_linked_outputs() {
     for name in ["boot.bin", "disk.qcow2", "events.rr"] {
         reject_recording_mutation(&format!("ln {name} ../alias"));
@@ -386,28 +391,94 @@ fn init_requires_mapped_vm_state_with_a_migration_header() {
     reject(&truncated);
 }
 
+fn multi_cluster_state(clusters: usize) -> Vec<u8> {
+    let mut bytes = qcow2(true);
+    put_u32(&mut bytes, INIT + 32, (clusters * 512) as u32);
+    put_u64(&mut bytes, INIT + 40, (clusters * 512) as u64);
+    let mut table = VM_L2;
+    for index in 1..clusters {
+        if index % 64 == 0 {
+            table = bytes.len();
+            bytes.resize(table + 512, 0);
+            put_u64(&mut bytes, VM_L1_ENTRY + index / 64 * 8, table as u64);
+        }
+        let data = bytes.len();
+        bytes.resize(data + 512, 0);
+        put_u64(&mut bytes, table + index % 64 * 8, data as u64);
+    }
+    bytes
+}
+
+#[test]
+fn init_checks_every_vm_state_mapping_across_l1_boundaries() {
+    let (tmp, vm) = fixture();
+    let recorded = tmp.path().join("qemu-system-x86_64.recorded");
+    let reject = |mut bytes: Vec<u8>, field, value| {
+        put_u64(&mut bytes, field, value);
+        fs::write(&recorded, bytes).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    };
+    let two = multi_cluster_state(2);
+    let eof = two.len() as u64;
+    for entry in [eof, 0, (eof - 512) | 1, (1 << 62) | eof] {
+        reject(two.clone(), VM_L2 + 8, entry);
+    }
+
+    let crossing = multi_cluster_state(65);
+    let eof = crossing.len() as u64;
+    for entry in [0, eof, VM_L2 as u64 | 2] {
+        reject(crossing.clone(), VM_L1_ENTRY + 8, entry);
+    }
+    reject(crossing.clone(), VM_L2 + 31 * 8, 0);
+    let second_table = VM_DATA + 64 * 512;
+    reject(crossing.clone(), second_table, eof);
+    fs::write(&recorded, crossing).unwrap();
+    let replay = vm.record(&config()).unwrap();
+    assert!(matches!(
+        vm.replay(&replay).unwrap(),
+        Outcome::Matched { .. }
+    ));
+}
+
 #[test]
 fn compressed_vm_state_checks_the_decompressed_header() {
     let (tmp, vm) = fixture();
-    let mut bytes = qcow2(true);
-    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(&bytes[VM_DATA..]).unwrap();
-    let compressed = encoder.finish().unwrap();
-    let offset = VM_DATA + 13;
-    bytes[VM_DATA..].fill(0);
-    bytes[offset..offset + compressed.len()].copy_from_slice(&compressed);
-    put_u64(&mut bytes, VM_L2, (1 << 62) | offset as u64);
-    fs::write(tmp.path().join("qemu-system-x86_64.recorded"), bytes).unwrap();
+    let recorded = tmp.path().join("qemu-system-x86_64.recorded");
+    let mut bytes = multi_cluster_state(2);
+    for i in 0..2 {
+        let data = VM_DATA + i * 512;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&bytes[data..data + 512]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let offset = data + 13;
+        bytes[data..data + 512].fill(0);
+        bytes[offset..offset + compressed.len()].copy_from_slice(&compressed);
+        put_u64(&mut bytes, VM_L2 + i * 8, (1 << 62) | offset as u64);
+    }
+    let tail = (1 << 62) | (VM_DATA + 512 + 13) as u64;
+    for (field, entry) in [
+        (VM_L2, tail),                 // Valid deflate stream without a migration header.
+        (VM_L2 + 8, tail | (1 << 61)), // Extra sector past EOF.
+    ] {
+        let mut invalid = bytes.clone();
+        put_u64(&mut invalid, field, entry);
+        fs::write(&recorded, invalid).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    }
+    fs::write(&recorded, bytes).unwrap();
     vm.record(&config()).unwrap();
 }
 
 #[test]
-fn extended_l2_requires_an_allocated_first_subcluster() {
+fn extended_l2_requires_all_subclusters_covered_by_vm_state() {
     let (tmp, vm) = fixture();
     let recorded = tmp.path().join("qemu-system-x86_64.recorded");
     let cluster = 1 << 14;
     let mut bytes = qcow2(true);
-    bytes.resize(7 * cluster, 0);
+    bytes.resize(8 * cluster, 0);
     put_u32(&mut bytes, 20, 14);
     put_u32(&mut bytes, 36, 2);
     put_u64(&mut bytes, 40, cluster as u64);
@@ -424,13 +495,19 @@ fn extended_l2_requires_an_allocated_first_subcluster() {
     );
     put_u64(&mut bytes, 5 * cluster, (1 << 63) | (6 * cluster) as u64);
     bytes[6 * cluster..6 * cluster + 8].copy_from_slice(b"QEVM\0\0\0\x03");
-    for bitmap in [0, 2, (1 << 32) | 1] {
-        put_u64(&mut bytes, 5 * cluster + 8, bitmap);
+    // All 32 subclusters in the first cluster and two in the partial tail.
+    put_u64(&mut bytes, 3 * cluster + 40, (cluster + 513) as u64);
+    put_u64(&mut bytes, 5 * cluster + 16, (7 * cluster) as u64);
+    let full = u64::from(u32::MAX);
+    for (first, last) in [(0, 3), (1, 3), (full, 1), (full, 2), (full, (2 << 32) | 3)] {
+        put_u64(&mut bytes, 5 * cluster + 8, first);
+        put_u64(&mut bytes, 5 * cluster + 24, last);
         fs::write(&recorded, &bytes).unwrap();
         assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
         assert_unpublished(tmp.path());
     }
-    put_u64(&mut bytes, 5 * cluster + 8, 1);
+    put_u64(&mut bytes, 5 * cluster + 8, full);
+    put_u64(&mut bytes, 5 * cluster + 24, 3);
     fs::write(&recorded, bytes).unwrap();
     vm.record(&config()).unwrap();
 }
