@@ -2,22 +2,76 @@
 
 # simbox
 
-**Build once, compare mobile apps across Linux and a team Mac, and replay failures.**
+**Give your AI coding agent a safe, repeatable way to test apps, break them on purpose, and prove every fix — plus run iOS, Android, and macOS from one CLI.**
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/simbox?style=flat&color=2952ff)](https://pypi.org/project/simbox/)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
 
-[Install](#install) · [Quickstart](#quickstart) · [Commands](#everyday-commands) · [Documentation](#documentation) · [Projects](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) · [Demos](#live-demos) · [Cloud](#one-click-cloud-deploy)
+[Agent Prompt](#give-your-agent-this-prompt-to-set-up-simbox) · [Install](#install) · [Why AI Agents Love It](#why-ai-agents-love-simbox) · [Quickstart](#try-it-in-30-seconds) · [Commands](#everyday-commands) · [Docs](#documentation) · [Demos](#live-demos) · [Cloud](#one-click-cloud-deploy)
 
 </div>
 
-Describe your devices, build commands and routing rules in `simbox.toml`. Simbox runs each step on an eligible machine, verifies the app by SHA-256 and saves screenshots and differences in a portable trace. You can also run Android APK checks, export an offline HTML report or use a single Linux simulator.
+## Give your agent this prompt to set up Simbox
 
-The [Linux and Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) builds an iOS Simulator app on a paired Mac, compares the same artifact on Linux and replays the comparison without rebuilding. Its loopback test uses fixture devices and a stand-in for Xcode. Live Mac validation is pending.
+Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
-Simbox handles scheduling, device lifecycle and evidence. [x86sim](https://github.com/x86sim/x86sim) runs Apple simulators on x86_64 Linux. [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/) power the macOS VM path. The Linux build tools use [xtool](https://github.com/xtool-org/xtool) and draw on [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev).
+```text
+Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
+
+1. Check my OS, CPU architecture, and whether `uv` and Python 3.12+ are installed.
+2. Install Simbox with `uv tool install simbox==0.2.2` (on Linux x86-64 or macOS
+   Intel/Apple Silicon, this includes both the Python CLI and the native Rust
+   verification engine + built-in MCP server; on Linux ARM64, it installs the
+   Python CLI only). Run `uv tool update-shell` if needed.
+3. If `simbox help` lists the native commands, connect Simbox's built-in stdio
+   MCP server (`simbox mcp`) in my agent's MCP configuration so you have all 13
+   tools (`simbox_discover`, `world_snap`, `world_fork`, `fault_arm`,
+   `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`, `simbox_diff`,
+   `simbox_verify`, `simbox_equiv`, `simbox_shrink`, and `simbox_bisect`).
+4. Verify the install offline with `simbox --version` and a quick smoke test in
+   a temporary folder (`simbox init-spec` +
+   `simbox verify --spec example.simspec --world example.simspec.world --json`
+   when native commands are available, or `simbox fabric init` +
+   `simbox workflow run verify-pr --json` for Python-only installs).
+5. Report what is ready and ask what I want to set up next:
+   - Agent verification & MCP loop for my current repo
+   - Linux Apple simulators (`simbox setup --dry-run`)
+   - A macOS VM (`simbox doctor --profile macos26-x64`)
+   - A paired team Mac or Android workflow (`simbox.toml`)
+   - Cloud console deploy (follow deploy/AGENT_SETUP.md)
+
+Guardrails: Do not spend money, expose public ports, print secrets in chat, or
+download Xcode, Apple runtimes, or VM images without asking me first.
+```
+
+Want to wire up the MCP server manually? Add this to your MCP client config (Claude Code, Cursor, Codex, Windsurf, Gemini, etc.):
+
+```json
+{
+  "mcpServers": {
+    "simbox": {
+      "command": "simbox",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## What Simbox does (in 30 seconds)
+
+Simbox combines two things in one tool:
+
+1. **An AI-agent verification engine (works right away on Linux & macOS — no VMs, no cloud account, no Apple downloads):**
+   - **Built-in MCP server (`simbox mcp`):** Exposes 13 native tools over stdio so coding agents can snapshot app state, inject HTTP faults, replay failures, diff databases, and prove fixes on their own.
+   - **Test → Break → Replay → Prove:** Freeze a directory + SQLite database (`snap`), branch a fast copy-on-write copy (`fork`), drop an HTTP reply after the server commits (`chaos` / `fault_arm`), compare old vs. new code (`diff` & `equiv`), check SHA-256-pinned rules (`verify`), shrink failing traces (`shrink`), and find the exact commit that broke it (`bisect`).
+2. **A single CLI for mobile simulators, macOS VMs, Android, and team Macs:**
+   - Run zero-VM Apple 27.2 simulators (iPhone, iPad, Watch, TV, foldable iPhone Duo) on `x86_64` Linux powered by [x86Sim](https://github.com/x86sim/x86sim).
+   - Build SwiftUI, React Native, and Flutter apps on Linux with [xtool](https://github.com/xtool-org/xtool) (drawing on [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev)), or run macOS 26/27 VMs with [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/).
+   - Define devices, build rules, and Apple-hardware guardrails once in `simbox.toml`, then compare builds across Linux, a paired team Mac, and Android with SHA-256 artifact checks and portable `.simtrace` reports.
+
+**Security note:** Local verification commands and `simbox mcp` run commands with your normal user permissions (they isolate files in scratch copies, not an OS sandbox). Only connect trusted local agents and run trusted code.
 
 > **Before you download simbox**
 >
@@ -25,25 +79,65 @@ Simbox handles scheduling, device lifecycle and evidence. [x86sim](https://githu
 
 ## Install
 
-Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer. Install the published release from [PyPI](https://pypi.org/project/simbox/):
+Install Simbox `0.2.2` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash
 uv tool install simbox==0.2.2
 ```
 
-To install the Python commands only from the root of a local checkout:
+- **Linux x86-64 and macOS (Apple Silicon or Intel):** You get the `0.2.2` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- **Standalone native binary (no Python needed):** Download a release binary from [GitHub Releases](https://github.com/anshpay/simbox/releases) or see [crates/simbox-cli/README.md](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md).
+- **From a local Git checkout (Python commands only):**
 
 ```bash
 uv tool install .
 ```
 
-If you already installed `0.2.2` from a checkout, run `uv tool install --reinstall simbox==0.2.2` after publication so `uv` replaces the Python-only installation with the platform wheel.
+If you installed `0.2.2` from a local checkout earlier, run `uv tool install --reinstall simbox==0.2.2` to switch to the platform wheel with native commands included.
 
-On supported Linux x86-64 and macOS Intel or Apple Silicon hosts, the `0.2.2` platform wheel includes both the Python commands and [native snapshot and verification tools](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md). The universal wheel provides only the Python commands. For native verification without Python, download a standalone binary from [GitHub Releases](https://github.com/anshpay/simbox/releases).
+## Why AI agents love Simbox
 
-## Quickstart
+Most coding agents guess whether a fix worked by skimming logs or writing weak mocks. Simbox gives your agent real tools to **reproduce bugs, verify fixes against locked rules, and drive real mobile apps end to end**.
 
-Run your first workflow in an empty directory. It needs no console, device, credentials or Apple downloads.
+### 1. Autonomous snapshot, chaos, diff, and proof loop (`simbox mcp`)
+
+Whether your agent calls the 13 MCP tools over `simbox mcp` or runs the CLI directly with `--json`, it gets a tight feedback loop:
+
+| Step | CLI / MCP tool | What your agent gets |
+| --- | --- | --- |
+| **Snapshot & Fork** | `snap`, `fork` (`world_snap`, `world_fork`) | Freeze an app folder (SQLite + WAL, JSON, TOML, plists) and branch isolated writable copies in milliseconds. |
+| **Inject Chaos** | `chaos` (`fault_arm`, `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`) | Drop an HTTP response right after the server commits, control virtual time, then switch to deterministic offline replay. |
+| **Compare Behavior** | `diff`, `equiv` (`simbox_diff`, `simbox_equiv`) | Run old code vs. new code on identical starting copies with the same seed and see the exact SQLite row, JSON pointer, plist key, or HTTP mutation that changed. |
+| **Prove Rules** | `verify` (`simbox_verify`) | Check assertions in a `.simspec` pinned by SHA-256 so an agent cannot silently weaken the spec. |
+| **Shrink & Bisect** | `shrink`, `bisect` (`simbox_shrink`, `simbox_bisect`) | Cut a noisy failing trace down to the smallest reproducer and binary-search snapshots to find the exact failing revision. |
+
+See it catch a real double-charge bug during an offline SQLite migration and prove the idempotent fix in [`examples/offline-expense/README.md`](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md).
+
+### 2. End-to-end mobile agent loop (no Mac required on Linux, or paired with a Mac)
+
+Your agent can build, launch, inspect, and debug mobile apps without you clicking around:
+
+- **See the screen as structured text:** `simbox native snapshot iphone --text` labels every button and field (`@e3`, `@e7`), so agents tap and type reliably instead of guessing pixel coordinates.
+- **Simulate real failures:** Mock any API endpoint (`simbox turbo net mock-add iphone https://api.example.com/v1 --status 500`), toggle dark mode (`simbox turbo env iphone --appearance dark`), fold an iPhone Duo (`simbox native fold duo --posture half`), or run real `XCTest` suites (`simbox dev test . --device iphone --xctest`).
+- **Keep simulators warm at 0% CPU:** `simbox turbo freeze iphone` pauses a simulator in memory and `simbox turbo thaw iphone` wakes it in under a second. macOS VMs do the same via `simbox vm standby mymac` and `simbox vm wake mymac --wait-ssh`.
+- **Machine-readable everywhere:** Add `--json` to almost any command for clean structured output, and use `simbox interop` to connect with `agent-device`, `simlock`, `Maestro`, and `xtool`.
+
+## Try it in 30 seconds
+
+Neither check below needs a cloud account, real phone, VM, or Apple download.
+
+### Option A: Native verification check (5 seconds)
+
+```bash
+mkdir simbox-verify-demo
+cd simbox-verify-demo
+simbox init-spec
+simbox verify --spec example.simspec --world example.simspec.world --json
+```
+
+Edit `example.simspec.world/settings.json` and re-run that `verify` command to see the exact failing JSON Pointer. Run `simbox help` to list all native verification commands.
+
+### Option B: Multi-device project workflow check (offline)
 
 ```bash
 mkdir simbox-demo
@@ -54,41 +148,37 @@ simbox workflow list
 simbox workflow run verify-pr
 ```
 
-The generated `verify-pr` checks project references and expands the sweep into **48 planned cases**. It runs offline. Use `simbox verify` with an app and eligible devices for a live comparison. Existing projects with a `kind = "verify"` step still use that dedicated command.
+`verify-pr` checks your `simbox.toml` references and expands the starter visual sweep into **48 planned cases** offline. For live cross-device comparisons, use `simbox verify` with an app and eligible devices.
 
-| Next step | What you need |
+### Pick your next step
+
+| Goal | Guide |
 | --- | --- |
-| [Run iOS regression tests from a Linux controller](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) | A trusted console and a Mac worker with prebuilt XCTest products. |
-| [Build once and replay on Linux and Mac](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) | A self-hosted console, an opted-in Mac worker and a Linux runtime, or run the fixture test on one machine. |
-| [Run a named test or visual sweep](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) | A compatible test workspace or simulator app. Android verification and sweeps take APKs. |
-| [Check one revision across six backends](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) | Build SimboxProbe for each platform. The offline acceptance matrix flags missing live evidence. |
-| [Choose a driver](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Check the operations and hardware each driver supports. Signing, archiving, releasing, Kotlin/Native linking and Xcode asset compilation require Apple hardware. |
+| **Catch a real SQLite + HTTP retry bug with MCP & CLI** | [Offline expense demo](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) (works offline on Linux & macOS) |
+| **Set up a Linux iPhone/iPad/Watch/TV simulator** | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) |
+| **Build once on a Mac, compare on Linux, and replay** | [Linux + Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) (includes a 1-machine fixture test) |
+| **Keep all Apple tools & XCTest on a private company Mac** | [Private iOS QA from Linux](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) |
+| **Check one app revision across all 6 backends** | [Cross-backend acceptance](https://github.com/anshpay/simbox/blob/main/examples/physical-ios/README.md) |
+| **See what each OS, simulator, VM, or device supports** | [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) |
 
-The Tart driver manages VM lifecycle. The acceptance command needs a separate pinned guest session. Physical iPhone install and launch have mock coverage only. The Linux USB controller requires an existing pairing and a signed development export. It cannot capture phone screenshots. The native Mac driver lacks accessibility tree capture, and Linux x86sim lacks appearance, locale and Dynamic Type controls. Review driver support before selecting sweep axes.
+**Good to know up front:** Signing, archiving, releasing, Kotlin/Native iOS linking, and Xcode asset compilation always require Apple hardware. Live Mac, Tart, Android, and physical iPhone sign-off are still in progress — check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for current driver limits (for example, `mac-native` lacks accessibility tree capture, `linux-x86sim` lacks appearance/locale/Dynamic Type controls, Tart requires a separate pinned guest session for acceptance, and the Linux USB iPhone controller cannot capture screenshots).
 
 ## Optional Linux simulator setup
 
-| | For simulators |
-| --- | --- |
-| Computer | 64-bit Intel or AMD running Linux. On ARM64 Linux, use a [macOS VM](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) instead. |
-| Graphics | Any NVIDIA, AMD, or Intel GPU with Vulkan. Without one, rendering falls back to the CPU. |
-| Free disk | About 40 GB while installing iOS, less for Apple Watch and Apple TV. |
-| Xcode | The `Xcode.xip` file from [Apple's download page](https://developer.apple.com/download/all/) (free Apple ID). simbox extracts a few parts Apple doesn't ship separately. |
-
-Use the guided setup on an authorized host.
+On a 64-bit Intel or AMD Linux machine (about 40 GB free disk for iOS, Vulkan GPU recommended with automatic CPU fallback, plus your own `Xcode.xip` from [Apple's downloads](https://developer.apple.com/download/all/)):
 
 ```bash
-simbox setup --xcode ~/Downloads/Xcode.xip   # install everything (asks before it downloads)
-simbox start                                 # start an iPhone
-simbox open                                  # show its window
+simbox setup --xcode ~/Downloads/Xcode.xip   # installs only what is missing; asks first
+simbox start                                 # starts your iPhone simulator
+simbox open                                  # opens the simulator window
 ```
 
-`simbox setup` checks your machine first and only does what is missing, so you can run it again at any time. If you get stuck, `simbox status` tells you what to do next.
+`simbox setup` is resumable — run it again anytime if it stops halfway. Run `simbox status` whenever you want to see what is installed and what to do next. On ARM64 Linux, use a [macOS VM](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) instead.
 
-**Build an app:**
+**Create and run a SwiftUI app on Linux:**
 
 ```bash
-simbox setup --dev    # one time: Swift, xtool, and the iOS SDK
+simbox setup --dev    # one time: installs Swift, xtool, and the iOS SDK
 simbox new MyApp
 simbox run MyApp
 ```
@@ -99,39 +189,20 @@ simbox run MyApp
 | --- | --- |
 | `simbox setup [device]` | Install what a simulator needs and create one. |
 | `simbox status` | Show setup progress, your simulators, and the next step. |
-| `simbox start [device]` | Start a simulator. |
-| `simbox stop [device]` | Stop it. Add `--all` to stop every simulator. |
+| `simbox start [device]` | Start a simulator and wait for its home screen. |
+| `simbox stop [device]` | Stop a simulator (add `--all` to stop every simulator). |
 | `simbox open [device]` | Open the simulator window. |
-| `simbox screenshot [device]` | Save a PNG. |
-| `simbox new <name>` | Create a SwiftUI app. |
-| `simbox run [folder]` | Build an app, install it, and launch it. |
+| `simbox screenshot [device]` | Save a PNG screenshot. |
+| `simbox new <name>` | Create a starter SwiftUI app. |
+| `simbox run [folder]` | Build, install, and launch your app. |
 
-`device` is a plain word: `iphone`, `ipad`, `watch`, `tv`, `vision`, or `duo`. Leave it out if you only have one simulator.
+Use plain device words: `iphone`, `ipad`, `watch`, `tv`, `vision`, or `duo`. Leave the device name out if you only have one simulator.
 
-Everything else, from Face ID to network mocking to TestFlight uploads, is in the [command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md).
+For native verification (`snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`, `mcp`), Face ID, network mocking, macOS VMs, and TestFlight, see the [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md).
 
-## Documentation
+## Declarative workflows (`simbox.toml`)
 
-| Guide | Read it to |
-| --- | --- |
-| [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Run an offline workflow, then choose a backend. |
-| [Simulators](https://github.com/anshpay/simbox/blob/main/docs/simulators.md) | Use iPad, Watch, TV, and foldable devices; tap, type, and automate. |
-| [Building apps](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md) | Build, test, debug, and ship apps. |
-| [macOS VMs](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) | Run full macOS 26 or 27. |
-| [Configuration](https://github.com/anshpay/simbox/blob/main/docs/configuration.md) | Set defaults and find where files live. |
-| [Troubleshooting](https://github.com/anshpay/simbox/blob/main/docs/troubleshooting.md) | Fix common problems. |
-| [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md) | Look up any command or option. |
-| [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Compare what each kind of machine can do. |
-| [Cloud and self-hosting](https://github.com/anshpay/simbox/blob/main/deploy/README.md) | Run the simbox web console on a server. |
-| [Benchmarks](https://github.com/anshpay/simbox/blob/main/docs/benchmarks.md) | See boot times, memory use, and how they were measured. |
-
-Want to change simbox itself? Start with [CONTRIBUTING.md](https://github.com/anshpay/simbox/blob/main/CONTRIBUTING.md) and [ARCHITECTURE.md](https://github.com/anshpay/simbox/blob/main/ARCHITECTURE.md). Plans are in the [roadmap](ROADMAP.md).
-
-## Declarative Execution Fabric (`simbox.toml` · `simbox fabric` · `simbox up`)
-
-Save the example as `simbox.toml` or generate a starter file with `simbox fabric init`. The example defines a Swift test workflow and a foldable visual sweep. Use the example file for the named commands below.
-
-Topology commands use local drivers by default. Declaring a node adds routing metadata. To run work there, enroll the worker with `simbox join`.
+Keep your devices, test commands, visual sweeps, and Apple-hardware rules in one version-controlled `simbox.toml`. Generate a starter file with `simbox fabric init` or start from this example:
 
 ```toml
 # simbox.toml
@@ -141,7 +212,7 @@ schema_version = 1
 name = "my-apple-app"
 
 [policy]
-# These five steps require Apple hardware even if the list is empty.
+# These five steps always require Apple hardware, even if this list is empty.
 default_rule = "any"
 require_apple_hardware_for = ["sign", "archive", "release", "kmp-link", "xcode-asset"]
 
@@ -157,8 +228,7 @@ preset = "iphone-duo"
 runtime = "27.2"
 postures = ["folded", "unfolded"]
 
-# Declared node metadata for inventory & routing evaluation.
-# Enroll a worker separately with a one-time join code.
+# Node metadata for routing checks. Pair live remote workers with `simbox join`.
 [nodes.local-mac]
 backend = "mac-native"
 labels = ["apple-silicon", "signing"]
@@ -176,29 +246,28 @@ device = "iphone18"
 preferred_backends = ["linux-x86sim", "mac-native"]
 ```
 
+Validate your spec, check routing, boot devices, track SHA-256 artifacts, and tear down cleanly:
+
 ```bash
-# Run from the project containing the spec above.
 simbox fabric validate
 simbox doctor
 simbox fabric nodes
 
-# Evaluate policy/provenance routing and preview topology placement before booting
+# Preview where steps will run before booting anything
 simbox fabric route dev-run --platform ios
-# Requires an eligible signing node to find a route.
 simbox fabric route sign
 simbox up --dry-run
 
-# Boot declared devices, inspect active topology state, track SHA-256 artifacts, and tear down
+# Boot declared devices, fingerprint an app artifact, and shut down
 simbox up
 simbox fabric status
 simbox fabric artifact hash ./MyApp.app --store
 simbox fabric artifact list
-# Set ARTIFACT_ID to the digest returned by the hash command.
 simbox fabric artifact verify "$ARTIFACT_ID"
 simbox down
 ```
 
-From your Swift workspace, list and run the named test. For the foldable sweep, supply your simulator app and its bundle ID. Select only axes the driver supports. On x86sim, remove the appearances line before running the posture sweep. The HTML report opens offline.
+Run named tests or export an offline HTML visual sweep report (on `linux-x86sim`, remove `appearances` from the sweep before running):
 
 ```bash
 simbox workflow list
@@ -206,7 +275,7 @@ simbox workflow run unit
 simbox sweep --name pr-visual --app ./MyApp.app --bundle-id com.example.MyApp --html-report sweep.html
 ```
 
-To include enrolled workers, set `SIMBOX_AUTH_TOKEN` for your console and use the same console URL throughout the topology lifecycle.
+Have enrolled remote workers (for example, a paired Mac enrolled via `simbox join https://console.example.org --backend mac-native`)? Set `SIMBOX_AUTH_TOKEN` and pass `--console-url` to include them:
 
 ```bash
 simbox fabric plan --console-url https://console.example.org
@@ -214,11 +283,29 @@ simbox fabric up --console-url https://console.example.org
 simbox fabric down --console-url https://console.example.org
 ```
 
-Use `simbox verify --bundle-id com.example.MyApp` to compare launches and screenshots. Android also supports verification and sweeps with APK identity checks. Fabric builds, tests and device state capture/restore require `linux-x86sim` or `mac-native`. See [backend capabilities](docs/PARITY.md) for prerequisites.
+You can also compare live app launches across devices with `simbox verify --bundle-id com.example.MyApp` (works with Android APKs too). See [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) for which backends support each workflow.
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Copy-paste agent prompt, MCP setup, offline check, and Linux simulator setup. |
+| [Native verification & MCP](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md) | `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 13 MCP tools. |
+| [Simulators](https://github.com/anshpay/simbox/blob/main/docs/simulators.md) | iPhone, iPad, Watch, TV, foldable iPhone Duo, tapping, typing, freezing, and browser view. |
+| [Building apps](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md) | SwiftUI, React Native, Flutter, XCTest, network mocks, private Mac QA, and real iPhones. |
+| [macOS VMs](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) | Full macOS 26 & 27 VMs with 0% CPU standby, snapshots, and SSH `simctl`. |
+| [Configuration](https://github.com/anshpay/simbox/blob/main/docs/configuration.md) | Defaults, environment variables, exit codes, and where files live. |
+| [Troubleshooting](https://github.com/anshpay/simbox/blob/main/docs/troubleshooting.md) | Quick fixes for install, disk space, GPU, VM, and MCP issues. |
+| [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md) | Every native and Python `simbox` command and flag. |
+| [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Honest side-by-side matrix of what each backend can and cannot do. |
+| [Benchmarks](https://github.com/anshpay/simbox/blob/main/docs/benchmarks.md) | Measured boot times, wake latency, memory usage, and GPU support. |
+| [Cloud & self-hosting](https://github.com/anshpay/simbox/blob/main/deploy/README.md) | Run the authenticated web console and pair outbound workers. |
+
+Contributing to Simbox? Start with [CONTRIBUTING.md](https://github.com/anshpay/simbox/blob/main/CONTRIBUTING.md), [ARCHITECTURE.md](https://github.com/anshpay/simbox/blob/main/ARCHITECTURE.md), and [ROADMAP.md](https://github.com/anshpay/simbox/blob/main/ROADMAP.md).
 
 ## Live Demos
 
-Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop (AMD Ryzen 7 5800H · Radeon Vega `RADV` · `/dev/udmabuf`) — Apple 27.2 zero-VM simulators powered by [`x86Sim`](https://github.com/x86sim/x86sim), and macOS 26 KVM powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU, orchestrated through `simbox`:
+Every clip below was captured live at 1080p60 on one `x86_64` Linux laptop (AMD Ryzen 7 5800H · Radeon Vega `RADV` · `/dev/udmabuf`) — Apple 27.2 zero-VM simulators via [`x86Sim`](https://github.com/x86sim/x86sim) and macOS 26 KVM via [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU, orchestrated with `simbox`:
 
 <table>
   <tr>
@@ -255,15 +342,13 @@ Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop 
 
 ## One-Click Cloud Deploy
 
-**Cloud deployment is in early testing. [Feedback welcome](https://github.com/anshpay/simbox/issues/new?template=deployment.yml)** — tell us what worked, where you got stuck, and which provider you tried. Please leave out tokens and logs.
+**Cloud deployment is in early testing. [Feedback welcome](https://github.com/anshpay/simbox/issues/new?template=deployment.yml)** (leave out tokens and logs).
 
-**Before deploying**, verify [Apple’s hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux.
-
-The authenticated GHCR console image runs on Linux amd64 and arm64. Local x86Sim requires x86_64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
+**Before deploying**, check [Apple's hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux. The console image includes no Apple software, runs on Linux amd64 and arm64, and checks your host before downloading anything.
 
 ### Deploy with an AI agent
 
-Copy this prompt into your coding agent. It can use the [setup guide](deploy/AGENT_SETUP.md) even without a local checkout.
+Paste this prompt into your coding agent. It follows [`deploy/AGENT_SETUP.md`](deploy/AGENT_SETUP.md) even without a local checkout:
 
 ```text
 Set up Simbox for me. Follow the one-click deployment guide at
@@ -275,44 +360,44 @@ works on this host, and show me how to stop any charges.
 
 ### Run simulators from a restricted console
 
-If the console reports `dev-only`, keep its isolation settings. [Pair your own Linux worker](deploy/README.md#remote-worker) to boot and control a simulator from the browser. The worker needs a working native Simbox setup and outbound HTTPS. The console host handles sign-in and relays commands and live snapshots.
+If a cloud host reports `dev-only`, keep its isolation settings and [pair your own Linux worker](deploy/README.md#remote-worker) over outbound HTTPS. The console handles login and relays commands and live frames without opening inbound ports on your worker.
 
 ### Choose a provider
 
-**Check pricing before confirming.** The hosted shortcuts open a provider setup page and can create billable resources.
+Check provider pricing before confirming — hosted buttons can create billable resources.
 
-| Launch | What to expect |
+| Provider | What to expect |
 | --- | --- |
-| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console and persistent storage verified. The [nonroot trial](deploy/railway/README.md) requires engine confirmation. Simulator boot remains unverified. Open **Simbox → Variables** for `SIMBOX_AUTH_TOKEN`. [Setup and limits](deploy/README.md#railway). |
-| [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service and 40 GB disk. Get the generated `SIMBOX_AUTH_TOKEN` from the service environment. |
-| [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only. Set `SIMBOX_AUTH_TOKEN` before launch. Local data disappears on redeploy. |
-| [Coolify](deploy/coolify/README.md) | Deploy the restricted Compose template with persistent storage. |
-| [Helm](deploy/helm/simbox/README.md) or [standalone Kubernetes](deploy/kubernetes/README.md) | Run a single console writer. The chart also supports outbound workers. |
-| [Docker, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
-| [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
+| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console + persistent storage verified; simulator boot unverified (see [nonroot trial](deploy/railway/README.md)). Grab `SIMBOX_AUTH_TOKEN` from **Simbox → Variables**. [Details](deploy/README.md#railway). |
+| [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service + 40 GB disk. Copy `SIMBOX_AUTH_TOKEN` from service environment. |
+| [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only (ephemeral disk). Set `SIMBOX_AUTH_TOKEN` before launch. |
+| [Coolify](deploy/coolify/README.md) | Restricted Compose template with persistent storage. |
+| [Helm](deploy/helm/simbox/README.md) / [Kubernetes](deploy/kubernetes/README.md) | Single-writer console chart with optional outbound workers. |
+| [Docker, Dokploy, or Linux VM](deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
+| [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
+
+Run the web console locally on your own machine:
 
 ```bash
-# Probe what your current Linux host/container supports:
 simbox serve check
 
-# Start the clean-room web console & BYO onboarding gateway locally:
 export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 printf 'Console token: %s\n' "$SIMBOX_AUTH_TOKEN"
 simbox serve start --port 8080
 ```
 
-See [`deploy/README.md`](deploy/README.md) for platform launch commands, environment variables, and the security model.
+See [`deploy/README.md`](deploy/README.md) for all providers, environment variables, and the security model.
 
 ## Credits & Built On
 
-`simbox` stands on the shoulders of extraordinary low-level open-source systems engineering. Huge shoutout to the upstream projects that make running and building for Apple’s stack across Linux and macOS possible:
+Simbox builds on outstanding open-source systems work:
 
-- **[`x86Sim`](https://github.com/x86sim/x86sim)** — the ARM64 binary translator, Metal-over-Vulkan runtime, Hub UI, and zero-VM Apple 27.2 Simulator engine (including iPhone Duo and Linux simulator boot/memory benchmarks) powering `linux-x86sim`, `simbox native`, `simbox turbo`, and `simbox dev`.
-- **[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu)** (by `@steelbrain`) — the paravirtualized Vulkan Metal GPU, `reims-ctl`, and Ambrosia `vmapple` / QEMU integration powering `linux-kvm-vm` and `simbox vm` for macOS 26 & 27.
-- **[`xtool`](https://github.com/xtool-org/xtool)** & **[`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev)** — cross-platform Swift/Darwin SDK tooling and Linux Apple development workflows for building and packaging iOS apps on Linux.
-- **[`Darling`](https://www.darlinghq.org/)** & **[`QEMU`](https://www.qemu.org/)** — rootless Darwin userland execution and KVM/TCG virtualization foundations.
+- **[`x86Sim`](https://github.com/x86sim/x86sim)** — ARM64 binary translation, Metal-over-Vulkan runtime, Hub UI, and zero-VM Apple 27.2 simulators powering `linux-x86sim`, `simbox native`, `simbox turbo`, and `simbox dev`.
+- **[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu)** (by `@steelbrain`) — paravirtualized Vulkan Metal GPU, `reims-ctl`, and Ambrosia `vmapple` / QEMU integration powering `linux-kvm-vm` and `simbox vm`.
+- **[`xtool`](https://github.com/xtool-org/xtool)** & **[`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev)** — cross-platform Swift/Darwin SDK tooling and Linux Apple dev workflows.
+- **[`Darling`](https://www.darlinghq.org/)** & **[`QEMU`](https://www.qemu.org/)** — rootless Darwin userland execution and KVM/TCG virtualization.
 
-`simbox` focuses on the declarative execution fabric (`simbox.toml`), policy/provenance routing, preflight diagnostics (`simbox doctor`), host tuning, QMP zero-CPU standby/wake, multi-GPU portability, and cross-backend control plane tying Linux engines and team-owned Macs together. See [docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly](docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly) for when to use each upstream or peer tool directly.
+See [when to use upstream or peer tools directly](docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly).
 
 ---
 
@@ -338,5 +423,5 @@ See [TRADEMARK.md](https://github.com/anshpay/simbox/blob/main/TRADEMARK.md) for
 - **Disclaimer (Use at Your Own Risk):** This software is provided **"as is"** without warranty of any kind. The author and contributors are **not responsible or liable for anything you do with it** — including how you use, modify, deploy, or distribute it, any resulting issues or damages, or your compliance with applicable laws and third-party agreements.
 - **Attribution (Recommended, Not Required):** Beyond retaining the standard MIT copyright and license notice in copies of the software, truthful plain-text attribution linking back to [`simbox`](https://github.com/anshpay/simbox) if you use or build on it is appreciated and recommended — though it is a friendly recommendation, not a strict requirement.
 - **Independent Project & Apple Trademark Notice:** `simbox` is an independent project and is **not affiliated with, endorsed by, or sponsored by Apple Inc.** Apple, macOS, iOS, iPadOS, watchOS, tvOS, visionOS, iPhone, iPad, Apple Watch, Apple TV, Apple Vision Pro, Xcode, Swift, SwiftUI, and Metal are trademarks or registered trademarks of Apple Inc. See [NOTICE.md](https://github.com/anshpay/simbox/blob/main/NOTICE.md).
-- **No Proprietary Apple Software Distributed:** This repository contains only original Python CLI/orchestration code. It does **not** bundle, mirror, or distribute macOS, Xcode, Apple SDKs, IPSWs, simulator runtimes, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz` models, credentials, or DRM-circumvention tools. Users are solely responsible for obtaining any Apple software through official channels and complying with Apple’s Software License Agreements.
+- **No Proprietary Apple Software Distributed:** This repository contains only original CLI/orchestration code. It does **not** bundle, mirror, or distribute macOS, Xcode, Apple SDKs, IPSWs, simulator runtimes, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz` models, credentials, or DRM-circumvention tools. Users are solely responsible for obtaining any Apple software through official channels and complying with Apple’s Software License Agreements.
 - **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](https://github.com/anshpay/simbox/blob/main/SECURITY.md) and [CONTRIBUTING.md](https://github.com/anshpay/simbox/blob/main/CONTRIBUTING.md).

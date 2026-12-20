@@ -1,8 +1,16 @@
 # Building apps
 
-Build, run, test, and ship Apple apps from Linux. You should already have a working simulator; see
-[Getting started](getting-started.md). For a Linux controller with no local simulator, skip to
-[private iOS QA](#run-private-ios-qa-from-a-linux-controller).
+Build, run, test, mock APIs, and debug Apple apps from Linux — or route builds and XCTest suites to a private company Mac.
+
+If you want a local Linux simulator first, finish [Getting started](getting-started.md). If you want Linux as a controller only (keeping Xcode and tests on a Mac), jump straight to [Run private iOS QA from a Linux controller](#run-private-ios-qa-from-a-linux-controller).
+
+## Why this shines with AI agents
+
+Your coding agent can run the full edit → build → test → debug cycle without waiting on you:
+
+- **Fast rebuilds:** Warm incremental SwiftUI rebuilds finish in ~1.2 seconds (`simbox run` or `simbox dev build`).
+- **Real test & failure loops:** Agents can run `XCTest` suites (`simbox dev test . --device iphone --xctest`), inject fake HTTP 500s without a proxy (`simbox turbo net mock-add`), read live app logs (`simbox turbo logs`), and inspect UI text trees (`simbox native snapshot iphone --text`).
+- **Structured output:** Add `--json` to commands so agents inspect exact errors and pass/fail results.
 
 ## Install the build tools
 
@@ -10,12 +18,9 @@ Build, run, test, and ship Apple apps from Linux. You should already have a work
 simbox setup --dev
 ```
 
-This installs Swift, [xtool](https://github.com/xtool-org/xtool), and an iOS SDK made from your
-`Xcode.xip`. If the archive is outside the current directory and `~/Downloads`, pass its
-path again with `simbox setup --dev --xcode /path/to/Xcode.xip`.
+This installs Swift, [xtool](https://github.com/xtool-org/xtool), and a slim iOS SDK extracted from your `Xcode.xip`. If your Xcode file isn't in the current folder or `~/Downloads`, pass `--xcode /path/to/Xcode.xip`.
 
-React Native, Flutter, Rust, and some Xcode projects need extra tools. This command shows what you
-have and the exact command for each missing piece:
+Check what is installed — and see exact install commands for optional React Native, Flutter, or Rust extras:
 
 ```bash
 simbox dev status
@@ -29,20 +34,17 @@ cd MyApp
 simbox run
 ```
 
-`simbox run` builds the app, starts the simulator if needed, installs the app, and opens it. Run it
-again after each change; only the files you changed are rebuilt.
-
-To run on a different simulator, use `simbox run --device ipad`.
+`simbox run` builds your app, starts the simulator if needed, installs the app, and launches it. Run it again after edits to rebuild only changed files. Pass `--device ipad` (or another name) to pick a different simulator.
 
 ## Use an existing project
 
-`simbox run` also accepts React Native and Expo project folders. Convert an Xcode project first:
+`simbox run` works directly on SwiftUI, React Native, and Expo folders. For an existing `.xcodeproj`, convert it first:
 
 ```bash
 simbox dev convert MyApp.xcodeproj
 ```
 
-For React Native and Expo, start the Metro bundler to get live reloading:
+**React Native & Expo live reload:**
 
 ```bash
 simbox dev metro .
@@ -50,22 +52,20 @@ simbox dev reload
 simbox dev metro . --stop
 ```
 
-For Flutter on x86Sim, build and install the debug simulator app.
+## Build a Flutter app for x86Sim
+
+With a stock Flutter SDK, build and install the debug simulator bundle.
 
 ```bash
 simbox dev flutter build . --simulator
 simbox native install iphone build/ios-linux-sim/Runner.app
 ```
 
-The [x86Sim Flutter builder](https://github.com/x86sim/x86sim/blob/fbbcafdfb34eb3a899e56f26e0f2039524281429/tools/launcher/core/src/dev/build/flutter.rs#L1-L14)
-uses the JIT engine on the simulator. Without `--simulator`, it produces an unsigned
-release `build/ios-linux/Runner.ipa` for a physical iPhone. That device engine can
-show a black screen on x86Sim. Unpacking the IPA won't turn it into a simulator build.
+Stock Flutter uses the debug JIT engine on Linux and Mac simulators. Without `--simulator`, you get an unsigned device IPA at `build/ios-linux/Runner.ipa`. Unpacking it won't turn it into a simulator app.
 
 ### Compile Dart ahead of time for x86Sim
 
-The experimental `--simulator --release` and `--simulator --profile` builds
-require a custom Flutter engine. Even the [official release and profile
+**Experimental.** Both `--simulator --release` and `--simulator --profile` require a custom Flutter engine. Even the [official release and profile
 archives](https://github.com/flutter/flutter/blob/stable/engine/src/flutter/ci/builders/mac_ios_engine.json)
 use a debug JIT engine for their simulator slices. If you have only a stock
 Flutter SDK, use the debug command above.
@@ -102,10 +102,9 @@ physical iPhone for representative performance measurements.
 
 ## Build and run a .NET MAUI app
 
-Use a trusted MAUI app with an explicit iOS target, such as `net10.0-ios`, and
+Run these commands from a trusted MAUI app folder with a single `.csproj`. You need a project with an explicit iOS target, such as `net10.0-ios`, and
 `<UseMaui>true</UseMaui>` in its project file. Install the build tools above
 and use an [x86Sim release with .NET support](https://github.com/x86sim/x86sim/blob/80e1a9cea72e442dba0dbb2b0d568c026f8f1b3b/docs/BUILDING-APPS.md).
-Then run these commands from the folder containing the app's single `.csproj`.
 
 ```bash
 simbox dev maui setup
@@ -114,133 +113,85 @@ simbox dev maui run . --device iphone --start
 simbox dev maui test . --device iphone
 ```
 
-Setup downloads x86Sim's private .NET SDK and iOS workload, then installs
+**Setup.** Simbox downloads x86Sim's private .NET SDK and iOS workload, then installs
 `maui-ios` in that SDK. It leaves your system SDK alone. Use a project version
 compatible with the managed SDK and the installed Apple SDK. Read the
 [licensing notice](../NOTICE.md) before using Apple software.
 
-Build, run and test also accept a path like `src/MyApp/MyApp.csproj`. For a
+**Project selection.** Build, run and test also accept a path like `src/MyApp/MyApp.csproj`. For a
 multi-target project Simbox selects its single literal iOS framework for
 MSBuild restore and build without editing the project. It leaves referenced
 projects unchanged. Frameworks computed from imported props need an explicit
 target in the app project. Use a dedicated app folder so x86Sim can identify it.
 
-x86Sim builds with NativeAOT for `iossimulator-arm64` under
+**Build output.** x86Sim builds with NativeAOT for `iossimulator-arm64` under
 `bin/<configuration>/<framework>/iossimulator-arm64/`. Check dependencies for
-trimming and NativeAOT compatibility. Run rebuilds, installs and launches the
-app. Test checks that the app stays running after launch. Run your .NET unit
+trimming and NativeAOT compatibility.
+
+**Launch check.** `run` rebuilds, installs and launches the app. `test` checks that the app stays running after launch. Run your .NET unit
 tests separately. From Rider or Visual Studio you can use the same CLI commands
 in a Linux terminal. This workflow provides no managed debugger or Hot Reload.
 
-## Run private iOS QA from a Linux controller
-
-For private CI, keep Xcode, Apple runtimes, test products and signing keys on a
-company Mac. Linux can submit jobs and collect results without a local simulator.
-The [Mac-only workflow](../examples/linux-mac/mac-only.toml) runs an existing XCTest
-suite on the Mac. The [comparison runner](../examples/linux-mac/README.md) also
-copies the app to Linux and runs x86Sim, so skip it for this setup.
-
-### Choose the right artifact
-
-- **Prebuilt simulator `.app`.** Building on a Mac avoids compiling against an SDK
-  on Linux. Running the app on `linux-x86sim` still executes Apple's iOS Simulator
-  runtime and frameworks on Linux. Simbox's Xcode extraction path also supplies
-  `SimulatorHID` and `CoreSimulatorBridge`. [Newer x86Sim versions](https://github.com/x86sim/x86sim/blob/fbbcafdfb34eb3a899e56f26e0f2039524281429/README.md#quick-start)
-  can handle input, install and launch without those two components.
-  A bare app bundle is enough for installation and launch
-  on a compatible simulator. XCTest needs the test products too.
-- **Signed device `.ipa`.** The `physical-ios` driver passes the original archive to
-  `xcrun devicectl device install app` on a paired Mac without modifying or re-signing
-  it. Xcode must accept the archive and its signature and provisioning must cover the
-  device. This driver supports install and launch. See [driver limits](PARITY.md) for
-  test automation. A `mac-native` simulator needs a simulator `.app`, and x86Sim may
-  convert or re-sign a device package.
-
-### Check the terms for internal testing
-
-Prebuilding, keeping CI private and omitting Apple credentials do not change the
-hardware restrictions in the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf).
-Running extracted Apple simulator components on non-Apple Linux falls outside
-the standard grant. Review [Apple licensing risks](../NOTICE.md#apple-licensing-risks)
-with your legal team, including the rules for shared CI.
-
-We know of no published Apple decision revoking membership or certificates specifically
-for this private CI setup. That gives no assurance about enforcement. The
-[Apple Developer Program License Agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/)
-covers certificate revocation (§5.4) and termination (§11.2). Ask Apple Developer
-Support about your team's agreements.
-
-### Run the regression suite on the Mac
-
-Install the same Simbox revision on both hosts. Set `SIMBOX_CONSOLE_URL` to your
-trusted [self-hosted console](../deploy/README.md) over HTTPS on both. On Linux,
-supply `SIMBOX_AUTH_TOKEN` privately and generate a one-time code.
+## Test, log, profile, and mock APIs
 
 ```bash
-simbox mesh code --node-id team-mac
-```
+# Check that the app launches, or run your XCTest / Swift Testing suites
+simbox dev test . --device iphone
+simbox dev test . --device iphone --xctest
 
-On the Mac, set `SIMBOX_JOIN_CODE` privately to that code and `APP_REPO` to a
-dedicated, clean Git checkout of your app. Prepare matching `xcodebuild build-for-testing`
-products under the Git-ignored `.simbox/Products/` in that checkout. Preserve the
-relative paths to test bundles and the host app. Edit the example spec on Linux
-to match the actual `.xctestrun` filename and an available simulator on the Mac.
-
-Only enable remote execution for trusted operators and projects. Commands run with
-the worker user's privileges. Leave this worker running.
-
-```bash
-git -C "$APP_REPO" rev-parse HEAD
-simbox join "$SIMBOX_CONSOLE_URL" --backend mac-native --node-id team-mac \
-  --allow-remote-exec --exec-root "$APP_REPO"
-```
-
-On Linux, set `APP_REV` to the full expected Git commit from the Mac. From the
-Simbox checkout, pin the job to that worker with `--node`.
-
-```bash
-simbox workflow run regression --spec examples/linux-mac/mac-only.toml \
-  --node team-mac --source-rev "$APP_REV" --json
-```
-
-The revision check covers the Git checkout. Verify the ignored test products
-separately against your build records. The command requests no output artifact.
-Keep the returned logs and receipt private.
-
-## Test
-
-```bash
-simbox dev test . --device iphone             # check that the app starts
-simbox dev test . --device iphone --xctest    # run your XCTest and Swift Testing suites
-```
-
-## Find problems
-
-```bash
+# Stream app logs or record a speedscope CPU profile
 simbox turbo logs iphone com.example.myapp
 simbox turbo profile iphone com.example.myapp --secs 10 --format speedscope --out profile.json
-```
 
-Mock a network response without a proxy:
-
-```bash
+# Mock a failing API endpoint without setting up a proxy
 simbox turbo net mock-add iphone https://api.example.com/v1 --status 500
 simbox turbo net mock-clear iphone
 ```
 
+## Run private iOS QA from a Linux controller
+
+Want to keep Xcode, Apple runtimes, test products, and signing keys strictly on a company Mac while Linux triggers jobs and collects results? Use the [Mac-only workflow](../examples/linux-mac/mac-only.toml). (Skip the [Linux + Mac comparison runner](../examples/linux-mac/README.md) if you don't want Linux running `x86sim`.)
+
+### Pick the right artifact
+
+- **Prebuilt simulator `.app`:** Installing and launching a compatible simulator `.app` works on a Mac simulator (`mac-native`) or `linux-x86sim` (note: running Apple simulator runtimes on Linux still falls outside Apple's standard grant; see below). XCTest also needs the matching test products. Newer [x86Sim releases](https://github.com/x86sim/x86sim/blob/fbbcafdfb34eb3a899e56f26e0f2039524281429/README.md#quick-start) can handle input, install, and launch without `SimulatorHID` or `CoreSimulatorBridge`.
+- **Signed device `.ipa`:** `physical-ios` passes the original `.ipa` unchanged to `xcrun devicectl device install app` on a paired Mac. Xcode must accept the signature and provisioning profile for that phone. See [Backend capabilities](PARITY.md) for driver limits.
+
+### Licensing note for internal testing
+
+Prebuilding, keeping CI private, and avoiding Apple logins on Linux do not change the hardware terms in the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf). Review [Apple licensing risks](../NOTICE.md#apple-licensing-risks) and the [Apple Developer Program License Agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/) (§5.4 certificate revocation, §11.2 termination) with your team or Apple Developer Support.
+
+### Step-by-step setup
+
+1. Install the same Simbox version on both Linux and your Mac, and set `SIMBOX_CONSOLE_URL` on both to your trusted HTTPS [self-hosted console](../deploy/README.md).
+2. On Linux (with `SIMBOX_AUTH_TOKEN` set privately), create a one-time join code:
+
+   ```bash
+   simbox mesh code --node-id team-mac
+   ```
+
+3. On the Mac, set `SIMBOX_JOIN_CODE` privately and point `APP_REPO` at a clean Git checkout with matching `xcodebuild build-for-testing` products under Git-ignored `.simbox/Products/`. Only enable `--allow-remote-exec` for trusted operators and repos — commands run with the Mac user's permissions:
+
+   ```bash
+   git -C "$APP_REPO" rev-parse HEAD
+   simbox join "$SIMBOX_CONSOLE_URL" --backend mac-native --node-id team-mac \
+     --allow-remote-exec --exec-root "$APP_REPO"
+   ```
+
+4. On Linux, set `APP_REV` to the Mac's commit SHA, update `examples/linux-mac/mac-only.toml` with your `.xctestrun` filename and simulator, and run the pinned job:
+
+   ```bash
+   simbox workflow run regression --spec examples/linux-mac/mac-only.toml \
+     --node team-mac --source-rev "$APP_REV" --json
+   ```
+
+Simbox verifies the Git commit on the Mac (check ignored build products against your own records) and keeps logs and receipts private.
+
 ## Export a signed iPhone app on a Mac
 
-Prepare a genuine, authorized Mac with Xcode, a local signing identity and the
-installed manual profile for your bundle. Install the same Simbox revision as
-`~/.local/bin/simbox` on the Mac. Use a dedicated, reviewed checkout at
-`~/simbox-source` with the exact commit, project and shared scheme tracked.
-Check ignored files and build scripts yourself. The Mac checks Git status and
-HEAD before and after the build. It does not attest ignored inputs.
+Use an authorized Mac with Xcode, a signing identity, a manual provisioning profile, the same Simbox version at `~/.local/bin/simbox`, and a clean reviewed checkout at `~/simbox-source`. On Linux, pin the Mac's SSH host key in `~/.ssh/known_hosts` (port 22) and use key-based SSH.
 
-On Linux, independently verify the Mac SSH host key and provision the exact
-entry in `~/.ssh/known_hosts` for port 22. Use noninteractive credentials.
-Set `MAC` to the trusted user@host, `APP_REV` to the full lowercase Git revision,
-and supply your bundle, team ID and profile UUID privately. Plan offline first.
+Plan offline first (`MAC=user@host`, `APP_REV`=full lowercase commit SHA, plus your bundle ID, team ID, and profile UUID):
 
 ```bash
 simbox physical-ios export --mac "$MAC" --project examples/physical-ios/SimboxProbe.xcodeproj \
@@ -248,97 +199,59 @@ simbox physical-ios export --mac "$MAC" --project examples/physical-ios/SimboxPr
   --team "$TEAM" --profile "$PROFILE" --method debugging --dry-run --json
 ```
 
-The plan checks syntax only. After authorization, omit `--dry-run` to run Xcode
-and verify the exported signature on the Mac. Linux checks the transfer digest,
-bundle, build, signing metadata and CMS integrity with OpenSSL. Apple trust and
-provisioning decisions remain with Apple tools and the phone. Keep the manifest
-and unchanged IPA under `$SIMBOX_HOME/physical-ios`. The Mac retains the archive.
-The separate `app-store-connect` method only exports locally on the Mac and
-returns the artifact to the controller. It never uploads or authorizes a USB test.
+When approved, drop `--dry-run` to export on the Mac and verify the transferred IPA, metadata, and CMS signature on Linux (saved under `$SIMBOX_HOME/physical-ios`). The separate `app-store-connect` method exports locally and returns the artifact without uploading or authorizing a USB test.
 
-For an offline device preflight, set `IPA` and `DIGEST` from your trusted debugging
-export. A dry run alone supplies no evidence that the phone accepted the build.
+Next, run an offline device preflight using your exported `IPA` path and SHA-256 `DIGEST`:
 
 ```bash
 simbox physical-ios run --ipa "$IPA" --sha256 "$DIGEST" --revision "$APP_REV" \
   --bundle-id "$BUNDLE" --dry-run --json
 ```
 
-After a separately approved probe and pin, choose **one** authorized operation
-and replace `--dry-run` with `--confirm-install`. Use `install` for version readback,
-`run` for CoreDevice launch and a fresh stdout challenge, or `manual` for the
-probe app's shared Documents challenge. For manual mode open the app yourself
-within 90 seconds. Existing bundles are refused. An interrupted install may
-leave the app installed. Inspect the phone before considering another attempt.
+After an approved probe and pin, replace `--dry-run` with `--confirm-install` for one operation: `install` (version check), `run` (CoreDevice launch + stdout challenge), or `manual` (open the app on the phone within 90 seconds). Existing bundles are refused; inspect the phone after any interrupted install before retrying.
 
 ## Inspect an authorized iPhone from Linux
 
-Use a dedicated Linux account and an existing trusted USB pairing with local
-usbmuxd. With explicit permission for one phone, connect only that phone.
-Install upstream `pymobiledevice3==11.77.5` in an isolated environment at
-`$SIMBOX_HOME/physical-ios/venv` or use `--python` with its absolute interpreter
-path. Keep `physical-ios` owner-only (0700). Simbox checks the version before USB
-access. It never asks the phone to pair or changes Developer Mode.
+Connect one explicitly authorized iPhone over USB on a dedicated Linux account with an existing `usbmuxd` pairing. Install upstream `pymobiledevice3==11.77.5` inside an owner-only (`0700`) venv at `$SIMBOX_HOME/physical-ios/venv` (or pass `--python /abs/path/to/python`). Simbox verifies the version before touching USB and never pairs or alters Developer Mode:
 
 ```bash
 simbox physical-ios probe --json
 ```
 
-The probe opens existing USB services and checks RSD advertisements. It never
-installs, launches, reads app data, captures the screen, streams logs or runs
-tests. Null and unknown mean unobserved. A service advertisement alone cannot
-prove execution. A nonzero exit includes a failure class when a probe stage
-fails. Check `install_ready` separately if launch services are missing.
-Only add `--pin` when authorized to save the selected phone locally. A partial
-probe can save a pin when identity, trust and Installation Proxy were confirmed.
-Keep the local fingerprint private. Live sign-off requires a separate approved
-test with the signed development export.
+The probe checks existing USB services and RSD advertisements only — it never installs, launches, captures screenshots, or reads app data. Add `--pin` only when authorized to save that phone's local fingerprint.
 
 ## Run on a real iPhone
 
-Connect the phone by USB, then:
+Connect your iPhone over USB, sign in once, and deploy:
 
 ```bash
-simbox dev auth                    # sign in with your Apple ID, once
+simbox dev auth
 simbox dev device deploy .
-simbox dev device deploy . --lldb  # attach the debugger
+simbox dev device deploy . --lldb   # attach the debugger
 ```
 
 ## Ship to TestFlight
 
-This needs a paid Apple developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first: use an authorized Mac with
-a supported Xcode for release builds. Run both commands on that authorized Mac. They use the local toolchain and do not route to a mesh worker.
+Requires a paid Apple Developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first and run these commands on an authorized Mac with supported Xcode (they always use the local toolchain and never route to a remote worker):
 
 ```bash
 simbox dev ship .             # build, sign, and validate
 simbox dev ship . --upload    # also upload to TestFlight
 ```
 
-## Can I run a Kotlin or Compose Multiplatform iOS app?
+## Common questions
 
-[Kotlin/Native requires macOS to link final Apple binaries](https://kotlinlang.org/docs/native-target-support.html#hosts).
-The slim SDK and `xtool` don't change that. On x86_64 Linux you can produce an
-Apple-target `.klib` without cinterop dependencies, but simbox needs a complete app.
+### Can I run a Kotlin or Compose Multiplatform iOS app?
 
-To try a prebuilt app, use your project's Gradle and Xcode build on macOS.
-Choose an **arm64 iOS Simulator** destination (`iosSimulatorArm64` in Kotlin)
-and copy the entire resulting `.app` directory to Linux, including any embedded
-frameworks. A device build targets a different platform even when it uses arm64.
-
-With `iphone` running, replace the example path and
-bundle ID with your app's path and `CFBundleIdentifier` from its `Info.plist`.
+[Kotlin/Native requires macOS to link final Apple binaries](https://kotlinlang.org/docs/native-target-support.html#hosts). Build an **arm64 iOS Simulator** `.app` (`iosSimulatorArm64`) on macOS, copy the full `.app` bundle (with embedded frameworks) to Linux, and launch it on a running simulator:
 
 ```bash
 simbox native install iphone ./MyApp.app
 simbox native launch iphone com.example.MyApp
 ```
 
-We haven't verified a Kotlin or Compose Multiplatform app end to end.
-If you try it, please share your versions and whether the app launches,
-renders and responds to input in [#39](https://github.com/anshpay/simbox/issues/39).
+End-to-end KMP/CMP support is not yet live-verified; share your results in [issue #39](https://github.com/anshpay/simbox/issues/39).
 
-## Can I attach a SIM or provision an eSIM?
+### Can I attach a SIM or provision an eSIM?
 
-No. The simulated iPhone has no cellular modem. Connecting a modem to the Linux
-host doesn't expose it to iOS apps through simbox. Changing a carrier label or
-signal bars in a screenshot would only change the display.
+No. Simulated iPhones have no cellular modem, and attaching a modem to Linux does not expose cellular hardware to iOS apps.

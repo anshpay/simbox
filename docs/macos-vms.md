@@ -1,32 +1,34 @@
 # macOS virtual machines
 
-Use a macOS VM when you need real Xcode or a full Mac desktop. If you only want an iPhone or iPad
-simulator, you don't need a VM; see [Getting started](getting-started.md).
+Use a macOS VM when you or your AI agent need real Xcode or a full Mac desktop on Linux. If you only need local verification/MCP or an iPhone/iPad simulator, you don't need a VM — see [Getting started](getting-started.md).
 
-> **Read this first.** Apple's license does not allow macOS on computers that aren't made by Apple.
-> You are responsible for following it. See [Apple licensing risks](../NOTICE.md#apple-licensing-risks).
+> **Read this first.** Apple's license does not allow macOS on non-Apple hardware. You are responsible for complying with it. See [Apple licensing risks](../NOTICE.md#apple-licensing-risks).
 
-## Requirements
+## Why macOS VMs work smoothly with agents
 
-VMs need more than simulators do:
+- **0% CPU standby & sub-second wake:** Pause a VM with `simbox vm standby` and wake it directly into live SSH (`simbox vm wake mymac --wait-ssh`) in ~316 ms median.
+- **Safe rollbacks:** Take clean disk snapshots before risky upgrades or agent experiments (`simbox snapshot take` / `restore`).
+- **Scriptable `simctl` over SSH:** Boot, screenshot, and tunnel ports to iOS simulators inside the VM (`simbox iphone`) with `--json` output.
 
-- Linux 7.2 or newer
-- KVM (`/dev/kvm`), and permission to use it
-- 80 to 140 GB of free disk space, depending on the profile
-- 16 GB of memory recommended
+## What you need
 
-Check your machine and fix anything marked `[FAIL]`:
+- Linux kernel 7.2 or newer
+- KVM (`/dev/kvm`) with access for your user
+- 80–140 GB of free disk space (depending on profile)
+- 16 GB RAM recommended
+
+Check your machine first and fix any `[FAIL]` items:
 
 ```bash
 simbox doctor --profile macos26-x64
 ```
 
-## Choose a profile
+## Pick a profile
 
 | Profile | macOS | Best for |
 | --- | --- | --- |
-| `macos26-x64` | 26 (Tahoe) | Everyday use on Intel and AMD. Fast, but can't run the iOS 27.2 simulator. |
-| `macos27-arm64` | 27 (Golden Gate) | iOS 27.2 inside macOS. Slow on Intel and AMD because the CPU is emulated; fast on ARM64 Linux. |
+| `macos26-x64` | 26 (Tahoe) | Daily driver on Intel & AMD (fast KVM, 60fps Metal; cannot run iOS 27.2 simulator). |
+| `macos27-arm64` | 27 (Golden Gate) | Native iOS 27.2 inside macOS (fast on ARM64 Linux; emulated and slower on x86_64). |
 | `macos27-x64-hybrid` | 27 (Golden Gate) | Experimental. |
 
 ## Create and start a VM
@@ -37,11 +39,9 @@ simbox vm create mymac --profile macos26-x64 --resolution macbook-pro-14
 simbox vm start mymac
 ```
 
-A window opens. Install macOS as you would on a Mac. `simbox profiles presets` lists the screen
-sizes you can pass to `--resolution`.
+A window opens so you can install macOS like on a Mac. Run `simbox profiles presets` to see all 13 `--resolution` display presets.
 
-For `macos27-arm64`, the first start needs extra steps that simbox runs for you. Use `wait-eacs`
-once instead of `start`:
+For `macos27-arm64`, use `wait-eacs` once for the first boot instead of `start`:
 
 ```bash
 simbox vm create mymac --profile macos27-arm64
@@ -51,33 +51,30 @@ simbox vm start mymac
 
 ## Turn on SSH
 
-simbox controls the VM over SSH, so `simbox iphone`, `--wait-ssh`, and guest tuning need this:
+SSH keys power `simbox iphone`, `--wait-ssh`, and guest tuning (password login is not supported):
 
-1. In macOS, open **System Settings → General → Sharing** and turn on **Remote Login**.
-2. From Linux, copy your SSH key to the VM. The port is `2223` for `macos26-x64` and
-   `2222` for `macos27-arm64`:
+1. Inside macOS, open **System Settings → General → Sharing** and enable **Remote Login**.
+2. From Linux, copy your SSH key (port `2223` for `macos26-x64`, `2222` for `macos27-arm64`):
 
    ```bash
    ssh-copy-id -p 2223 yourname@127.0.0.1
    ```
 
-3. Tell simbox your macOS user name:
+3. Register your macOS username with Simbox:
 
    ```bash
    simbox vm register mymac --ssh-user yourname
    ```
 
-4. Check that it works:
+4. Confirm it connects:
 
    ```bash
    simbox iphone status mymac
    ```
 
-Password login is not supported; simbox only uses keys.
+## Daily commands & snapshots
 
-## Daily use
-
-Standby pauses the VM: no CPU use, and it wakes in well under a second. It stays in memory.
+Standby freezes the VM in memory at 0% CPU and wakes in under a second:
 
 ```bash
 simbox vm standby mymac
@@ -86,23 +83,23 @@ simbox vm stop mymac
 simbox vm list
 ```
 
-Take a snapshot before risky changes. The VM must be shut down:
+Take a snapshot before big changes (shut the VM down first):
 
 ```bash
 simbox snapshot take mymac clean
 simbox snapshot restore mymac clean
 ```
 
-## Make it faster
+## Speed it up
 
 ```bash
-simbox vm optimize mymac            # host side; stop the VM first for the full effect
-simbox vm optimize mymac --guest    # also tune macOS itself, over SSH
+simbox vm optimize mymac            # tune host storage/CPU (stop the VM first for full effect)
+simbox vm optimize mymac --guest    # also optimize macOS settings over SSH
 ```
 
-## Use the iOS Simulator inside the VM
+## Run the iOS Simulator inside the VM
 
-Install Xcode in the VM first, then:
+After installing Xcode inside macOS:
 
 ```bash
 simbox vm bootstrap mymac --boot
@@ -111,15 +108,15 @@ simbox iphone boot mymac simbox-iphone
 simbox iphone screenshot mymac simbox-iphone --out phone.png
 ```
 
-To let the VM reach a development server on your Linux machine, such as Metro on port 8081:
+Forward a Linux dev server (like Metro on port 8081) into the VM:
 
 ```bash
 simbox iphone tunnel mymac --port-forward 8081
 ```
 
-## Reuse the VM's Xcode for simulators
+## Reuse the VM's Xcode for Linux simulators
 
-If the VM already has Xcode, you can skip the `Xcode.xip` download for Linux simulators:
+Already have Xcode inside your VM? Reuse it for Linux simulators without downloading `Xcode.xip` again:
 
 ```bash
 simbox engine install --backend x86sim
@@ -129,7 +126,7 @@ simbox setup
 
 ## Delete a VM
 
-This deletes the VM's disk. Add `--keep-files` to keep it.
+Deletes the VM and its disk (add `--keep-files` to keep the disk image):
 
 ```bash
 simbox vm delete mymac

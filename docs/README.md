@@ -1,25 +1,41 @@
-# simbox documentation
+# Simbox documentation
 
-Start with an [offline project check](getting-started.md), then [build once, compare and replay](../examples/linux-mac/README.md) across Linux and a paired Mac.
+New to Simbox? Start with [Getting started](getting-started.md) — you can paste one prompt into your AI coding agent and have Simbox installed and wired into MCP in under a minute.
 
-| Guide | Read it to |
+## Core guides
+
+| Guide | What you'll learn |
 | --- | --- |
-| [Getting started](getting-started.md) | Check a workflow locally and optionally set up a Linux simulator. |
-| [Simulators](simulators.md) | Use iPad, Watch, TV, and foldable devices; tap, type, and automate. |
-| [Building apps](building-apps.md) | Build, test, debug, and ship apps. |
-| [macOS VMs](macos-vms.md) | Run full macOS 26 or 27. |
-| [Configuration](configuration.md) | Set defaults and find where files live. |
-| [Troubleshooting](troubleshooting.md) | Fix common problems. |
-| [Command reference](commands.md) | Look up any command or option. |
-| [Benchmarks](benchmarks.md) | See boot times, memory use, and how they were measured. |
-| [Backend capabilities](PARITY.md) | Compare what each kind of machine can do in a `simbox.toml` project. |
-| [Cloud and self-hosting](../deploy/README.md) | Run the simbox web console on a server. |
+| [Getting started](getting-started.md) | Copy-paste agent setup prompt, `simbox mcp`, 30-second offline checks, and optional Linux simulator setup. |
+| [Native verification & MCP](../crates/simbox-cli/README.md) | Use `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 13 built-in MCP tools. |
+| [Simulators](simulators.md) | Run iPhone, iPad, Watch, TV, and foldable iPhone Duo; drive UI with agents; freeze/thaw in <1s. |
+| [Building apps](building-apps.md) | Build, test, mock APIs, debug, run private Mac QA, and ship apps. |
+| [macOS VMs](macos-vms.md) | Run macOS 26 or 27 VMs with 0% CPU standby, snapshots, and SSH `simctl` automation. |
 
-## Working on simbox
+## Workflows & examples
 
-See the [v2 vision](v2/VISION.md), [roadmap](v2/ROADMAP.md), [Rust architecture](v2/ARCHITECTURE.md) and [release process](v2/RELEASE_PROCESS.md) for the native preview.
+| Guide | What you'll learn |
+| --- | --- |
+| [Offline expense demo](../examples/offline-expense/README.md) | Catch a real SQLite migration + HTTP retry bug with `chaos`, `diff`, `shrink`, `bisect`, and MCP. |
+| [Build on Mac, compare on Linux](../examples/linux-mac/README.md) | Build once on a paired Mac, compare pixels on Linux, and replay without rebuilding. |
+| [Fork and checkpoint app files](state-fork.md) | Branch writable `.simstate` app-data copies while keeping the original intact. |
+| [Compare saved app data in CI](state-diff.md) | Fail CI automatically when saved app files change. |
+| [Cloud and self-hosting](../deploy/README.md) | Run the authenticated web console and pair outbound workers. |
 
-- [CONTRIBUTING.md](../CONTRIBUTING.md): set up a development copy and run the checks.
-- [ARCHITECTURE.md](../ARCHITECTURE.md): how the code is organized.
-- [COMMON_ISSUES.md](../COMMON_ISSUES.md): mistakes past reviews caught. Read it before changing code.
-- [ARM64 research notes](RESEARCH_ARM64_NATIVE_SPEED_MOONSHOT.md): engineering background.
+## Reference & operations
+
+| Guide | What you'll learn |
+| --- | --- |
+| [Command reference](commands.md) | Every native `v0.2.2` and Python `simbox` command and flag. |
+| [Configuration](configuration.md) | Defaults, environment variables, exit codes, and file locations. |
+| [Troubleshooting](troubleshooting.md) | Quick fixes for install, MCP, simulator, GPU, disk, and VM issues. |
+| [Backend capabilities](PARITY.md) | Honest side-by-side matrix of what every backend supports today. |
+| [Benchmarks](benchmarks.md) | Measured boot times, wake speeds, memory use, and GPU support. |
+
+## Contributing & engineering specs
+
+- [CONTRIBUTING.md](../CONTRIBUTING.md) — set up a dev environment and run all checks.
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — Python CLI and fabric architecture.
+- [COMMON_ISSUES.md](../COMMON_ISSUES.md) — past review guardrails (read before editing code).
+- [v2 specs](v2/ARCHITECTURE.md) — [vision](v2/VISION.md), [roadmap](v2/ROADMAP.md), and [release process](v2/RELEASE_PROCESS.md).
+- [ARM64 research notes](RESEARCH_ARM64_NATIVE_SPEED_MOONSHOT.md) — historical engineering notes.

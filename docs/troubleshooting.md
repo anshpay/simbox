@@ -1,36 +1,56 @@
 # Troubleshooting
 
-Start here. It shows what is missing and the command to run next:
+Start with one command — it checks what is missing and tells you the exact next step:
 
 ```bash
 simbox status
 ```
 
-For more detail, use `simbox native status` for simulators or `simbox doctor` for macOS VMs. Add
-`--verbose` before any command to see what it is doing: `simbox --verbose start`.
+Need more detail? Run `simbox native status` for simulators, `simbox doctor` for macOS VMs, or put `--verbose` before any command (for example, `simbox --verbose start`).
 
-## Installing
+## Installing & MCP
 
 ### `simbox: command not found`
 
-Run `uv tool update-shell` (or `pipx ensurepath`), then open a new terminal.
+Run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
+
+### `simbox mcp` or `simbox snap` says unknown command
+
+You probably installed the Python-only universal wheel or installed from a local Git checkout (`uv tool install .`). On Linux x86-64 or macOS (Apple Silicon / Intel), reinstall the `0.2.2` platform wheel from PyPI to get both the native verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python commands:
+
+```bash
+uv tool install --reinstall simbox==0.2.2
+```
+
+Then run `simbox help` to confirm the native commands are active.
 
 ### `No matching distribution found` or a Python version error
 
-Simbox needs Python 3.12 or newer. From the root of your Simbox checkout, run
-`uv tool install --python 3.12 .` to install the CLI used in this guide.
+Simbox needs Python 3.12 or newer:
+
+```bash
+uv tool install --python 3.12 simbox==0.2.2
+```
+
+(Or `uv tool install --python 3.12 .` from a local checkout.)
 
 ### `pip install simbox` says the environment is externally managed
 
-Your Linux distribution protects its own Python. From the root of the checkout, run
-`uv tool install .` or `pipx install .`. See [Getting started](getting-started.md).
+Your Linux distro protects its system Python. Use `uv tool install simbox==0.2.2` or `pipx install simbox==0.2.2` instead.
+
+### MCP `clock_advance` returns `stale clock value`
+
+`clock_advance` requires `expected_ms` to match the proxy's current logical clock. Read the latest timestamp from the previous `fault_arm` or `clock_advance` response (or check `fault_events`) and retry with the current value.
+
+### `simbox snap` fails or captures inconsistent SQLite state
+
+Pause background writers and close same-process SQLite handles before running `simbox snap`, and keep `SIMBOX_HOME` outside the directory you are snapshotting.
 
 ## Setting up simulators
 
 ### Setup is waiting for "Apple simulator parts"
 
-simbox needs your copy of Xcode. Download `Xcode.xip` as described in
-[Getting started](getting-started.md#2-download-xcode), then:
+Download `Xcode.xip` as shown in [Getting started](getting-started.md#2-download-xcode), then point setup at it:
 
 ```bash
 simbox setup --xcode /path/to/Xcode.xip
@@ -38,8 +58,7 @@ simbox setup --xcode /path/to/Xcode.xip
 
 ### Not enough disk space
 
-A runtime needs several times its download size while it unpacks. List the installed runtimes,
-then replace `RUNTIME_ID` with the ID of an unused runtime. Check the dry run before deleting it.
+Runtimes need several times their download size while unpacking. List installed runtimes and remove unused ones (always check `--dry-run` first, replacing `RUNTIME_ID` with an ID from the list):
 
 ```bash
 simbox native runtime list all
@@ -47,56 +66,51 @@ simbox native runtime delete RUNTIME_ID --all --dry-run
 simbox native runtime delete RUNTIME_ID --all --yes
 ```
 
-Runtimes live in `~/.local/share/x86sim`. To keep them on another disk, set `XDG_DATA_HOME` to a
-folder on that disk. This variable also affects other programs.
+Runtimes live in `~/.local/share/x86sim`. To move them to another drive, set `XDG_DATA_HOME` to a folder on that drive (note that other XDG apps also read it).
 
 ### Setup stopped halfway
 
-Run `simbox setup` again. It continues from the first unfinished step.
+Just run `simbox setup` again — it automatically picks up from the first unfinished step.
 
 ## Running simulators
 
 ### `Several simulators match`
 
-Name the one you want, such as `simbox start ipad`, or set a [default](configuration.md).
+Name the simulator you want (for example `simbox start ipad`), or set a default in [Configuration](configuration.md).
 
 ### The simulator is slow
 
-Check which GPU it uses:
+Check which GPU it is using:
 
 ```bash
 simbox native gpus
 ```
 
-If only a CPU renderer such as `llvmpipe` or `lavapipe` is listed, install your GPU's Vulkan driver. If the wrong GPU
-is used, pick another:
+If only a CPU renderer (`llvmpipe` or `lavapipe`) appears, install your GPU's Vulkan driver. If the wrong GPU is active, switch it:
 
 ```bash
 simbox native gpus --device iphone --set nvidia
 ```
 
-If `simbox native status` warns that the AOT image is out of date, rebuild it. This takes a while
-but makes apps start faster:
+If `simbox native status` warns that the AOT cache is out of date, rebuild it so apps launch faster:
 
 ```bash
 simbox native aot update
 ```
 
-### It won't start because memory is low
+### Won't start because memory is low
 
-Stop other simulators with `simbox stop --all`, or close some programs.
+Stop running simulators with `simbox stop --all` or close memory-heavy apps.
 
 ## macOS VMs
 
-### `simbox doctor` says FAILED, but I only want simulators
+### `simbox doctor` shows `FAIL`, but I only want simulators
 
-`doctor` also checks what macOS VMs need, such as Linux 7.2. Its passive checks cannot establish
-simulator readiness. Run `simbox status` to check the engine, assets and devices separately.
+`simbox doctor` also checks macOS VM prerequisites (such as Linux kernel 7.2 and KVM). For simulators alone, run `simbox status` instead.
 
-### `/dev/kvm` is missing or not accessible
+### `/dev/kvm` is missing or permission denied
 
-Turn on virtualization (VT-x or SVM) in your BIOS settings. Then give your user access and log out and
-back in:
+Enable virtualization (`VT-x` or `SVM`) in your BIOS, add your user to the `kvm` group, and log out and back in:
 
 ```bash
 sudo usermod -aG kvm "$USER"
@@ -104,11 +118,8 @@ sudo usermod -aG kvm "$USER"
 
 ### SSH to the VM fails
 
-Check each step of [Turn on SSH](macos-vms.md#turn-on-ssh). simbox uses SSH keys only, so a
-VM that asks for a password won't work.
+Double-check each step in [Turn on SSH](macos-vms.md#turn-on-ssh). Simbox uses SSH keys only — password login is not supported.
 
 ## Report a bug
 
-Open an [issue](https://github.com/anshpay/simbox/issues) with the command you ran, its output, and
-the output of `simbox status` and `simbox doctor`. Remove personal paths first. Report security
-problems privately; see [SECURITY.md](../SECURITY.md).
+Open an [issue](https://github.com/anshpay/simbox/issues) with the command you ran, its output, and the output of `simbox status` and `simbox doctor` (remove personal paths or tokens first). Report security vulnerabilities privately via [SECURITY.md](../SECURITY.md).

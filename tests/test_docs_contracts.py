@@ -8,6 +8,15 @@ import shlex
 from pathlib import Path
 
 import pytest
+from _native_cli_helpers import (
+    NATIVE_VERBS,
+    NATIVE_VERIFY_FLAGS,
+    build_native_parser,
+    extract_mcp_tool_names_from_rust,
+    extract_native_dispatch_from_rust,
+    is_native_simbox_argv,
+    parse_simbox_argv,
+)
 
 from simbox.cli import build_parser, main
 from simbox.fabric.models import (
@@ -153,6 +162,7 @@ class TestDocsContracts:
 
     def test_shell_commands_parse_with_build_parser(self) -> None:
         parser = build_parser()
+        native_parser = build_native_parser()
         top_choices = _subparser_choices(parser)
         assert {"fabric", "up", "down"} <= set(top_choices)
         fabric_choices = _subparser_choices(top_choices["fabric"])
@@ -176,11 +186,14 @@ class TestDocsContracts:
                             f"Registered choices: {sorted(artifact_choices)}"
                         )
                 try:
-                    parsed = parser.parse_args(argv[1:])
+                    parsed = parse_simbox_argv(
+                        argv[1:],
+                        python_parser=parser,
+                        native_parser=native_parser,
+                    )
                 except SystemExit as exc:
                     pytest.fail(
-                        f"CLI command in {doc_path.name} failed build_parser(): {cmd!r} "
-                        f"(exit={exc.code})"
+                        f"CLI command in {doc_path.name} failed parser: {cmd!r} (exit={exc.code})"
                     )
                 assert parsed.command == argv[1]
                 if parsed.command in {"fabric", "up", "down"}:
@@ -201,23 +214,29 @@ class TestDocsContracts:
 
     def test_readme_inline_commands_parse(self) -> None:
         parser = build_parser()
+        native_parser = build_native_parser()
         text = _FENCED_BLOCK_RE.sub("", README_PATH.read_text(encoding="utf-8"))
         for snippet in _INLINE_CODE_RE.findall(text):
             if not snippet.startswith("simbox "):
                 continue
             args = shlex.split(snippet)[1:]
-            # Headings and credits also name command groups, e.g. "simbox native".
-            group = parser
-            for arg in args:
-                child = _subparser_choices(group).get(arg)
-                if child is None:
-                    break
-                group = child
-            else:
-                if _subparser_choices(group):
-                    continue
+            if not is_native_simbox_argv(args):
+                # Headings and credits also name command groups, e.g. "simbox native".
+                group = parser
+                for arg in args:
+                    child = _subparser_choices(group).get(arg)
+                    if child is None:
+                        break
+                    group = child
+                else:
+                    if _subparser_choices(group):
+                        continue
             try:
-                parser.parse_args(args)
+                parse_simbox_argv(
+                    args,
+                    python_parser=parser,
+                    native_parser=native_parser,
+                )
             except SystemExit as exc:
                 pytest.fail(f"Invalid README command {snippet!r} (exit={exc.code})")
 
@@ -314,6 +333,80 @@ class TestDocsContracts:
         for step in DEFAULT_APPLE_HARDWARE_STEPS:
             assert f"`{step.value}`" in parity_text
             assert f"`{step.value}`" in roadmap_text
+
+    def test_native_cli_dispatch_and_mcp_tools_match_rust_source(self) -> None:
+        rust_verbs, rust_verify_flags = extract_native_dispatch_from_rust()
+        assert rust_verbs == set(NATIVE_VERBS)
+        assert rust_verify_flags == set(NATIVE_VERIFY_FLAGS)
+
+        mcp_tools = extract_mcp_tool_names_from_rust()
+        assert len(mcp_tools) == 13
+        for doc_path in (
+            README_PATH,
+            REPO_ROOT / "docs" / "getting-started.md",
+            REPO_ROOT / "docs" / "commands.md",
+        ):
+            text = doc_path.read_text(encoding="utf-8")
+            for tool_name in mcp_tools:
+                assert f"`{tool_name}`" in text, (
+                    f"MCP tool `{tool_name}` missing from {doc_path.name}"
+                )
+
+    def test_native_cli_parser_enforces_required_flags_and_boundaries(self) -> None:
+        parsed_chaos = parse_simbox_argv(
+            [
+                "chaos",
+                "--upstream",
+                "127.0.0.1:9000",
+                "--cmd",
+                "python3",
+                "retry.py",
+                "--count",
+                "2",
+                "--json",
+            ]
+        )
+        assert parsed_chaos.command == "chaos"
+        assert parsed_chaos.cmd == ["python3", "retry.py"]
+        assert parsed_chaos.count == 2
+        assert parsed_chaos.json is True
+
+        parsed_equiv = parse_simbox_argv(
+            [
+                "equiv",
+                "--from",
+                "before",
+                "--old",
+                "python3",
+                "old.py",
+                "--new",
+                "python3",
+                "new.py",
+                "--seed",
+                "91",
+            ]
+        )
+        assert parsed_equiv.old == ["python3", "old.py"]
+        assert parsed_equiv.new == ["python3", "new.py"]
+
+        for bad_argv in (
+            ["fork", "0" * 64],  # missing --label
+            ["mcp", "--bogus-flag"],
+            ["verify", "--world", "dir"],  # missing --spec
+            [
+                "equiv",
+                "--from",
+                "before",
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--spec-sha256",
+                "0" * 64,
+            ],  # --spec-sha256 without --spec
+        ):
+            with pytest.raises(SystemExit):
+                parse_simbox_argv(bad_argv)
 
     def test_readme_legal_and_deploy_invariants_preserved(self) -> None:
         readme_text = README_PATH.read_text(encoding="utf-8")

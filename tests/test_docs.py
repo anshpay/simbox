@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from _native_cli_helpers import build_native_parser, parse_simbox_argv
 
 from simbox.cli import build_parser
 from simbox.cli.app import COMMAND_GROUPS
@@ -21,6 +22,8 @@ REPO_URL = "https://github.com/anshpay/simbox/blob/main/"
 USER_DOCS = [
     REPO_ROOT / "README.md",
     REPO_ROOT / "examples/linux-mac/README.md",
+    REPO_ROOT / "deploy/README.md",
+    REPO_ROOT / "deploy/AGENT_SETUP.md",
     *sorted(DOCS.glob("*.md")),
 ]
 
@@ -53,7 +56,11 @@ def test_documented_commands_parse(doc: str, command: str) -> None:
     if ">" in argv:
         argv = argv[: argv.index(">")]
     try:
-        build_parser().parse_args(argv)
+        parse_simbox_argv(
+            argv,
+            python_parser=build_parser(),
+            native_parser=build_native_parser(),
+        )
     except SystemExit as exc:
         pytest.fail(f"{doc}: `{command}` is not a valid command (exit {exc.code})")
 

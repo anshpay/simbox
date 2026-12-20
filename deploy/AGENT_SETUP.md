@@ -1,14 +1,18 @@
-# Set up Simbox for the user
+# Agent guide: Deploy the Simbox web console
 
-Use this guide when someone asks you to deploy Simbox or set up its cloud console. Cloud deployment is in early testing. Start with the [deployment guide](https://github.com/anshpay/simbox/blob/main/deploy/README.md) and [hosting restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). If you have a checkout, use the matching local files and templates.
+Follow this checklist whenever a user asks you to deploy Simbox or host its web console. Cloud deployment is in early testing. Read the [deployment guide](https://github.com/anshpay/simbox/blob/main/deploy/README.md) and [Apple hosting restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks) first. If you have a local repo checkout, use its matching files and templates.
 
-## Choose a deployment
+## 1. Confirm the goal and host first
 
-1. Use the user's stated goal, provider, budget and existing resources. Ask only for missing decisions that affect the deployment. If the goal is unclear, ask whether they want to try the console, keep a development environment, or boot a simulator.
-2. Check for an existing deployment before creating another. Prefer an authorized Linux amd64 host with Docker when available. For [Railway](https://railway.com/new/template/p0lBDz), use the hosted template with a generated token and persistent volume. Expect console access only until the host checks pass. Render includes a paid disk. DigitalOcean App Platform is suitable only for a temporary console. For other providers, follow the provider instructions in the deployment guide.
-3. Before creating billable resources or exposing the service publicly, explain the plan, current compute and storage charges, and who can reach it. Get approval if the user has not already authorized those choices. If the goal requires unavailable hardware, permissions or persistent storage, explain the limitation before spending money.
+1. Match the user's goal, provider, budget, and existing machines. Ask only for missing decisions that actually change the setup (for example: console trial vs. persistent dev box vs. booting simulators).
+2. Check for an existing deployment before creating a new one. Prefer an authorized Linux `amd64` host with Docker if the user already has one.
+   - **Railway:** Use the [hosted template](https://railway.com/new/template/p0lBDz) (generated token + `/data` volume). Expect console access only until host checks pass.
+   - **Render:** Paid service + 40 GB disk.
+   - **DigitalOcean App Platform:** Ephemeral storage — temporary console only.
+   - **Other providers:** Follow the matching section in `deploy/README.md`.
+3. **Ask before spending money or exposing public endpoints:** Clearly explain compute/storage costs, who can reach the URL, and any hardware/permission limits *before* provisioning.
 
-For a console-only trial on an existing Docker host, use the CPU image with a named volume and loopback binding. Check that the name, volume and port are unused first. The Compose and cloud-init examples request extra mount privileges for Darling. Explain those permissions before using either template.
+For a quick console-only trial on an existing Docker host (verify the container name, volume, and port `8080` are free first):
 
 ```bash
 docker run -d --name simbox -p 127.0.0.1:8080:8080 \
@@ -16,22 +20,26 @@ docker run -d --name simbox -p 127.0.0.1:8080:8080 \
   ghcr.io/anshpay/simbox:latest
 ```
 
-The user can read the generated token privately in their own terminal with `docker exec simbox cat /data/simbox/deploy-token`. Do not run that command in a shared transcript. Use `http://127.0.0.1:8080` locally or forward the port over SSH.
+Have the user read the generated token privately in their own terminal with `docker exec simbox cat /data/simbox/deploy-token` — **never run that command inside a shared chat transcript**. Connect via `http://127.0.0.1:8080` locally or over an SSH tunnel. (If switching to Docker Compose or `cloud-init.yaml`, explain the extra Darling mount privileges first.)
 
-## Deploy and verify
+## 2. Deploy safely and verify
 
-- Use the repository template for the chosen provider. Keep authentication enabled. Store a unique random `SIMBOX_AUTH_TOKEN` in the provider's secret manager, or use the template's generated token. Tell the user where to retrieve it privately. Never put secrets in chat, logs, source files or reports.
-- Prefer a local tunnel or HTTPS. Verify the port and where `/data` is mounted. Confirm the provider retains that volume across redeploys if persistence is needed. Preserve existing data and credentials.
-- Start the console first. Leave automatic downloads off. Do not upload Xcode, fetch Apple runtimes, weaken isolation or add privileges to work around a failed check.
-- Check `/healthz`, then verify sign-in and inspect **Host Capabilities** or authenticated `/api/status`. If only the user can sign in, ask them to complete that step privately. A healthy gateway proves only that the console service is running. Report the simulator status separately. In `dev-only` mode, explain that local simulator boot is unavailable. Only claim a successful boot if you observed one.
-- If setup fails, identify the failed step and give the smallest corrective action. Check for resources still accruing charges. Never delete existing data or create a second paid deployment as a retry without approval.
+- **Keep auth on and secrets private:** Use a unique random `SIMBOX_AUTH_TOKEN` in the provider's secret manager (or the template's generated token). Never print tokens, join codes, or credentials in chat, logs, files, or reports.
+- **Keep data and isolation intact:** Prefer HTTPS or a local tunnel, verify `/data` is persistent when required, and leave automatic downloads off. Never upload Xcode, fetch Apple runtimes, weaken container isolation, or add privileges to bypass a failed check.
+- **Verify honestly:** Check `/healthz`, then verify sign-in and inspect **Host Capabilities** (or authenticated `/api/status`). Ask the user to sign in privately if you don't have access. A green `/healthz` only proves the gateway is running — report simulator readiness separately, explain when a host is `dev-only`, and only claim a simulator booted if you actually observed it boot.
+- **Handle errors cleanly:** Report the exact failing step and smallest fix. Check for resources still accruing charges. Never wipe existing data or spin up a second paid deployment as a retry without approval.
 
-## When local boot is unavailable
+## 3. When local simulator boot is unavailable
 
-- Offer the [remote worker flow](README.md#remote-worker) for a user-controlled, authorized Linux x86_64 host. Check that the deployed version has **Pair worker** and the worker has `simbox serve worker --help`. Keep one authenticated console replica with persistent storage. Do not provision another machine or change isolation without authorization.
-- Verify `simbox serve check` and `simbox native status` on the worker. Explain that console users can see and control its simulators. Have the user enter the five-minute code privately at the prompt from `simbox serve worker --pair https://their-console.example`. Never put the code in chat, arguments or logs. No inbound worker port is needed.
-- Check **Remote worker** separately from **Host Capabilities**. With permission, select the intended device, boot, observe changing frames and verify a control. Report synthetic tests separately from real boots. Leave current workloads intact. Explain automatic retries, `simbox serve worker` after a stop, and **Revoke access** to unpair. Disconnecting does not stop an existing device or billing.
+- Suggest the [remote worker flow](README.md#remote-worker) using an authorized `x86_64` Linux machine the user controls. Confirm the console shows **Pair worker** and the worker supports `simbox serve worker --help`. Keep one console replica with persistent storage, and don't provision new machines or relax isolation without permission.
+- Run `simbox serve check` and `simbox native status` on the worker first. Remind the user that anyone signed into the console can view and control that worker's simulators.
+- Have the user enter the 5-minute pairing code privately at the interactive prompt from `simbox serve worker --pair https://their-console.example` — never place the code in chat, CLI args, or logs. No inbound ports are needed on the worker.
+- Verify **Remote worker** separately from **Host Capabilities**. With permission, boot a device, confirm live frames update, and test one control. Always distinguish synthetic tests from real boots, and explain auto-reconnect, `simbox serve worker` to resume, and **Revoke access** to unpair (disconnecting does not stop running simulators or cloud billing).
 
-## Hand off
+## 4. Hand off clearly
 
-Give the user the console URL or tunnel command, private sign-in instructions, verified capabilities, anything untested, storage lifetime, ongoing costs and how to stop billing. Mention any separately billed disks. Invite [feedback](https://github.com/anshpay/simbox/issues/new?template=deployment.yml). The user can review the console report or run `simbox serve check --export-report` inside the deployment. Never submit feedback automatically.
+Give the user:
+- The console URL or SSH tunnel command and where to retrieve their sign-in token privately.
+- What was verified vs. what remains untested.
+- Storage persistence, ongoing compute/disk costs, and exact steps to stop all charges (including separately billed disks).
+- A link to share optional [deployment feedback](https://github.com/anshpay/simbox/issues/new?template=deployment.yml) (using the console report or `simbox serve check --export-report` — never submit anything automatically).
