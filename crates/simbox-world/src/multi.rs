@@ -551,16 +551,6 @@ fn mode(file: &File) -> io::Result<u32> {
     Ok(file.metadata()?.mode() & 0o7777)
 }
 
-// On Linux a bind mount can expose even a descendant of a stored cut or
-// fork. Only distinct (or unknown) mounts of the same device need a walk
-// below the pinned store roots. Never use mount IDs as inode identities.
-#[cfg(target_os = "linux")]
-fn mount_id(dir: &File) -> Option<u64> {
-    let flag = fs::StatxFlags::MNT_ID;
-    let info = fs::statx(dir, "", AtFlags::EMPTY_PATH, flag).ok()?;
-    (info.stx_mask & flag.bits() != 0).then_some(info.stx_mnt_id)
-}
-
 // One shared budget per pass, including empty directories. Keep only one
 // participant's inventory in memory. Private copies retain owner execution
 // and strip special bits and all group/other permissions.
@@ -570,8 +560,6 @@ struct Budget {
     paths: usize,
     entries: usize,
     directories: HashSet<(u64, u64)>,
-    #[cfg(target_os = "linux")]
-    mounts: HashSet<(u64, Option<u64>)>,
 }
 
 impl Budget {
@@ -582,8 +570,6 @@ impl Budget {
             paths: MANIFEST_LIMIT as usize,
             entries: cow::MAX_ENTRIES,
             directories: HashSet::new(),
-            #[cfg(target_os = "linux")]
-            mounts: HashSet::new(),
         }
     }
 
@@ -597,23 +583,14 @@ impl Budget {
 
     #[cfg(target_os = "linux")]
     fn check_store_mounts(&self, world: &MultiWorld) -> io::Result<()> {
-        for root in [&world.cuts, &world.forks] {
-            let device = root.metadata()?.dev();
-            let mount = mount_id(root);
-            if self
-                .mounts
-                .iter()
-                .any(|&(dev, id)| dev == device && (id.is_none() || id != mount))
-            {
-                // Each retained tree can contain a full capture, plus data/,
-                // manifest.json and the participant roots. Allow the prefix
-                // "data/<128-byte id>/" on each source-relative path.
-                let entries = cow::MAX_ENTRIES + MAX_PARTICIPANTS + 2;
-                let paths = MANIFEST_LIMIT as usize + entries * (5 + 128 + 1);
-                self.check_stored_trees(root, entries, paths)?;
-            }
-        }
-        Ok(())
+        // A bind mount can sit below either store root even when both
+        // roots and every source share a mount ID. Check both trees.
+        // Allow data/, manifest.json, the participant roots and a prefix
+        // of "data/<128-byte id>/" on each source-relative path.
+        let entries = cow::MAX_ENTRIES + MAX_PARTICIPANTS + 2;
+        let paths = MANIFEST_LIMIT as usize + entries * (5 + 128 + 1);
+        self.check_stored_trees(&world.cuts, entries, paths)?;
+        self.check_stored_trees(&world.forks, entries, paths)
     }
 
     #[cfg(target_os = "linux")]
@@ -677,10 +654,6 @@ impl Budget {
             check_time(self.deadline)?;
             let dir = cow::descend(root, &path)?;
             self.visit(&dir)?;
-            #[cfg(target_os = "linux")]
-            if !sealed {
-                self.mounts.insert((dir.metadata()?.dev(), mount_id(&dir)));
-            }
             for name in cow::names(&dir)? {
                 check_time(self.deadline)?;
                 let path = path.join(&name);
@@ -916,7 +889,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn ambiguous_mount_checks_descendants_of_store_roots() {
+    fn equal_root_mounts_reject_nested_fork_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap()).unwrap();
         let fork = cow::mkdir(&world.forks, "work".as_ref()).unwrap();
@@ -930,12 +903,23 @@ mod tests {
         // Two separate trees can each use the full entry and path budgets.
         budget.check_stored_trees(&world.forks, 1, 6).unwrap();
         assert!(budget.check_stored_trees(&world.forks, 1, 5).is_err());
-        // Force the fallback without CAP_SYS_ADMIN, then alias a nested child.
-        budget
-            .mounts
-            .insert((child.metadata().unwrap().dev(), None));
+        // The source and store roots have the same known mount ID. Reopen
+        // the nested child to reproduce the repeated inode without a mount
+        // namespace or CAP_SYS_ADMIN. A disjoint source must still pass.
+        let source = cow::subdir(&child, ".".as_ref()).unwrap();
+        let mount_id = |dir: &File| {
+            let flag = fs::StatxFlags::MNT_ID;
+            let info = fs::statx(dir, "", AtFlags::EMPTY_PATH, flag).unwrap();
+            assert_ne!(info.stx_mask & flag.bits(), 0);
+            info.stx_mnt_id
+        };
+        let mount = mount_id(&source);
+        for dir in [&other, &world.root, &world.cuts, &world.forks] {
+            assert_eq!(mount_id(dir), mount);
+        }
         budget.check_store_mounts(&world).unwrap();
-        budget.scan(&child, &OpenFiles::default(), false).unwrap();
-        assert!(budget.check_store_mounts(&world).is_err());
+        budget.scan(&source, &OpenFiles::default(), false).unwrap();
+        let error = budget.check_store_mounts(&world).unwrap_err();
+        assert_eq!(error.to_string(), "aliased store directory");
     }
 }
