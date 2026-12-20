@@ -7,7 +7,7 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 | Guide | What you'll learn |
 | --- | --- |
 | [Getting started](getting-started.md) | Copy-paste agent setup prompt, `simbox mcp`, 30-second offline checks, and optional Linux simulator setup. |
-| [Native verification & MCP](../crates/simbox-cli/README.md) | Use `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 13 built-in MCP tools. |
+| [Native verification & MCP](../crates/simbox-cli/README.md) | Use `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 19 built-in MCP tools. |
 | [Simulators](simulators.md) | Run iPhone, iPad, Watch, TV, and foldable iPhone Duo; drive UI with agents; freeze/thaw in <1s. |
 | [Building apps](building-apps.md) | Build, test, mock APIs, debug, run private Mac QA, and ship apps. |
 | [macOS VMs](macos-vms.md) | Run macOS 26 or 27 VMs with 0% CPU standby, snapshots, and SSH `simctl` automation. |
@@ -26,7 +26,7 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 
 | Guide | What you'll learn |
 | --- | --- |
-| [Command reference](commands.md) | Every native `v0.2.2` and Python `simbox` command and flag. |
+| [Command reference](commands.md) | Every native `v0.3.0` and Python `simbox` command and flag. |
 | [Configuration](configuration.md) | Defaults, environment variables, exit codes, and file locations. |
 | [Troubleshooting](troubleshooting.md) | Quick fixes for install, MCP, simulator, GPU, disk, and VM issues. |
 | [Backend capabilities](PARITY.md) | Honest side-by-side matrix of what every backend supports today. |

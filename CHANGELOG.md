@@ -5,6 +5,22 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Added
+
+- Shipped Rust mobile world drivers for `mac-native` (#211), `android` (#214) and `linux-x86sim` (#213). The [driver contract](docs/v2/DRIVERS_SPEC.md) defines staged state changes and lease fencing (#206, #209). Verification, `simbox driver` and six new MCP tools share provenance routing and device identity checks (#219).
+- Added .NET MAUI setup, build, run and smoke tests (#216) and experimental Flutter Dart AOT builds for x86Sim with custom engines (#218). Updated the setup guides for users and coding agents (#217).
+
+### Fixed
+
+- Android Quick Boot verifies named QCOW2 snapshots (#220), preserves the lease across ADB transport rotation (#221) and uses the bound emulator console to pause disk writes while hashing overlays (#222).
+
+### Verification
+
+- **Tier 0** and **`android`** are live-verified on v0.3.0 at candidate `18f912d1ff0eb7f0ad336692501ddec9ae11803e`. The [Tier 0 control](docs/PARITY.md#tier-0-control) passed 8/8 and [Android lifecycle and state](docs/PARITY.md#android-lifecycle-and-state) passed 26/26 without external pauses. Neither run skipped a check.
+- **`linux-x86sim`** and **`mac-native`** are implemented and mock-tested with live sign-off pending. See the [driver limits](docs/PARITY.md#tier-1-v030-mobile-world-drivers).
+
 ## [0.2.2] - 2026-12-20
 
 ### Added
@@ -175,6 +191,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.3.0]: https://github.com/anshpay/simbox/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/anshpay/simbox/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/anshpay/simbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.7...v0.2.0

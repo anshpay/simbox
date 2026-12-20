@@ -2,7 +2,7 @@ apiVersion: v2
 name: simbox
 description: Single-writer Simbox console and optional outbound mesh workers
 type: application
-version: 0.2.2
-appVersion: "0.2.2"
+version: 0.3.0
+appVersion: "0.3.0"
 annotations:
   licenses: MIT

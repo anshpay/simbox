@@ -7,11 +7,11 @@ You can start using Simbox in under a minute — no Mac, no VM, no cloud account
 If you use **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent, paste this prompt:
 
 ```text
-Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.3.0 on my machine so you can use it to test and verify my code:
 
 1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.2.2` (run `uv tool update-shell`
+2. Install Simbox with `uv tool install simbox==0.3.0` (run `uv tool update-shell`
    if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
    macOS (Apple Silicon or Intel), this installs both the Python CLI and the
    native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
@@ -21,15 +21,16 @@ Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
    - If native commands are available, register Simbox's stdio MCP server
      (`simbox mcp`) in my agent's MCP config (for Codex, run
      `codex mcp add simbox -- simbox mcp`), then confirm `simbox_discover` /
-     `tools/list` exposes all 13 tools (`simbox_discover`, `world_snap`,
+     `tools/list` exposes all 19 tools (`simbox_discover`, `world_snap`,
      `world_fork`, `fault_arm`, `clock_advance`, `fault_events`, `fault_replay`,
      `fault_stop`, `simbox_diff`, `simbox_verify`, `simbox_equiv`,
-     `simbox_shrink`, and `simbox_bisect`).
+     `simbox_shrink`, `simbox_bisect`, `driver_route`, `driver_devices`,
+     `driver_capture`, `driver_restore`, `driver_teardown`, and `driver_reconcile`).
    - Run an offline smoke test in a temporary folder: `simbox init-spec` and
      `simbox verify --spec example.simspec --world example.simspec.world --json`.
    - If the wheel is Python-only but `simbox-v2` is installed, register
      `simbox-v2 mcp` (Codex: `codex mcp add simbox -- simbox-v2 mcp`). Check
-     the same 13 tools and run both smoke commands above with `simbox-v2`.
+     the same 19 tools and run both smoke commands above with `simbox-v2`.
    - If only the Python CLI is available, run the offline workflow check
      in a temporary folder instead: `simbox fabric init` and
      `simbox workflow run verify-pr --json` (and note if I can build `simbox-v2`
@@ -45,10 +46,12 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-The native build from this checkout adds six Tier 1 tools for the upcoming 0.3.0 release.
+Simbox 0.3.0 adds six Tier 1 tools to the native MCP server.
 Use `driver_route` to check eligibility and `driver_devices` to get an exact identity.
 `driver_capture`, `driver_restore` and `driver_teardown` act on that device.
-`driver_reconcile` checks recovery after an interruption. Live sign-off is pending.
+`driver_reconcile` checks recovery after an interruption.
+Android passed live lifecycle and state checks. Live sign-off is pending for
+`linux-x86sim` and `mac-native`. See [driver limits](PARITY.md).
 
 **Register MCP manually**
 
@@ -99,10 +102,10 @@ codex mcp add simbox -- simbox-v2 mcp
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer:
 
 ```bash
-uv tool install simbox==0.2.2
+uv tool install simbox==0.3.0
 ```
 
-- On **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel)**, this installs the `0.2.2` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel)**, this installs the `0.3.0` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
 - On **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12)**, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash

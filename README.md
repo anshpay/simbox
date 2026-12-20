@@ -16,11 +16,11 @@
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
 ```text
-Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.3.0 on my machine so you can use it to test and verify my code:
 
 1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.2.2` (run `uv tool update-shell`
+2. Install Simbox with `uv tool install simbox==0.3.0` (run `uv tool update-shell`
    if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
    macOS (Apple Silicon or Intel), this installs both the Python CLI and the
    native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
@@ -30,15 +30,16 @@ Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
    - If native commands are available, register Simbox's stdio MCP server
      (`simbox mcp`) in my agent's MCP config (for Codex, run
      `codex mcp add simbox -- simbox mcp`), then confirm `simbox_discover` /
-     `tools/list` exposes all 13 tools (`simbox_discover`, `world_snap`,
+     `tools/list` exposes all 19 tools (`simbox_discover`, `world_snap`,
      `world_fork`, `fault_arm`, `clock_advance`, `fault_events`, `fault_replay`,
      `fault_stop`, `simbox_diff`, `simbox_verify`, `simbox_equiv`,
-     `simbox_shrink`, and `simbox_bisect`).
+     `simbox_shrink`, `simbox_bisect`, `driver_route`, `driver_devices`,
+     `driver_capture`, `driver_restore`, `driver_teardown`, and `driver_reconcile`).
    - Run an offline smoke test in a temporary folder: `simbox init-spec` and
      `simbox verify --spec example.simspec --world example.simspec.world --json`.
    - If the wheel is Python-only but `simbox-v2` is installed, register
      `simbox-v2 mcp` (Codex: `codex mcp add simbox -- simbox-v2 mcp`). Check
-     the same 13 tools and run both smoke commands above with `simbox-v2`.
+     the same 19 tools and run both smoke commands above with `simbox-v2`.
    - If only the Python CLI is available, run the offline workflow check
      in a temporary folder instead: `simbox fabric init` and
      `simbox workflow run verify-pr --json` (and note if I can build `simbox-v2`
@@ -54,10 +55,12 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-The native build from this checkout adds six Tier 1 tools for the upcoming 0.3.0 release.
+Simbox 0.3.0 adds six Tier 1 tools to the native MCP server.
 Use `driver_route` to check eligibility and `driver_devices` to get an exact identity.
 `driver_capture`, `driver_restore` and `driver_teardown` act on that device.
-`driver_reconcile` checks recovery after an interruption. Live sign-off is pending.
+`driver_reconcile` checks recovery after an interruption.
+Android passed live lifecycle and state checks. Live sign-off is pending for
+`linux-x86sim` and `mac-native`. See [driver limits](docs/PARITY.md).
 
 **Register MCP manually**
 
@@ -110,7 +113,7 @@ codex mcp add simbox -- simbox-v2 mcp
 Simbox combines two things in one tool:
 
 1. **An AI-agent verification engine (works locally on Linux x86-64 glibc 2.39+ and macOS — no VMs, no cloud account, no Apple downloads):**
-   - **Built-in MCP server (`simbox mcp`):** Exposes 13 native tools over stdio so coding agents can snapshot paused app directories, fork isolated copies, inject loopback HTTP faults, diff databases, and check fixes against pinned rules.
+   - **Built-in MCP server (`simbox mcp`):** Exposes 19 native tools over stdio so coding agents can snapshot paused app directories, fork isolated copies, inject loopback HTTP faults, diff databases, and check fixes against pinned rules.
    - **Test → Break → Replay → Prove:** Snapshot a paused directory + SQLite database (`snap`), branch an isolated writable copy (`fork`), drop a matching HTTP reply through `SIMBOX_PROXY` (`chaos` / `fault_arm`), compare old vs. new code in scratch copies (`diff` & `equiv`), verify `.simspec` rules against a trusted SHA-256 digest (`verify`), reduce failing traces to a 1-minimal reproducer (`shrink`), and binary-search ordered snapshot histories (`bisect`).
 2. **A single CLI for mobile simulators, macOS VMs, Android, and team Macs:**
    - Run zero-VM Apple 27.2 simulators (iPhone, iPad, Watch, TV, foldable iPhone Duo) on `x86_64` Linux powered by [x86Sim](https://github.com/x86sim/x86sim).
@@ -125,13 +128,13 @@ Simbox combines two things in one tool:
 
 ## Install
 
-Install Simbox `0.2.2` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
+Install Simbox `0.3.0` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash
-uv tool install simbox==0.2.2
+uv tool install simbox==0.3.0
 ```
 
-- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.2.2` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.3.0` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
 - **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash
@@ -148,7 +151,7 @@ uv tool install simbox==0.2.2
 uv tool install .
 ```
 
-If you installed `0.2.2` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.2.2` to switch to the platform wheel with native commands included.
+If you installed `0.3.0` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.3.0` to switch to the platform wheel with native commands included.
 
 ## Why AI agents love Simbox
 
@@ -156,7 +159,7 @@ For example, when an offline mobile client retries after a lost HTTP response, a
 
 ### 1. Autonomous snapshot, chaos, diff, and verification loop (`simbox mcp`)
 
-Whether your agent calls the 13 MCP tools over `simbox mcp` or runs the native CLI with `--json`, it gets a repeatable loop:
+Whether your agent calls the 19 MCP tools over `simbox mcp` or runs the native CLI with `--json`, it gets a repeatable loop:
 
 | Step | CLI / MCP tool | What your agent gets |
 | --- | --- | --- |
@@ -350,7 +353,7 @@ You can also compare live iOS app launches across two or more eligible devices w
 | Guide | What it covers |
 | --- | --- |
 | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Copy-paste agent prompt, MCP setup, offline check, and Linux simulator setup. |
-| [Native verification & MCP](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md) | `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 13 MCP tools. |
+| [Native verification & MCP](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md) | `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 19 MCP tools. |
 | [Simulators](https://github.com/anshpay/simbox/blob/main/docs/simulators.md) | iPhone, iPad, Watch, TV, foldable iPhone Duo, tapping, typing, freezing, and browser view. |
 | [Building apps](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md) | SwiftUI, React Native, Flutter, XCTest, network mocks, private Mac QA, and real iPhones. |
 | [macOS VMs](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) | Full macOS 26 & 27 VMs with 0% CPU standby, snapshots, and SSH `simctl`. |

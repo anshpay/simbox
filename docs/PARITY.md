@@ -2,7 +2,7 @@
 
 Simbox ties together local verification, Linux simulators, macOS VMs, team Macs, Android emulators, and physical devices under one CLI and `simbox.toml`.
 
-Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.2.2`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
+Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.3.0`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
 
 > **Apple licensing reminder**
 >
@@ -12,17 +12,19 @@ Every backend has different technical limits — and different Apple licensing r
 
 ## Tier 0 (Native Rust World Engine)
 
+**Live-verified on v0.3.0** · [Tier 0 control](#tier-0-control) · 8/8
+
 `EvidenceTier::DeterministicSim` describes the local snapshot evaluation. The oracle keeps
-its own `snapshot` or `local_command` label. In this checkout, `verify --world` adds a separate
+its own `snapshot` or `local_command` label. In 0.3.0, `verify --world` adds a separate
 `kernel_receipt` and `kernel_pin`. A digest verifies integrity against an independently
 trusted pin. It cannot establish hardware provenance. `EvidenceTier::FormalProof` applies
 only to the documented bounded checks.
 
-Introduced in `0.2.0` and shipped in `0.2.2`, Simbox's Rust verification engine (`snap`, `fork`, `chaos`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, and the 13-tool `simbox mcp` server) works locally with zero VMs or Apple downloads:
+Introduced in `0.2.0`, Simbox's Rust verification engine (`snap`, `fork`, `chaos`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, and the local tools in `simbox mcp`) works locally with zero VMs or Apple downloads:
 
 | Distribution | Supported hosts | What's included |
 | --- | --- | --- |
-| **Platform wheel** (`uv tool install simbox==0.2.2`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
+| **Platform wheel** (`uv tool install simbox==0.3.0`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
 | **Standalone binary** (GitHub Releases) | Linux x86-64 (glibc 2.39+), macOS Apple Silicon & Intel | Native verification + MCP without Python |
 | **Universal wheel / local checkout** (`uv tool install .`) | Any Python 3.12+ host (including Linux ARM64, musl, Ubuntu 22.04, Debian 12) | Python mobile & fabric commands only |
 | **CPU & GPU container images** (GHCR) | Linux amd64 & arm64 | Python console & CLI (`simbox`) + native verification (`simbox-v2`) |
@@ -32,6 +34,26 @@ Introduced in `0.2.0` and shipped in `0.2.2`, Simbox's Rust verification engine 
 - HTTP fault injection applies to traffic sent through the loopback proxy (`SIMBOX_PROXY`). Confirm database commits separately.
 - Commands and `simbox mcp` run trusted local argv with the caller's permissions (no OS sandbox).
 - The [release e2e scenario](../crates/simbox-cli/tests/release-e2e.sh) tests a lost reply, duplicate refund, minimized replay, and idempotent retry across local files and HTTP. Live device capture and multi-device recovery remain outside this workflow.
+
+### Tier 0 control
+
+Run `v0.3.0-18f912d1ff0e/tier0-control` passed 8/8 checks with 0 failures and 0 skips.
+Both this run and the [Android run](#android-lifecycle-and-state) used candidate
+[`18f912d1ff0eb7f0ad336692501ddec9ae11803e`](https://github.com/anshpay/simbox/commit/18f912d1ff0eb7f0ad336692501ddec9ae11803e).
+The binaries still reported 0.2.2 before the version bump. Zero skipped hardware tests
+counted as passing gates. The run IDs identify local evidence bundles.
+
+Two nonroot Debian 13 containers had two CPUs each, loopback only, no capabilities,
+KVM, GPU, SDKs, x86sim or Xcode. The runtime used 768 MiB on btrfs with
+`SIMBOX_FORCE_COPY=1`. The snapshot and three forks used `CopyStrategy::Copy`
+(8 files copied, 0 reflinked). After a dropped response, retry left one ledger row.
+The fix matched baseline. `diff`, `equiv` and `verify` detected the bug, and `bisect`
+isolated the baseline → buggy transition.
+
+Baseline and fixed `verify` receipts shared these SHA-256 pins.
+
+- Oracle (compact sorted JSON) `855f4b71e3e82d41cc084296bcc82448fcd372a2d8eeadc52fc316e7b12d7303`
+- Kernel (`DeterministicSim`) `9af76c6c2a080bd221a54c10cfa3ca6dc6b414a06d7ef332b4c64be2eab8da09`
 
 ### World recovery and storage evidence in 0.2.1
 
@@ -62,27 +84,54 @@ In `0.2.2`, Simbox ships the runnable [offline-expense demo](../examples/offline
 - Contract checks (`examples/offline-expense/check.py`) verify trace minimality, exit-2 errors on malformed inputs, and stale MCP clock rejection (`stale clock value`) with clean recovery.
 - `crates/simbox-cli/tests/release-e2e.sh` reproduces the entire example on fresh wheel installs outside the repo.
 
-**Not yet shipped:** This suite covers trusted local commands, paused directories, and a single lost-reply schedule (not concurrent writers, process crashes, or remote devices). Native mobile world drivers (`0.3.0`) and multi-participant worlds, Verus/Anneal proofs, and QEMU `icount`/`rr` time travel (`0.4.0`) are tracked on the [v2 roadmap](v2/ROADMAP.md).
+**Scope.** This suite covers trusted local commands, paused directories, and a single lost-reply schedule (not concurrent writers, process crashes, or remote devices). Multi-participant worlds, Verus/Anneal proofs, and QEMU `icount`/`rr` time travel (`0.4.0`) are tracked on the [v2 roadmap](v2/ROADMAP.md).
 
 ## Tier 1 (v0.3.0 Mobile World Drivers)
 
-The current checkout exposes `simbox driver` and six mobile MCP tools. Use `driver probe`
+Simbox 0.3.0 exposes `simbox driver` and six mobile MCP tools. Use `driver probe`
 or `simbox_discover` to request host probes. Tier 0 commands and MCP startup need no SDK,
 KVM, elevated privileges or mobile device. Set `SIMBOX_FORCE_COPY=1` to disable cloning
 and inspect `copy_stats` and `copy_strategy` for actual transfers.
 
 | Native driver | Status | EvidenceTier | Limits |
 | --- | --- | --- | --- |
-| `android` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | App-container capture and restore require `android:debuggable="true"` and `run-as`. Quick Boot snapshots are host- and ABI-bound and non-portable. `android-host` supplies no Apple provenance. |
+| `android` | Live-verified on v0.3.0 | `LiveHardware` | App-container capture and restore require `android:debuggable="true"` and `run-as`. Quick Boot snapshots are host- and ABI-bound and non-portable. `android-host` supplies no Apple provenance. |
 | `linux-x86sim` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires `x86_64` Linux. `linux-emulated` never qualifies for `sign`, `archive`, `release`, `kmp-link` or `xcode-asset`. TCC privacy permissions are unsupported. The [non-Apple hardware licensing notice](../NOTICE.md#apple-licensing-risks) applies. |
 | `mac-native` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires genuine Apple hardware verified via `sysctl`. KVM, non-Apple VMs and inconclusive probes fail closed. `simctl privacy` updates are non-transactional and can fail after the container commits. No native `simctl` accessibility tree dump is available. |
 
 Select devices by complete identity. Capture and teardown require a running device.
 Restore requires a stopped x86sim device or a running Android or CoreSimulator device.
-Teardown stops the device without deleting it. No skipped hardware test counts toward
-`EvidenceTier::LiveHardware`. There are no qualifying live run IDs or candidate SHA yet.
-Each driver needs [live evidence on the exact release candidate](v2/DRIVERS_SPEC.md)
-before production sign-off.
+Teardown stops the device without deleting it.
+
+### Android lifecycle and state
+
+Run `v0.3.0-18f912d1ff0e/android` passed 26/26 checks with 0 failures and 0 skips on
+the [same candidate](#tier-0-control). `EvidenceTier::LiveHardware` covers emulator
+lifecycle and state only. Graphics were outside the test.
+
+- **Host.** `Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44`, btrfs, KVM 12,
+  Emulator 37.3.10.0 build 16970787, ADB 37.0.3-16887417. The cold boot used a
+  byte-compared copy of `x10x_phone` (Pixel 8, Google APIs x86_64 API 35 revision 9).
+  The emulator selected SwiftShader and disabled file-backed Quick Boot on btrfs.
+- **Mode A.** The driver refused a package mismatch and release capture. App state
+  requires `run-as` and excludes hardware-backed credentials.
+- **Mode B.** The driver stopped and restarted the emulator through its bound console
+  with zero external `SIGSTOP` or `SIGCONT` signals. Capture took 21167.473 ms (21.167 s)
+  and restore took 19659.365 ms (19.659 s). Verification covered the snapshot, RAM and
+  three QCOW2 v3 overlay/base pairs. Both modes restored exact SQLite, preferences
+  and file bytes and removed the stale WAL.
+- **Refusal and cleanup.** Flipping bit 0 of `ram.bin` with `snapshot.pb` unchanged
+  returned `InvalidArtifact`. After reversing the flip, the harness read back tagged
+  data on transport 17. The lease stayed at generation 1 across rotation from 16 to 17
+  and survived serial and transport mismatch refusals. Teardown returned `AllEffectsCleared`
+  and left revision 4 idle. ADB was empty and the emulator process exited.
+
+The Android oracle checked recorded outcomes with an empty seed schedule. Its SHA-256
+pin is separate from the hardware receipt and payload pins.
+
+- Oracle snapshot `e7a5f87bfcdb209e93620047dc2e2d65e15a86ca2ec5705ab1057ad79cc12af8`
+- Kernel (`LiveHardware`) `5d1e3e8b8a6ff5d20d791cc2b2b2453f2aa14afb294b2819538e2cb4aa9e64c3`
+- Quick Boot payload aggregate `a0168fa945fd80e46d8a41443a288ecf0dfdd00af2157999ad6061f0dd1de080`
 
 ## Backend Status Overview
 
@@ -121,8 +170,8 @@ Live measurements cover the specific host and operation tested — they do not g
 
 - **SimboxProbe acceptance:** The [SimboxProbe guide](../examples/physical-ios/README.md) checks simulator screenshots, explicit SSH sessions into running KVM/Tart guests, Android APKs, and physical iPhone challenge responses. Missing hosts, incomplete probes, or mocks never count as live sign-off.
 - **Linux USB iPhone controller:** The [Linux USB flow](building-apps.md#inspect-an-authorized-iphone-from-linux) inspects existing `usbmuxd` trust without pairing, can request a debugging export from an authorized Mac, and verifies the transferred IPA. It does not capture screenshots, run XCTest, or stream logs.
-- **Flutter.** Stock Linux and Mac simulator builds use debug JIT (included in `0.2.2`). Experimental [Dart AOT builds](building-apps.md#compile-dart-ahead-of-time-for-x86sim) (`--release`, `--profile`, `--engine-dir`) require a `main` source checkout (post-`0.2.2`, installed via `uv tool install --reinstall .`), plus a custom simulator engine and matching snapshot compiler. Live execution remains unverified. Measure performance on a physical iPhone.
-- **[.NET MAUI](building-apps.md#build-and-run-a-net-maui-app).** Requires a `main` source checkout (post-`0.2.2`, installed via `uv tool install --reinstall .`; not in the published `0.2.2` PyPI wheels). On Linux, `simbox dev maui` sets up the SDK and builds NativeAOT apps for `iossimulator-arm64`. The test command checks that the app stays running. Run unit tests separately.
+- **Flutter.** Stock Linux and Mac simulator builds use debug JIT. Experimental [Dart AOT builds](building-apps.md#compile-dart-ahead-of-time-for-x86sim) (`--release`, `--profile`, `--engine-dir`) require a custom simulator engine and matching snapshot compiler. Live execution remains unverified. Measure performance on a physical iPhone.
+- **[.NET MAUI](building-apps.md#build-and-run-a-net-maui-app).** On Linux, `simbox dev maui` sets up the SDK and builds NativeAOT apps for `iossimulator-arm64`. The test command checks that the app stays running. Run unit tests separately.
 - **Signed IPAs.** `physical-ios` sends signed IPAs unchanged to Mac `devicectl`; Mac simulators require an unpacked simulator `.app`. For Mac-only CI, see [private iOS QA](building-apps.md#run-private-ios-qa-from-a-linux-controller).
 
 ---
