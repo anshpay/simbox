@@ -458,3 +458,8 @@ mod proofs {
         }
     }
 }
+
+// Keep synthetic grants and snapshots inside the lease privacy boundary.
+#[cfg(any(test, kani))]
+#[path = "../proofs/lease_refinement.rs"]
+mod refinement;

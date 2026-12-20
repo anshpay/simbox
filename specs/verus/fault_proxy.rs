@@ -1,46 +1,54 @@
-//! Verus obligations corresponding to `specs/fault_proxy.qnt`.
+//! Single-row obligations for online sends in specs/fault_proxy.qnt.
 use vstd::prelude::*;
 
 verus! {
-    pub open spec fn committed_once(before: nat, after: nat) -> bool {
-        after == before || after == before + 1
+    pub struct Row {
+        pub payload: int,
+        pub commits: nat,
+        pub uncertain: bool,
     }
 
-    pub open spec fn resolve_uncertain(commits: nat, uncertain: bool, matching: bool) -> bool {
-        uncertain && commits == 1 && matching
+    // A non-uncertain committed row is confirmed.
+    pub open spec fn valid(row: Row) -> bool {
+        (row.commits == 0 && row.payload == -1 && !row.uncertain)
+            || (row.commits == 1 && row.payload >= 0)
     }
 
-    pub proof fn commit_is_bounded(before: nat, after: nat)
-        requires
-            committed_once(before, after),
+    pub open spec fn deliver(row: Row, payload: int, dropped: bool) -> Row {
+        if row.payload != -1 && row.payload != payload {
+            row
+        } else if row.uncertain && row.commits == 1 {
+            Row { payload: row.payload, commits: row.commits, uncertain: false }
+        } else if row.commits == 0 {
+            Row { payload, commits: row.commits + 1, uncertain: dropped }
+        } else {
+            row
+        }
+    }
+
+    pub proof fn commit_is_bounded(row: Row, payload: int, dropped: bool)
+        requires valid(row), payload >= 0,
         ensures
-            after >= before,
-            after <= before + 1,
+            valid(deliver(row, payload, dropped)),
+            row.commits <= deliver(row, payload, dropped).commits,
+            deliver(row, payload, dropped).commits <= 1,
     {
     }
 
-    pub proof fn uncertain_resolution_does_not_commit_again(
-        commits: nat,
-        uncertain: bool,
-        matching: bool,
-    )
-        requires
-            resolve_uncertain(commits, uncertain, matching),
+    pub proof fn uncertain_resolution_does_not_commit_again(row: Row, dropped: bool)
+        requires valid(row), row.uncertain,
         ensures
-            commits == 1,
+            deliver(row, row.payload, dropped).commits == 1,
+            deliver(row, row.payload, dropped).payload == row.payload,
+            !deliver(row, row.payload, dropped).uncertain,
     {
     }
 
-    pub proof fn conflicting_payload_is_not_a_new_commit(
-        commits: nat,
-        existing_payload: int,
-        requested_payload: int,
-    )
-        requires
-            commits <= 1,
-            existing_payload != requested_payload,
+    pub proof fn conflicting_payload_is_not_a_new_commit(row: Row, payload: int, dropped: bool)
+        requires valid(row), row.payload >= 0, payload >= 0, row.payload != payload,
         ensures
-            commits <= 1,
+            deliver(row, payload, dropped) == row,
+            deliver(row, payload, dropped).commits == 1,
     {
     }
 }

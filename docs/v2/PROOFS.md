@@ -1,10 +1,11 @@
 # v0.4.0 kernel proof record
 
 This record describes the deductive proof artifacts added for the v0.4.0
-kernel track. It separates executable refinement checks from source modules
-that require an external deductive verifier. A passing bounded harness is
-finite evidence for its named state space. It is not a general proof of the
-kernel or of host effects.
+kernel track. It separates executable production refinement checks from
+abstract-only model checks and from unexecuted deductive source modules that
+require an external verifier. A passing bounded harness is finite evidence for
+its named state space. It is not a general proof of the kernel or of host
+effects.
 
 ## Scope
 
@@ -15,63 +16,111 @@ The four existing Quint protocols are the reference state machines
 - `specs/world_fork.qnt`
 - `specs/fault_proxy.qnt`
 
-The new artifacts provide a small refinement boundary for each model
+The artifacts split into two executable kernel refinement modules wired into
+`simbox-kernel`, two abstract-only model checks where no matching
+`simbox-kernel` production implementation exists yet, and four unexecuted
+Verus source modules:
 
-- `crates/simbox-kernel/proofs/refinement_harness.rs` maps the executable
-  transition projections to model projections. It includes four Kani entry
-  points under `cfg(kani)` and a dependency-free Rust test path.
-- `specs/verus/lease_fencing.rs` states generation, revision and identity
-  obligations for lease transitions.
-- `specs/verus/policy_provenance.rs` states the admission floor and denial
-  obligations.
-- `specs/verus/world_fork.rs` states the injective parent and child address
-  obligations used by the model.
-- `specs/verus/fault_proxy.rs` states bounded commit and lost-reply
-  reconciliation obligations.
+- **Production kernel refinement — lease (`crates/simbox-kernel/proofs/lease_refinement.rs`)**:
+  wired into `crates/simbox-kernel/src/lease.rs` under `#[cfg(any(test, kani))]`
+  so it can inspect private journal and grant constructors. It exercises
+  production `LeaseFencingTable` transitions (`acquire`, `release`,
+  `begin_cool`, `finish_cool`, canonical `Crash` commit, `reconcile`, and
+  `snapshot`) against an independent encoding of
+  `specs/lease_fencing.qnt::transition`. Persistence is stubbed with an
+  always-succeeding in-memory `Journal`.
+- **Production kernel refinement — policy routing (`crates/simbox-kernel/proofs/refinement_harness.rs`)**:
+  wired into `crates/simbox-kernel/src/lib.rs` under `#[cfg(any(test, kani))]`.
+  It calls production `route_step` against an independent encoding of
+  `specs/policy_provenance.qnt::route` and backend-to-provenance attestation
+  (without calling `StepKind::requires_apple()` or `BackendKind::provenance()`),
+  and includes a failing-path mutation control (`mutation_control_detects_ignored_denial`).
+- **Abstract-only obligations (`crates/simbox-kernel/proofs/refinement_harness.rs`)**:
+  `check_address` (`world_fork` injective child key `2 * parent + bit + 1`) and
+  `check_delivery` (`fault_proxy` two-row durable delivery ledger) are
+  abstract-only model checks. Neither calls a production `simbox-kernel`
+  function because filesystem storage and transport proxy code live in
+  `simbox-world`, while the durable operation ledger belongs to cooperating
+  services.
+- **Unexecuted Verus source obligations (`specs/verus/*.rs`)**:
+  - `specs/verus/lease_fencing.rs` states generation, revision and identity
+    obligations for lease transitions.
+  - `specs/verus/policy_provenance.rs` states admission-floor and denial
+    obligations.
+  - `specs/verus/world_fork.rs` states strict ancestry and sibling-distinction
+    obligations for the `2 * parent + bit + 1` model key.
+  - `specs/verus/fault_proxy.rs` states single-row online `deliver` obligations
+    with `valid(row)` (`commits == 0` with `payload == -1` and `!uncertain`, or
+    `commits == 1` with `payload >= 0`), an at-most-once commit bound
+    (`<= 1`, forbidding `1 -> 2`), uncertain resolution without re-commit, and
+    conflicting-payload row preservation.
 
-The Rust harness uses canonical requests. A canonical crash request carries
-its current owner and generation, which is the executable kernel boundary for
-an interrupted lease. Invalid or stale requests are refusals and are covered
-by the no-op branch in the harness. The world model uses the same bounded
-`address(parent, bit)` function as the Quint model. The harness does not claim
-that this arithmetic function authenticates filesystem bytes.
+In `lease_refinement.rs`, `Request::Crash` and `Request::Resolve` carry no
+caller-supplied actor or generation in either enumerated tests or symbolic Kani
+inputs, mirroring `LeaseFencingTable::open` / `reconcile` and aligning with
+`specs/lease_fencing.qnt` (where `leased` and `cooling` enter `recovering` on
+crash regardless of actor). In `refinement_harness.rs`, `check_address` widens
+`(parent: u16, bit: bool)` to `u32` before computing `2 * parent + bit + 1`,
+preventing `u16` saturation collisions (such as at `parent = 32767`) across the
+full `0..=u16::MAX` domain. The harness does not claim that this arithmetic key
+authenticates filesystem bytes.
 
 ## Reproduction
 
-The source checkout for this record starts at `origin/main` commit
+The source branch starts from `origin/main` commit
 `6ab66f43197540b630839f7331d383822a1bcaa7`.
 
-Run the dependency-free refinement harness from the repository root
+Run the Rust refinement tests and full workspace checks from the repository root:
 
 ```bash
-set -euo pipefail
-mkdir -p /tmp/simbox-proof-bin
-rustc --edition=2024 --test \
-  crates/simbox-kernel/proofs/refinement_harness.rs \
-  -o /tmp/simbox-proof-bin/refinement_harness
-/tmp/simbox-proof-bin/refinement_harness --nocapture
-rustc --edition=2024 \
-  crates/simbox-kernel/proofs/refinement_harness.rs \
-  -o /tmp/simbox-proof-bin/refinement_harness-bin
-/tmp/simbox-proof-bin/refinement_harness-bin
+CARGO_BUILD_JOBS=2 cargo fmt --all --check
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets --locked -- -D warnings
+CARGO_BUILD_JOBS=2 cargo test -p simbox-kernel --lib
+CARGO_BUILD_JOBS=2 cargo test --workspace --locked
 ```
 
-The recorded local result was one Rust test passed and the executable receipt
-`simbox kernel refinement harness: PASS`. The harness enumerates 160 lease
-request combinations, all 32 policy boolean combinations, 64 world address
-pairs and 144 fault-proxy cases. The Kani entry points use the same transition
-functions and can be checked when Kani is installed
+Exact case counts enumerated by the wired Rust tests:
+
+- `lease::refinement::lease_edges_match_quint`: **155** lease transitions
+  (5 phases × 31 requests: 1 canonical crash + 2 resolve freshness values +
+  4 acquire actor/freshness pairs + 6 release owner/generation pairs +
+  6 begin-cool owner/generation pairs + 12 finish-cool owner/generation/freshness
+  combinations).
+- `refinement_harness::route_step_matches_quint`: **8,736** single-candidate
+  policy cases (13 step kinds × 7 backends × 6 hardware provenances ×
+  16 readiness/support/denial/extra-floor boolean combinations), plus
+  `refinement_harness::mutation_control_detects_ignored_denial`.
+- `refinement_harness::abstract_addresses_round_trip` (abstract only):
+  **131,072** `(parent, bit)` pairs (`0..=u16::MAX` × 2 bits).
+- `refinement_harness::abstract_delivery_preserves_ledger` (abstract only):
+  **800** fault-proxy cases (2 online states × 5 row-0 states × 5 row-1 states ×
+  4 fault modes × 2 operation IDs × 2 payloads).
+
+Run Kani against the `simbox-kernel` library target to discover and verify all
+**9/9 harnesses** (5 existing kernel harnesses plus the 4 wired refinement
+harnesses):
 
 ```bash
 CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib
 ```
 
-The command above was not runnable on the proof host because `cargo kani` and
-`kani` were unavailable. Existing Kani modules in the kernel remain part of
-the normal v2 CI gate.
+Verified locally with Kani 0.68.0 (CBMC 6.11.0): `Complete - 9 successfully
+verified harnesses, 0 failures, 9 total`:
 
-The Verus source modules can be checked individually with a pinned Verus
-release and matching `vstd`
+| Harness | Category | Bounds / domain | Checks |
+| --- | --- | --- | --- |
+| `lease::refinement::kani_lease_refinement` | Production lease refinement | `#[kani::unwind(5)]`, `generation < u64::MAX`, `revision < u64::MAX`, all phases and canonical/synthetic requests | 0 of 883 failed (4 unreachable) |
+| `refinement_harness::kani_policy_refinement` | Production routing refinement | `#[kani::unwind(5)]`, all `StepKind`, `BackendKind`, `HardwareProvenance` and 4 booleans | 0 of 550 failed (4 unreachable) |
+| `refinement_harness::kani_world_refinement` | Abstract-only obligation | All `(parent: u16, bit: bool)` widened to `u32` | 0 of 12 failed |
+| `refinement_harness::kani_fault_proxy_refinement` | Abstract-only obligation | All `(online, [Status; 2], id, payload, Mode)` | 0 of 500 failed (10 unreachable) |
+| `grant::proofs::exact_capability_only` | Existing kernel proof | Arbitrary 32-byte digests, roles, times, revocation and scope matches | 0 of 508 failed (4 unreachable) |
+| `lease::proofs::fenced_transition` | Existing kernel proof | `#[kani::unwind(4)]`, all phases, events, slot/owner match bits and `u64` counters | 0 of 517 failed (4 unreachable) |
+| `manifest::proofs::accepted_paths_stay_relative` | Existing kernel proof | 0–8 byte inputs, member kinds and `u64` sizes | 0 of 584 failed (4 unreachable) |
+| `manifest::proofs::byte_budget_never_wraps` | Existing kernel proof | All `u64` totals, sizes and limits | 0 of 243 failed (4 unreachable) |
+| `provenance::proofs::overrides_preserve_provenance` | Existing kernel proof | `#[kani::unwind(5)]`, all steps, backends, provenances and policy flags | 0 of 582 failed (4 unreachable) |
+
+The Verus source modules are unexecuted source obligations and can be checked
+individually when a pinned Verus release and matching `vstd` are available:
 
 ```bash
 for file in specs/verus/*.rs; do
@@ -79,88 +128,93 @@ for file in specs/verus/*.rs; do
 done
 ```
 
-Verus and Anneal were unavailable on the proof host after the direct tool
-check. No Verus or Anneal result is claimed here. Quint 0.35.0 was installed
-through `npx` and its four local model checks passed. Apalache 0.62.4 was
-downloaded by Quint, but execution requires Java 21 and the host only has
-Java 17. The repository CI pins Quint 0.35.0, Kani 0.68.0 and Apalache 0.62.4
-in its existing verification workflows. Those hosted checks remain the
-replay path for the four `.qnt` models.
+Verus and Anneal were unavailable on the verification host, so no Verus or
+Anneal verification result is claimed here. Quint 0.35.0 ran via `npx` and all
+four `.qnt` models passed `quint typecheck`, `quint test --backend=typescript`,
+and seeded `quint run --invariant=inv --backend=typescript --seed=20261220 --max-samples=1000 --max-steps=30`.
+Repository CI (`.github/workflows/v2-ci.yml`) pins Quint 0.35.0 (typecheck,
+directed tests, and seeded simulations) and Kani 0.68.0 (`cargo kani -p
+simbox-kernel --lib`). CI does **not** pin or invoke Apalache; optional local
+bounded symbolic checking with Java 21 and Apalache 0.62.4 is documented in
+`specs/README.md`, and was blocked locally by Java 17.
 
 ## Tool and source record
 
 | Component | Recorded value | Role |
 | --- | --- | --- |
-| Rust compiler | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | Dependency-free harness |
-| Cargo | `cargo 1.99.1 (5f94df478 2026-10-13)` | Workspace gates |
-| Verus | unavailable | Deductive source modules are present but unexecuted |
-| Anneal | unavailable | No Anneal result is claimed |
-| Kani | unavailable, including `cargo kani` | Kani entry points are source artifacts |
-| Quint | 0.35.0 via `npx` | Typechecks, directed tests and seeded runs passed for all four models |
-| Apalache | 0.62.4 downloaded, execution blocked by Java 17 | The distribution requires Java 21 |
+| Rust compiler | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | Workspace unit tests and clippy |
+| Cargo | `cargo 1.99.1 (5f94df478 2026-08-27)` | Workspace gates (`CARGO_BUILD_JOBS=2`) |
+| Kani | `0.68.0` (CBMC `6.11.0`) | Verified 9/9 `simbox-kernel` harnesses (`0` failures) |
+| Quint | `0.35.0` via `npx` (Node `v24.22.0`, npm `11.19.1`) | Typechecks, directed tests and seeded runs passed for all four models |
+| Apalache | Not run (host has Java `17.0.21.1`; requires Java 21) | Optional local check only; not pinned or run in CI |
+| Verus | Unavailable | Source obligations under `specs/verus/` are present and unexecuted |
+| Anneal | Unavailable | No Anneal result is claimed |
 
-All Rust and Kani commands in the proof work use `CARGO_BUILD_JOBS=2` when
-those commands are available. The dependency-free `rustc` harness does not
-consume the workspace build graph. Node 24.22.0 and npm 11.19.1 installed
-Quint 0.35.0 cleanly through `npx`. The four model typechecks, directed tests
-and seeded invariant runs passed with seed `20261220`, 1,000 samples and 30
-steps. `quint verify` downloaded Apalache 0.62.4, then stopped because the
-host has Java 17.0.21 while that distribution requires Java 21, so no
-Apalache result is claimed.
-
-The artifact hashes at the time of this record are
+The artifact SHA-256 digests at the time of this record are
 
 ```text
-3fb943427070575b24bc05b126cae4a03861bd81f74b33d6f701aa3a0e962334  crates/simbox-kernel/proofs/refinement_harness.rs
-7a15d0d35d7fdeb080bc35455be4e28043063fe2c2ce9f8b9303e6a0cb845319  specs/verus/fault_proxy.rs
+e0078077f6244a997b0c1f53f5c6f6e6ecd14df325b57d33bbe2af4bbf30f97c  crates/simbox-kernel/proofs/lease_refinement.rs
+1726fc5b612c34bce5346b1a471d068c1b68c104604d4a999b8bfec4e9e4de17  crates/simbox-kernel/proofs/refinement_harness.rs
+7f8e4a76062aa92c9a27ee2cc5761c853dd99e6920f9826e226f905d58c9ebcd  specs/verus/fault_proxy.rs
 6a631ed5d3e97766b6338972060b3892727ab9649286086dff626082be9549cd  specs/verus/lease_fencing.rs
 9ec30e824c35f1bfa39a592f030e90f6e7c9c6504589b85265f8748659e11aaa  specs/verus/policy_provenance.rs
 1f80e0cbe49edb23c24200ddd75c8dab96c97541218e27cb22e79159f582e715  specs/verus/world_fork.rs
 1815ef3b894a8cc4ab0f9c41078f9970c2b23955c773f740ed610d2e3da716d5  specs/verus/README.md
 ```
 
-## Refinement relation
+## Refinement relation and obligation boundaries
 
-The mapping is intentionally explicit
+1. **Lease (production refinement):** Lease phases map one-for-one. `Idle` has
+   no owner in the model projection. `Acquire` increments generation and
+   revision. `Release`, `BeginCool`, `FinishCool`, canonical `Crash`, and
+   `Resolve` preserve generation and increment revision only for an accepted
+   transition.
+2. **Policy routing (production refinement):** Single-candidate `route_step`
+   admission is the conjunction of readiness, step support, backend/provenance
+   attestation agreement, non-denial, and the Apple provenance floor on
+   mandatory or operator-tightened steps.
+3. **World publication (abstract-only obligation):** The Quint child key
+   `2 * parent + bit + 1` for `bit` in `{0, 1}` is checked for strict ancestry
+   and bijective `(parent, bit)` decoding in widened `u32` arithmetic. The
+   unexecuted Verus obligations in `specs/verus/world_fork.rs` state strict
+   ancestry and sibling distinction for this model key.
+4. **Fault reconciliation (abstract-only obligation):** The two-row model
+   allows at most one durable commit per operation ID (`<= 1`). A matching
+   uncertain row is confirmed without increasing its commit count. Offline,
+   already-confirmed, and conflicting-payload requests preserve the row. The
+   unexecuted Verus obligations in `specs/verus/fault_proxy.rs` state these
+   single-row online delivery invariants.
 
-1. Lease phases map one-for-one. Idle has no owner in the model projection.
-   Acquire increments generation and revision. Release, cooling, crash and
-   recovery preserve generation and increment revision only for an accepted
-   identity-matched request.
-2. Policy admission is the conjunction of readiness and non-denial, with the
-   Apple provenance floor applied to mandatory or operator-tightened steps.
-3. World publication uses the injective child key `2 * parent + bit + 1` for
-   `bit` in `{0, 1}`. The Verus obligations prove strict ancestry and sibling
-   distinction for this model key.
-4. Fault reconciliation allows one durable commit. A matching uncertain row is
-   confirmed without increasing its commit count. Offline and conflicting
-   requests preserve the row.
-
-The mappings cover the pure decision boundary. They do not cover journal I/O,
-filesystem durability, process scheduling, network encryption, hardware
-attestation or external Apple effects.
+The executable checks cover the pure decision boundary for `LeaseFencingTable`
+and `route_step`, plus abstract model invariants for `world_fork` and
+`fault_proxy`. They do not cover journal I/O, filesystem durability, process
+scheduling, network encryption, hardware attestation, or external Apple
+effects.
 
 ## Trusted computing base and assumptions
 
-The bounded Rust result trusts the Rust compiler, the harness implementation,
-the hand-written mapping and the finite enumeration bounds. A Kani result
-would additionally trust Kani's compiler model and the selected unwinding
-bounds. A Verus result would additionally trust the pinned Verus binary and
-`vstd` version. Quint and Apalache results would trust their respective
-translators and bounded state exploration.
+The Rust unit tests trust the Rust compiler, the harness implementation, the
+hand-written model encodings, and the finite enumeration bounds. The Kani
+results additionally trust Kani 0.68.0, CBMC 6.11.0, Kani's pinned nightly
+toolchain, and the declared unwinding and counter-exhaustion bounds. Any future
+Verus result would additionally trust the pinned Verus binary and `vstd`
+version. Seeded Quint results trust Quint 0.35.0 and sample a finite number of
+bounded traces.
 
-The protocols model atomic publication and journal boundaries. The Rust
-kernel separately handles torn journal tails, counter exhaustion and explicit
-uncertainty. This record does not promote a bounded model check into an
-unbounded theorem. It also does not claim liveness, crash consistency of an
-arbitrary filesystem, or correctness of uncontrolled devices.
+The protocols model atomic publication and journal boundaries. The Rust kernel
+separately handles torn journal tails, counter exhaustion, and explicit
+uncertainty. This record does not promote bounded verification into an
+unbounded theorem, and it makes no claims about liveness, arbitrary filesystem
+crash consistency, or uncontrolled external devices.
 
 ## Replayable divergence
 
-A divergence between the executable kernel and a model is replayed by reducing
-the request to a `Lease`, `PolicyQuery`, `WorldBlob` or `Proxy` case in the
-harness, then running the single test binary. A divergence in a `.qnt` model is
-replayed with the pinned Quint command from `specs/README.md` and the seed
-listed by CI. The exact source checkout and artifact hashes should be recorded
-with any future failure. No unsupported verifier result is substituted for a
-missing tool.
+A divergence between production `LeaseFencingTable` or `route_step` and its
+Quint model (or in an abstract-only obligation) is replayed by reducing the
+failing input to a `check_lease`, `Query`, `check_address`, or `check_delivery`
+case and running `CARGO_BUILD_JOBS=2 cargo test -p simbox-kernel --lib` (or
+`CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib --harness <name>`). A
+divergence in a `.qnt` model is replayed with the pinned Quint command from
+`specs/README.md` and the seed listed by CI. Record the exact source commit and
+artifact digests with any future failure. No unsupported verifier result is
+substituted for a missing tool.

@@ -17,3 +17,7 @@ pub use types::{
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
+
+#[cfg(any(test, kani))]
+#[path = "../proofs/refinement_harness.rs"]
+mod refinement_harness;
