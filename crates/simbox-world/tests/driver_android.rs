@@ -367,6 +367,7 @@ struct FakeAndroidState {
     debuggable_pkgs: BTreeSet<String>,
     guest_data_dir: Option<PathBuf>,
     snapshots: BTreeSet<String>,
+    replace_during_name_query: bool,
     replace_after_force_stop: bool,
     avd_dir: Option<PathBuf>,
     recorded_cmds: Vec<Vec<String>>,
@@ -433,11 +434,24 @@ impl ToolRunner for FakeAndroidRunner {
         let mut normalized = spec.args.clone();
         if normalized.first().map(String::as_str) == Some("-t")
             && let Some(transport_id) = normalized.get(1)
-            && let Some(device) = s
-                .devices
-                .iter()
-                .find(|device| device.transport_id.as_deref() == Some(transport_id))
         {
+            let device = if normalized.get(2).map(String::as_str) == Some("emu") {
+                // ADB's console client ignores -t and falls back to the sole emulator.
+                match s.devices.as_slice() {
+                    [device] => device,
+                    [] => return err_out(1, "no emulator found"),
+                    _ => return err_out(1, "more than one emulator"),
+                }
+            } else {
+                let Some(device) = s
+                    .devices
+                    .iter()
+                    .find(|device| device.transport_id.as_deref() == Some(transport_id))
+                else {
+                    return err_out(1, "transport not found");
+                };
+                device
+            };
             normalized[0] = "-s".to_owned();
             normalized[1] = device.serial.clone();
         }
@@ -485,8 +499,12 @@ impl ToolRunner for FakeAndroidRunner {
                     ok_out(out)
                 }
                 ["-s", serial, "emu", "avd", "name"] => {
-                    if let Some(d) = s.devices.iter().find(|d| d.serial == *serial) {
+                    let replace = s.replace_during_name_query;
+                    if let Some(d) = s.devices.iter_mut().find(|d| d.serial == *serial) {
                         if d.adb_state == "device" {
+                            if replace {
+                                d.transport_id = Some("99".into());
+                            }
                             ok_out(format!("{}\nOK\n", d.avd))
                         } else {
                             err_out(1, "error: device offline")
@@ -1591,7 +1609,7 @@ fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
             r#"#!/bin/sh
 case "$*" in
     "devices -l") echo "{serial} device transport_id:9" ;;
-    "-t 9 emu avd name") echo pixel9 ;;
+    "-s {serial} emu avd name") echo pixel9 ;;
     "-t 9 shell am force-stop {BUNDLE}") : > "$0.stopped" ;;
     "-t 9 shell getprop sys.boot_completed") echo 1 ;;
     *) exit 1 ;;
@@ -1663,6 +1681,39 @@ esac
 }
 
 #[test]
+fn quick_boot_rejects_numeric_snapshot_ids_before_console_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let mut request = capture_request(Some("1"));
+    request.selector = selector;
+    let error = driver.capture(&store, &request).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::InvalidInput);
+    assert!(error.hint.unwrap().contains("QEMU"));
+    assert!(!error.ownership_unconfirmed);
+    assert_no_console_connection(listener);
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .recorded_cmds
+            .iter()
+            .flatten()
+            .any(|arg| matches!(arg.as_str(), "snapshot" | "force-stop"))
+    );
+}
+
+#[test]
+fn inventory_rejects_transport_replacement_during_serial_name_query() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, _) = fixture(tmp.path());
+    state.lock().unwrap().replace_during_name_query = true;
+    let error = driver.list_devices(deadline()).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+    assert!(!error.requires_reconciliation());
+}
+
+#[test]
 fn quick_boot_rechecks_target_after_force_stop_before_console_save() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
@@ -1699,6 +1750,13 @@ fn quick_boot_rechecks_target_after_force_stop_before_console_save() {
     assert_no_console_connection(other);
     let adb = state.lock().unwrap();
     assert_eq!(adb.devices[0].transport_id.as_deref(), Some("99"));
+    for device in &adb.devices {
+        assert!(
+            adb.recorded_cmds
+                .iter()
+                .any(|cmd| cmd == &["adb", "-s", &device.serial, "emu", "avd", "name"])
+        );
+    }
     assert!(
         adb.recorded_cmds
             .iter()
@@ -2367,7 +2425,7 @@ case "$*" in
     printf 'List of devices attached\nemulator-5554 device transport_id:11\n'
     exit 0
     ;;
-  *"emu avd name")
+  "-s emulator-5554 emu avd name")
     printf 'pixel9\nOK\n'
     exit 0
     ;;
@@ -2971,11 +3029,13 @@ fn restore_rejects_replacement_with_same_avd_and_serial() {
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
     let state = state.lock().unwrap();
-    assert_eq!(state.recorded_cmds.len(), 2);
+    assert_eq!(state.recorded_cmds.len(), 3);
+    assert_eq!(state.recorded_cmds[0], ["adb", "devices", "-l"]);
     assert_eq!(
         state.recorded_cmds[1],
-        ["adb", "-t", "10", "emu", "avd", "name"]
+        ["adb", "-s", "emulator-5554", "emu", "avd", "name"]
     );
+    assert_eq!(state.recorded_cmds[2], ["adb", "devices", "-l"]);
 }
 
 #[test]

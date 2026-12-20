@@ -1305,7 +1305,8 @@ impl AndroidDriver {
                 });
                 continue;
             }
-            // A replacement emulator can reuse the serial even during the name query.
+            // adb emu ignores -t, so query by serial and recheck all resolved
+            // transports after the name queries to catch serial reuse.
             let Some(transport_id) = dev.transport_id.as_ref() else {
                 inv.unresolved.push(UnresolvedEmulator {
                     serial: dev.serial,
@@ -1325,8 +1326,8 @@ impl AndroidDriver {
             let name_out = self.run_cmd(
                 adb,
                 vec![
-                    "-t".to_owned(),
-                    transport_id.clone(),
+                    "-s".to_owned(),
+                    dev.serial.clone(),
                     "emu".to_owned(),
                     "avd".to_owned(),
                     "name".to_owned(),
@@ -1363,6 +1364,9 @@ impl AndroidDriver {
                     });
                 }
             }
+        }
+        if !inv.resolved.is_empty() {
+            self.verify_transports(adb, &inv.resolved, deadline)?;
         }
         Ok(inv)
     }
@@ -1855,25 +1859,29 @@ impl AndroidDriver {
         Self::verify_console_avd(&mut reader, target, deadline)?;
         // A replacement can have the same AVD name. Recheck the transport
         // while holding this exact socket, without opening a second console.
-        self.verify_console_transport(adb, target, deadline)?;
+        self.verify_transports(adb, std::slice::from_ref(target), deadline)?;
         Ok(reader)
     }
 
-    fn verify_console_transport(
+    fn verify_transports(
         &self,
         adb: &Path,
-        target: &ResolvedEmulator,
+        targets: &[ResolvedEmulator],
         deadline: Instant,
     ) -> DriverResult<()> {
-        let devices = self.adb_devices(adb, deadline)?;
-        if !devices.iter().any(|d| {
-            d.serial == target.serial
-                && d.adb_state == "device"
-                && d.transport_id.as_ref() == Some(&target.transport_id)
-        }) {
+        let online: BTreeMap<_, _> = self
+            .adb_devices(adb, deadline)?
+            .into_iter()
+            .filter(|d| d.adb_state == "device")
+            .filter_map(|d| Some((d.serial, d.transport_id?)))
+            .collect();
+        if let Some(target) = targets
+            .iter()
+            .find(|target| online.get(&target.serial) != Some(&target.transport_id))
+        {
             return Err(err(
                 DriverErrorCode::IdentityMismatch,
-                "emulator transport changed while the console was bound",
+                format!("emulator transport changed for '{}'", target.serial),
                 None,
             ));
         }
@@ -2353,6 +2361,17 @@ impl AndroidDriver {
                 Some("Provide a SafeSegment tag (ASCII alphanumerics, '.', '_', '-')."),
             )
         })?;
+        // QEMU resolves IDs before names when replacing a snapshot. The
+        // console's snapshot list may hide those IDs behind "--".
+        if tag.as_str().bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err(
+                DriverErrorCode::InvalidInput,
+                format!("numeric Quick Boot snapshot tag '{tag}' is unsafe"),
+                Some(
+                    "Include a non-digit character to avoid collisions with QEMU internal snapshot IDs.",
+                ),
+            ));
+        }
         let avd_dir = self.locate_avd_dir(&dev.avd_name).ok_or_else(|| {
             err(
                 DriverErrorCode::CapabilityUnsupported,
@@ -2397,7 +2416,7 @@ impl AndroidDriver {
 
         // Recheck transport after the shell round trip, still holding the
         // original socket. Never reconnect to a replacement on this port.
-        self.verify_console_transport(adb, dev, deadline)
+        self.verify_transports(adb, std::slice::from_ref(dev), deadline)
             .map_err(Self::before_quick_boot_effect)?;
         Self::quick_boot_command(
             &mut console,
