@@ -5,6 +5,11 @@
 //! debuggable `run-as` tar streaming with reconciled rollback, payload-pinned
 //! AVD Quick Boot checkpoints, and bound emulator console teardown.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -16,7 +21,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
     },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
     thread,
@@ -49,7 +54,6 @@ const MAX_CONSOLE_AUTH_TOKEN_BYTES: usize = 4096;
 const MAX_CONSOLE_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_GNU_LONGNAME_BYTES: usize = 4096;
-const SHA256SUM_BATCH_SIZE: usize = 128;
 const AXML_NONE: u32 = 0xFFFF_FFFF;
 
 const DEBUGGABLE_HINT: &str =
@@ -99,7 +103,7 @@ pub struct AndroidDriverConfig {
     pub gpu_override: Option<Option<String>>,
     /// Explicit paths searched for emulator console auth token (tests).
     pub console_auth_token_paths: Option<Vec<PathBuf>>,
-    /// Attempt bound loopback TCP console shutdown before ADB fallback.
+    /// Allow shutdown over a verified, bound loopback TCP console only.
     pub console_shutdown_enabled: bool,
     /// When `true`, launch `emulator` through the injected `ToolRunner` (used
     /// for mock/scripted tests). When `false` (`new_default()`), spawn a
@@ -389,7 +393,7 @@ struct RawAdbDevice {
     transport_id: Option<String>,
 }
 
-fn parse_adb_devices_output(stdout: &str) -> Vec<RawAdbDevice> {
+fn parse_adb_devices_output(stdout: &str) -> DriverResult<Vec<RawAdbDevice>> {
     let mut devices = Vec::new();
     let mut seen = BTreeSet::new();
     for raw_line in stdout.lines() {
@@ -409,14 +413,26 @@ fn parse_adb_devices_output(stdout: &str) -> Vec<RawAdbDevice> {
         let Some(state) = parts.next() else {
             continue;
         };
-        if parse_emulator_port(serial).is_none() || !seen.insert(serial.to_owned()) {
+        if parse_emulator_port(serial).is_none() {
             continue;
+        }
+        if !seen.insert(serial) {
+            return Err(err(
+                DriverErrorCode::IdentityAmbiguous,
+                "duplicate emulator serial in adb inventory",
+                None,
+            ));
         }
         let mut transport_id = None;
         for tok in parts {
-            if let Some(val) = tok.strip_prefix("transport_id:")
-                && is_valid_transport_id(val)
-            {
+            if let Some(val) = tok.strip_prefix("transport_id:") {
+                if transport_id.is_some() || !is_valid_transport_id(val) {
+                    return Err(err(
+                        DriverErrorCode::IdentityAmbiguous,
+                        "invalid or duplicate emulator transport ID",
+                        None,
+                    ));
+                }
                 transport_id = Some(val.to_owned());
             }
         }
@@ -426,7 +442,7 @@ fn parse_adb_devices_output(stdout: &str) -> Vec<RawAdbDevice> {
             transport_id,
         });
     }
-    devices
+    Ok(devices)
 }
 
 fn parse_avd_name_output(stdout: &str) -> Option<SafeSegment> {
@@ -574,18 +590,219 @@ fn parse_snapshot_list_tags(stdout: &str) -> BTreeSet<String> {
     tags
 }
 
-fn parse_ini_kv(raw: &str) -> BTreeMap<String, String> {
+fn parse_ini_kv(raw: &str) -> Option<BTreeMap<&str, &str>> {
     let mut map = BTreeMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        let (k, v) = trimmed.split_once('=')?;
+        if map.insert(k.trim(), v.trim()).is_some() {
+            return None;
         }
     }
-    map
+    Some(map)
+}
+
+const KERNELS: [&str; 3] = ["kernel-ranchu-64", "kernel-ranchu", "kernel-qemu"];
+
+fn has_boot_files(dir: &File) -> bool {
+    let present = |name: &str| {
+        cow::regular(dir, name.as_ref())
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.len() > 0)
+    };
+    present("system.img") && present("ramdisk.img") && KERNELS.into_iter().any(present)
+}
+
+struct AvdImage {
+    config: String,
+    path: PathBuf,
+    dir: File,
+}
+
+fn unsupported_image() -> DriverError {
+    err(
+        DriverErrorCode::CapabilityUnsupported,
+        "AVD requires a compatible ABI and a complete local SDK kernel, ramdisk and system image",
+        None,
+    )
+}
+
+fn unsupported_checkpoint() -> DriverError {
+    err(
+        DriverErrorCode::CapabilityUnsupported,
+        "Quick Boot requires verifiable SDK images, local RAM and self-contained snapshot disks",
+        Some(
+            "External disk overlays, parent snapshots and unknown image layouts cannot be verified.",
+        ),
+    )
+}
+
+// Android external/qemu android/emu/protos/snapshot.proto. Read only the
+// varint and length-delimited fields used by Snapshot and Image. No recursion,
+// allocations based on wire lengths, or interpretation of paths as authority.
+fn proto_varint(input: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 127) << shift;
+        if byte < 128 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn proto_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(proto_varint(input)?).ok()?;
+    let (value, rest) = input.split_at_checked(len)?;
+    *input = rest;
+    Some(value)
+}
+
+struct MountedImage<'a> {
+    path: &'a Path,
+    size: Option<u64>,
+}
+
+fn snapshot_images(mut bytes: &[u8]) -> Option<BTreeMap<u64, MountedImage<'_>>> {
+    let mut images = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    while !bytes.is_empty() {
+        let key = proto_varint(&mut bytes)?;
+        // Match (field number, wire type) against the AOSP schema.
+        match (key >> 3, key & 7) {
+            (3, 2) => {
+                // repeated Image images = 3
+                let mut entry = proto_bytes(&mut bytes)?;
+                let (mut kind, mut path, mut present) = (None, None, None);
+                let mut size = None;
+                while !entry.is_empty() {
+                    match proto_varint(&mut entry)? {
+                        8 if kind.is_none() => kind = Some(proto_varint(&mut entry)?),
+                        18 if path.is_none() => {
+                            path = Some(Path::new(
+                                std::str::from_utf8(proto_bytes(&mut entry)?).ok()?,
+                            ))
+                        }
+                        24 if present.is_none() => present = Some(proto_varint(&mut entry)?),
+                        32 if size.is_none() => size = Some(proto_varint(&mut entry)?),
+                        40 => {
+                            proto_varint(&mut entry)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                let id = kind?;
+                if !(1..=11).contains(&id) || !seen.insert(id) {
+                    return None;
+                }
+                match present? {
+                    1 => {
+                        images.insert(id, MountedImage { path: path?, size });
+                    }
+                    0 if path.is_none_or(|p| p.as_os_str().is_empty()) => {}
+                    _ => return None,
+                }
+            }
+            (13, 2) => {
+                // parent
+                if !proto_bytes(&mut bytes)?.is_empty() {
+                    return None;
+                }
+            }
+            (1 | 2 | 7..=11 | 16 | 20 | 21, 0) => {
+                proto_varint(&mut bytes)?;
+            }
+            (4 | 5 | 12 | 14 | 15 | 17..=19, 2) => {
+                proto_bytes(&mut bytes)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(images)
+}
+
+// Only SDK inputs and raw writable images inside this tag can be pinned.
+// Do not follow paths supplied by the protobuf or a QCOW backing chain.
+fn verify_image_references(
+    pb: &[u8],
+    sdk: &Path,
+    snapshot: &Path,
+    pinned: &BTreeMap<PathBuf, u64>,
+) -> DriverResult<()> {
+    let images = snapshot_images(pb).ok_or_else(unsupported_checkpoint)?;
+    if !(images.contains_key(&1) || images.contains_key(&2))
+        || ![3, 6, 7].into_iter().all(|id| images.contains_key(&id))
+    {
+        return Err(unsupported_checkpoint());
+    }
+    for (kind, MountedImage { path, size }) in images {
+        let actual = pinned.get(path).ok_or_else(unsupported_checkpoint)?;
+        if size.is_some_and(|n| n != *actual) {
+            return Err(unsupported_checkpoint());
+        }
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(unsupported_checkpoint)?;
+        let valid = match kind {
+            1 | 2 => KERNELS.contains(&name),
+            3 => name == "system.img",
+            5 => name == "userdata.img",
+            7 => name == "ramdisk.img",
+            10 => name == "vendor.img",
+            4 | 6 | 8 | 9 | 11 => {
+                if path.parent() != Some(snapshot) || !name.ends_with(".img") {
+                    return Err(unsupported_checkpoint());
+                }
+                continue;
+            }
+            _ => false,
+        };
+        if !valid || path.parent() != Some(sdk) {
+            return Err(unsupported_checkpoint());
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_digest(mut file: File, deadline: Instant, disk: bool) -> DriverResult<Sha256Digest> {
+    let before = file.metadata()?;
+    if before.nlink() != 1 {
+        return Err(violation("hard link in Quick Boot image or payload"));
+    }
+    if disk {
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic)
+            .map_err(|_| unsupported_checkpoint())?;
+        if magic == *b"QFI\xfb" {
+            return Err(unsupported_checkpoint());
+        }
+        file.rewind()?;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    let mut input = (&file).take(before.len());
+    while input.limit() > 0 {
+        remaining_budget(deadline, Duration::MAX)?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Err(unsupported_checkpoint());
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(unsupported_checkpoint());
+    }
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
 fn is_run_as_refusal(stderr: &str, stdout: &str) -> bool {
@@ -629,13 +846,13 @@ struct AvdLockGuard {
 }
 
 impl AvdLockGuard {
-    fn acquire(lock_root: &Path, avd_name: &SafeSegment) -> DriverResult<Self> {
+    fn acquire(lock_root: &Path, avd_name: &SafeSegment, deadline: Instant) -> DriverResult<Self> {
         let dir = cow::directory(lock_root, true)?;
         let file_name = format!("{avd_name}.lock");
         let file: File = rustix::fs::openat(
             &dir,
             file_name.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| DriverError {
@@ -655,14 +872,16 @@ impl AvdLockGuard {
                 None,
             ));
         }
-        rustix::fs::flock(&file, FlockOperation::LockExclusive).map_err(|e| DriverError {
-            source: Some(Box::new(io::Error::from(e))),
-            ..err(
-                DriverErrorCode::IoError,
-                format!("failed to acquire exclusive AVD checkpoint lock for '{avd_name}'"),
-                None,
-            )
-        })?;
+        loop {
+            let pause = remaining_budget(deadline, Duration::from_millis(10))?;
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) => thread::sleep(pause),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io::Error::from(e).into()),
+            }
+        }
+        cow::ensure_owned(&dir, file_name.as_ref(), &file)?;
         Ok(Self { _file: file })
     }
 }
@@ -910,11 +1129,7 @@ impl AndroidDriver {
                         let Ok(abi_fd) = cow::subdir(&tag_fd, &abi_os) else {
                             continue;
                         };
-                        let has_system = cow::kind(&abi_fd, OsStr::new("system.img"))
-                            .is_ok_and(|k| k == FileType::RegularFile);
-                        let has_props = cow::kind(&abi_fd, OsStr::new("source.properties"))
-                            .is_ok_and(|k| k == FileType::RegularFile);
-                        if has_system || has_props {
+                        if has_boot_files(&abi_fd) {
                             runtimes.insert(format!("system-images;{api};{tag};{abi}"));
                         }
                     }
@@ -925,32 +1140,50 @@ impl AndroidDriver {
     }
 
     fn avd_is_compatible_on_disk(&self, avd: &SafeSegment) -> bool {
-        let Some(avd_dir) = self.locate_avd_dir(avd) else {
-            // No local AVD metadata directories configured/present (e.g. pure
-            // mock runner); keep the AVD reported by `emulator -list-avds`.
-            return self.configured_avd_homes().is_empty();
-        };
-        let Ok(dir) = cow::directory(&avd_dir, false) else {
-            return false;
-        };
-        let Ok(cfg) = cow::regular(&dir, OsStr::new("config.ini")) else {
-            return false;
-        };
-        let mut raw = String::new();
-        if cfg
-            .take(DEFAULT_STDIO_LIMIT as u64)
-            .read_to_string(&mut raw)
-            .is_err()
-        {
-            return false;
+        self.locate_avd_dir(avd)
+            .is_some_and(|dir| self.resolve_avd_image(&dir).is_ok())
+    }
+
+    fn resolve_avd_image(&self, avd: &Path) -> DriverResult<AvdImage> {
+        let dir = cow::directory(avd, false)?;
+        let mut config = String::new();
+        cow::regular(&dir, "config.ini".as_ref())
+            .map_err(|_| unsupported_image())?
+            .take((DEFAULT_STDIO_LIMIT + 1) as u64)
+            .read_to_string(&mut config)?;
+        if config.len() > DEFAULT_STDIO_LIMIT || config.contains('\0') {
+            return Err(unsupported_image());
         }
-        let kv = parse_ini_kv(&raw);
-        if let Some(abi) = kv.get("abi.type")
-            && !abi_compatible_with_host(abi, &self.config.host_arch)
+        let kv = parse_ini_kv(&config).ok_or_else(unsupported_image)?;
+        let abi = kv.get("abi.type").copied().ok_or_else(unsupported_image)?;
+        let rel = kv
+            .get("image.sysdir.1")
+            .copied()
+            .ok_or_else(unsupported_image)?;
+        let parts: Vec<_> = rel.trim_end_matches('/').split('/').collect();
+        if !abi_compatible_with_host(abi, &self.config.host_arch)
+            || !matches!(parts.as_slice(), ["system-images", _, _, arch] if *arch == abi)
+            || parts.iter().any(|s| SafeSegment::new(*s).is_err())
+            || kv.keys().any(|k| {
+                (k.starts_with("image.sysdir.") && *k != "image.sysdir.1")
+                    || matches!(
+                        *k,
+                        "kernel.path" | "disk.ramdisk.path" | "disk.systemPartition.initPath"
+                    )
+            })
         {
-            return false;
+            return Err(unsupported_image());
         }
-        true
+        for sdk in self.configured_sdk_roots() {
+            let path = sdk.join(rel);
+            if let Ok(dir) = cow::directory(&path, false) {
+                if !has_boot_files(&dir) {
+                    return Err(unsupported_image());
+                }
+                return Ok(AvdImage { config, path, dir });
+            }
+        }
+        Err(unsupported_image())
     }
 
     fn locate_avd_dir(&self, avd: &SafeSegment) -> Option<PathBuf> {
@@ -964,7 +1197,7 @@ impl AndroidDriver {
         None
     }
 
-    fn scan_adb_inventory(&self, adb: &Path, deadline: Instant) -> DriverResult<AdbInventory> {
+    fn adb_devices(&self, adb: &Path, deadline: Instant) -> DriverResult<Vec<RawAdbDevice>> {
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
         let out = self.run_cmd(
             adb,
@@ -985,7 +1218,11 @@ impl AndroidDriver {
             ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let raw_devices = parse_adb_devices_output(&stdout);
+        parse_adb_devices_output(&stdout)
+    }
+
+    fn scan_adb_inventory(&self, adb: &Path, deadline: Instant) -> DriverResult<AdbInventory> {
+        let raw_devices = self.adb_devices(adb, deadline)?;
         let mut inv = AdbInventory::default();
         for dev in raw_devices {
             if dev.adb_state != "device" {
@@ -1477,43 +1714,39 @@ impl AndroidDriver {
 
     fn kill_bound_console(
         &self,
-        serial: &str,
-        expected_avd: &SafeSegment,
+        adb: &Path,
+        target: &ResolvedEmulator,
         deadline: Instant,
-    ) -> ConsoleKillResult {
+    ) -> DriverResult<()> {
+        let serial = &target.serial;
+        let expected_avd = &target.avd_name;
         let Some(port) = parse_emulator_port(serial) else {
-            return ConsoleKillResult::Failed(err(
+            return Err(err(
                 DriverErrorCode::IdentityMismatch,
                 format!("cannot bind emulator console for non-emulator serial '{serial}'"),
                 None,
             ));
         };
         let Ok(timeout) = remaining_budget(deadline, Duration::from_secs(10)) else {
-            return ConsoleKillResult::Failed(unconfirmed_err(
+            return Err(unconfirmed_err(
                 DriverErrorCode::Timeout,
                 format!("timed out before connecting to emulator console for '{serial}'"),
                 None,
             ));
         };
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let stream = match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                return ConsoleKillResult::ConnectionRefused;
-            }
-            Err(e) => {
-                return ConsoleKillResult::Failed(unconfirmed_err(
-                    DriverErrorCode::CommandFailed,
-                    format!("cannot connect to emulator console for '{serial}': {e}"),
-                    None,
-                ));
-            }
-        };
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+            unconfirmed_err(
+                DriverErrorCode::UnconfirmedEffect,
+                format!("cannot bind emulator console for '{serial}': {e}"),
+                None,
+            )
+        })?;
         let _ = stream.set_nodelay(true);
         let mut reader = BufReader::new(stream);
         let (banner, status) = read_console_response(&mut reader, deadline);
         if status != ConsoleStatus::Ok {
-            return ConsoleKillResult::Failed(unconfirmed_err(
+            return Err(unconfirmed_err(
                 DriverErrorCode::CommandFailed,
                 format!("emulator console handshake failed for '{serial}' ({status:?})"),
                 None,
@@ -1524,7 +1757,7 @@ impl AndroidDriver {
             .any(|l| l.to_ascii_lowercase().contains("authentication required"))
         {
             let Some(token) = self.read_console_auth_token() else {
-                return ConsoleKillResult::Failed(err(
+                return Err(err(
                     DriverErrorCode::CommandFailed,
                     format!(
                         "emulator console for '{serial}' requires authentication, but ~/.emulator_console_auth_token was missing or unreadable"
@@ -1532,13 +1765,10 @@ impl AndroidDriver {
                     Some("Ensure ~/.emulator_console_auth_token is readable by the current user."),
                 ));
             };
-            if let Err(e) = send_console_line(reader.get_mut(), &format!("auth {token}"), deadline)
-            {
-                return ConsoleKillResult::Failed(e);
-            }
+            send_console_line(reader.get_mut(), &format!("auth {token}"), deadline)?;
             let (_, auth_status) = read_console_response(&mut reader, deadline);
             if auth_status != ConsoleStatus::Ok {
-                return ConsoleKillResult::Failed(err(
+                return Err(err(
                     DriverErrorCode::CommandFailed,
                     format!(
                         "emulator console authentication failed for '{serial}' ({auth_status:?})"
@@ -1547,12 +1777,10 @@ impl AndroidDriver {
                 ));
             }
         }
-        if let Err(e) = send_console_line(reader.get_mut(), "avd name", deadline) {
-            return ConsoleKillResult::Failed(e);
-        }
+        send_console_line(reader.get_mut(), "avd name", deadline)?;
         let (name_lines, name_status) = read_console_response(&mut reader, deadline);
         if name_status != ConsoleStatus::Ok {
-            return ConsoleKillResult::Failed(unconfirmed_err(
+            return Err(unconfirmed_err(
                 DriverErrorCode::CommandFailed,
                 format!("bound console AVD identity query failed for '{serial}' ({name_status:?})"),
                 None,
@@ -1560,7 +1788,7 @@ impl AndroidDriver {
         }
         let actual_avd = parse_avd_name_output(&name_lines.join("\n"));
         if actual_avd.as_ref() != Some(expected_avd) {
-            return ConsoleKillResult::Failed(err(
+            return Err(err(
                 DriverErrorCode::IdentityMismatch,
                 format!(
                     "refusing to kill '{serial}': bound console belongs to AVD {:?}, not '{expected_avd}'",
@@ -1569,12 +1797,22 @@ impl AndroidDriver {
                 Some("Re-resolve device inventory; another AVD rebound this console port."),
             ));
         }
-        if let Err(e) = send_console_line(reader.get_mut(), "kill", deadline) {
-            return ConsoleKillResult::Failed(e);
+        // A replacement can have the same AVD name. Recheck the transport
+        // while holding this exact socket, without opening a second console.
+        let devices = self.adb_devices(adb, deadline)?;
+        if !devices.iter().any(|d| {
+            d.serial == *serial && d.adb_state == "device" && d.transport_id == target.transport_id
+        }) {
+            return Err(err(
+                DriverErrorCode::IdentityMismatch,
+                "emulator transport changed during console authentication",
+                None,
+            ));
         }
+        send_console_line(reader.get_mut(), "kill", deadline)?;
         let (kill_lines, kill_status) = read_console_response(&mut reader, deadline);
         if !matches!(kill_status, ConsoleStatus::Ok | ConsoleStatus::Eof) {
-            return ConsoleKillResult::Failed(unconfirmed_err(
+            return Err(unconfirmed_err(
                 DriverErrorCode::CommandFailed,
                 format!(
                     "bound console kill failed for '{serial}' ({kill_status:?}): {}",
@@ -1583,80 +1821,49 @@ impl AndroidDriver {
                 None,
             ));
         }
-        ConsoleKillResult::Killed
+        Ok(())
     }
 
-    fn compute_avd_image_fingerprint(&self, avd_dir: &Path) -> DriverResult<Sha256Digest> {
-        let dir = cow::directory(avd_dir, false)?;
-        let cfg_file = cow::regular(&dir, OsStr::new("config.ini")).map_err(|_| {
-            err(
-                DriverErrorCode::CapabilityUnsupported,
-                "AVD config.ini is missing or unsafe; cannot fingerprint Quick Boot system image",
-                None,
-            )
-        })?;
-        let mut cfg_raw = String::new();
-        cfg_file
-            .take((DEFAULT_STDIO_LIMIT + 1) as u64)
-            .read_to_string(&mut cfg_raw)?;
-        if cfg_raw.len() > DEFAULT_STDIO_LIMIT {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "AVD config.ini exceeds bounded size limit",
-                None,
-            ));
-        }
-        let kv = parse_ini_kv(&cfg_raw);
-        let mut hasher = Sha256::new();
-        for key in [
-            "abi.type",
-            "hw.cpu.arch",
-            "image.sysdir.1",
-            "tag.id",
-            "target",
-        ] {
-            if let Some(val) = kv.get(key) {
-                hasher.update(key.as_bytes());
-                hasher.update(b"=");
-                hasher.update(val.as_bytes());
-                hasher.update(b"\n");
+    fn checkpoint_image(&self, avd_dir: &Path) -> DriverResult<AvdImage> {
+        let image = self.resolve_avd_image(avd_dir)?;
+        let avd = cow::directory(avd_dir, false)?;
+        // Emulator disk overlays often live beside config.ini. They are
+        // mutable independently of the tag, even if snapshot.pb is unchanged.
+        for entry in cow::names(&avd)? {
+            let name = entry.to_str().ok_or_else(unsupported_checkpoint)?;
+            if name.ends_with(".qcow2") || name.ends_with(".img") || name.starts_with("ram.bin") {
+                return Err(unsupported_checkpoint());
             }
         }
-        if let Some(sysdir_rel) = kv.get("image.sysdir.1") {
-            let rel = Path::new(sysdir_rel);
-            if sysdir_rel.contains('\\')
-                || sysdir_rel.chars().any(char::is_control)
-                || rel.is_absolute()
-                || rel.components().any(|c| matches!(c, Component::ParentDir))
-            {
-                return Err(err(
-                    DriverErrorCode::ContainerViolation,
-                    "AVD image.sysdir.1 contains unsafe absolute or parent path",
-                    None,
-                ));
-            }
-            for sdk_root in self.configured_sdk_roots() {
-                let candidate = sdk_root.join(rel);
-                if let Ok(sys_fd) = cow::directory(&candidate, false) {
-                    if let Ok(props) = cow::regular(&sys_fd, OsStr::new("source.properties")) {
-                        let digest = cow::hash(&props)?;
-                        hasher.update(b"source.properties=");
-                        hasher.update(digest.as_bytes());
-                        hasher.update(b"\n");
-                    }
-                    break;
-                }
-            }
-        }
-        let bytes: [u8; 32] = hasher.finalize().into();
-        Ok(Sha256Digest::from_bytes(bytes))
+        Ok(image)
     }
 
-    fn hash_quick_boot_snapshot_dir(
+    fn quick_boot_pin(
         &self,
         avd_dir: &Path,
         tag: &SafeSegment,
-    ) -> DriverResult<(BTreeMap<SafeRelPath, Sha256Digest>, Sha256Digest)> {
+        deadline: Instant,
+    ) -> DriverResult<QuickBootPin> {
+        let image = self.checkpoint_image(avd_dir)?;
+        let mut pinned = BTreeMap::new();
+        let mut hasher = Sha256::new();
+        hasher.update(Sha256Digest::of(image.config.as_bytes()).as_bytes());
+        for entry in cow::names(&image.dir)? {
+            let name = entry.to_str().ok_or_else(unsupported_checkpoint)?;
+            if name.ends_with(".qcow2") {
+                return Err(unsupported_checkpoint());
+            }
+            if KERNELS.contains(&name) || name.ends_with(".img") || name == "source.properties" {
+                let file = cow::regular(&image.dir, &entry)?;
+                pinned.insert(image.path.join(name), file.metadata()?.len());
+                let digest = checkpoint_digest(file, deadline, name.ends_with(".img"))?;
+                hasher.update(name.as_bytes());
+                hasher.update([0]);
+                hasher.update(digest.as_bytes());
+            }
+        }
+        let qb_image_sha256 = Sha256Digest::from_bytes(hasher.finalize().into());
+
         let snap_dir = avd_dir.join("snapshots").join(tag.as_str());
         let root = cow::directory(&snap_dir, false).map_err(|_| {
             err(
@@ -1671,10 +1878,11 @@ impl AndroidDriver {
         let mut payloads = BTreeMap::new();
         let mut pending = vec![String::new()];
         let mut count = 0usize;
-        let mut has_snapshot_pb = false;
-        let mut has_ram_or_disk_payload = false;
+        let mut metadata = Vec::new();
+        let mut has_ram = false;
 
         while let Some(rel) = pending.pop() {
+            remaining_budget(deadline, Duration::MAX)?;
             let dir = if rel.is_empty() {
                 root.try_clone()?
             } else {
@@ -1719,17 +1927,23 @@ impl AndroidDriver {
                                 None,
                             )
                         })?;
-                        let digest = cow::hash(&file)?;
-                        if next_rel == "snapshot.pb" {
-                            has_snapshot_pb = true;
-                        } else if leaf == "ram.bin"
-                            || leaf == "ram.bin.dirty"
-                            || leaf == "textures.bin"
-                            || leaf.ends_with(".qcow2")
-                            || leaf.ends_with(".img")
-                        {
-                            has_ram_or_disk_payload = true;
+                        if leaf.ends_with(".qcow2") {
+                            return Err(unsupported_checkpoint());
                         }
+                        pinned.insert(snap_dir.join(&next_rel), file.metadata()?.len());
+                        let digest = if next_rel == "snapshot.pb" {
+                            file.take((DEFAULT_STDIO_LIMIT + 1) as u64)
+                                .read_to_end(&mut metadata)?;
+                            if metadata.len() > DEFAULT_STDIO_LIMIT {
+                                return Err(unsupported_checkpoint());
+                            }
+                            Sha256Digest::of(&metadata)
+                        } else {
+                            if next_rel == "ram.bin" && file.metadata()?.len() > 0 {
+                                has_ram = true;
+                            }
+                            checkpoint_digest(file, deadline, leaf.ends_with(".img"))?
+                        };
                         payloads.insert(safe, digest);
                     }
                     _ => {
@@ -1745,15 +1959,10 @@ impl AndroidDriver {
             }
         }
 
-        if !has_snapshot_pb || !has_ram_or_disk_payload {
-            return Err(err(
-                DriverErrorCode::CapabilityUnsupported,
-                "Quick Boot snapshot directory lacks verifiable snapshot.pb and RAM/disk payload files",
-                Some(
-                    "Refusing Quick Boot checkpoint because RAM/disk deltas cannot be verified end-to-end inside the AVD snapshot directory.",
-                ),
-            ));
+        if !has_ram {
+            return Err(unsupported_checkpoint());
         }
+        verify_image_references(&metadata, &image.path, &snap_dir, &pinned)?;
 
         let mut agg = Sha256::new();
         for (path, digest) in &payloads {
@@ -1763,7 +1972,12 @@ impl AndroidDriver {
             agg.update(b"\n");
         }
         let bytes: [u8; 32] = agg.finalize().into();
-        Ok((payloads, Sha256Digest::from_bytes(bytes)))
+        Ok(QuickBootPin {
+            qb_tag: tag.clone(),
+            qb_image_sha256,
+            qb_payload_sha256: Sha256Digest::from_bytes(bytes),
+            payloads,
+        })
     }
 
     fn capture_mode_a(
@@ -1909,9 +2123,13 @@ impl AndroidDriver {
                 Some("Configure ANDROID_AVD_HOME so Simbox can hash Quick Boot payloads."),
             )
         })?;
-        let _lock =
-            AvdLockGuard::acquire(&self.simbox_android_root().join("locks"), &dev.avd_name)?;
+        let _lock = AvdLockGuard::acquire(
+            &self.simbox_android_root().join("locks"),
+            &dev.avd_name,
+            deadline,
+        )?;
 
+        self.checkpoint_image(&avd_dir)?;
         let list_timeout = remaining_budget(deadline, Duration::from_secs(15))?;
         let list_out = self.run_cmd(
             adb,
@@ -1928,7 +2146,7 @@ impl AndroidDriver {
             list_timeout,
             DEFAULT_STDIO_LIMIT,
         )?;
-        if list_out.status_code != Some(0) {
+        if list_out.status_code != Some(0) || list_out.stdout_truncated {
             return Err(err(
                 DriverErrorCode::CommandFailed,
                 format!(
@@ -1991,8 +2209,7 @@ impl AndroidDriver {
             ));
         }
 
-        let qb_image_sha256 = self.compute_avd_image_fingerprint(&avd_dir)?;
-        let (payloads, qb_payload_sha256) = self.hash_quick_boot_snapshot_dir(&avd_dir, &tag)?;
+        let pin = self.quick_boot_pin(&avd_dir, &tag, deadline)?;
 
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-qb")?;
         let empty_src = work.path().join("empty");
@@ -2000,12 +2217,7 @@ impl AndroidDriver {
         cow::directory(&empty_src, true)?;
 
         let mut manifest = DriverCaptureManifest::new(BackendKind::Android, &req.bundle_id);
-        manifest.quick_boot = Some(QuickBootPin {
-            qb_tag: tag,
-            qb_image_sha256,
-            qb_payload_sha256,
-            payloads,
-        });
+        manifest.quick_boot = Some(pin);
         manifest.limitations =
             vec!["AVD Quick Boot snapshots are host/ABI/image-bound and non-portable.".to_owned()];
 
@@ -2059,27 +2271,28 @@ impl AndroidDriver {
                 None,
             )
         })?;
-        let _lock =
-            AvdLockGuard::acquire(&self.simbox_android_root().join("locks"), &dev.avd_name)?;
+        let _lock = AvdLockGuard::acquire(
+            &self.simbox_android_root().join("locks"),
+            &dev.avd_name,
+            deadline,
+        )?;
 
-        let actual_image = self.compute_avd_image_fingerprint(&avd_dir)?;
-        if actual_image != pin.qb_image_sha256 {
+        let actual = self
+            .quick_boot_pin(&avd_dir, &pin.qb_tag, deadline)
+            .map_err(|mut e| {
+                if e.code != DriverErrorCode::Timeout {
+                    e.code = DriverErrorCode::InvalidArtifact;
+                }
+                e
+            })?;
+        if actual.qb_image_sha256 != pin.qb_image_sha256 {
             return Err(err(
                 DriverErrorCode::InvalidArtifact,
                 "AVD system-image fingerprint mismatch; refusing Quick Boot restore",
-                Some("Quick Boot snapshots require the exact original AVD system image."),
+                None,
             ));
         }
-        let (actual_payloads, actual_payload_digest) = self
-            .hash_quick_boot_snapshot_dir(&avd_dir, &pin.qb_tag)
-            .map_err(|e| {
-                err(
-                    DriverErrorCode::InvalidArtifact,
-                    e.message,
-                    e.hint.as_deref(),
-                )
-            })?;
-        if actual_payload_digest != pin.qb_payload_sha256 || actual_payloads != pin.payloads {
+        if actual.qb_payload_sha256 != pin.qb_payload_sha256 || actual.payloads != pin.payloads {
             return Err(err(
                 DriverErrorCode::InvalidArtifact,
                 format!(
@@ -2408,117 +2621,60 @@ impl AndroidDriver {
         expected: &BTreeMap<String, String>,
         deadline: Instant,
     ) -> DriverResult<()> {
-        let find_out = self.run_as_cmd(
+        // adb shell joins argv. Only the generated stage name crosses that
+        // boundary. Guest find passes filenames directly to sha256sum via exec.
+        let output = self.run_cmd(
             adb,
-            serial,
-            pkg,
-            &["find", stage_name, "-type", "f"],
-            deadline,
+            [
+                "-s",
+                serial,
+                "shell",
+                "run-as",
+                pkg,
+                "find",
+                stage_name,
+                "-type",
+                "f",
+                "-exec",
+                "sha256sum",
+                "{}",
+                "+",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            None,
+            0,
+            remaining_budget(deadline, Duration::from_secs(30))?,
+            // One digest, separators, stage prefix and validated path per file.
+            MAX_SIMSTATE_FILES * (4096 + 256),
         )?;
-        if find_out.status_code != Some(0) || find_out.stdout_truncated {
+        if output.status_code != Some(0) || output.stdout_truncated {
             return Err(err(
                 DriverErrorCode::CommandFailed,
                 format!(
-                    "failed to enumerate staged files inside '{stage_name}': {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&find_out.stderr), 256)
+                    "failed to hash staged files: {}",
+                    sanitize_single_line(&String::from_utf8_lossy(&output.stderr), 256)
                 ),
                 None,
             ));
         }
         let prefix = format!("{stage_name}/");
-        let mut observed_files = BTreeSet::new();
-        for raw_line in String::from_utf8_lossy(&find_out.stdout).lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let normalized = line.strip_prefix("./").unwrap_or(line);
-            let Some(rel) = normalized.strip_prefix(&prefix) else {
-                return Err(err(
-                    DriverErrorCode::ContainerViolation,
-                    format!("unexpected staged path outside '{stage_name}': '{normalized}'"),
-                    None,
-                ));
-            };
-            if !observed_files.insert(rel.to_owned()) {
-                return Err(err(
-                    DriverErrorCode::ContainerViolation,
-                    format!("duplicate staged file entry '{rel}'"),
-                    None,
-                ));
+        let mut verified = BTreeSet::new();
+        let sums = std::str::from_utf8(&output.stdout)
+            .map_err(|_| violation("non-UTF-8 staged file list"))?;
+        for line in sums.lines() {
+            let (digest, path) = line
+                .split_once("  ")
+                .ok_or_else(|| violation("malformed guest sha256sum output"))?;
+            let rel = path
+                .strip_prefix(&prefix)
+                .ok_or_else(|| violation("unexpected sha256sum path"))?;
+            if expected.get(rel).map(String::as_str) != Some(digest) || !verified.insert(rel) {
+                return Err(violation("unexpected, duplicate or corrupt staged file"));
             }
         }
-        let expected_keys: BTreeSet<String> = expected.keys().cloned().collect();
-        if observed_files != expected_keys {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                format!(
-                    "staged file set mismatch: expected {} files, found {}",
-                    expected_keys.len(),
-                    observed_files.len()
-                ),
-                None,
-            ));
-        }
-        if expected.is_empty() {
-            return Ok(());
-        }
-
-        let staged_paths: Vec<String> = expected
-            .keys()
-            .map(|rel| format!("{stage_name}/{rel}"))
-            .collect();
-        let mut verified = BTreeMap::new();
-        for chunk in staged_paths.chunks(SHA256SUM_BATCH_SIZE) {
-            let mut subargs = Vec::with_capacity(1 + chunk.len());
-            subargs.push("sha256sum");
-            for p in chunk {
-                subargs.push(p.as_str());
-            }
-            let sum_out = self.run_as_cmd(adb, serial, pkg, &subargs, deadline)?;
-            if sum_out.status_code != Some(0) || sum_out.stdout_truncated {
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
-                        "sha256sum verification inside staging failed: {}",
-                        sanitize_single_line(&String::from_utf8_lossy(&sum_out.stderr), 256)
-                    ),
-                    None,
-                ));
-            }
-            for raw_line in String::from_utf8_lossy(&sum_out.stdout).lines() {
-                let line = raw_line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let (digest_raw, rest) = line.split_once(char::is_whitespace).ok_or_else(|| {
-                    err(
-                        DriverErrorCode::ContainerViolation,
-                        "malformed sha256sum output from guest",
-                        None,
-                    )
-                })?;
-                let digest = digest_raw.to_ascii_lowercase();
-                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(err(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid SHA-256 digest in guest sha256sum output",
-                        None,
-                    ));
-                }
-                let path_part = rest.trim_start().trim_start_matches('*');
-                let normalized = path_part.strip_prefix("./").unwrap_or(path_part);
-                let Some(rel) = normalized.strip_prefix(&prefix) else {
-                    return Err(err(
-                        DriverErrorCode::ContainerViolation,
-                        format!("unexpected sha256sum path '{normalized}'"),
-                        None,
-                    ));
-                };
-                verified.insert(rel.to_owned(), digest);
-            }
-        }
-        if verified != *expected {
+        if verified.len() != expected.len() {
             return Err(err(
                 DriverErrorCode::ContainerViolation,
                 "guest staged file SHA-256 verification failed against WorldStore manifest",
@@ -2636,12 +2792,6 @@ enum ConsoleStatus {
     Overflow,
 }
 
-enum ConsoleKillResult {
-    Killed,
-    ConnectionRefused,
-    Failed(DriverError),
-}
-
 fn send_console_line(stream: &mut TcpStream, line: &str, deadline: Instant) -> DriverResult<()> {
     let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| {
@@ -2668,6 +2818,7 @@ fn read_console_response(
 ) -> (Vec<String>, ConsoleStatus) {
     let mut lines = Vec::new();
     let mut total = 0usize;
+    let mut buf = Vec::new();
     loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             return (lines, ConsoleStatus::Timeout);
@@ -2675,20 +2826,31 @@ fn read_console_response(
         if rem.is_zero() {
             return (lines, ConsoleStatus::Timeout);
         }
+        if total == MAX_CONSOLE_RESPONSE_BYTES {
+            return (lines, ConsoleStatus::Overflow);
+        }
         if reader.get_ref().set_read_timeout(Some(rem)).is_err() {
             return (lines, ConsoleStatus::Error);
         }
-        let mut buf = Vec::new();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => return (lines, ConsoleStatus::Eof),
-            Ok(n) => {
-                total += n;
-                if total > MAX_CONSOLE_RESPONSE_BYTES {
+        // One fill per deadline check, even for a peer that never sends LF.
+        match reader.fill_buf() {
+            Ok([]) => return (lines, ConsoleStatus::Eof),
+            Ok(chunk) => {
+                let newline = chunk.iter().position(|&b| b == b'\n');
+                let n = newline.map_or(chunk.len(), |i| i + 1);
+                if n > MAX_CONSOLE_RESPONSE_BYTES - total {
                     return (lines, ConsoleStatus::Overflow);
+                }
+                total += n;
+                buf.extend_from_slice(&chunk[..n]);
+                reader.consume(n);
+                if newline.is_none() {
+                    continue;
                 }
                 let decoded = String::from_utf8_lossy(&buf).trim().to_owned();
                 let is_ok = decoded == "OK" || decoded.starts_with("OK:");
                 let is_ko = decoded.starts_with("KO:");
+                buf.clear();
                 lines.push(decoded);
                 if is_ok {
                     return (lines, ConsoleStatus::Ok);
@@ -2882,7 +3044,11 @@ impl WorldDriver for AndroidDriver {
             warnings.push(msg);
         }
 
-        let (readiness, ready, supported_steps) = if effective_accel {
+        let has_avd = supported_runtimes.iter().any(|r| r.starts_with("avd:"));
+        if !has_avd {
+            warnings.push("No compatible AVD with verified local boot files was found.".to_owned());
+        }
+        let (readiness, ready, supported_steps) = if effective_accel && has_avd {
             (
                 DriverReadiness::Ready,
                 true,
@@ -2925,7 +3091,7 @@ impl WorldDriver for AndroidDriver {
                     .to_owned(),
                 "Android Keystore / Keychain hardware-backed credentials are excluded from app-container captures."
                     .to_owned(),
-                "AVD Quick Boot snapshots (device_snapshot_tag) are host/ABI/image-bound and non-portable."
+                "Quick Boot requires local RAM and raw disks within the snapshot tag. External overlays and parent snapshots are unsupported."
                     .to_owned(),
             ],
             warnings,
@@ -3049,7 +3215,7 @@ impl WorldDriver for AndroidDriver {
             list_timeout,
             DEFAULT_STDIO_LIMIT,
         )?;
-        if list_out.status_code != Some(0) {
+        if list_out.status_code != Some(0) || list_out.stdout_truncated {
             return Err(err(
                 DriverErrorCode::CommandFailed,
                 format!(
@@ -3068,6 +3234,9 @@ impl WorldDriver for AndroidDriver {
             ));
         }
 
+        if !self.avd_is_compatible_on_disk(&req.selector.name) {
+            return Err(unsupported_image());
+        }
         let mut warnings = Vec::new();
         let gpu_mode = if let Some(mode) = &req.gpu_mode {
             mode.clone()
@@ -3244,11 +3413,23 @@ impl WorldDriver for AndroidDriver {
             validate_android_package(expected_pkg, DriverErrorCode::InvalidInput)?;
         }
         let deadline = Instant::now() + timeout;
-        let abs_apk = validate_and_inspect_apk(artifact_path, expected_bundle_id)?;
+        let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-apk")?;
+        let dir = cow::directory(work.path(), false)?;
+        let staged = stage_and_inspect_apk(artifact_path, expected_bundle_id, &dir, deadline)?;
+        let abs_apk = std::path::absolute(work.path().join("app.apk"))?;
+        let apk_arg = abs_apk.to_str().ok_or_else(|| {
+            err(
+                DriverErrorCode::InvalidArtifact,
+                "private APK staging path must be UTF-8",
+                None,
+            )
+        })?;
 
         let adb = self.require_adb()?;
         let dev = self.resolve_running_device(&adb, selector, deadline)?;
 
+        let install_dir = cow::directory(work.path(), false)?;
+        cow::ensure_owned(&install_dir, OsStr::new("app.apk"), &staged)?;
         let install_timeout = remaining_budget(deadline, timeout)?;
         // Never pass `--` before `<abs_apk>`: `adb` forwards `--` to `pm` before `-S`.
         let out = self.run_cmd(
@@ -3258,7 +3439,7 @@ impl WorldDriver for AndroidDriver {
                 dev.serial.clone(),
                 "install".to_owned(),
                 "-r".to_owned(),
-                abs_apk.to_string_lossy().into_owned(),
+                apk_arg.to_owned(),
             ],
             None,
             0,
@@ -3493,53 +3674,19 @@ impl WorldDriver for AndroidDriver {
             });
         };
 
-        let mut killed = false;
-        if self.config.console_shutdown_enabled {
-            match self.kill_bound_console(&target.serial, &target.avd_name, deadline) {
-                ConsoleKillResult::Killed => killed = true,
-                ConsoleKillResult::ConnectionRefused => {}
-                ConsoleKillResult::Failed(e) => return Err(e),
-            }
+        if !self.config.console_shutdown_enabled
+            || expected
+                .as_ref()
+                .and_then(|id| id.transport_id.as_ref())
+                .is_none()
+        {
+            return Err(unconfirmed_err(
+                DriverErrorCode::UnconfirmedEffect,
+                "shutdown requires a confirmed transport ID and a bound emulator console",
+                None,
+            ));
         }
-
-        if !killed {
-            // Re-check live ADB inventory before ADB-mediated shutdown (covers
-            // mock ToolRunner or emulators that already exited).
-            let post_inv = self.scan_adb_inventory(&adb, deadline)?;
-            let still_running = post_inv.resolved.iter().find(|d| {
-                d.serial == target.serial
-                    && d.avd_name == target.avd_name
-                    && target
-                        .transport_id
-                        .as_ref()
-                        .is_none_or(|t| d.transport_id.as_deref() == Some(t.as_str()))
-            });
-            if let Some(live) = still_running {
-                let mut kill_args = Vec::new();
-                if let Some(tid) = &live.transport_id {
-                    kill_args.push("-t".to_owned());
-                    kill_args.push(tid.clone());
-                } else {
-                    kill_args.push("-s".to_owned());
-                    kill_args.push(live.serial.clone());
-                }
-                kill_args.push("emu".to_owned());
-                kill_args.push("kill".to_owned());
-                let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
-                let out = self.run_cmd(&adb, kill_args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
-                if out.status_code != Some(0) {
-                    return Err(unconfirmed_err(
-                        DriverErrorCode::CommandFailed,
-                        format!(
-                            "adb emu kill failed for '{}': {}",
-                            live.serial,
-                            sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                        ),
-                        None,
-                    ));
-                }
-            }
-        }
+        self.kill_bound_console(&adb, &target, deadline)?;
 
         // Poll until `(serial, transport_id)` disappears from `adb devices -l`.
         loop {
@@ -3643,10 +3790,12 @@ impl WorldDriver for AndroidDriver {
 // Bounded in-memory APK ZIP + binary AndroidManifest.xml (AXML) inspection
 // ============================================================================
 
-fn validate_and_inspect_apk(
+fn stage_and_inspect_apk(
     artifact_path: &Path,
     expected_bundle_id: Option<&str>,
-) -> DriverResult<PathBuf> {
+    dir: &File,
+    deadline: Instant,
+) -> DriverResult<File> {
     let raw_bytes = artifact_path.as_os_str().as_bytes();
     if raw_bytes.is_empty()
         || raw_bytes.contains(&0)
@@ -3689,7 +3838,7 @@ fn validate_and_inspect_apk(
             None,
         )
     })?;
-    let mut apk_file = cow::regular(&parent_dir, file_name).map_err(|_| {
+    let source = cow::regular(&parent_dir, file_name).map_err(|_| {
         err(
             DriverErrorCode::InvalidArtifact,
             "APK artifact must be a regular non-symlink file",
@@ -3697,6 +3846,36 @@ fn validate_and_inspect_apk(
         )
     })?;
 
+    // Inspect only the private copy. A rename or in-place edit of the
+    // caller's file during device discovery cannot change adb's input.
+    let mut apk_file = cow::create_file(dir, OsStr::new("app.apk"))?;
+    let size = source.metadata()?.len();
+    if size > 4 * 1024 * 1024 * 1024 {
+        return Err(err(
+            DriverErrorCode::InvalidArtifact,
+            "APK exceeds 4 GiB staging limit",
+            None,
+        ));
+    }
+    let space = rustix::fs::fstatvfs(dir).map_err(io::Error::from)?;
+    if size > space.f_bavail.saturating_mul(space.f_frsize) {
+        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+    }
+    let mut input = source.take(size);
+    let mut buf = [0; 64 * 1024];
+    while input.limit() != 0 {
+        remaining_budget(deadline, Duration::MAX)?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Err(err(
+                DriverErrorCode::InvalidArtifact,
+                "APK truncated while staging",
+                None,
+            ));
+        }
+        apk_file.write_all(&buf[..n])?;
+    }
+    cow::set_mode(&apk_file, 0o400)?;
     let package = inspect_apk_package(&mut apk_file)?;
     if let Some(expected) = expected_bundle_id
         && package != expected
@@ -3708,14 +3887,7 @@ fn validate_and_inspect_apk(
         ));
     }
 
-    let abs_parent = parent_path.canonicalize().map_err(|_| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "failed to canonicalize APK parent directory",
-            None,
-        )
-    })?;
-    Ok(abs_parent.join(file_name))
+    Ok(apk_file)
 }
 
 fn read_u16_le(data: &[u8], off: usize) -> DriverResult<u16> {
@@ -4452,22 +4624,30 @@ fn tar_cstr(field: &[u8]) -> DriverResult<&str> {
 fn parse_pax_records(data: &[u8]) -> DriverResult<(Option<String>, Option<u64>)> {
     let mut path = None;
     let mut size = None;
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let space = data[pos..]
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let space = remaining
             .iter()
             .position(|&b| b == b' ')
             .ok_or_else(|| violation("malformed PAX record"))?;
-        let len_str = std::str::from_utf8(&data[pos..pos + space])
-            .map_err(|_| violation("malformed PAX record length"))?;
-        let rec_len: usize = len_str
-            .parse()
-            .map_err(|_| violation("invalid PAX record length"))?;
-        if rec_len == 0 || pos + rec_len > data.len() || data[pos + rec_len - 1] != b'\n' {
-            return Err(violation("truncated PAX record"));
-        }
-        let body = std::str::from_utf8(&data[pos + space + 1..pos + rec_len - 1])
-            .map_err(|_| violation("non-UTF-8 PAX record"))?;
+        let (digits, _) = remaining
+            .split_at_checked(space)
+            .ok_or_else(|| violation("malformed PAX length"))?;
+        let rec_len = std::str::from_utf8(digits)
+            .ok()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| violation("invalid PAX record length"))?;
+        let (record, tail) = remaining
+            .split_at_checked(rec_len)
+            .ok_or_else(|| violation("truncated PAX record"))?;
+        let body = record
+            .strip_prefix(digits)
+            .and_then(|s| s.strip_prefix(b" "))
+            .and_then(|s| s.strip_suffix(b"\n"))
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .ok_or_else(|| violation("invalid PAX record body"))?;
+        remaining = tail;
         if let Some((k, v)) = body.split_once('=') {
             match k {
                 "path" => path = Some(v.to_owned()),
@@ -4480,7 +4660,6 @@ fn parse_pax_records(data: &[u8]) -> DriverResult<(Option<String>, Option<u64>)>
                 _ => {}
             }
         }
-        pos += rec_len;
     }
     Ok((path, size))
 }
