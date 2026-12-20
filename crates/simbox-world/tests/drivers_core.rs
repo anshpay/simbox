@@ -66,6 +66,7 @@ struct Mock {
     report_id: SafeSegment,
     report_backend: BackendKind,
     verified: bool,
+    offline: bool,
     root: PathBuf,
     calls: AtomicUsize,
     failure: Mutex<Option<DriverError>>,
@@ -81,6 +82,7 @@ impl Mock {
             report_id: id(name),
             report_backend: backend,
             verified: true,
+            offline: false,
             root: PathBuf::new(),
             calls: AtomicUsize::new(0),
             failure: Mutex::new(None),
@@ -102,6 +104,9 @@ impl WorldDriver for Mock {
     }
     fn probe(&self, _: Instant) -> CapabilityReport {
         let mut r = CapabilityReport::unavailable(self, true, "fixture");
+        if self.offline {
+            return r;
+        }
         r.node.id = self.report_id.clone();
         r.node.backend = self.report_backend;
         r.node.ready = true;
@@ -331,26 +336,36 @@ fn android_rejects_teardown_for_x86sim_identity() {
 }
 
 #[test]
-fn x86sim_stub_has_no_steps_and_no_effects() {
-    let driver = x86sim::X86SimDriver::new_default();
-    assert_eq!(
-        driver.teardown(&teardown("a")).unwrap_err().code,
-        DriverErrorCode::CapabilityUnsupported
-    );
+fn unavailable_driver_has_no_steps_and_cannot_route_boot() {
+    let mut driver = Mock::new("offline", LinuxX86Sim);
+    driver.offline = true;
     let registry = DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap();
     let reports = registry.probe_all(deadline());
     assert_eq!(reports.len(), 1);
     let report = &reports[0];
     assert_eq!(report.node.backend, LinuxX86Sim);
     assert!(!report.node.ready && report.node.supported_steps.is_empty());
-    assert!(matches!(
-        report.readiness,
-        DriverReadiness::Offline | DriverReadiness::Unsupported
-    ));
+    assert_eq!(report.readiness, DriverReadiness::Offline);
     assert!(report.licensing_notice.is_some());
     assert_eq!(
         route(&registry, Boot, &PolicyConfig::default()),
         Err(DriverErrorCode::MissingCapability)
+    );
+}
+
+#[test]
+fn x86sim_teardown_rejects_device_outside_configured_root() {
+    // The implemented driver must reject /devices/a outside its configured root.
+    let driver = x86sim::X86SimDriver::with_config(x86sim::X86SimConfig {
+        host_os: "linux".into(),
+        host_arch: "x86_64".into(),
+        x86sim_binary: Some("/unused/x86sim".into()),
+        x86sim_data_dir: "/fixture/x86sim".into(),
+        ..x86sim::X86SimConfig::default_host()
+    });
+    assert_eq!(
+        driver.teardown(&teardown("a")).unwrap_err().code,
+        DriverErrorCode::IdentityMismatch
     );
 }
 
