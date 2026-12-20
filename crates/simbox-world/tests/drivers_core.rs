@@ -144,6 +144,14 @@ impl WorldDriver for Mock {
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         let mut manifest = DriverCaptureManifest::new(self.backend, &req.bundle_id);
         manifest.defaults = Some(BTreeMap::new());
+        if let Some(tag) = &req.device_snapshot_tag {
+            manifest.quick_boot = Some(QuickBootPin {
+                qb_tag: id(tag),
+                qb_image_sha256: Sha256Digest::of(b"image"),
+                qb_payload_sha256: Sha256Digest::of(b"payload"),
+                payloads: BTreeMap::new(),
+            });
+        }
         let stage = self.root.join("capture");
         let stats = stage_container(
             &self.root.join("app"),
@@ -527,6 +535,15 @@ fn android_active_grants_and_selectors_cannot_cross_slots() {
 
 #[test]
 fn an_app_restore_cannot_refresh_the_android_transport() {
+    assert_unverified_rotation_rejected(None);
+}
+
+#[test]
+fn quick_boot_metadata_without_console_verification_cannot_refresh_the_android_transport() {
+    assert_unverified_rotation_rejected(Some("checkpoint"));
+}
+
+fn assert_unverified_rotation_rejected(tag: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
     let store = WorldStore::open(tmp.path().join("store")).unwrap();
     let mut driver = Mock::new("android", Android);
@@ -556,12 +573,21 @@ fn an_app_restore_cannot_refresh_the_android_transport() {
                 selector: original.selector(),
                 bundle_id: BUNDLE.into(),
                 epoch_ms: 1,
-                device_snapshot_tag: None,
+                device_snapshot_tag: tag.map(str::to_owned),
                 timeout: TIMEOUT,
                 quiesce_timeout: TIMEOUT,
             },
         )
         .unwrap();
+    assert_eq!(
+        store
+            .inspect(&capture.snapshot_digest.to_string())
+            .unwrap()
+            .metadata
+            .get("simbox.driver.android.qb_tag")
+            .map(String::as_str),
+        tag
+    );
     let req = RestoreRequest {
         selector: original.selector(),
         bundle_id: BUNDLE.into(),

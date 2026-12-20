@@ -1757,6 +1757,41 @@ fn quick_boot_rotation_refuses_a_different_avd_on_the_same_serial() {
 }
 
 #[test]
+fn refused_quick_boot_console_allows_clean_lease_release_before_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let capture = driver
+        .capture(&store, &capture_request(Some("qb-refused")))
+        .unwrap();
+
+    let (_socket, serial) = refused_console();
+    state.lock().unwrap().devices[0].serial = serial.clone();
+    let mut request = restore_request(capture.snapshot_digest);
+    request.selector = pixel_selector(&serial);
+    let identity = request.selector.expected_identity.as_ref().unwrap();
+    let root = tmp.path().join("driver-leases");
+    let mut coordinator = LeaseCoordinator::open_local(&root, &driver, identity).unwrap();
+    let mut lease = coordinator
+        .acquire_for_restore(
+            &driver,
+            &request.selector,
+            RunId::new("restore").unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    let error = lease.restore(&store, &request).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::IoError);
+    assert!(error.message.contains("cannot bind emulator console"));
+    assert!(!error.ownership_unconfirmed);
+    assert!(!error.requires_reconciliation());
+    lease.release().unwrap();
+    assert!(matches!(
+        coordinator.snapshot().unwrap().state,
+        SlotState::Released(_)
+    ));
+}
+
+#[test]
 fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
@@ -3169,8 +3204,7 @@ fn teardown_never_falls_back_to_reusable_serial_or_transport() {
     assert_eq!(state.devices.len(), 1);
 }
 
-#[test]
-fn refused_console_connection_does_not_dispatch_adb_kill() {
+fn refused_console() -> (socket2::Socket, String) {
     // Reserve a loopback port without listening so connect must fail.
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     socket
@@ -3180,6 +3214,12 @@ fn refused_console_connection_does_not_dispatch_adb_kill() {
         "emulator-{}",
         socket.local_addr().unwrap().as_socket().unwrap().port()
     );
+    (socket, serial)
+}
+
+#[test]
+fn refused_console_connection_does_not_dispatch_adb_kill() {
+    let (_socket, serial) = refused_console();
     let tmp = tempfile::tempdir().unwrap();
     let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
         has_adb: true,

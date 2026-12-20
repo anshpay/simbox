@@ -2412,7 +2412,15 @@ impl AndroidDriver {
             ));
         }
 
-        let mut console = self.bind_console(adb, dev, deadline)?;
+        // Unlike teardown, setup here precedes any device mutation. Both
+        // the flag and UnconfirmedEffect independently trigger recovery.
+        let mut console = self.bind_console(adb, dev, deadline).map_err(|mut error| {
+            error.ownership_unconfirmed = false;
+            if error.code == DriverErrorCode::UnconfirmedEffect {
+                error.code = DriverErrorCode::IoError;
+            }
+            error
+        })?;
         // Once load is dispatched, even a lost reply can mean the whole
         // device was restored. Never reconnect or release on uncertain state.
         let restored = self
@@ -3646,6 +3654,15 @@ impl WorldDriver for AndroidDriver {
     }
 
     fn restore(&self, store: &WorldStore, req: &RestoreRequest) -> DriverResult<RestoreOutcome> {
+        self.restore_for_lease(store, req)
+            .map(|(outcome, _)| outcome)
+    }
+
+    fn restore_for_lease(
+        &self,
+        store: &WorldStore,
+        req: &RestoreRequest,
+    ) -> DriverResult<(RestoreOutcome, Option<leased::VerifiedQuickBoot>)> {
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
             return Err(err(
                 DriverErrorCode::Timeout,
@@ -3690,7 +3707,8 @@ impl WorldDriver for AndroidDriver {
 
         let dev = self.resolve_running_device(&adb, &req.selector, deadline)?;
         if let Some(pin) = &manifest.quick_boot {
-            self.restore_mode_b(&adb, &dev, pin, permissions, warnings, deadline)
+            let outcome = self.restore_mode_b(&adb, &dev, pin, permissions, warnings, deadline)?;
+            Ok((outcome, Some(leased::VerifiedQuickBoot(pin.qb_tag.clone()))))
         } else {
             self.restore_mode_a(
                 &adb,
@@ -3702,6 +3720,7 @@ impl WorldDriver for AndroidDriver {
                 req,
                 deadline,
             )
+            .map(|outcome| (outcome, None))
         }
     }
 

@@ -392,6 +392,17 @@ pub trait WorldDriver: Send + Sync {
     /// Restore a verified `WorldStore` snapshot into the target app/device transactionally.
     fn restore(&self, store: &WorldStore, req: &RestoreRequest) -> DriverResult<RestoreOutcome>;
 
+    // The proof lives in the private leased module, so external drivers can
+    // implement restore but cannot override this hook to authorize a rebind.
+    #[doc(hidden)]
+    fn restore_for_lease(
+        &self,
+        store: &WorldStore,
+        req: &RestoreRequest,
+    ) -> DriverResult<(RestoreOutcome, Option<leased::VerifiedQuickBoot>)> {
+        self.restore(store, req).map(|outcome| (outcome, None))
+    }
+
     /// Identity-safe stop, freeze, or disposable destroy, returning kernel `Observation`.
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome>;
 

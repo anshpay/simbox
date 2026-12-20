@@ -5,6 +5,10 @@ use rustix::fs::{Mode, OFlags, openat};
 use simbox_kernel::lease::FileJournal;
 use std::{fs::File, io, os::unix::fs::MetadataExt};
 
+/// Tag verified on the same console throughout this restore. Keep this
+/// type private to the driver implementation and out of serialized outcomes.
+pub struct VerifiedQuickBoot(pub(super) SafeSegment);
+
 impl DeviceIdentity {
     /// Names, paths and transport IDs can change without creating a new device.
     pub fn lease_identity(&self) -> (&'static str, String) {
@@ -245,10 +249,10 @@ impl<J: Journal> LeaseCoordinator<J> {
         store: &WorldStore,
         request: &RestoreRequest,
     ) -> DriverResult<RestoreOutcome> {
-        let outcome = self.run_leased(driver, grant, &request.selector, |bound| {
-            bound.restore(store, request)
+        let (outcome, verified) = self.run_leased(driver, grant, &request.selector, |bound| {
+            bound.restore_for_lease(store, request)
         })?;
-        self.confirm_restore_identity(store, request, &outcome.identity)?;
+        self.confirm_restore_identity(store, request, &outcome.identity, verified)?;
         Ok(outcome)
     }
 
@@ -257,13 +261,14 @@ impl<J: Journal> LeaseCoordinator<J> {
         store: &WorldStore,
         request: &RestoreRequest,
         identity: &DeviceIdentity,
+        verified: Option<VerifiedQuickBoot>,
     ) -> DriverResult<()> {
         if identity == &self.binding.device {
             return Ok(());
         }
-        // Do not infer a device-wide restore from a changed transport alone.
-        // Check the digest-bound capture metadata even for a custom driver.
+        // Require live continuity evidence for the exact digest-bound tag.
         if let (
+            Some(VerifiedQuickBoot(tag)),
             DeviceIdentity::Android {
                 avd_name,
                 serial,
@@ -274,7 +279,7 @@ impl<J: Journal> LeaseCoordinator<J> {
                 serial: restored_serial,
                 transport_id: Some(_),
             },
-        ) = (&self.binding.device, identity)
+        ) = (verified, &self.binding.device, identity)
             && avd_name == restored_avd
             && serial == restored_serial
             && identity.valid_for(self.binding.backend)
@@ -283,7 +288,8 @@ impl<J: Journal> LeaseCoordinator<J> {
                 .is_ok_and(|manifest| {
                     manifest
                         .metadata
-                        .contains_key("simbox.driver.android.qb_tag")
+                        .get("simbox.driver.android.qb_tag")
+                        .is_some_and(|value| value == tag.as_str())
                 })
         {
             self.binding.device = identity.clone();
