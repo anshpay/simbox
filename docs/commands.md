@@ -101,12 +101,21 @@ Disconnect the device or stop the emulator and confirm its serial is absent from
 **original** identity, including the old `transport_id`. Wait for success before reconnecting
 and acquiring a new lease with the current identity.
 
-After an interrupted x86sim restore, keep the device stopped. Check
-`$SIMBOX_HOME/x86sim/freeze/<uuid>.restoring` for the bundle, stage and backup names.
-Repair or verify the live `app-state/<bundle_id>` directory. Sync the contents of every
-repaired file, then sync all affected directories from the deepest nested directory up
-through the bundle directory and its `app-state` parent. Only after all syncs succeed,
-remove the restore intent and sync the `freeze` directory. Then run
+After an interrupted x86sim restore, keep the device stopped. Check both records in
+`$SIMBOX_HOME/x86sim/freeze/` for the original device UUID.
+
+- `<uuid>.restoring` is the restore intent. Its presence always blocks reuse.
+- `<uuid>.restoring-removal` holds a copy of the intent while removal is pending.
+  It blocks reuse even if the original intent is missing or the marker is unreadable.
+  Only the exact text `confirmed` followed by a single newline means the driver durably
+  removed the intent. This marker can remain and never overrides a present intent.
+
+Use the intent or its pending copy to identify the bundle, stage and backup. Verify or
+repair the live `app-state/<bundle_id>` directory. Sync every repaired file, then sync
+all affected directories from the deepest nested directory up through the bundle and
+its `app-state` parent. If verification or any sync fails, leave both records in place.
+Only after verifying the repair is durable, remove any remaining intent and pending
+removal marker for that UUID and sync the `freeze` directory. Then run
 `simbox driver reconcile --identity "$identity"` with the original identity.
 
 MCP takes identity and policy as JSON objects. Both interfaces return the same driver errors.

@@ -380,6 +380,7 @@ struct FakeAndroidState {
     /// Count of `emu kill` invocations
     kill_calls: usize,
     fail_inventory: bool,
+    timeout_boot_query: bool,
 }
 
 struct FakeAndroidRunner {
@@ -486,6 +487,12 @@ impl ToolRunner for FakeAndroidRunner {
                     }
                 }
                 ["-s", serial, "shell", "getprop", "sys.boot_completed"] => {
+                    if s.timeout_boot_query {
+                        return Err(DriverError::new(
+                            DriverErrorCode::Timeout,
+                            "injected boot completion timeout",
+                        ));
+                    }
                     if let Some(d) = s.devices.iter().find(|d| d.serial == *serial) {
                         ok_out(if d.boot_completed { "1\n" } else { "0\n" })
                     } else {
@@ -1635,19 +1642,14 @@ fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
     let capture = driver
         .capture(&store, &capture_request(Some("qb-recovery")))
         .unwrap();
-    {
-        let mut state = state.lock().unwrap();
-        state.devices[0].boot_completed = false;
-    }
+    state.lock().unwrap().timeout_boot_query = true;
 
     let identity = pixel_selector("emulator-5554")
         .expected_identity
         .clone()
         .unwrap();
     let root = tmp.path().join("driver-leases");
-    let mut request = restore_request(capture.snapshot_digest);
-    request.timeout = Duration::from_millis(20);
-    request.quiesce_timeout = Duration::from_millis(20);
+    let request = restore_request(capture.snapshot_digest);
     {
         let writer = LeaseCoordinator::open_local(&root, &driver, &identity).unwrap();
         let lease = writer
@@ -1659,7 +1661,24 @@ fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
             )
             .unwrap();
         let error = lease.restore(&store, &request).unwrap_err();
+        let mut state = state.lock().unwrap();
+        state.timeout_boot_query = false;
+        let mut commands = state.recorded_cmds.iter();
+        let load = [
+            "adb",
+            "-t",
+            "9",
+            "emu",
+            "avd",
+            "snapshot",
+            "load",
+            "qb-recovery",
+        ];
+        let poll = ["adb", "-t", "9", "shell", "getprop", "sys.boot_completed"];
+        assert!(commands.any(|cmd| cmd == &load));
+        assert!(commands.any(|cmd| cmd == &poll));
         assert_eq!(error.code, DriverErrorCode::Timeout);
+        assert!(error.message.contains("injected boot completion timeout"));
         assert!(error.ownership_unconfirmed);
     }
 
@@ -1668,11 +1687,10 @@ fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
         recovery.snapshot().unwrap().state,
         SlotState::Recovering(_)
     ));
-    assert!(
-        recovery
-            .reconcile_recovering(&driver, &request.selector, deadline())
-            .is_err()
-    );
+    assert!(matches!(
+        recovery.reconcile_recovering(&driver, &request.selector, deadline()),
+        Err(err) if err.code == DriverErrorCode::LeaseFenced
+    ));
     assert!(matches!(
         recovery.snapshot().unwrap().state,
         SlotState::Recovering(_)

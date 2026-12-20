@@ -622,7 +622,12 @@ impl X86SimDriver {
             return Err(unconfirmed(DriverError::new(
                 DriverErrorCode::UnconfirmedEffect,
                 format!(
-                    "inspect {uuid}.restoring and repair or confirm the app container before reuse"
+                    "Keep the device stopped. Inspect {uuid}.restoring and {uuid}.restoring-removal \
+                     in x86sim/freeze. The intent and any pending removal marker block reuse. \
+                     A marker containing only 'confirmed' and a newline can stay. Verify the app \
+                     container and sync repaired files and all affected directories through \
+                     app-state before removing the intent and any pending marker. Then sync \
+                     the freeze directory."
                 ),
             )));
         }
@@ -2555,18 +2560,11 @@ impl WorldDriver for X86SimDriver {
                     // Either no rename happened or the original was rolled back.
                     // A rollback must also be durable before dropping the intent.
                     let mut original = err;
-                    if let Err(cleanup) = self
-                        .container_io
-                        .sync_parent(&app_state_fd)
-                        .map_err(|e| unconfirmed(e.into()))
-                    {
-                        original.ownership_unconfirmed |= cleanup.ownership_unconfirmed;
-                        original.message.push_str(&format!(
-                            "; rollback directory sync failed while preserving original error: {cleanup}"
-                        ));
-                        if original.hint.is_none() {
-                            original.hint = cleanup.hint;
-                        }
+                    if let Err(sync) = self.container_io.sync_parent(&app_state_fd) {
+                        original
+                            .message
+                            .push_str(&format!("; rollback directory sync failed: {sync}"));
+                        return Err(unconfirmed(original));
                     }
                     if let Err(cleanup) = clear_intent() {
                         original.ownership_unconfirmed |= cleanup.ownership_unconfirmed;

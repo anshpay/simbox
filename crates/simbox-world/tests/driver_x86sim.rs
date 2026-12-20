@@ -3606,7 +3606,8 @@ fn fallback_restore_clears_intent_after_synced_commit_or_rollback()
 }
 
 #[test]
-fn restore_rollback_reports_original_error_when_cleanup_sync_also_fails() {
+fn restore_rollback_reports_original_error_when_cleanup_sync_also_fails()
+-> Result<(), Box<dyn std::error::Error>> {
     struct CleanupFailure;
     impl ContainerIo for CleanupFailure {
         fn try_exchange(&self, parent: &fs::File, staged: &str, _: &str) -> io::Result<bool> {
@@ -3623,12 +3624,50 @@ fn restore_rollback_reports_original_error_when_cleanup_sync_also_fails() {
 
     let f = Fixture::new("stopped");
     let req = f.restore_request();
+    let identity = req.selector.expected_identity.as_ref().ok_or("identity")?;
+    let root = f.env.simbox_home.join("driver-leases");
+    let journal = f.record_path().with_extension("restoring");
+    let parent = f.env.device_dir("phone").join("app-state");
+    let data = parent.join(BUNDLE_ID).join("Documents/test");
+    fs::write(&data, "old")?;
     let driver = f.driver.with_container_io(Arc::new(CleanupFailure));
-    let error = driver.restore(&f.store, &req).unwrap_err();
-    assert_eq!(error.code, DriverErrorCode::IoError);
-    assert!(error.message.contains("rolled back cleanly"));
-    assert!(error.message.contains("rollback directory sync failed"));
-    assert!(error.ownership_unconfirmed);
+    {
+        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let lease = writer.acquire_for_restore(
+            &driver,
+            &req.selector,
+            RunId::new("restore")?,
+            deadline(),
+        )?;
+        let error = lease.restore(&f.store, &req).unwrap_err();
+        assert_eq!(error.code, DriverErrorCode::IoError);
+        assert!(error.message.contains("rolled back cleanly"));
+        assert!(error.message.contains("rollback directory sync failed"));
+        assert!(error.message.contains("injected rollback sync failure"));
+        assert!(error.ownership_unconfirmed);
+    }
+    assert!(journal.is_file());
+    let observe =
+        || driver.observe_lease_state(&req.selector, &seg("slot"), MonotonicGen::ZERO, deadline());
+    assert_eq!(observe()?.observation, Observation::Unknown);
+    let recovery = LeaseCoordinator::open_local(&root, &driver, identity)?;
+    assert!(matches!(
+        recovery.snapshot()?.state,
+        SlotState::Recovering(_)
+    ));
+    assert!(matches!(
+        recovery.reconcile_recovering(&driver, &req.selector, deadline()),
+        Err(err) if err.code == DriverErrorCode::LeaseFenced
+    ));
+
+    assert_eq!(fs::read_to_string(data)?, "old");
+    fs::File::open(parent)?.sync_all()?;
+    assert_eq!(observe()?.observation, Observation::Unknown);
+    fs::remove_file(&journal)?;
+    fs::File::open(journal.parent().ok_or("freeze directory")?)?.sync_all()?;
+    recovery.reconcile_recovering(&driver, &req.selector, deadline())?;
+    assert_eq!(recovery.snapshot()?.state, SlotState::Idle);
+    Ok(())
 }
 
 #[test]
@@ -3745,6 +3784,14 @@ fn failed_restore_republication_leaves_independent_recovery_evidence()
     let marker = freeze_dir.join(format!("{UUID_A}.restoring-removal"));
     assert!(marker.is_file(), "independent recovery marker must remain");
     fs::set_permissions(&freeze_dir, fs::Permissions::from_mode(0o700))?;
+
+    let blocked = driver.restore(&f.store, &req).unwrap_err();
+    assert_eq!(blocked.code, DriverErrorCode::UnconfirmedEffect);
+    assert!(
+        blocked
+            .message
+            .contains(&format!("{UUID_A}.restoring-removal"))
+    );
 
     let recovery = LeaseCoordinator::open_local(&root, &driver, identity)?;
     assert!(
