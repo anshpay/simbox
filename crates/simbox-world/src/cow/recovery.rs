@@ -84,9 +84,12 @@ fn empty_reservations_and_inaccessible_stages_are_recoverable() -> io::Result<()
     let empty = forks.join(format!("{NEW}{:032x}", 1));
     fs::create_dir(&empty)?;
     fs::write(empty.join("keep"), b"unclaimed")?;
-    assert!(store.recover_staging().is_err());
-    fs::remove_file(empty.join("keep"))?;
     let parent = File::open(&forks)?;
+    assert_eq!(
+        reap(&parent).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    fs::remove_file(empty.join("keep"))?;
     let (guard, mut stage) = Stage::for_store(&parent)?;
     super::create_file(&stage.dir, "partial".as_ref())?;
     stage
@@ -94,7 +97,9 @@ fn empty_reservations_and_inaccessible_stages_are_recoverable() -> io::Result<()
         .set_permissions(fs::Permissions::from_mode(0o200))?;
     stage.remove = false;
     drop(stage);
-    drop(guard);
+    // A concurrent test can fork before close, retaining the shared lock
+    // until exec. End this simulated writer explicitly before recovery.
+    guard.unlock()?;
     assert_eq!(store.recover_staging()?, 2);
     assert!(names(&parent)?.is_empty());
     Ok(())
