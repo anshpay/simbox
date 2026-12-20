@@ -148,14 +148,18 @@ impl MockState {
     }
 }
 
+type CommandHook = Arc<dyn Fn(&CommandSpec) + Send + Sync>;
+
 #[derive(Clone)]
 struct MockRunner {
+    before_command: Option<CommandHook>,
     state: Arc<Mutex<MockState>>,
 }
 
 impl MockRunner {
     fn new(state: MockState) -> Self {
         Self {
+            before_command: None,
             state: Arc::new(Mutex::new(state)),
         }
     }
@@ -179,6 +183,9 @@ impl ToolRunner for MockRunner {
     }
 
     fn run(&self, spec: &CommandSpec) -> simbox_world::drivers::DriverResult<CommandOutput> {
+        if let Some(hook) = &self.before_command {
+            hook(spec);
+        }
         let prog = spec
             .program
             .file_name()
@@ -722,7 +729,7 @@ fn capture_and_atomic_restore_round_trip_excludes_keychain_and_wipes_stale_wal()
     assert_eq!(cap.copy_stats.reflink_files, 0);
     assert!(cap.copy_stats.copy_files > 0);
 
-    // Verify terminate ran BEFORE get_app_container
+    // Resolve the lock target before quiescing the app.
     let calls = runner.calls();
     let term_pos = calls
         .iter()
@@ -735,8 +742,8 @@ fn capture_and_atomic_restore_round_trip_excludes_keychain_and_wipes_stale_wal()
         })
         .expect("get_app_container must be called");
     assert!(
-        term_pos < cont_pos,
-        "app must be terminated before container capture"
+        cont_pos < term_pos,
+        "container lookup must precede termination"
     );
 
     // Mutate live container: corrupt DB, plant stale WAL, delete state.json.
@@ -1476,6 +1483,59 @@ fn container_fixture(tmp: &TempDir) -> (PathBuf, WorldStore, MockRunner, MacNati
 }
 
 #[test]
+fn capture_and_restore_exclude_launch_at_termination() {
+    let tmp = TempDir::new().unwrap();
+    let (_, store, mut runner, launcher) = container_fixture(&tmp);
+    let competing = darwin_driver(runner.clone(), tmp.path());
+    runner.before_command = Some(Arc::new(move |spec| {
+        if spec.args.get(1).is_some_and(|arg| arg == "terminate") {
+            let error = competing
+                .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
+                .unwrap_err();
+            assert_eq!(error.code, DriverErrorCode::IoError);
+            assert_eq!(
+                error
+                    .source
+                    .as_ref()
+                    .unwrap()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }));
+    let driver = darwin_driver(runner.clone(), tmp.path());
+    let cap = driver.capture(&store, &capture_request()).unwrap();
+    launcher
+        .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
+        .unwrap();
+    driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: primary_selector(),
+                bundle_id: BUNDLE_UNDERSCORE.into(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    launcher
+        .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
+        .unwrap();
+    let calls = runner.calls();
+    let effects: Vec<_> = calls
+        .iter()
+        .filter_map(|(_, args)| args.get(1).map(String::as_str))
+        .filter(|arg| matches!(*arg, "terminate" | "launch"))
+        .collect();
+    assert_eq!(effects, ["terminate", "launch", "terminate", "launch"]);
+}
+
+#[test]
 fn oversized_operation_and_quiescence_timeouts_do_not_panic() {
     let tmp = TempDir::new().unwrap();
     let (_, store, runner, driver) = container_fixture(&tmp);
@@ -1819,6 +1879,98 @@ fn screenshot_requires_exact_zlib_stream_and_valid_adam7_scanlines() {
             .code,
         DriverErrorCode::InvalidArtifact
     );
+}
+
+#[test]
+fn lost_delete_ack_retires_only_after_reopen_and_confirmed_absence() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("leases/local-mac-native").join(UDID_CLONE);
+    let intent = dir.join("deleting.json");
+    let mut runner = MockRunner::new(MockState::genuine_apple_silicon());
+    runner.before_command = Some(Arc::new(move |spec| {
+        if spec.args.get(1).is_some_and(|arg| arg == "delete") {
+            assert!(intent.is_file());
+        }
+    }));
+    let driver = darwin_driver(runner.clone(), tmp.path());
+    let name = seg("disposable");
+    let id = driver
+        .clone_simulator(&primary_selector(), &name, TIMEOUT)
+        .unwrap();
+    let selector = DeviceSelector {
+        name,
+        expected_identity: Some(id.clone()),
+    };
+    let clone = {
+        let mut state = runner.state.lock().unwrap();
+        state.inventory_override = Some(("delete", String::new(), true));
+        state.devices[1].state = "Booted".into();
+        state.devices[1].clone()
+    };
+    let lease = driver.open_clone_lease(&id).unwrap();
+    let owner = RunId::new("owner").unwrap();
+    let grant = lease
+        .coordinator()
+        .acquire_leased(&driver, &selector, owner.clone(), deadline())
+        .unwrap();
+    // Delete succeeds, but the first post-delete scan fails before retirement.
+    assert!(matches!(
+        lease.cool_and_teardown(grant, &destroy_request(selector.clone())),
+        Err(TeardownLeaseError::Uncertain(_))
+    ));
+    drop(lease);
+    assert!(dir.join("deleting.json").is_file());
+    assert!(!dir.join("deleted.json").exists());
+    let recovered = driver.open_clone_lease(&id).unwrap();
+    let coordinator = recovered.coordinator();
+    assert_eq!(
+        coordinator.snapshot().unwrap().state,
+        SlotState::Recovering(owner)
+    );
+    {
+        let mut state = runner.state.lock().unwrap();
+        state.inventory_override = None;
+        let mut reappeared = clone.clone();
+        reappeared.state = "Shutdown".into();
+        state.devices.push(reappeared);
+    }
+    assert!(
+        coordinator
+            .reconcile_recovering(&driver, &selector, deadline())
+            .is_err()
+    );
+    assert!(dir.join("deleting.json").is_file());
+    runner.state.lock().unwrap().devices.pop();
+    coordinator
+        .reconcile_recovering(&driver, &selector, deadline())
+        .unwrap();
+    assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
+    assert!(dir.join("deleted.json").is_file());
+    assert!(!dir.join("deleting.json").exists());
+    let observe = || {
+        driver.observe_lease_state(
+            &selector,
+            &seg(UDID_CLONE),
+            MonotonicGen::new(7),
+            deadline(),
+        )
+    };
+    assert_eq!(
+        observe().unwrap().observation,
+        Observation::AllEffectsCleared
+    );
+    runner.state.lock().unwrap().devices.push(clone);
+    assert_eq!(observe().unwrap_err().code, DriverErrorCode::LeaseFenced);
+    assert_eq!(
+        runner
+            .calls()
+            .iter()
+            .filter(|(_, args)| args.get(1).is_some_and(|arg| arg == "delete"))
+            .count(),
+        1
+    );
+    drop(recovered);
+    assert!(driver.open_clone_lease(&id).is_err());
 }
 
 #[test]

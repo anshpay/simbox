@@ -432,15 +432,67 @@ impl MacNativeDriver {
         Ok(())
     }
 
-    fn verify_clone_record(&self, dir: &File, identity: &DeviceIdentity) -> DriverResult<bool> {
-        let retired = retired_binding(dir)?;
-        let name = if retired {
-            "deleted.json"
+    fn verify_clone_record(
+        &self,
+        dir: &File,
+        identity: &DeviceIdentity,
+    ) -> DriverResult<CloneRecord> {
+        let mut record = None;
+        for candidate in [
+            CloneRecord::Active,
+            CloneRecord::Deleting,
+            CloneRecord::Deleted,
+        ] {
+            match cow::kind(dir, candidate.name().as_ref()) {
+                Ok(_) if record.is_some() => {
+                    return Err(DriverError::new(
+                        DriverErrorCode::LeaseFenced,
+                        "conflicting clone bindings",
+                    ));
+                }
+                Ok(_) => record = Some(candidate),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let record = record.ok_or_else(|| {
+            DriverError::new(DriverErrorCode::LeaseFenced, "missing clone binding")
+        })?;
+        self.verify_binding(dir, record.name(), identity)?;
+        Ok(record)
+    }
+
+    // An interrupted delete may have succeeded. Never replay it against a
+    // possibly reused UDID, even if the name and Shutdown state still match.
+    fn confirm_deletion(
+        &self,
+        dir: &File,
+        record: CloneRecord,
+        xcrun: &Path,
+        udid: &str,
+        deadline: Instant,
+    ) -> DriverResult<Observation> {
+        let devices = self
+            .list_sim_devices(xcrun, deadline)
+            .map_err(unconfirmed)?;
+        if devices.iter().any(|d| d.udid.eq_ignore_ascii_case(udid)) {
+            return Err(unconfirmed(DriverError::new(
+                if record == CloneRecord::Deleted {
+                    DriverErrorCode::LeaseFenced
+                } else {
+                    DriverErrorCode::UnconfirmedEffect
+                },
+                "clone UDID present after deletion intent",
+            )));
+        }
+        if record == CloneRecord::Deleting {
+            record
+                .advance(dir, CloneRecord::Deleted)
+                .map_err(|e| unconfirmed(e.into()))?;
         } else {
-            "binding.json"
-        };
-        self.verify_binding(dir, name, identity)?;
-        Ok(retired)
+            dir.sync_all().map_err(|e| unconfirmed(e.into()))?;
+        }
+        Ok(Observation::AllEffectsCleared)
     }
 
     /// Open the existing journal only. A missing, locked or damaged journal
@@ -482,11 +534,11 @@ impl MacNativeDriver {
         }
         let journal = FileJournal::lock(file, super::MAX_SIMSTATE_JSON_BYTES)
             .map_err(|e| super::map_lease_err(&e))?;
-        let retired = self.verify_clone_record(&dir, identity)?;
+        let record = self.verify_clone_record(&dir, identity)?;
         let table = LeaseFencingTable::open(slot, journal).map_err(|e| super::map_lease_err(&e))?;
         // Replay converts interrupted Cooling to Recovering. Never reopen a
         // completed deletion as an idle slot, even if its UDID reappears.
-        if retired
+        if record != CloneRecord::Active
             && !matches!(
                 table
                     .snapshot()
@@ -497,7 +549,7 @@ impl MacNativeDriver {
         {
             return Err(DriverError::new(
                 DriverErrorCode::LeaseFenced,
-                "clone has been retired",
+                "clone deletion has started",
             ));
         }
         let binding = SlotBinding {
@@ -747,6 +799,24 @@ impl MacNativeDriver {
             )
         })?;
         normalize_container_path(raw.trim_end_matches(['\r', '\n']))
+    }
+
+    fn quiesce_container(
+        &self,
+        xcrun: &Path,
+        udid: &str,
+        bundle_id: &str,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> DriverResult<(PathBuf, Container)> {
+        let path = self.get_app_container(xcrun, udid, bundle_id, deadline)?;
+        // Exclude launch_app from termination through the caller's copy or swap.
+        let container = self.lock_container(&path)?;
+        let quiesce_deadline = Instant::now()
+            .checked_add(timeout)
+            .map_or(deadline, |end| end.min(deadline));
+        self.terminate_udid(xcrun, udid, bundle_id, quiesce_deadline)?;
+        Ok((path, container))
     }
 
     fn lock_container(&self, path: &Path) -> DriverResult<Container> {
@@ -1096,14 +1166,14 @@ impl WorldDriver for MacNativeDriver {
         let xcrun = self.require_ready_xcrun(deadline)?;
         let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
 
-        let quiesce_deadline = Instant::now()
-            .checked_add(req.quiesce_timeout)
-            .map_or(deadline, |end| end.min(deadline));
-        self.terminate_udid(&xcrun, &resolved.udid, &req.bundle_id, quiesce_deadline)?;
+        let (container_path, container) = self.quiesce_container(
+            &xcrun,
+            &resolved.udid,
+            &req.bundle_id,
+            req.quiesce_timeout,
+            deadline,
+        )?;
 
-        let container_path =
-            self.get_app_container(&xcrun, &resolved.udid, &req.bundle_id, deadline)?;
-        let container = self.lock_container(&container_path)?;
         let mut warnings = Vec::new();
         let defaults = read_preferences_plist(
             &container.root,
@@ -1201,15 +1271,14 @@ impl WorldDriver for MacNativeDriver {
         };
 
         let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
-        let quiesce_deadline = Instant::now()
-            .checked_add(req.quiesce_timeout)
-            .map_or(deadline, |end| end.min(deadline));
-        self.terminate_udid(&xcrun, &resolved.udid, &req.bundle_id, quiesce_deadline)?;
+        let (_, container) = self.quiesce_container(
+            &xcrun,
+            &resolved.udid,
+            &req.bundle_id,
+            req.quiesce_timeout,
+            deadline,
+        )?;
 
-        let container_path =
-            self.get_app_container(&xcrun, &resolved.udid, &req.bundle_id, deadline)?;
-
-        let container = self.lock_container(&container_path)?;
         let swap_stats = container.replace_roots(
             &decoded_dir,
             serialized_plist
@@ -1339,23 +1408,40 @@ impl WorldDriver for MacNativeDriver {
             }
         }
 
-        let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
-        let identity = resolved.identity(&req.selector);
-
-        if req.mode == TeardownMode::DestroyDisposable {
-            let binding = self.cooling_binding.as_ref().ok_or_else(|| {
+        let destroy = if req.mode == TeardownMode::DestroyDisposable {
+            let dir = self.cooling_binding.as_ref().ok_or_else(|| {
                 DriverError::new(
                     DriverErrorCode::LeaseFenced,
                     "destroy requires a registered clone and a cooling grant",
                 )
             })?;
-            if resolved.name != req.selector.name.as_str() {
+            let Some(identity @ DeviceIdentity::CoreSimulator { udid, .. }) =
+                &req.selector.expected_identity
+            else {
                 return Err(DriverError::new(
                     DriverErrorCode::IdentityMismatch,
-                    "clone name changed",
+                    "missing clone identity",
                 ));
+            };
+            let record = self.verify_clone_record(dir, identity)?;
+            if record != CloneRecord::Active {
+                self.confirm_deletion(dir, record, &xcrun, udid, deadline)?;
+                return Ok(deleted_outcome(identity.clone()));
             }
-            self.verify_binding(binding, "binding.json", &identity)?;
+            Some(dir)
+        } else {
+            None
+        };
+        let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
+        let identity = resolved.identity(&req.selector);
+        if destroy.is_some()
+            && (resolved.name != req.selector.name.as_str()
+                || req.selector.expected_identity.as_ref() != Some(&identity))
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "clone identity changed",
+            ));
         }
 
         // Shutdown step.
@@ -1396,8 +1482,8 @@ impl WorldDriver for MacNativeDriver {
             }
         };
 
-        match req.mode {
-            TeardownMode::Stop => {
+        match destroy {
+            None => {
                 let post_devices = self
                     .list_sim_devices(&xcrun, deadline)
                     .map_err(unconfirmed)?;
@@ -1424,7 +1510,10 @@ impl WorldDriver for MacNativeDriver {
                     warnings: vec![],
                 })
             }
-            TeardownMode::DestroyDisposable => {
+            Some(dir) => {
+                CloneRecord::Active
+                    .advance(dir, CloneRecord::Deleting)
+                    .map_err(|e| unconfirmed(e.into()))?;
                 let del_out = self
                     .run_cmd(
                         &xcrun,
@@ -1438,40 +1527,15 @@ impl WorldDriver for MacNativeDriver {
                     })?;
                 require_success(&del_out, "simctl delete", true)?;
 
-                let post_devices = self
-                    .list_sim_devices(&xcrun, deadline)
-                    .map_err(unconfirmed)?;
-                let still_present = post_devices
-                    .iter()
-                    .any(|d| d.udid.eq_ignore_ascii_case(&resolved.udid));
-                if still_present {
-                    return Err(DriverError {
-                        ownership_unconfirmed: true,
-                        ..DriverError::new(
-                            DriverErrorCode::UnconfirmedEffect,
-                            format!(
-                                "simulator {} still present in simctl inventory after delete",
-                                resolved.udid
-                            ),
-                        )
-                    });
-                }
-                if let Some(dir) = &self.cooling_binding {
-                    // Keep the retired log as a fence against reusing this UDID.
-                    rfs::renameat(dir, "binding.json", dir, "deleted.json")
-                        .map_err(io::Error::from)
-                        .and_then(|()| dir.sync_all())
-                        .map_err(|e| unconfirmed(e.into()))?;
-                }
-                Ok(TeardownOutcome {
-                    transition: LifecycleTransition::Deleted,
-                    identity: Some(identity),
-                    observation: Observation::AllEffectsCleared,
-                    ownership_unconfirmed: false,
-                    warnings: vec![],
-                })
+                self.confirm_deletion(
+                    dir,
+                    CloneRecord::Deleting,
+                    &xcrun,
+                    &resolved.udid,
+                    deadline,
+                )?;
+                Ok(deleted_outcome(identity))
             }
-            TeardownMode::Freeze => unreachable!("Freeze rejected above"),
         }
     }
 
@@ -1483,8 +1547,6 @@ impl WorldDriver for MacNativeDriver {
         deadline: Instant,
     ) -> DriverResult<Evidence> {
         let xcrun = self.require_ready_xcrun(deadline)?;
-        let devices = self.list_sim_devices(&xcrun, deadline)?;
-
         let observation = match &selector.expected_identity {
             Some(identity @ DeviceIdentity::CoreSimulator { device_name, udid }) => {
                 if device_name != &selector.name || !is_canonical_uuid(udid) {
@@ -1493,30 +1555,25 @@ impl WorldDriver for MacNativeDriver {
                         "selector expected_identity does not match selector name or canonical UDID",
                     ));
                 }
-                let device = devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid));
-                // Clone slots are keyed by uppercase UDID. Fail closed if their
-                // journal disappears or changes while the coordinator is live.
-                let retired = if slot.as_str() == udid.to_ascii_uppercase() {
+                if slot.as_str() == udid.to_ascii_uppercase() {
                     let dir = cow::subdir(&self.lease_directory(false)?, slot.as_str().as_ref())?;
-                    self.verify_clone_record(&dir, identity)?
-                } else {
-                    false
-                };
-                if retired {
-                    if device.is_some() {
-                        return Err(DriverError::new(
-                            DriverErrorCode::LeaseFenced,
-                            "retired clone UDID reappeared",
-                        ));
+                    let record = self.verify_clone_record(&dir, identity)?;
+                    if record != CloneRecord::Active {
+                        let observation =
+                            self.confirm_deletion(&dir, record, &xcrun, udid, deadline)?;
+                        return Ok(Evidence {
+                            slot: slot.clone(),
+                            revision,
+                            observation,
+                        });
                     }
-                    Observation::AllEffectsCleared
-                } else {
-                    match device {
-                        Some(dev) if &dev.safe_name() == device_name => {
-                            state_to_observation(&dev.state)
-                        }
-                        _ => Observation::Unknown,
+                }
+                let devices = self.list_sim_devices(&xcrun, deadline)?;
+                match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid)) {
+                    Some(dev) if &dev.safe_name() == device_name => {
+                        state_to_observation(&dev.state)
                     }
+                    _ => Observation::Unknown,
                 }
             }
             Some(_) => {
@@ -1526,6 +1583,7 @@ impl WorldDriver for MacNativeDriver {
                 ));
             }
             None => {
+                let devices = self.list_sim_devices(&xcrun, deadline)?;
                 let matches: Vec<&SimDevice> = devices
                     .iter()
                     .filter(|d| d.safe_name() == selector.name)
@@ -1824,11 +1882,41 @@ fn resolve_device_from_list(
     }
 }
 
-fn retired_binding(dir: &File) -> io::Result<bool> {
-    match cow::kind(dir, "deleted.json".as_ref()) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloneRecord {
+    Active,
+    Deleting,
+    Deleted,
+}
+
+impl CloneRecord {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Active => "binding.json",
+            Self::Deleting => "deleting.json",
+            Self::Deleted => "deleted.json",
+        }
+    }
+
+    fn advance(self, dir: &File, next: Self) -> io::Result<()> {
+        rfs::renameat_with(
+            dir,
+            self.name(),
+            dir,
+            next.name(),
+            rfs::RenameFlags::NOREPLACE,
+        )?;
+        dir.sync_all()
+    }
+}
+
+fn deleted_outcome(identity: DeviceIdentity) -> TeardownOutcome {
+    TeardownOutcome {
+        transition: LifecycleTransition::Deleted,
+        identity: Some(identity),
+        observation: Observation::AllEffectsCleared,
+        ownership_unconfirmed: false,
+        warnings: vec![],
     }
 }
 
