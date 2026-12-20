@@ -486,6 +486,81 @@ fn cooling_grant_cannot_dispatch_to_another_slot_and_can_retry() {
     assert_eq!(ca.snapshot().unwrap().state, SlotState::Idle);
 }
 
+#[derive(Default)]
+struct FailFirstBeginCoolLog {
+    entries: Vec<Transition>,
+    failed_begin_cool: bool,
+}
+
+impl Journal for FailFirstBeginCoolLog {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        Ok(self.entries.clone())
+    }
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        // Entry 0 is Acquire, entry 1 is Release; fail the first BeginCool (index 2).
+        if self.entries.len() == 2 && !self.failed_begin_cool {
+            self.failed_begin_cool = true;
+            return Err(LeaseError::Exhausted);
+        }
+        self.entries.push(entry.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn released_grant_retries_begin_cool_and_completes_teardown() {
+    let a = Mock::new("first", LinuxX86Sim);
+    let b = Mock::new("second", LinuxX86Sim);
+    let ca = LeaseCoordinator::new(
+        SlotBinding {
+            node_id: a.node_id().clone(),
+            backend: a.backend(),
+            device: selector("a").expected_identity.unwrap(),
+        },
+        LeaseFencingTable::open(id("a"), FailFirstBeginCoolLog::default()).unwrap(),
+    );
+    let cb = coordinator(&b, "b");
+    let ga = ca
+        .acquire_leased(&a, &selector("a"), RunId::new("owner").unwrap(), deadline())
+        .unwrap();
+    let _gb = acquire(&cb, &b, "b");
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_and_teardown(&a, ga, &teardown("a"))
+    else {
+        panic!("expected RetainedReleased after pre-write begin_cool refusal");
+    };
+    assert_eq!(error.code, DriverErrorCode::LeaseFenced);
+    assert_eq!(a.calls(), 0);
+    assert!(matches!(
+        ca.snapshot().unwrap().state,
+        SlotState::Released(_)
+    ));
+
+    let mut unconfirmed = teardown("a");
+    unconfirmed.require_confirmed_identity = false;
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_released_and_teardown(&a, grant, &unconfirmed)
+    else {
+        panic!("expected RetainedReleased on unconfirmed identity request");
+    };
+    assert_eq!(error.code, DriverErrorCode::InvalidInput);
+    assert_eq!(a.calls(), 0);
+
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        cb.cool_released_and_teardown(&b, grant, &teardown("b"))
+    else {
+        panic!("expected RetainedReleased on foreign coordinator");
+    };
+    assert_eq!(error.code, DriverErrorCode::LeaseFenced);
+    assert_eq!(b.calls(), 0);
+    assert!(matches!(cb.snapshot().unwrap().state, SlotState::Leased(_)));
+
+    ca.cool_released_and_teardown(&a, grant, &teardown("a"))
+        .unwrap();
+    assert_eq!(a.calls(), 1);
+    assert_eq!(ca.snapshot().unwrap().state, SlotState::Idle);
+}
+
 #[test]
 fn lost_teardown_reply_requires_replay_and_fresh_affirmative_reconciliation() {
     let driver = Mock::new("linux", LinuxX86Sim);
@@ -727,7 +802,7 @@ fn timeout_kills_pipe_holding_descendant_even_after_leader_exit() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let fifo = tmp.path().join("ready");
-    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWXU).unwrap();
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let mut reader = fs::OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
@@ -759,6 +834,46 @@ fn timeout_kills_pipe_holding_descendant_even_after_leader_exit() {
             other => panic!("descendant still holds the pipe: {other:?}"),
         }
     }
+}
+
+#[test]
+fn broken_pipe_preserves_nonzero_diagnostics_and_fails_closed_on_zero_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = vec![b'x'; 512 * 1024];
+
+    let mut fail_spec = script(
+        tmp.path(),
+        r#"
+        exec <&-
+        printf 'out-diag'
+        printf 'err-diag' >&2
+        exit 7
+    "#,
+    );
+    fail_spec.stdin = Some(payload.clone());
+    fail_spec.max_stdin_bytes = payload.len();
+    fail_spec.max_stdout_bytes = 1024;
+    fail_spec.max_stderr_bytes = 1024;
+    let out = DefaultToolRunner.run(&fail_spec).unwrap();
+    assert_eq!(out.status_code, Some(7));
+    assert_eq!(out.stdout, b"out-diag");
+    assert_eq!(out.stderr, b"err-diag");
+
+    let mut zero_spec = script(
+        tmp.path(),
+        r#"
+        exec <&-
+        printf 'ok-but-unread'
+        exit 0
+    "#,
+    );
+    zero_spec.stdin = Some(payload.clone());
+    zero_spec.max_stdin_bytes = payload.len();
+    zero_spec.max_stdout_bytes = 1024;
+    zero_spec.max_stderr_bytes = 1024;
+    let err = DefaultToolRunner.run(&zero_spec).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IoError);
+    assert!(err.ownership_unconfirmed);
 }
 
 #[test]
@@ -904,6 +1019,11 @@ fn staging_rejects_links_traversal_and_oversized_preferences_atomically() {
     symlink(root.join("missing"), &leaf).unwrap();
     refuse();
     fs::remove_file(&leaf).unwrap();
+    let hard_target = root.join("hardlink_outside.txt");
+    fs::write(&hard_target, "linked").unwrap();
+    fs::hard_link(&hard_target, &leaf).unwrap();
+    refuse();
+    fs::remove_file(&leaf).unwrap();
     fs::File::create(&leaf).unwrap().set_len(4194305).unwrap();
     refuse();
     fs::remove_file(&leaf).unwrap();
@@ -926,6 +1046,74 @@ fn staging_rejects_links_traversal_and_oversized_preferences_atomically() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(before, after);
+}
+
+#[test]
+fn bundle_id_validation_allows_underscores_for_non_android_only() {
+    for backend in [LinuxX86Sim, MacNative] {
+        for ok in [
+            "com.example.my_app",
+            "com.example.my_app-1",
+            "com.example_org.demo-app_2",
+            "a1",
+        ] {
+            assert!(
+                DriverCaptureManifest::new(backend, ok).metadata().is_ok(),
+                "{backend:?} should accept {ok}"
+            );
+        }
+        for bad in [
+            "_leading.app",
+            "-leading.app",
+            "a",
+            "com..app",
+            "com.bad/app",
+        ] {
+            assert_eq!(
+                DriverCaptureManifest::new(backend, bad)
+                    .metadata()
+                    .unwrap_err()
+                    .code,
+                DriverErrorCode::ContainerViolation,
+                "{backend:?} should reject {bad}"
+            );
+        }
+    }
+    assert!(
+        DriverCaptureManifest::new(Android, "com.example.my_app")
+            .metadata()
+            .is_ok()
+    );
+    for bad in ["com.example.my-app", "com.1bad", "nodot", "_com.example"] {
+        assert_eq!(
+            DriverCaptureManifest::new(Android, bad)
+                .metadata()
+                .unwrap_err()
+                .code,
+            DriverErrorCode::ContainerViolation,
+            "Android should reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn restore_container_maps_missing_driver_manifest_to_invalid_artifact() {
+    let tmp = common::Fixture::new();
+    let root = tmp.path();
+    let raw = root.join("raw");
+    fs::create_dir_all(&raw).unwrap();
+    fs::write(raw.join("plain.txt"), "no manifest").unwrap();
+    let store = WorldStore::open_with_copy_mode(root.join("store"), CopyMode::ForceCopy).unwrap();
+    let snap = store.snap_with_metadata(&raw, 1, BTreeMap::new()).unwrap();
+    let err = restore_container(
+        &store,
+        snap.digest.parse().unwrap(),
+        &root.join("restored"),
+        LinuxX86Sim,
+        BUNDLE,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::InvalidArtifact);
 }
 
 #[test]

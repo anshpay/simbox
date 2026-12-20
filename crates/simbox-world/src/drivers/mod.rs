@@ -638,6 +638,8 @@ pub enum TeardownLeaseError {
         error: DriverError,
     },
     /// Committed `Release` (`SlotState::Released`), then `begin_cool` returned `Retained`.
+    /// Caller keeps `LeaseGrant<Released>` and may retry `begin_cool` and complete teardown
+    /// via `LeaseCoordinator::cool_released_and_teardown` without skipping cooling.
     RetainedReleased {
         grant: LeaseGrant<Released>,
         error: DriverError,
@@ -812,6 +814,63 @@ impl<J: Journal> LeaseCoordinator<J> {
                 }
             };
             match guard.begin_cool(released) {
+                Ok(c) => c,
+                Err(LeaseOpError::Retained { grant, error }) => {
+                    return Err(TeardownLeaseError::RetainedReleased {
+                        grant,
+                        error: map_lease_err(&error),
+                    });
+                }
+                Err(LeaseOpError::Uncertain(error)) => {
+                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
+                }
+            }
+        };
+        self.finish_cooling_teardown(driver, cooling_grant, req)
+    }
+
+    /// Retries `Released -> Cooling` for a retained `LeaseGrant<Released>` returned by
+    /// `TeardownLeaseError::RetainedReleased` and completes teardown via
+    /// `finish_cooling_teardown`. Verifies slot↔(driver, device) binding and
+    /// `require_confirmed_identity == true` before committing `BeginCool`.
+    /// Retains `LeaseGrant<Released>` on pre-commit refusals and `LeaseGrant<Cooling>`
+    /// on recoverable cooling failures so teardown is never skipped.
+    #[allow(
+        clippy::result_large_err,
+        reason = "The public error returns the move-only grant inline for retry"
+    )]
+    pub fn cool_released_and_teardown(
+        &self,
+        driver: &dyn WorldDriver,
+        released_grant: LeaseGrant<Released>,
+        req: &TeardownRequest,
+    ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        if let Err(error) = self.verify_binding(driver, &req.selector) {
+            return Err(TeardownLeaseError::RetainedReleased {
+                grant: released_grant,
+                error,
+            });
+        }
+        if !req.require_confirmed_identity {
+            return Err(TeardownLeaseError::RetainedReleased {
+                grant: released_grant,
+                error: DriverError {
+                    code: DriverErrorCode::InvalidInput,
+                    message: "leased teardown requires require_confirmed_identity == true".into(),
+                    hint: Some(
+                        "Enable require_confirmed_identity before cooling a released slot.".into(),
+                    ),
+                    ownership_unconfirmed: false,
+                    source: None,
+                },
+            });
+        }
+        let cooling_grant = {
+            let mut guard = match self.lock_table() {
+                Ok(g) => g,
+                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
+            };
+            match guard.begin_cool(released_grant) {
                 Ok(c) => c,
                 Err(LeaseOpError::Retained { grant, error }) => {
                     return Err(TeardownLeaseError::RetainedReleased {
@@ -1278,6 +1337,7 @@ mod process {
                 stdout_truncated: false,
                 stderr_truncated: false,
             };
+            let mut stdin_broken = false;
             loop {
                 if start.elapsed() >= spec.timeout {
                     return Err(DriverError {
@@ -1285,7 +1345,15 @@ mod process {
                         ..DriverError::new(DriverErrorCode::Timeout, "command exceeded deadline")
                     });
                 }
-                let mut progress = feed(&mut child.stdin, &mut input).map_err(uncertain)?;
+                let mut progress = match feed(&mut child.stdin, &mut input) {
+                    Ok(progressed) => progressed,
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                        child.stdin = None;
+                        stdin_broken = true;
+                        true
+                    }
+                    Err(e) => return Err(uncertain(e)),
+                };
                 progress |= drain(
                     &mut child.stdout,
                     &mut output.stdout,
@@ -1308,6 +1376,12 @@ mod process {
                     output.status_code = status.code();
                     // No descriptors remain and the leader has been reaped.
                     group.reaped = true;
+                    if stdin_broken && !input.is_empty() && output.status_code == Some(0) {
+                        return Err(uncertain(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "command exited 0 without consuming all stdin",
+                        )));
+                    }
                     return Ok(output);
                 }
                 if !progress {
@@ -1567,15 +1641,18 @@ mod container {
                 _ => return Err(violation("unsupported capture backend")),
             };
             let android = self.backend == BackendKind::Android;
-            let valid = !self.bundle_id.is_empty()
-                && !self.bundle_id.starts_with('-')
-                && self.bundle_id.len() <= 255
+            let valid = (2..=255).contains(&self.bundle_id.len())
+                && self
+                    .bundle_id
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
                 && (!android || self.bundle_id.contains('.'))
                 && self.bundle_id.split('.').all(|s| {
                     !s.is_empty()
                         && (!android || s.as_bytes()[0].is_ascii_alphabetic())
                         && s.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b == if android { b'_' } else { b'-' }
+                            b.is_ascii_alphanumeric() || b == b'_' || (!android && b == b'-')
                         })
                 });
             if self.format != SCHEMA || !valid || (!android && self.quick_boot.is_some()) {
@@ -1832,7 +1909,20 @@ mod container {
         })?;
         let mut bytes = Vec::new();
         image
-            .file(Path::new(MANIFEST))?
+            .file(Path::new(MANIFEST))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    DriverError {
+                        code: DriverErrorCode::InvalidArtifact,
+                        message: format!("missing {MANIFEST} in snapshot"),
+                        hint: None,
+                        ownership_unconfirmed: false,
+                        source: Some(Box::new(e)),
+                    }
+                } else {
+                    e.into()
+                }
+            })?
             .take(MAX_SIMSTATE_JSON_BYTES + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_SIMSTATE_JSON_BYTES {
