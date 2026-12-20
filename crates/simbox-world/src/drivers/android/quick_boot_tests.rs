@@ -1,0 +1,148 @@
+use super::*;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    os::unix::fs::FileExt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+#[path = "../../../tests/common/android_quick_boot.rs"]
+mod fixture;
+use fixture::*;
+
+thread_local! {
+    static WRITES: RefCell<VecDeque<(&'static str, PathBuf, usize)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+// Run synchronously after the saved data has been read, before the digest
+// is finalized. Each pass consumes at most one scheduled write.
+pub(super) fn after_saved_read(path: &Path) {
+    let change = WRITES.with_borrow_mut(|writes| {
+        writes.pop_front_if(|(disk, _, _)| path.file_name() == Some(OsStr::new(disk)))
+    });
+    if let Some((_, target, offset)) = change {
+        let file = fs::OpenOptions::new().write(true).open(target).unwrap();
+        let old = file.metadata().unwrap().modified().unwrap();
+        file.write_all_at(&[0x55], offset as u64).unwrap();
+        // Make even back-to-back writes visible on coarse filesystems.
+        file.set_modified(old + Duration::from_secs(1)).unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Adb {
+    loads: AtomicUsize,
+}
+
+impl ToolRunner for Adb {
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+        if spec.args.iter().any(|arg| arg == "load") {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+        } else {
+            assert_eq!(spec.args.last().unwrap(), "sys.boot_completed");
+        }
+        Ok(CommandOutput {
+            status_code: Some(0),
+            stdout: b"1\n".to_vec(),
+            stderr: vec![],
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
+}
+
+fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sdk = root.join("sdk");
+    write_boot_files(&sdk.join(IMAGE_DIR));
+    let avd = paired_layout(&root);
+    fs::write(
+        avd.join("config.ini"),
+        format!("abi.type=x86_64\nimage.sysdir.1={IMAGE_DIR}/\n"),
+    )
+    .unwrap();
+    // Cache sorts before userdata and has its own internal snapshot.
+    let cache = avd.join("cache.img");
+    fs::write(&cache, [0x88; 1024]).unwrap();
+    fs::write(
+        avd.join("cache.img.qcow2"),
+        overlay_bytes("cache.img", "paired"),
+    )
+    .unwrap();
+    let metadata = avd.join("snapshots/paired/snapshot.pb");
+    let mut pb = fs::read(&metadata).unwrap();
+    pb.extend(encode_images([(8, cache)]));
+    fs::write(metadata, pb).unwrap();
+
+    let adb = Arc::new(Adb::default());
+    let seg = |name: &str| SafeSegment::new(name).unwrap();
+    let driver = AndroidDriver::with_config(
+        seg("android"),
+        adb.clone(),
+        AndroidDriverConfig {
+            host_arch: "x86_64".into(),
+            avd_home_dirs: Some(vec![root.join("avds")]),
+            sdk_roots: Some(vec![sdk]),
+            simbox_home: Some(root.join("simbox-home")),
+            ..AndroidDriverConfig::default()
+        },
+    );
+    let device = ResolvedEmulator {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".into(),
+        transport_id: "9".into(),
+        state: "device".into(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pin = driver
+        .quick_boot_pin(&avd, &seg("paired"), deadline)
+        .unwrap();
+    WRITES.set(
+        writes
+            .iter()
+            .map(|&(disk, file, at)| (disk, avd.join(file), at))
+            .collect(),
+    );
+    let result = driver.restore_mode_b(
+        Path::new("adb"),
+        &device,
+        &pin,
+        PermissionsReport::default(),
+        vec![],
+        deadline,
+    );
+    assert!(WRITES.take().is_empty());
+    if expect_load {
+        result.unwrap();
+    } else {
+        assert_eq!(result.unwrap_err().code, DriverErrorCode::InvalidArtifact);
+    }
+    assert_eq!(adb.loads.load(Ordering::Relaxed), usize::from(expect_load));
+}
+
+#[test]
+fn quick_boot_rechecks_earlier_pair_while_hashing_second_overlay() {
+    let second = "userdata-qemu.img";
+    let live = (second, "cache.img.qcow2", 9 * CLUSTER);
+    restore_with_writes(&[live], true);
+    restore_with_writes(&[(second, "cache.img.qcow2", 7 * CLUSTER)], false);
+    restore_with_writes(&[(second, "cache.img", 123)], false);
+
+    // Rehashing cache must also invalidate an earlier check of userdata.
+    let during_retry = ("cache.img", "userdata-qemu.img.qcow2", 7 * CLUSTER);
+    restore_with_writes(&[live, during_retry], false);
+}
+
+#[test]
+fn quick_boot_rechecks_saved_cluster_changed_during_restore_hash() {
+    let live = ("userdata-qemu.img", "userdata-qemu.img.qcow2", 9 * CLUSTER);
+    let saved = ("userdata-qemu.img", "userdata-qemu.img.qcow2", 7 * CLUSTER);
+    restore_with_writes(&[live], true);
+    restore_with_writes(&[saved], false);
+    restore_with_writes(&[live, saved], false);
+}

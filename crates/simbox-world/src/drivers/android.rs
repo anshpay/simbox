@@ -44,6 +44,8 @@ use super::*;
 use crate::cow;
 
 mod qcow2;
+#[cfg(test)]
+mod quick_boot_tests;
 
 const ENROLLED_ROOTS: [&str; 3] = ["databases", "shared_prefs", "files"];
 const DEFAULT_STDIO_LIMIT: usize = 256 * 1024;
@@ -2052,31 +2054,19 @@ impl AndroidDriver {
             let backing = checkpoint_digest(base.try_clone()?, deadline, false)?;
             disks.push((path, name, base, before, backing));
         }
+        let mut retained = Vec::with_capacity(disks.len());
         for (path, name, base, before, backing) in disks {
-            let overlay_name = format!("{name}.qcow2");
-            let overlay = cow::regular(&avd, overlay_name.as_ref())?;
-            let internal = qcow2::pin(&overlay, &base, path, tag, deadline)?;
-            let after = base.metadata()?;
-            if before.nlink() != 1
-                || after.nlink() != 1
-                || before.dev() != after.dev()
-                || before.ino() != after.ino()
-                || before.len() != after.len()
-                || before.modified()? != after.modified()?
-            {
-                return Err(unsupported_checkpoint());
-            }
-            cow::ensure_owned(&avd, name.as_ref(), &base)?;
-            cow::ensure_owned(&avd, overlay_name.as_ref(), &overlay)?;
             pinned.insert(path.clone(), before.len());
+            let pair = qcow2::PinnedPair::pin(&avd, path, base, before, tag, deadline)?;
             // Reserve a distinct logical namespace for AVD-level payloads.
-            for (file, digest) in [(name, backing), (overlay_name.as_str(), internal)] {
+            for (file, digest) in [(name, backing), (pair.overlay_name.as_str(), pair.digest)] {
                 let key = SafeRelPath::new(format!("avd/{file}"))
                     .map_err(|_| unsupported_checkpoint())?;
                 if payloads.insert(key, digest).is_some() {
                     return Err(unsupported_checkpoint());
                 }
             }
+            retained.push(pair);
         }
         verify_image_references(&metadata, &image.path, &snap_dir, pairs, &pinned)?;
         remaining_budget(deadline, Duration::MAX)?;
@@ -2089,6 +2079,7 @@ impl AndroidDriver {
             agg.update(b"\n");
         }
         let bytes: [u8; 32] = agg.finalize().into();
+        qcow2::verify_pairs(&avd, &mut retained, tag, deadline)?;
         Ok(QuickBootPin {
             qb_tag: tag.clone(),
             qb_image_sha256,

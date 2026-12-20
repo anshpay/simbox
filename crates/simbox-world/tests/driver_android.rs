@@ -33,6 +33,10 @@ use simbox_world::{
     },
 };
 
+#[path = "common/android_quick_boot.rs"]
+mod quick_boot;
+use quick_boot::*;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BUNDLE: &str = "com.example.demo";
 
@@ -724,15 +728,6 @@ impl ToolRunner for FakeAndroidRunner {
     }
 }
 
-const IMAGE_DIR: &str = "system-images/android-35/google_apis/x86_64";
-
-fn write_boot_files(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    for file in ["system.img", "ramdisk.img", "kernel-ranchu"] {
-        fs::write(dir.join(file), file).unwrap();
-    }
-}
-
 fn pixel_config(tmp: &Path) -> AndroidDriverConfig {
     let sdk = tmp.join("sdk");
     write_boot_files(&sdk.join(IMAGE_DIR));
@@ -748,38 +743,6 @@ fn pixel_config(tmp: &Path) -> AndroidDriverConfig {
         avd_home_dirs: Some(vec![avds]),
         ..test_config(tmp)
     }
-}
-
-// AOSP Snapshot.images with explicit Image.type, path and present.
-fn snapshot_metadata(sdk: &Path, disk: &Path) -> Vec<u8> {
-    fn length(out: &mut Vec<u8>, mut n: usize) {
-        while n >= 128 {
-            out.push(n as u8 | 128);
-            n >>= 7;
-        }
-        out.push(n as u8);
-    }
-    let mut pb = Vec::new();
-    for (kind, file) in [
-        (2, sdk.join("kernel-ranchu")),
-        (3, sdk.join("system.img")),
-        (7, sdk.join("ramdisk.img")),
-        (6, disk.to_owned()),
-    ] {
-        let path = file.to_str().unwrap().as_bytes();
-        let mut entry = vec![8, kind, 18];
-        length(&mut entry, path.len());
-        entry.extend(path);
-        entry.extend([24, 1]);
-        if file.is_file() {
-            entry.push(32);
-            length(&mut entry, file.metadata().unwrap().len() as usize);
-        }
-        pb.push(26);
-        length(&mut pb, entry.len());
-        pb.extend(entry);
-    }
-    pb
 }
 
 fn pixel_device(serial: &str) -> FakeDevice {
@@ -2586,76 +2549,6 @@ fn install_uses_verified_private_apk_after_source_replacement() {
     );
 }
 
-// QCOW2 v3, one active mapping and a separate internal snapshot. Keep
-// refcounts out of the digest, just as when the emulator allocates live data.
-const CLUSTER: usize = 512;
-fn overlay_bytes(backing: &str, tag: &str) -> Vec<u8> {
-    let mut b = vec![0; 10 * CLUSTER];
-    b[..4].copy_from_slice(b"QFI\xfb");
-    for (at, value) in [
-        (4, 3u32),
-        (16, backing.len() as u32),
-        (20, 9),
-        (36, 1),
-        (56, 1),
-        (60, 1),
-        (96, 4),
-        (100, 104),
-        (4 * CLUSTER + 8, 1),
-        (4 * CLUSTER + 36, 16),
-    ] {
-        b[at..at + 4].copy_from_slice(&value.to_be_bytes());
-    }
-    for (at, value) in [
-        (8, 160u64),
-        (24, 1024),
-        (40, 512),
-        (48, 1024),
-        (64, 2048),
-        (CLUSTER, 8 * 512),
-        (2 * CLUSTER, 3 * 512),
-        (4 * CLUSTER, 5 * 512),
-        (4 * CLUSTER + 48, 1024),
-        (5 * CLUSTER, 6 * 512),
-        (6 * CLUSTER, 7 * 512),
-        (6 * CLUSTER + 8, 1), // v3 zero cluster
-        (8 * CLUSTER, 9 * 512),
-    ] {
-        b[at..at + 8].copy_from_slice(&value.to_be_bytes());
-    }
-    for n in 0..10 {
-        b[3 * CLUSTER + 2 * n + 1] = 1;
-    }
-    if !backing.is_empty() {
-        b[104..115].copy_from_slice(b"\xe2\x79\x2a\xca\0\0\0\x03raw");
-        b[160..160 + backing.len()].copy_from_slice(backing.as_bytes());
-    }
-    let record = &mut b[4 * CLUSTER..5 * CLUSTER];
-    record[12..14].copy_from_slice(&1u16.to_be_bytes());
-    record[14..16].copy_from_slice(&(tag.len() as u16).to_be_bytes());
-    record[56] = b'1';
-    record[57..57 + tag.len()].copy_from_slice(tag.as_bytes());
-    b[7 * CLUSTER..8 * CLUSTER].fill(0xab);
-    b
-}
-
-fn paired_layout(root: &Path) -> PathBuf {
-    let avd = root.join("avds/pixel9.avd");
-    let snap = avd.join("snapshots/paired");
-    fs::create_dir_all(&snap).unwrap();
-    let sdk = root.join("sdk").join(IMAGE_DIR).join(".//");
-    let disk = root.join("avds/../avds/pixel9.avd/userdata-qemu.img");
-    fs::write(&disk, [0x88; 1024]).unwrap();
-    fs::write(snap.join("snapshot.pb"), snapshot_metadata(&sdk, &disk)).unwrap();
-    fs::write(snap.join("ram.bin"), b"ram").unwrap();
-    fs::write(
-        avd.join("userdata-qemu.img.qcow2"),
-        overlay_bytes("userdata-qemu.img", "paired"),
-    )
-    .unwrap();
-    avd
-}
-
 #[test]
 fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2726,65 +2619,6 @@ fn quick_boot_rejects_relocated_saved_l1_before_load() {
             .code,
         DriverErrorCode::InvalidArtifact
     );
-    assert!(
-        !state
-            .lock()
-            .unwrap()
-            .recorded_cmds
-            .iter()
-            .flatten()
-            .any(|a| a == "load")
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn quick_boot_rechecks_saved_cluster_changed_during_restore_hash() {
-    use rustix::fs::inotify;
-    use std::{mem::MaybeUninit, os::unix::fs::FileExt};
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (driver, state, store) = fixture(tmp.path());
-    let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
-    let mut bytes = fs::read(&overlay).unwrap();
-    // The first mapping reads cluster 7 exactly once. Give the writer a long
-    // tail of reads of a different cluster without allocating a large image.
-    bytes[4 * CLUSTER..4 * CLUSTER + 8].copy_from_slice(&(11 * CLUSTER as u64).to_be_bytes());
-    bytes[4 * CLUSTER + 8..4 * CLUSTER + 12].copy_from_slice(&512u32.to_be_bytes());
-    bytes.extend((9 * CLUSTER as u64).to_be_bytes().repeat(CLUSTER / 8));
-    bytes.extend((6 * CLUSTER as u64).to_be_bytes());
-    bytes.extend((10 * CLUSTER as u64).to_be_bytes().repeat(511));
-    fs::write(&overlay, bytes).unwrap();
-    let cap = driver
-        .capture(&store, &capture_request(Some("paired")))
-        .unwrap();
-
-    let watch =
-        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
-    inotify::add_watch(&watch, &overlay, inotify::WatchFlags::ACCESS).unwrap();
-    let writer = fs::OpenOptions::new().write(true).open(&overlay).unwrap();
-    // Make the write visible even on filesystems with coarse timestamps.
-    writer
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
-    let change = thread::spawn(move || {
-        let mut buf = [MaybeUninit::uninit(); 512];
-        let mut events = inotify::Reader::new(watch, &mut buf);
-        let end = deadline();
-        // Two header reads, two snapshot record reads, L1, L2 and data.
-        // Events can coalesce, so eight notifications put us past cluster 7.
-        for _ in 0..8 {
-            while let Err(e) = events.next() {
-                assert_eq!(e, rustix::io::Errno::AGAIN);
-                assert!(Instant::now() < end);
-                thread::yield_now();
-            }
-        }
-        writer.write_all_at(&[0x55], (7 * CLUSTER) as u64).unwrap();
-    });
-    let result = driver.restore(&store, &restore_request(cap.snapshot_digest));
-    change.join().unwrap();
-    assert_eq!(result.unwrap_err().code, DriverErrorCode::InvalidArtifact);
     assert!(
         !state
             .lock()

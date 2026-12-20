@@ -6,12 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
     os::unix::fs::{FileExt, MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use super::{
-    DriverResult, SafeSegment, Sha256Digest, lexical_path, remaining_budget,
+    DriverResult, SafeSegment, Sha256Digest, cow, lexical_path, remaining_budget,
     unsupported_checkpoint as invalid,
 };
 
@@ -334,26 +334,111 @@ impl Snapshot {
     }
 }
 
-pub(super) fn pin(
-    overlay: &File,
-    base: &File,
-    path: &Path,
+pub(super) struct PinnedPair {
+    path: PathBuf,
+    base: File,
+    base_meta: Metadata,
+    pub(super) overlay_name: String,
+    overlay: File,
+    overlay_meta: Metadata,
+    pub(super) digest: Sha256Digest,
+}
+
+impl PinnedPair {
+    pub(super) fn pin(
+        avd: &File,
+        path: &Path,
+        base: File,
+        base_meta: Metadata,
+        tag: &SafeSegment,
+        deadline: Instant,
+    ) -> DriverResult<Self> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(invalid)?;
+        let overlay_name = format!("{name}.qcow2");
+        let overlay = cow::regular(avd, overlay_name.as_ref())?;
+        let backing = Reader::new(&base, deadline)?;
+        let (digest, overlay_meta) = stable_digest(&overlay, deadline, |reader| {
+            snapshot_digest(reader, &backing, path, tag)
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            base,
+            base_meta,
+            overlay_name,
+            overlay,
+            overlay_meta,
+            digest,
+        })
+    }
+
+    fn overlay_changed(&self, avd: &File) -> DriverResult<bool> {
+        let name = self.path.file_name().ok_or_else(invalid)?;
+        cow::ensure_owned(avd, name, &self.base)?;
+        cow::ensure_owned(avd, self.overlay_name.as_ref(), &self.overlay)?;
+        if changed(&self.base, &self.base_meta)? {
+            return Err(invalid());
+        }
+        changed(&self.overlay, &self.overlay_meta)
+    }
+}
+
+fn changed(file: &File, before: &Metadata) -> DriverResult<bool> {
+    let after = file.metadata()?;
+    if before.nlink() != 1
+        || after.nlink() != 1
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+    {
+        return Err(invalid());
+    }
+    Ok(before.len() != after.len() || before.modified()? != after.modified()?)
+}
+
+// A later hash can outlast an earlier pair's validation. Only accept a full
+// metadata pass with no intervening rehash of any saved tree.
+pub(super) fn verify_pairs(
+    avd: &File,
+    pairs: &mut [PinnedPair],
     tag: &SafeSegment,
     deadline: Instant,
-) -> DriverResult<Sha256Digest> {
-    let backing = Reader::new(base, deadline)?;
-    stable_digest(overlay, deadline, |reader| {
-        snapshot_digest(reader, &backing, path, tag)
-    })
+) -> DriverResult<()> {
+    for pass in 0..=MAX_PIN_PASSES {
+        let mut dirty = Vec::new();
+        for pair in pairs.iter_mut() {
+            remaining_budget(deadline, Duration::MAX)?;
+            if pair.overlay_changed(avd)? {
+                dirty.push(pair);
+            }
+        }
+        remaining_budget(deadline, Duration::MAX)?;
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        if pass == MAX_PIN_PASSES {
+            break;
+        }
+        for pair in dirty {
+            let backing = Reader::new(&pair.base, deadline)?;
+            let overlay = Reader::new(&pair.overlay, deadline)?;
+            if snapshot_digest(&overlay, &backing, &pair.path, tag)? != pair.digest {
+                return Err(invalid());
+            }
+            // A write during this read must trigger another pass too.
+            pair.overlay_meta = overlay.meta;
+        }
+    }
+    Err(invalid())
 }
 
 fn stable_digest(
     overlay: &File,
     deadline: Instant,
     mut hash: impl FnMut(&Reader<'_>) -> DriverResult<Sha256Digest>,
-) -> DriverResult<Sha256Digest> {
+) -> DriverResult<(Sha256Digest, Metadata)> {
     let mut reader = Reader::new(overlay, deadline)?;
-    let mut previous = None;
     for _ in 0..MAX_PIN_PASSES {
         remaining_budget(deadline, Duration::MAX)?;
         let digest = hash(&reader)?;
@@ -367,14 +452,11 @@ fn stable_digest(
             return Err(invalid());
         }
         remaining_budget(deadline, Duration::MAX)?;
-        // The active tree can keep changing while a saved tree stays fixed.
-        // Use the post-read metadata as the starting point of the next pass.
-        if (before.len() == after.len() && before.modified()? == after.modified()?)
-            || previous == Some(digest)
-        {
-            return Ok(digest);
+        // A matching digest cannot rule out a late write to a cluster
+        // already read. Require one complete read with stable metadata.
+        if before.len() == after.len() && before.modified()? == after.modified()? {
+            return Ok((digest, next.meta));
         }
-        previous = Some(digest);
         reader = next;
     }
     Err(invalid())
@@ -414,6 +496,8 @@ fn snapshot_digest(
         BackingFormat::Qcow2 => 1,
     }]);
     snapshot.hash(r, &h, &mut hash)?;
+    #[cfg(test)]
+    super::quick_boot_tests::after_saved_read(path);
     Ok(Sha256Digest::from_bytes(hash.finalize().into()))
 }
 
@@ -422,23 +506,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_growth_requires_consecutive_matching_pins() {
+    fn live_growth_requires_a_stable_read_even_when_digests_match() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let digest = Sha256Digest::of(b"saved");
-        let pinned = stable_digest(file.as_file(), deadline, |reader| {
-            file.as_file().set_len(reader.meta.len() + 1)?;
+        let (pinned, meta) = stable_digest(file.as_file(), deadline, |reader| {
+            if reader.meta.len() == 0 {
+                file.as_file().set_len(1)?;
+            }
             Ok(digest)
         })
         .unwrap();
         assert_eq!(pinned, digest);
-        assert_eq!(file.as_file().metadata().unwrap().len(), 2);
+        assert_eq!(meta.len(), 1);
 
         let mut passes = 0;
         let unstable = stable_digest(file.as_file(), deadline, |reader| {
             passes += 1;
             file.as_file().set_len(reader.meta.len() + 1)?;
-            Ok(Sha256Digest::of(&[(passes % 2) as u8]))
+            Ok(digest)
         });
         assert_eq!(passes, MAX_PIN_PASSES);
         assert_eq!(
