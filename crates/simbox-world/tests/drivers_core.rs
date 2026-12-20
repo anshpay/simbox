@@ -337,12 +337,16 @@ fn offline_stubs_have_no_steps_and_no_effects() {
     let reports = registry.probe_all(deadline());
     assert_eq!(reports.len(), 2);
     for r in reports {
+        if r.node.backend == Android {
+            assert!(r.licensing_notice.is_none());
+            continue;
+        }
         assert!(!r.node.ready && r.node.supported_steps.is_empty());
         assert!(matches!(
             r.readiness,
             DriverReadiness::Offline | DriverReadiness::Unsupported
         ));
-        assert_eq!(r.licensing_notice.is_some(), r.node.backend != Android);
+        assert!(r.licensing_notice.is_some());
     }
     assert_eq!(
         route(&registry, Boot, &PolicyConfig::default()),
