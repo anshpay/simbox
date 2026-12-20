@@ -13,6 +13,7 @@ pub mod drivers;
 pub mod fault_proxy;
 mod faults;
 mod manifest;
+pub mod multi;
 mod open_files;
 pub mod qemu_rr;
 pub mod world;

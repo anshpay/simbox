@@ -1,0 +1,703 @@
+//! One generation per coordinated cut. The sole commit point is a no-replace
+//! rename of a complete, verified directory. There is no separate HEAD to repair.
+//!
+//! Use a dedicated private store outside all enrolled trees. All mutators,
+//! including SQLite connections and WAL checkpoint workers, must participate
+//! in the pause protocol. A pause must also exclude new same-process opens.
+//! Only local files are captured. In-flight messages and outside services are
+//! uncontrolled unless the driver drains them before granting its pause.
+//!
+//! Deadlines are cooperative between filesystem operations. A blocked syscall
+//! cannot be preempted. This path uses bounded full copies so the deadline
+//! also applies between reads on filesystems without clone support.
+//! After a lost acknowledgement, inspect the intended
+//! generation and compare the operation ID before attempting another capture.
+
+use std::{
+    collections::BTreeMap,
+    fs::{File, TryLockError},
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use rustix::fs::{self, AtFlags, FileType};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use simbox_kernel::{MonotonicGen, RunId, SafeRelPath, SafeSegment, Sha256Digest, WorldId};
+
+use crate::{
+    cow, invalid,
+    manifest::{Entry, MANIFEST_LIMIT, WORLD_LIMIT},
+    open_files::OpenFiles,
+};
+
+pub const MAX_PARTICIPANTS: usize = 32;
+const MAX_GENERATIONS: usize = 4096;
+const CUT_BYTES: u64 = 16 * 1024;
+
+/// Dropping the guard releases the pause, on both success and failure.
+/// Drivers must keep writers fenced even if the paused service dies.
+pub trait Pause {
+    /// Check the original service incarnation is still paused and alive.
+    fn check(&self, deadline: Instant) -> io::Result<()>;
+}
+
+pub trait Driver {
+    /// Return None if the requested boundary cannot be established.
+    fn pause(&self, root: &File, deadline: Instant) -> io::Result<Option<Box<dyn Pause + '_>>>;
+}
+
+/// For cooperating local applications only. Every writer must hold a shared
+/// flock on the root directory for the entire lifetime of its writable state.
+pub struct Cooperative;
+
+struct Locked(File);
+
+impl Pause for Locked {
+    fn check(&self, deadline: Instant) -> io::Result<()> {
+        self.0.metadata()?;
+        check_time(deadline)
+    }
+}
+
+impl Driver for Cooperative {
+    fn pause(&self, root: &File, deadline: Instant) -> io::Result<Option<Box<dyn Pause + '_>>> {
+        check_time(deadline)?;
+        let lock = cow::subdir(root, ".".as_ref())?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(Box::new(Locked(lock)))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+pub struct Participant<'a> {
+    pub id: SafeSegment,
+    pub root: &'a Path,
+    /// None for an unenrolled or uncontrolled writer.
+    pub driver: Option<&'a dyn Driver>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub expected: MonotonicGen,
+    pub operation: RunId,
+    pub epoch_ms: i64,
+    pub seed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub format: u32,
+    pub world: WorldId,
+    pub generation: MonotonicGen,
+    pub request: Request,
+    pub participants: BTreeMap<SafeSegment, Sha256Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub digest: Sha256Digest,
+    pub manifest: Manifest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Cut {
+    ConsistentCut(Snapshot),
+    /// No world was published. Retry after enrolling or pausing this writer.
+    InconsistentLimitation {
+        participant: SafeSegment,
+    },
+}
+
+pub struct Fork {
+    path: PathBuf,
+    stage: cow::Stage,
+    pub parent: Sha256Digest,
+}
+
+impl Fork {
+    /// Each participant has a writable directory under its validated ID.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn cleanup(mut self) -> io::Result<()> {
+        self.stage.cleanup()
+    }
+}
+
+pub struct MultiWorld {
+    id: WorldId,
+    path: PathBuf,
+    root: File,
+    cuts: File,
+    forks: File,
+}
+
+fn check_time(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn same_dir(a: &File, b: &File) -> io::Result<()> {
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(invalid("directory replaced"));
+    }
+    Ok(())
+}
+
+fn private(parent: &File, name: &str) -> io::Result<File> {
+    let dir = match cow::mkdir(parent, name.as_ref()) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => cow::subdir(parent, name.as_ref())?,
+        result => result?,
+    };
+    if dir.metadata()?.mode() & 0o077 != 0 {
+        return Err(invalid("expected private world directory"));
+    }
+    parent.sync_all()?;
+    Ok(dir)
+}
+
+fn cut_name(generation: MonotonicGen, digest: Sha256Digest) -> String {
+    format!("{:020}-{digest}", generation.get())
+}
+
+impl MultiWorld {
+    /// Use a private home reserved for coordinated worlds.
+    pub fn open(home: impl AsRef<Path>, id: WorldId) -> io::Result<Self> {
+        let home_dir = cow::directory(home.as_ref(), true)?;
+        if home_dir.metadata()?.mode() & 0o022 != 0 {
+            return Err(invalid("world home writable by others"));
+        }
+        let root = private(&home_dir, id.as_str())?;
+        let path = home.as_ref().canonicalize()?.join(id.as_str());
+        let world = Self {
+            cuts: private(&root, "cuts")?,
+            forks: private(&root, "forks")?,
+            id,
+            path,
+            root,
+        };
+        world.check_store()?;
+        Ok(world)
+    }
+
+    fn check_store(&self) -> io::Result<()> {
+        same_dir(&self.root, &cow::directory(&self.path, false)?)?;
+        cow::ensure_owned(&self.root, "cuts".as_ref(), &self.cuts)?;
+        cow::ensure_owned(&self.root, "forks".as_ref(), &self.forks)?;
+        for dir in [&self.root, &self.cuts, &self.forks] {
+            if dir.metadata()?.mode() & 0o077 != 0 {
+                return Err(invalid("world permissions changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn writer(&self, deadline: Instant) -> io::Result<File> {
+        check_time(deadline)?;
+        self.check_store()?;
+        // A fresh open file description also excludes threads sharing this handle.
+        let lock = cow::subdir(&self.root, ".".as_ref())?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(lock)
+    }
+
+    // Refuse gaps, aliases and duplicate generations. A stage is never a cut.
+    fn history(&self, deadline: Instant) -> io::Result<Vec<Sha256Digest>> {
+        check_time(deadline)?;
+        self.check_store()?;
+        let mut history = Vec::new();
+        for name in cow::names(&self.cuts)? {
+            check_time(deadline)?;
+            let name = name.to_str().ok_or_else(|| invalid("invalid cut name"))?;
+            if is_stage(name) {
+                continue;
+            }
+            let (_, hash) = name
+                .split_once('-')
+                .ok_or_else(|| invalid("invalid cut name"))?;
+            let digest = hash.parse().map_err(|_| invalid("invalid cut digest"))?;
+            let generation = MonotonicGen::new(history.len() as u64 + 1);
+            if name != cut_name(generation, digest)
+                || history.len() >= MAX_GENERATIONS
+                || cow::kind(&self.cuts, name.as_ref())? != FileType::Directory
+            {
+                return Err(invalid("ambiguous world history"));
+            }
+            history.push(digest);
+        }
+        Ok(history)
+    }
+
+    pub fn generation(&self, deadline: Instant) -> io::Result<MonotonicGen> {
+        let history = self.history(deadline)?;
+        let generation = MonotonicGen::new(history.len() as u64);
+        if let Some(&digest) = history.last() {
+            let dir = cow::subdir(&self.cuts, cut_name(generation, digest).as_ref())?;
+            self.header(&dir, generation, digest)?;
+        }
+        check_time(deadline)?;
+        Ok(generation)
+    }
+
+    /// All drivers pause before the first tree is read. None resume before
+    /// publication or abandonment. A failed check never downgrades to a live copy.
+    pub fn snapshot(
+        &self,
+        request: Request,
+        participants: &[Participant<'_>],
+        deadline: Instant,
+    ) -> io::Result<Cut> {
+        let _writer = self.writer(deadline)?;
+        let current = self.generation(deadline)?;
+        if current != request.expected || current.get() >= MAX_GENERATIONS as u64 {
+            return Err(invalid("stale or exhausted generation"));
+        }
+        let generation = current
+            .next()
+            .ok_or_else(|| invalid("generation overflow"))?;
+        if !(2..=MAX_PARTICIPANTS).contains(&participants.len()) {
+            return Err(invalid("expected 2 to 32 participants"));
+        }
+        let mut sources: BTreeMap<SafeSegment, (&Path, File)> = BTreeMap::new();
+        for p in participants {
+            check_time(deadline)?;
+            let root = cow::directory(p.root, false)?;
+            cow::reject_overlap(p.root, &self.path)?;
+            for (path, _) in sources.values() {
+                cow::reject_overlap(p.root, path)?;
+            }
+            if sources.insert(p.id.clone(), (p.root, root)).is_some() {
+                return Err(invalid("duplicate participant"));
+            }
+        }
+        let mut pauses = Vec::new();
+        for p in participants {
+            check_time(deadline)?;
+            let pause = match p.driver {
+                Some(driver) => driver.pause(&sources[&p.id].1, deadline)?,
+                None => None,
+            };
+            check_time(deadline)?;
+            let Some(pause) = pause else {
+                return Ok(Cut::InconsistentLimitation {
+                    participant: p.id.clone(),
+                });
+            };
+            pauses.push(pause);
+        }
+
+        // Only a fenced writer can reclaim private, unpublished scratch space.
+        recover(&self.cuts, deadline)?;
+        let mut stage = cow::Stage::new(&self.cuts)?;
+        let data = cow::mkdir(&stage.dir, "data".as_ref())?;
+        let mut manifest = Manifest {
+            format: 1,
+            world: self.id.clone(),
+            generation,
+            request,
+            participants: BTreeMap::new(),
+        };
+        let mut budget = Budget::new(deadline);
+        let protected = OpenFiles::current()?;
+        for (p, pause) in participants.iter().zip(&pauses) {
+            pause.check(deadline)?;
+            let source = &sources[&p.id].1;
+            let tree = budget.scan(source, &protected, false)?;
+            let dest = cow::mkdir(&data, p.id.as_str().as_ref())?;
+            tree.copy(source, &dest, &protected, true, deadline)?;
+            manifest.participants.insert(p.id.clone(), tree.digest()?);
+        }
+        cow::set_mode(&data, 0o500)?;
+        let bytes = serde_json::to_vec(&manifest)?;
+        if bytes.len() as u64 > CUT_BYTES {
+            return Err(invalid("cut manifest too large"));
+        }
+        let digest = Sha256Digest::of(&bytes);
+        let mut file = cow::create_file(&stage.dir, "manifest.json".as_ref())?;
+        file.write_all(&bytes)?;
+        cow::set_mode(&file, 0o400)?;
+        cow::set_mode(&stage.dir, 0o500)?;
+        let snapshot = self.verify(&stage.dir, generation, digest, deadline, None)?;
+
+        // Detect a writer that changed an earlier participant while later
+        // participants were being staged. The guards supply the actual barrier.
+        let mut budget = Budget::new(deadline);
+        let protected = OpenFiles::current()?;
+        for (id, (path, root)) in sources {
+            same_dir(&root, &cow::directory(path, false)?)?;
+            if budget.scan(&root, &protected, false)?.digest()? != manifest.participants[&id] {
+                return Err(invalid("participant changed during coordinated cut"));
+            }
+        }
+        for pause in &pauses {
+            check_time(deadline)?;
+            pause.check(deadline)?;
+        }
+        self.check_store()?;
+        check_time(deadline)?;
+        stage.publish_snapshot(cut_name(generation, digest).as_ref(), File::sync_all)?;
+        Ok(Cut::ConsistentCut(snapshot))
+    }
+
+    pub fn inspect(&self, generation: MonotonicGen, deadline: Instant) -> io::Result<Snapshot> {
+        self.read(generation, deadline, None)
+    }
+
+    fn read(
+        &self,
+        generation: MonotonicGen,
+        deadline: Instant,
+        fork: Option<&File>,
+    ) -> io::Result<Snapshot> {
+        let index = generation
+            .get()
+            .checked_sub(1)
+            .ok_or_else(|| invalid("no generation zero"))?;
+        let digest = *self
+            .history(deadline)?
+            .get(index as usize)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let dir = cow::subdir(&self.cuts, cut_name(generation, digest).as_ref())?;
+        let snapshot = self.verify(&dir, generation, digest, deadline, fork)?;
+        dir.sync_all()?;
+        self.cuts.sync_all()?;
+        Ok(snapshot)
+    }
+
+    /// Fence the destination against the current generation. The immutable
+    /// parent may be historical. All writable roots appear in one rename.
+    pub fn fork(
+        &self,
+        expected: MonotonicGen,
+        parent: &Snapshot,
+        label: SafeSegment,
+        deadline: Instant,
+    ) -> io::Result<Fork> {
+        let _writer = self.writer(deadline)?;
+        if self.generation(deadline)? != expected {
+            return Err(invalid("stale generation"));
+        }
+        if parent.manifest.world != self.id
+            || parent.manifest.generation > expected
+            || parent.manifest.participants.len() > MAX_PARTICIPANTS
+            || Sha256Digest::of(&serde_json::to_vec(&parent.manifest)?) != parent.digest
+        {
+            return Err(invalid("wrong fork parent"));
+        }
+        recover(&self.forks, deadline)?;
+        let mut stage = cow::Stage::new(&self.forks)?;
+        let verified = self.read(parent.manifest.generation, deadline, Some(&stage.dir))?;
+        if verified != *parent {
+            return Err(invalid("wrong fork parent"));
+        }
+        self.check_store()?;
+        check_time(deadline)?;
+        stage.publish(label.as_str().as_ref())?;
+        Ok(Fork {
+            path: self.path.join("forks").join(label.as_str()),
+            stage,
+            parent: verified.digest,
+        })
+    }
+
+    fn header(
+        &self,
+        dir: &File,
+        generation: MonotonicGen,
+        digest: Sha256Digest,
+    ) -> io::Result<(Manifest, File)> {
+        let file = cow::regular(dir, "manifest.json".as_ref())?;
+        let data = cow::subdir(dir, "data".as_ref())?;
+        if cow::names(dir)?.len() != 2
+            || mode(dir)? != 0o500
+            || mode(&data)? != 0o500
+            || mode(&file)? != 0o400
+            || file.metadata()?.nlink() != 1
+        {
+            return Err(invalid("unsealed cut"));
+        }
+        let mut bytes = Vec::new();
+        file.take(CUT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > CUT_BYTES || Sha256Digest::of(&bytes) != digest {
+            return Err(invalid("cut digest mismatch"));
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        if manifest.format != 1
+            || manifest.world != self.id
+            || manifest.generation != generation
+            || manifest.request.expected.next() != Some(generation)
+            || !(2..=MAX_PARTICIPANTS).contains(&manifest.participants.len())
+            || cow::names(&data)?
+                .iter()
+                .map(|n| n.to_str())
+                .ne(manifest.participants.keys().map(|id| Some(id.as_str())))
+            || serde_json::to_vec(&manifest)? != bytes
+        {
+            return Err(invalid("invalid cut manifest or participant set"));
+        }
+        Ok((manifest, data))
+    }
+
+    fn verify(
+        &self,
+        dir: &File,
+        generation: MonotonicGen,
+        digest: Sha256Digest,
+        deadline: Instant,
+        fork: Option<&File>,
+    ) -> io::Result<Snapshot> {
+        let (manifest, data) = self.header(dir, generation, digest)?;
+        let mut budget = Budget::new(deadline);
+        let protected = OpenFiles::default();
+        for (id, hash) in &manifest.participants {
+            let root = cow::subdir(&data, id.as_str().as_ref())?;
+            let tree = budget.scan(&root, &protected, true)?;
+            if tree.digest()? != *hash {
+                return Err(invalid("participant digest mismatch"));
+            }
+            if let Some(fork) = fork {
+                let dest = cow::mkdir(fork, id.as_str().as_ref())?;
+                tree.copy(&root, &dest, &protected, false, deadline)?;
+            }
+        }
+        check_time(deadline)?;
+        Ok(Snapshot { digest, manifest })
+    }
+}
+
+fn mode(file: &File) -> io::Result<u32> {
+    Ok(file.metadata()?.mode() & 0o7777)
+}
+
+// One shared budget per pass, including empty directories. Keep only one
+// participant's inventory in memory. Private copies retain owner execution
+// and strip special bits and all group/other permissions.
+struct Budget {
+    deadline: Instant,
+    bytes: u64,
+    paths: usize,
+    entries: usize,
+}
+
+impl Budget {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            bytes: WORLD_LIMIT,
+            paths: MANIFEST_LIMIT as usize,
+            entries: cow::MAX_ENTRIES,
+        }
+    }
+
+    fn scan(&mut self, root: &File, protected: &OpenFiles, sealed: bool) -> io::Result<Tree> {
+        if sealed && mode(root)? != 0o500 {
+            return Err(invalid("unsealed participant"));
+        }
+        let mut entries = Vec::new();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(path) = pending.pop() {
+            check_time(self.deadline)?;
+            let dir = cow::descend(root, &path)?;
+            for name in cow::names(&dir)? {
+                check_time(self.deadline)?;
+                let path = path.join(&name);
+                let text = path
+                    .to_str()
+                    .ok_or_else(|| invalid("non-UTF-8 participant path"))?;
+                SafeRelPath::new(text).map_err(|_| invalid("unsafe participant path"))?;
+                if path.components().count() > 256 || self.entries == 0 || self.paths < text.len() {
+                    return Err(invalid("coordinated tree limit exceeded"));
+                }
+                self.entries -= 1;
+                self.paths -= text.len();
+                let (file, size, sha256, sealed_mode) = match cow::kind(&dir, &name)? {
+                    FileType::Directory => {
+                        pending.push(path.clone());
+                        (cow::subdir(&dir, &name)?, 0, None, 0o500)
+                    }
+                    FileType::RegularFile => {
+                        let file = cow::open_source(&dir, &name, protected)?;
+                        let meta = file.metadata()?;
+                        if meta.nlink() != 1 {
+                            return Err(invalid("participant hard link"));
+                        }
+                        self.bytes = self
+                            .bytes
+                            .checked_sub(meta.len())
+                            .ok_or_else(|| invalid("coordinated world exceeds 64 GiB"))?;
+                        let hash = hash(&file, meta.len(), self.deadline)?;
+                        (file, meta.len(), Some(hash), 0o400 | (meta.mode() & 0o100))
+                    }
+                    _ => return Err(invalid("symlink or special file in participant")),
+                };
+                if sealed && mode(&file)? != sealed_mode {
+                    return Err(invalid("unsealed participant entry"));
+                }
+                entries.push(Entry {
+                    path,
+                    mode: sealed_mode,
+                    size,
+                    sha256,
+                });
+            }
+        }
+        Ok(Tree(entries))
+    }
+}
+
+// Bound reads by the preflight length even if a writer ignores its pause.
+// The final one-byte probe detects growth without streaming an expanding file.
+fn chunks(
+    input: &File,
+    size: u64,
+    deadline: Instant,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut reader = input.take(size.saturating_add(1));
+    let mut buf = [0; 64 * 1024];
+    loop {
+        check_time(deadline)?;
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return if reader.limit() == 1 {
+                Ok(())
+            } else {
+                Err(invalid("participant size changed during read"))
+            };
+        }
+        if reader.limit() == 0 {
+            return Err(invalid("participant grew during read"));
+        }
+        consume(&buf[..n])?;
+    }
+}
+
+fn hash(file: &File, size: u64, deadline: Instant) -> io::Result<Sha256Digest> {
+    let mut sha = Sha256::new();
+    chunks(file, size, deadline, |bytes| {
+        sha.update(bytes);
+        Ok(())
+    })?;
+    Ok(Sha256Digest::from_bytes(sha.finalize().into()))
+}
+
+struct Tree(Vec<Entry>);
+
+impl Tree {
+    fn digest(&self) -> io::Result<Sha256Digest> {
+        Ok(Sha256Digest::of(&serde_json::to_vec(&self.0)?))
+    }
+
+    fn copy(
+        &self,
+        root: &File,
+        dest: &File,
+        protected: &OpenFiles,
+        seal: bool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let space = fs::fstatvfs(dest)?;
+        if self.0.iter().map(|e| e.size).sum::<u64>()
+            > space.f_bavail.saturating_mul(space.f_frsize)
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let write = if seal { 0 } else { 0o200 };
+        for entry in &self.0 {
+            check_time(deadline)?;
+            let parent = cow::parent(dest, &entry.path)?;
+            let name = entry
+                .path
+                .file_name()
+                .ok_or_else(|| invalid("missing entry name"))?;
+            if let Some(expected) = entry.sha256 {
+                let src = cow::open_source(&cow::parent(root, &entry.path)?, name, protected)?;
+                if src.metadata()?.len() != entry.size {
+                    return Err(invalid("participant size changed"));
+                }
+                let mut out = cow::create_file(&parent, name)?;
+                chunks(&src, entry.size, deadline, |bytes| {
+                    check_time(deadline)?;
+                    out.write_all(bytes)
+                })?;
+                cow::set_mode(&out, entry.mode | write)?;
+                // Snapshot verification scans the entire sealed stage. Check
+                // writable forks here, reopening at offset zero after copy.
+                if !seal && hash(&cow::regular(&parent, name)?, entry.size, deadline)? != expected {
+                    return Err(invalid("participant copy mismatch"));
+                }
+            } else {
+                cow::mkdir(&parent, name)?;
+            }
+        }
+        for entry in self.0.iter().rev().filter(|e| e.sha256.is_none()) {
+            check_time(deadline)?;
+            cow::set_mode(&cow::descend(dest, &entry.path)?, entry.mode | write)?;
+        }
+        cow::set_mode(dest, 0o500 | write)
+    }
+}
+
+fn is_stage(name: &str) -> bool {
+    name.strip_prefix(".simbox-")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+// Process death skips Stage::drop. Reap only the reserved scratch namespace
+// under the exclusive world lock. No published label may begin with a dot.
+fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
+    let device = parent.metadata()?.dev();
+    let mut remaining = cow::MAX_ENTRIES + MAX_PARTICIPANTS + 4;
+    for name in cow::names(parent)? {
+        check_time(deadline)?;
+        if !name.to_str().is_some_and(is_stage) {
+            continue;
+        }
+        let mut pending = vec![(PathBuf::from(name), false)];
+        while let Some((path, visited)) = pending.pop() {
+            check_time(deadline)?;
+            let dir = cow::descend(parent, &path)?;
+            if dir.metadata()?.dev() != device {
+                return Err(invalid("scratch directory changed filesystem"));
+            }
+            if visited {
+                let base = cow::parent(parent, &path)?;
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| invalid("missing stage name"))?;
+                cow::ensure_owned(&base, name, &dir)?;
+                fs::unlinkat(&base, name, AtFlags::REMOVEDIR)?;
+                continue;
+            }
+            cow::set_mode(&dir, 0o700)?;
+            pending.push((path.clone(), true));
+            for child in cow::names(&dir)? {
+                check_time(deadline)?;
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("scratch entry limit"))?;
+                match cow::kind(&dir, &child)? {
+                    FileType::Directory if path.components().count() < 259 => {
+                        pending.push((path.join(child), false));
+                    }
+                    FileType::RegularFile => fs::unlinkat(&dir, child, AtFlags::empty())?,
+                    _ => return Err(invalid("unexpected scratch entry")),
+                }
+            }
+        }
+        parent.sync_all()?;
+    }
+    Ok(())
+}
