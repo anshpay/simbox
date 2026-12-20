@@ -66,20 +66,20 @@ Both the Python CLI and the native Rust verification engine (`simbox mcp`, `snap
 | Code | Meaning |
 | --- | --- |
 | `0` | Success / worlds match / invariants passed |
-| `1` | Semantic difference, failed invariant, or uncertain bisect boundary |
+| `1` | Semantic difference, failed invariant, failed `chaos` client or unmet drop count, or uncertain `bisect` boundary |
 | `2` | Invalid input or execution error |
 
 ## Where files live
 
 | Folder | What's inside |
 | --- | --- |
-| `~/.local/share/simbox` | Simbox engines, VM records, artifact store, and native verification worlds (`verify/`). Move with `SIMBOX_HOME`. |
+| `~/.local/share/simbox` | Simbox engines, VM records, artifact store, persistent native snapshots/forks (`worlds/`), and temporary verification scratch directories (`verify/`). Move with `SIMBOX_HOME`. |
 | `~/.local/share/x86sim` | Simulators and Apple runtimes (largest folder if you use simulators). |
 | `~/.cache/x86sim` | AOT translated code cache (safe to delete; rebuilt automatically). |
 | `~/.local/share/reims-ctl` | macOS VM disk images (largest folder if you use VMs). |
 | `~/.config/simbox` | Your `config.toml` file. |
 
-Standard XDG overrides (`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) are honored automatically.
+Python commands honor `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME`. The native Rust verification commands (`snap`, `fork`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, `mcp`) read `SIMBOX_HOME` (default `~/.local/share/simbox`) and ignore `XDG_DATA_HOME` — set `SIMBOX_HOME` explicitly when relocating data shared by both.
 
 ## Uninstall
 

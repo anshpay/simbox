@@ -30,12 +30,16 @@ such as `--verbose` and `--quiet` go before the subcommand: `simbox --verbose up
 ## Native verification & MCP commands (v0.2.2)
 
 Included automatically in the `0.2.2` platform wheel (`uv tool install simbox==0.2.2`) on Linux
-x86-64 and macOS (Apple Silicon & Intel), and in standalone release binaries (`simbox-v2`).
-Run `simbox help` to list native commands or `simbox <command> --help` for flags.
-Full guide: [crates/simbox-cli/README.md](../crates/simbox-cli/README.md).
+x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and macOS (Apple Silicon & Intel), and in
+standalone release binaries (`simbox-v2`). Linux ARM64, musl, and older glibc distros receive
+the Python-only wheel. Run `simbox help` to list native commands or `simbox <command> --help`
+for flags. Full guide: [crates/simbox-cli/README.md](../crates/simbox-cli/README.md).
 
-All native commands accept `--json` (compact JSON on stdout, human summary on stderr).
-Exit codes: `0` pass, `1` diff/invariant failure or uncertain bisect, `2` invalid input/error.
+Verification commands accept `--json`, which writes compact JSON to stdout and suppresses the
+human stderr summary (without `--json`, human `PASS`/`FAIL` summaries print to stderr). `simbox
+help --json` fails, and `simbox mcp` reserves stdout exclusively for JSON-RPC. Exit codes: `0`
+pass, `1` diff/invariant failure, failed `chaos` client or unmet drop count, or uncertain `bisect`
+boundary, `2` invalid input or execution error.
 
 ### simbox mcp
 

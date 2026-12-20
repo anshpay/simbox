@@ -12,13 +12,13 @@ Every backend has different technical limits — and different Apple licensing r
 
 ## Native verification in 0.2.0
 
-Simbox's Rust verification engine (`snap`, `fork`, `chaos`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, and the 13-tool `simbox mcp` server) works locally on Linux and macOS with zero VMs or Apple downloads:
+Introduced in `0.2.0` and shipped in `0.2.2`, Simbox's Rust verification engine (`snap`, `fork`, `chaos`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, and the 13-tool `simbox mcp` server) works locally with zero VMs or Apple downloads:
 
 | Distribution | Supported hosts | What's included |
 | --- | --- | --- |
-| **Platform wheel** (`uv tool install simbox==0.2.2`) | Linux x86-64 (`manylinux`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
-| **Standalone binary** (GitHub Releases) | Linux x86-64, macOS Apple Silicon & Intel | Native verification + MCP without Python |
-| **Universal wheel / local checkout** (`uv tool install .`) | Python 3.12+ | Python mobile & fabric commands only |
+| **Platform wheel** (`uv tool install simbox==0.2.2`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
+| **Standalone binary** (GitHub Releases) | Linux x86-64 (glibc 2.39+), macOS Apple Silicon & Intel | Native verification + MCP without Python |
+| **Universal wheel / local checkout** (`uv tool install .`) | Any Python 3.12+ host (including Linux ARM64, musl, Ubuntu 22.04, Debian 12) | Python mobile & fabric commands only |
 | **CPU & GPU container images** (GHCR) | Linux amd64 & arm64 | Python console & CLI (`simbox`) + native verification (`simbox-v2`) |
 
 **Scope & trust boundaries:**

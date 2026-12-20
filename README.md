@@ -2,14 +2,12 @@
 
 # simbox
 
-**Give your AI coding agent a safe, repeatable way to test apps, break them on purpose, and prove every fix — plus run iOS, Android, and macOS from one CLI.**
+**Give your AI coding agent a safe, repeatable way to reproduce bugs, inject HTTP faults, diff SQLite/JSON/plist state, and run iOS, Android, and macOS from one CLI.**
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/simbox?style=flat&color=2952ff)](https://pypi.org/project/simbox/)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
-
-[Agent Prompt](#give-your-agent-this-prompt-to-set-up-simbox) · [Install](#install) · [Why AI Agents Love It](#why-ai-agents-love-simbox) · [Quickstart](#try-it-in-30-seconds) · [Commands](#everyday-commands) · [Docs](#documentation) · [Demos](#live-demos) · [Cloud](#one-click-cloud-deploy)
 
 </div>
 
@@ -20,22 +18,29 @@ Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable codin
 ```text
 Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
 
-1. Check my OS, CPU architecture, and whether `uv` and Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.2.2` (on Linux x86-64 or macOS
-   Intel/Apple Silicon, this includes both the Python CLI and the native Rust
-   verification engine + built-in MCP server; on Linux ARM64, it installs the
-   Python CLI only). Run `uv tool update-shell` if needed.
-3. If `simbox help` lists the native commands, connect Simbox's built-in stdio
-   MCP server (`simbox mcp`) in my agent's MCP configuration so you have all 13
-   tools (`simbox_discover`, `world_snap`, `world_fork`, `fault_arm`,
-   `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`, `simbox_diff`,
-   `simbox_verify`, `simbox_equiv`, `simbox_shrink`, and `simbox_bisect`).
-4. Verify the install offline with `simbox --version` and a quick smoke test in
-   a temporary folder (`simbox init-spec` +
-   `simbox verify --spec example.simspec --world example.simspec.world --json`
-   when native commands are available, or `simbox fabric init` +
-   `simbox workflow run verify-pr --json` for Python-only installs).
-5. Report what is ready and ask what I want to set up next:
+1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
+   Python 3.12+ are installed.
+2. Install Simbox with `uv tool install simbox==0.2.2` (run `uv tool update-shell`
+   if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
+   macOS (Apple Silicon or Intel), this installs both the Python CLI and the
+   native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
+   or older glibc distros (such as Ubuntu 22.04 / Debian 12), it installs the
+   Python CLI only.
+3. Check whether `simbox help` lists native commands:
+   - If native commands are available, register Simbox's stdio MCP server
+     (`simbox mcp`) in my agent's MCP config (for Codex, run
+     `codex mcp add simbox -- simbox mcp`), then confirm `simbox_discover` /
+     `tools/list` exposes all 13 tools (`simbox_discover`, `world_snap`,
+     `world_fork`, `fault_arm`, `clock_advance`, `fault_events`, `fault_replay`,
+     `fault_stop`, `simbox_diff`, `simbox_verify`, `simbox_equiv`,
+     `simbox_shrink`, and `simbox_bisect`).
+   - Run an offline smoke test in a temporary folder: `simbox init-spec` and
+     `simbox verify --spec example.simspec --world example.simspec.world --json`.
+   - If this host received the Python-only wheel, run the offline workflow check
+     in a temporary folder instead: `simbox fabric init` and
+     `simbox workflow run verify-pr --json` (and note if I can build `simbox-v2`
+     from source with Cargo for native MCP support).
+4. Verify `simbox --version`, report what is ready, and ask what I want next:
    - Agent verification & MCP loop for my current repo
    - Linux Apple simulators (`simbox setup --dry-run`)
    - A macOS VM (`simbox doctor --profile macos26-x64`)
@@ -46,7 +51,9 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-Want to wire up the MCP server manually? Add this to your MCP client config (Claude Code, Cursor, Codex, Windsurf, Gemini, etc.):
+Want to register the MCP server manually?
+
+**For JSON-based MCP clients (Claude Code, Cursor, Windsurf, Gemini, etc.):**
 
 ```json
 {
@@ -59,19 +66,27 @@ Want to wire up the MCP server manually? Add this to your MCP client config (Cla
 }
 ```
 
+**For Codex CLI (uses TOML config):**
+
+```bash
+codex mcp add simbox -- simbox mcp
+```
+
+[Install](#install) · [Why AI Agents Love It](#why-ai-agents-love-simbox) · [Quickstart](#try-it-in-30-seconds) · [Commands](#everyday-commands) · [Docs](#documentation) · [Demos](#live-demos) · [Cloud](#one-click-cloud-deploy)
+
 ## What Simbox does (in 30 seconds)
 
 Simbox combines two things in one tool:
 
-1. **An AI-agent verification engine (works right away on Linux & macOS — no VMs, no cloud account, no Apple downloads):**
-   - **Built-in MCP server (`simbox mcp`):** Exposes 13 native tools over stdio so coding agents can snapshot app state, inject HTTP faults, replay failures, diff databases, and prove fixes on their own.
-   - **Test → Break → Replay → Prove:** Freeze a directory + SQLite database (`snap`), branch a fast copy-on-write copy (`fork`), drop an HTTP reply after the server commits (`chaos` / `fault_arm`), compare old vs. new code (`diff` & `equiv`), check SHA-256-pinned rules (`verify`), shrink failing traces (`shrink`), and find the exact commit that broke it (`bisect`).
+1. **An AI-agent verification engine (works locally on Linux x86-64 glibc 2.39+ and macOS — no VMs, no cloud account, no Apple downloads):**
+   - **Built-in MCP server (`simbox mcp`):** Exposes 13 native tools over stdio so coding agents can snapshot paused app directories, fork isolated copies, inject loopback HTTP faults, diff databases, and check fixes against pinned rules.
+   - **Test → Break → Replay → Prove:** Snapshot a paused directory + SQLite database (`snap`), branch an isolated writable copy (`fork`), drop a matching HTTP reply through `SIMBOX_PROXY` (`chaos` / `fault_arm`), compare old vs. new code in scratch copies (`diff` & `equiv`), verify `.simspec` rules against a trusted SHA-256 digest (`verify`), reduce failing traces to a 1-minimal reproducer (`shrink`), and binary-search ordered snapshot histories (`bisect`).
 2. **A single CLI for mobile simulators, macOS VMs, Android, and team Macs:**
    - Run zero-VM Apple 27.2 simulators (iPhone, iPad, Watch, TV, foldable iPhone Duo) on `x86_64` Linux powered by [x86Sim](https://github.com/x86sim/x86sim).
    - Build SwiftUI, React Native, and Flutter apps on Linux with [xtool](https://github.com/xtool-org/xtool) (drawing on [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev)), or run macOS 26/27 VMs with [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/).
    - Define devices, build rules, and Apple-hardware guardrails once in `simbox.toml`, then compare builds across Linux, a paired team Mac, and Android with SHA-256 artifact checks and portable `.simtrace` reports.
 
-**Security note:** Local verification commands and `simbox mcp` run commands with your normal user permissions (they isolate files in scratch copies, not an OS sandbox). Only connect trusted local agents and run trusted code.
+**Trust & isolation note:** Local verification commands and `simbox mcp` run commands with your normal user permissions (no OS sandbox). `equiv` and `shrink` isolate files in fresh scratch copies, while `chaos` runs its client in the current working directory (use a disposable directory or fork). Only connect trusted local agents and run trusted code.
 
 > **Before you download simbox**
 >
@@ -85,33 +100,33 @@ Install Simbox `0.2.2` with [uv](https://docs.astral.sh/uv/getting-started/insta
 uv tool install simbox==0.2.2
 ```
 
-- **Linux x86-64 and macOS (Apple Silicon or Intel):** You get the `0.2.2` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
-- **Standalone native binary (no Python needed):** Download a release binary from [GitHub Releases](https://github.com/anshpay/simbox/releases) or see [crates/simbox-cli/README.md](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md).
+- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.2.2` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. For native verification commands without a compatible wheel, build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) or check standalone binaries on [GitHub Releases](https://github.com/anshpay/simbox/releases) (see [crates/simbox-cli/README.md](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md)).
 - **From a local Git checkout (Python commands only):**
 
 ```bash
 uv tool install .
 ```
 
-If you installed `0.2.2` from a local checkout earlier, run `uv tool install --reinstall simbox==0.2.2` to switch to the platform wheel with native commands included.
+If you installed `0.2.2` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.2.2` to switch to the platform wheel with native commands included.
 
 ## Why AI agents love Simbox
 
-Most coding agents guess whether a fix worked by skimming logs or writing weak mocks. Simbox gives your agent real tools to **reproduce bugs, verify fixes against locked rules, and drive real mobile apps end to end**.
+For example, when an offline mobile client retries after a lost HTTP response, a buggy server can charge the user twice during a SQLite migration — and ordinary unit tests rarely catch it. Simbox gives your agent real tools to **reproduce the failure, check fixes against pinned rules, and drive mobile apps end to end**.
 
-### 1. Autonomous snapshot, chaos, diff, and proof loop (`simbox mcp`)
+### 1. Autonomous snapshot, chaos, diff, and verification loop (`simbox mcp`)
 
-Whether your agent calls the 13 MCP tools over `simbox mcp` or runs the CLI directly with `--json`, it gets a tight feedback loop:
+Whether your agent calls the 13 MCP tools over `simbox mcp` or runs the native CLI with `--json`, it gets a repeatable loop:
 
 | Step | CLI / MCP tool | What your agent gets |
 | --- | --- | --- |
-| **Snapshot & Fork** | `snap`, `fork` (`world_snap`, `world_fork`) | Freeze an app folder (SQLite + WAL, JSON, TOML, plists) and branch isolated writable copies in milliseconds. |
-| **Inject Chaos** | `chaos` (`fault_arm`, `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`) | Drop an HTTP response right after the server commits, control virtual time, then switch to deterministic offline replay. |
-| **Compare Behavior** | `diff`, `equiv` (`simbox_diff`, `simbox_equiv`) | Run old code vs. new code on identical starting copies with the same seed and see the exact SQLite row, JSON pointer, plist key, or HTTP mutation that changed. |
-| **Prove Rules** | `verify` (`simbox_verify`) | Check assertions in a `.simspec` pinned by SHA-256 so an agent cannot silently weaken the spec. |
-| **Shrink & Bisect** | `shrink`, `bisect` (`simbox_shrink`, `simbox_bisect`) | Cut a noisy failing trace down to the smallest reproducer and binary-search snapshots to find the exact failing revision. |
+| **Snapshot & Fork** | `snap`, `fork` (`world_snap`, `world_fork`) | Capture a paused directory (SQLite + WAL, JSON, TOML, plists — pause writers first) and branch isolated writable copies in milliseconds. |
+| **Inject Chaos** | `chaos` (`fault_arm`, `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`) | Route a client explicitly through `SIMBOX_PROXY` to drop a matching HTTP reply, control virtual time, and switch to offline replay (verify actual DB commits separately). |
+| **Compare Behavior** | `diff`, `equiv` (`simbox_diff`, `simbox_equiv`) | Run old vs. new code in separate scratch copies with the same seed and see the exact SQLite row, JSON pointer, plist key, or HTTP mutation that changed. |
+| **Verify Rules** | `verify` (`simbox_verify`) | Check `.simspec` assertions against a SHA-256 digest — pass a separately protected digest via `--spec-sha256` (e.g., from CI) or protect the `.sha256` sidecar so an agent cannot silently weaken the spec. |
+| **Shrink & Bisect** | `shrink`, `bisect` (`simbox_shrink`, `simbox_bisect`) | Reduce a failing trace to a 1-minimal reproducer (removing any remaining step stops reproducing consistently) and binary-search an ordered, monotone snapshot history (`Exact`, `Range`, or `Inconclusive`). |
 
-See it catch a real double-charge bug during an offline SQLite migration and prove the idempotent fix in [`examples/offline-expense/README.md`](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md).
+See it catch that real double-charge bug during an offline SQLite migration and verify the idempotent fix in [`examples/offline-expense/README.md`](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md).
 
 ### 2. End-to-end mobile agent loop (no Mac required on Linux, or paired with a Mac)
 
@@ -119,6 +134,7 @@ Your agent can build, launch, inspect, and debug mobile apps without you clickin
 
 - **See the screen as structured text:** `simbox native snapshot iphone --text` labels every button and field (`@e3`, `@e7`), so agents tap and type reliably instead of guessing pixel coordinates.
 - **Simulate real failures:** Mock any API endpoint (`simbox turbo net mock-add iphone https://api.example.com/v1 --status 500`), toggle dark mode (`simbox turbo env iphone --appearance dark`), fold an iPhone Duo (`simbox native fold duo --posture half`), or run real `XCTest` suites (`simbox dev test . --device iphone --xctest`).
+- **Verify Android builds too:** Run `simbox verify --platform android --backend android --app ./app.apk --json` to install, launch, and compare Android APKs alongside iOS checks.
 - **Keep simulators warm at 0% CPU:** `simbox turbo freeze iphone` pauses a simulator in memory and `simbox turbo thaw iphone` wakes it in under a second. macOS VMs do the same via `simbox vm standby mymac` and `simbox vm wake mymac --wait-ssh`.
 - **Machine-readable everywhere:** Add `--json` to almost any command for clean structured output, and use `simbox interop` to connect with `agent-device`, `simlock`, `Maestro`, and `xtool`.
 
@@ -126,7 +142,9 @@ Your agent can build, launch, inspect, and debug mobile apps without you clickin
 
 Neither check below needs a cloud account, real phone, VM, or Apple download.
 
-### Option A: Native verification check (5 seconds)
+### Option A: Native verification check (5 seconds — requires native commands)
+
+Available on Linux x86-64 (glibc 2.39+) and macOS where `simbox help` lists the native commands. On Python-only installs (such as Linux ARM64, musl, or Ubuntu 22.04 / Debian 12), use Option B below instead.
 
 ```bash
 mkdir simbox-verify-demo
@@ -137,7 +155,7 @@ simbox verify --spec example.simspec --world example.simspec.world --json
 
 Edit `example.simspec.world/settings.json` and re-run that `verify` command to see the exact failing JSON Pointer. Run `simbox help` to list all native verification commands.
 
-### Option B: Multi-device project workflow check (offline)
+### Option B: Multi-device project workflow check (offline, every Python 3.12+ host)
 
 ```bash
 mkdir simbox-demo
@@ -154,7 +172,7 @@ simbox workflow run verify-pr
 
 | Goal | Guide |
 | --- | --- |
-| **Catch a real SQLite + HTTP retry bug with MCP & CLI** | [Offline expense demo](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) (works offline on Linux & macOS) |
+| **Catch a real SQLite + HTTP retry bug with MCP & CLI** | [Offline expense demo](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) (works offline on Linux x86-64 glibc 2.39+ & macOS) |
 | **Set up a Linux iPhone/iPad/Watch/TV simulator** | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) |
 | **Build once on a Mac, compare on Linux, and replay** | [Linux + Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) (includes a 1-machine fixture test) |
 | **Keep all Apple tools & XCTest on a private company Mac** | [Private iOS QA from Linux](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) |
@@ -198,11 +216,11 @@ simbox run MyApp
 
 Use plain device words: `iphone`, `ipad`, `watch`, `tv`, `vision`, or `duo`. Leave the device name out if you only have one simulator.
 
-For native verification (`snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`, `mcp`), Face ID, network mocking, macOS VMs, and TestFlight, see the [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md).
+For native verification (`snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`, `mcp`), Face ID, network mocking, macOS VMs, and real devices, see the [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md).
 
 ## Declarative workflows (`simbox.toml`)
 
-Keep your devices, test commands, visual sweeps, and Apple-hardware rules in one version-controlled `simbox.toml`. Generate a starter file with `simbox fabric init` or start from this example:
+Keep your devices, test commands, visual sweeps, and Apple-hardware rules in one version-controlled `simbox.toml`. Generate a starter file with `simbox fabric init` or save the example below as `simbox.toml` (the named `unit` workflow and `pr-visual` sweep commands below use this example):
 
 ```toml
 # simbox.toml
@@ -246,7 +264,7 @@ device = "iphone18"
 preferred_backends = ["linux-x86sim", "mac-native"]
 ```
 
-Validate your spec, check routing, boot devices, track SHA-256 artifacts, and tear down cleanly:
+Validate your spec, check routing, boot devices, track SHA-256 artifacts, and tear down cleanly (signing requires an eligible Apple-hardware signing node; set `ARTIFACT_ID` to the 64-char SHA-256 digest returned by `artifact hash`):
 
 ```bash
 simbox fabric validate
@@ -255,6 +273,7 @@ simbox fabric nodes
 
 # Preview where steps will run before booting anything
 simbox fabric route dev-run --platform ios
+# Requires an eligible Apple-hardware signing node to find a route.
 simbox fabric route sign
 simbox up --dry-run
 
@@ -263,11 +282,12 @@ simbox up
 simbox fabric status
 simbox fabric artifact hash ./MyApp.app --store
 simbox fabric artifact list
+# Set ARTIFACT_ID to the digest printed by `artifact hash` above.
 simbox fabric artifact verify "$ARTIFACT_ID"
 simbox down
 ```
 
-Run named tests or export an offline HTML visual sweep report (on `linux-x86sim`, remove `appearances` from the sweep before running):
+From a Swift workspace containing the example `simbox.toml`, run the named `unit` test workflow or export an offline HTML visual sweep report (on `linux-x86sim`, remove `appearances` from the sweep before running):
 
 ```bash
 simbox workflow list
@@ -376,15 +396,14 @@ Check provider pricing before confirming — hosted buttons can create billable 
 | [Docker, Dokploy, or Linux VM](deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
 | [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
 
-Run the web console locally on your own machine:
+Run the web console locally on loopback (explicitly passing `--host 127.0.0.1` so a `$PORT` or `SIMBOX_LISTEN_HOST` environment variable cannot expose it outside localhost):
 
 ```bash
 simbox serve check
-
-export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-printf 'Console token: %s\n' "$SIMBOX_AUTH_TOKEN"
-simbox serve start --port 8080
+simbox serve start --host 127.0.0.1 --port 8080 --auto-token
 ```
+
+Read the generated sign-in token privately from `$SIMBOX_HOME/deploy-token` (default `~/.local/share/simbox/deploy-token`) in your own terminal — never print it in a shared agent chat.
 
 See [`deploy/README.md`](deploy/README.md) for all providers, environment variables, and the security model.
 

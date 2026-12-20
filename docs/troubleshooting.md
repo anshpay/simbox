@@ -16,13 +16,17 @@ Run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
 
 ### `simbox mcp` or `simbox snap` says unknown command
 
-You probably installed the Python-only universal wheel or installed from a local Git checkout (`uv tool install .`). On Linux x86-64 or macOS (Apple Silicon / Intel), reinstall the `0.2.2` platform wheel from PyPI to get both the native verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python commands:
+The native Rust commands are shipped in the `0.2.2` platform wheel for **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon / Intel)**.
 
-```bash
-uv tool install --reinstall simbox==0.2.2
-```
+- If you are on a supported host but previously installed from a local checkout (`uv tool install .`) or the universal wheel, reinstall from PyPI:
 
-Then run `simbox help` to confirm the native commands are active.
+  ```bash
+  uv tool install --reinstall simbox==0.2.2
+  ```
+
+- If you are on **Linux ARM64, musl, or an older glibc distro** (such as Ubuntu 22.04 or Debian 12 — check `ldd --version`), PyPI supplies the Python-only universal wheel and reinstalling will not add the native commands. Build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) or use the offline Python workflow commands (`simbox fabric init` / `simbox workflow run verify-pr`).
+
+Run `simbox help` to confirm whether native commands are active.
 
 ### `No matching distribution found` or a Python version error
 
@@ -40,7 +44,9 @@ Your Linux distro protects its system Python. Use `uv tool install simbox==0.2.2
 
 ### MCP `clock_advance` returns `stale clock value`
 
-`clock_advance` requires `expected_ms` to match the proxy's current logical clock. Read the latest timestamp from the previous `fault_arm` or `clock_advance` response (or check `fault_events`) and retry with the current value.
+`clock_advance` requires `expected_ms` to match the proxy's current logical clock and returns only `stale clock value` (without the current epoch) when it does not match. Because `fault_events` logs HTTP and fault events rather than clock advances, it cannot reliably recover the current clock either.
+
+Keep clock updates serialized on one caller that tracks the latest `epoch_ms` returned by `fault_arm` or a successful `clock_advance`. If the clock state is lost and discarding the active recording is acceptable, call `fault_stop` and start a fresh proxy session with `fault_arm`.
 
 ### `simbox snap` fails or captures inconsistent SQLite state
 

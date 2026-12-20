@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from simbox.cli import build_parser
 
@@ -28,6 +30,14 @@ NATIVE_VERBS: frozenset[str] = frozenset(
     }
 )
 NATIVE_VERIFY_FLAGS: frozenset[str] = frozenset({"--world", "--spec-sha256", "--before"})
+NATIVE_HELP_TOPICS: frozenset[str] = NATIVE_VERBS | {"verify"}
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_U64_MAX = (1 << 64) - 1
+_U32_MAX = (1 << 32) - 1
+_INT_RE = re.compile(r"^[+-]?[0-9]+\Z")
+_UINT_RE = re.compile(r"^[0-9]+\Z")
 
 _BASE_GROUP_BOUNDARIES: frozenset[str] = frozenset(
     {
@@ -54,6 +64,76 @@ _CHAOS_BOUNDARIES: frozenset[str] = frozenset(
         "epoch-ms",
     }
 )
+
+
+class _StoreOnceAction(argparse.Action):
+    """Reject duplicate occurrences of scalar flags, matching Clap's default ArgAction::Set."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        seen_attr = f"_seen_{self.dest}"
+        if getattr(namespace, seen_attr, False):
+            parser.error(f"argument {option_string or self.dest} cannot be used multiple times")
+        setattr(namespace, seen_attr, True)
+        setattr(namespace, self.dest, values)
+
+
+def _parse_i64(raw: str) -> int:
+    if not _INT_RE.match(raw):
+        raise argparse.ArgumentTypeError(f"invalid i64 integer: {raw!r}")
+    val = int(raw, 10)
+    if not (_I64_MIN <= val <= _I64_MAX):
+        raise argparse.ArgumentTypeError(f"i64 out of range: {raw!r}")
+    return val
+
+
+def _parse_u64(raw: str) -> int:
+    if not _UINT_RE.match(raw):
+        raise argparse.ArgumentTypeError(f"invalid u64 integer: {raw!r}")
+    val = int(raw, 10)
+    if not (0 <= val <= _U64_MAX):
+        raise argparse.ArgumentTypeError(f"u64 out of range: {raw!r}")
+    return val
+
+
+def _parse_u32(raw: str) -> int:
+    if not _UINT_RE.match(raw):
+        raise argparse.ArgumentTypeError(f"invalid u32 integer: {raw!r}")
+    val = int(raw, 10)
+    if not (0 <= val <= _U32_MAX):
+        raise argparse.ArgumentTypeError(f"u32 out of range: {raw!r}")
+    return val
+
+
+def _parse_socket_addr(raw: str) -> str:
+    """Validate Rust std::net::SocketAddr syntax (IPv4:port or [IPv6]:port)."""
+    if raw.startswith("["):
+        host_part, sep, port_str = raw[1:].partition("]:")
+        if not sep:
+            raise argparse.ArgumentTypeError(f"invalid SocketAddr: {raw!r}")
+        try:
+            ipaddress.IPv6Address(host_part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid IPv6 SocketAddr: {raw!r}") from exc
+    else:
+        host_part, sep, port_str = raw.rpartition(":")
+        if not sep:
+            raise argparse.ArgumentTypeError(f"invalid SocketAddr: {raw!r}")
+        try:
+            ipaddress.IPv4Address(host_part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid IPv4 SocketAddr: {raw!r}") from exc
+    if not _UINT_RE.match(port_str):
+        raise argparse.ArgumentTypeError(f"invalid port in SocketAddr: {raw!r}")
+    port = int(port_str, 10)
+    if not (0 <= port <= 65535):
+        raise argparse.ArgumentTypeError(f"port out of range in SocketAddr: {raw!r}")
+    return raw
 
 
 def extract_native_dispatch_from_rust() -> tuple[set[str], set[str]]:
@@ -128,65 +208,75 @@ def _expand_native_argv(argv: Sequence[str]) -> list[str]:
 
 def build_native_parser() -> argparse.ArgumentParser:
     """Build a strict argparse mirror of crates/simbox-cli/src/lib.rs."""
-    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     json_parent.add_argument("--json", action="store_true", default=False)
 
-    root = argparse.ArgumentParser(prog="simbox", parents=[json_parent])
+    root = argparse.ArgumentParser(prog="simbox", parents=[json_parent], allow_abbrev=False)
     sub = root.add_subparsers(dest="command", required=True)
 
-    snap = sub.add_parser("snap", parents=[json_parent])
+    def _add(name: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, parents=[json_parent], allow_abbrev=False)
+
+    snap = _add("snap")
     snap.add_argument("world")
-    snap.add_argument("--epoch-ms", type=int, default=0)
+    snap.add_argument("--epoch-ms", type=_parse_i64, action=_StoreOnceAction, default=0)
 
-    fork = sub.add_parser("fork", parents=[json_parent])
+    fork = _add("fork")
     fork.add_argument("digest")
-    fork.add_argument("--label", required=True)
+    fork.add_argument("--label", action=_StoreOnceAction, required=True)
 
-    chaos = sub.add_parser("chaos", parents=[json_parent])
-    chaos.add_argument("--upstream", required=True)
-    chaos.add_argument("--fault", choices=("drop_after_commit",), default="drop_after_commit")
-    chaos.add_argument("--path-prefix", default="/")
-    chaos.add_argument("--method", default="POST")
-    chaos.add_argument("--count", type=int, default=1)
-    chaos.add_argument("--seed", type=int, default=0)
-    chaos.add_argument("--epoch-ms", type=int, default=0)
+    chaos = _add("chaos")
+    chaos.add_argument(
+        "--upstream", type=_parse_socket_addr, action=_StoreOnceAction, required=True
+    )
+    chaos.add_argument(
+        "--fault",
+        choices=("drop_after_commit",),
+        action=_StoreOnceAction,
+        default="drop_after_commit",
+    )
+    chaos.add_argument("--path-prefix", action=_StoreOnceAction, default="/")
+    chaos.add_argument("--method", action=_StoreOnceAction, default="POST")
+    chaos.add_argument("--count", type=_parse_u32, action=_StoreOnceAction, default=1)
+    chaos.add_argument("--seed", type=_parse_u64, action=_StoreOnceAction, default=0)
+    chaos.add_argument("--epoch-ms", type=_parse_i64, action=_StoreOnceAction, default=0)
     chaos.add_argument("--cmd", action="append", required=True)
 
-    diff = sub.add_parser("diff", parents=[json_parent])
+    diff = _add("diff")
     diff.add_argument("world_a")
     diff.add_argument("world_b")
 
-    verify = sub.add_parser("verify", parents=[json_parent])
-    verify.add_argument("--spec", required=True)
-    verify.add_argument("--spec-sha256", default=None)
-    verify.add_argument("--world", required=True)
-    verify.add_argument("--before", default=None)
+    verify = _add("verify")
+    verify.add_argument("--spec", action=_StoreOnceAction, required=True)
+    verify.add_argument("--spec-sha256", action=_StoreOnceAction, default=None)
+    verify.add_argument("--world", action=_StoreOnceAction, required=True)
+    verify.add_argument("--before", action=_StoreOnceAction, default=None)
 
-    equiv = sub.add_parser("equiv", parents=[json_parent])
-    equiv.add_argument("--from", dest="from_world", required=True)
+    equiv = _add("equiv")
+    equiv.add_argument("--from", dest="from_world", action=_StoreOnceAction, required=True)
     equiv.add_argument("--old", action="append", required=True)
     equiv.add_argument("--new", action="append", required=True)
-    equiv.add_argument("--spec", default=None)
-    equiv.add_argument("--spec-sha256", default=None)
-    equiv.add_argument("--seed", type=int, default=0)
+    equiv.add_argument("--spec", action=_StoreOnceAction, default=None)
+    equiv.add_argument("--spec-sha256", action=_StoreOnceAction, default=None)
+    equiv.add_argument("--seed", type=_parse_u64, action=_StoreOnceAction, default=0)
 
-    shrink = sub.add_parser("shrink", parents=[json_parent])
-    shrink.add_argument("--trace", required=True)
+    shrink = _add("shrink")
+    shrink.add_argument("--trace", action=_StoreOnceAction, required=True)
     shrink.add_argument("--cmd", action="append", required=True)
-    shrink.add_argument("--retries", type=int, default=1)
+    shrink.add_argument("--retries", type=_parse_u32, action=_StoreOnceAction, default=1)
 
-    bisect = sub.add_parser("bisect", parents=[json_parent])
-    bisect.add_argument("--history", required=True)
-    bisect.add_argument("--spec", required=True)
-    bisect.add_argument("--spec-sha256", default=None)
+    bisect = _add("bisect")
+    bisect.add_argument("--history", action=_StoreOnceAction, required=True)
+    bisect.add_argument("--spec", action=_StoreOnceAction, required=True)
+    bisect.add_argument("--spec-sha256", action=_StoreOnceAction, default=None)
 
-    init_spec = sub.add_parser("init-spec", parents=[json_parent])
+    init_spec = _add("init-spec")
     init_spec.add_argument("file", nargs="?", default="example.simspec")
 
-    sub.add_parser("mcp", parents=[json_parent])
+    _add("mcp")
 
-    help_cmd = sub.add_parser("help", parents=[json_parent])
-    help_cmd.add_argument("topic", nargs="?")
+    help_cmd = sub.add_parser("help", allow_abbrev=False)
+    help_cmd.add_argument("topic", nargs="?", choices=sorted(NATIVE_HELP_TOPICS))
 
     return root
 
@@ -201,6 +291,8 @@ def parse_simbox_argv(
     if is_native_simbox_argv(argv):
         parser = build_native_parser() if native_parser is None else native_parser
         parsed = parser.parse_args(_expand_native_argv(argv))
+        if parsed.command == "help" and getattr(parsed, "json", False):
+            parser.error("help does not accept --json")
         if parsed.command == "equiv" and parsed.spec is None and parsed.spec_sha256 is not None:
             parser.error("--spec-sha256 requires --spec")
         if parsed.command == "shrink" and not (1 <= parsed.retries <= 10):

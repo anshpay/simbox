@@ -185,7 +185,7 @@ Prebuilding, keeping CI private, and avoiding Apple logins on Linux do not chang
      --node team-mac --source-rev "$APP_REV" --json
    ```
 
-Simbox verifies the Git commit on the Mac (check ignored build products against your own records) and keeps logs and receipts private.
+The revision check covers the Git checkout on the Mac — verify ignored build products separately against your own records. Remote execution returns command stdout and stderr in the receipt (and `--json` prints them), so keep the returned logs and receipt private.
 
 ## Export a signed iPhone app on a Mac
 
@@ -199,7 +199,7 @@ simbox physical-ios export --mac "$MAC" --project examples/physical-ios/SimboxPr
   --team "$TEAM" --profile "$PROFILE" --method debugging --dry-run --json
 ```
 
-When approved, drop `--dry-run` to export on the Mac and verify the transferred IPA, metadata, and CMS signature on Linux (saved under `$SIMBOX_HOME/physical-ios`). The separate `app-store-connect` method exports locally and returns the artifact without uploading or authorizing a USB test.
+When approved, drop `--dry-run` to run Xcode and verify the exported signature on the Mac. Linux verifies the transfer digest, bundle, build, signing metadata, and CMS integrity with OpenSSL (saved under `$SIMBOX_HOME/physical-ios`), while Apple trust and provisioning decisions remain with Apple tools and the phone. The separate `app-store-connect` method exports locally and returns the artifact without uploading or authorizing a USB test.
 
 Next, run an offline device preflight using your exported `IPA` path and SHA-256 `DIGEST`:
 
@@ -212,7 +212,7 @@ After an approved probe and pin, replace `--dry-run` with `--confirm-install` fo
 
 ## Inspect an authorized iPhone from Linux
 
-Connect one explicitly authorized iPhone over USB on a dedicated Linux account with an existing `usbmuxd` pairing. Install upstream `pymobiledevice3==11.77.5` inside an owner-only (`0700`) venv at `$SIMBOX_HOME/physical-ios/venv` (or pass `--python /abs/path/to/python`). Simbox verifies the version before touching USB and never pairs or alters Developer Mode:
+Connect one explicitly authorized iPhone over USB on a dedicated Linux account with an existing `usbmuxd` pairing. Install upstream `pymobiledevice3==11.77.5` in an isolated venv at `$SIMBOX_HOME/physical-ios/venv` (or pass `--python /abs/path/to/python`), and keep the parent `$SIMBOX_HOME/physical-ios` directory owner-only (`chmod 0700`). Simbox verifies the version before touching USB and never pairs or alters Developer Mode:
 
 ```bash
 simbox physical-ios probe --json
@@ -232,12 +232,10 @@ simbox dev device deploy . --lldb   # attach the debugger
 
 ## Ship to TestFlight
 
-Requires a paid Apple Developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first and run these commands on an authorized Mac with supported Xcode (they always use the local toolchain and never route to a remote worker):
+Requires a paid Apple Developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first: use an authorized Mac with supported Xcode for App Store and TestFlight builds.
 
-```bash
-simbox dev ship .             # build, sign, and validate
-simbox dev ship . --upload    # also upload to TestFlight
-```
+- **Authorized Mac workflow:** Archive, sign, validate, and upload directly with Xcode / `xcodebuild` on your Mac. To export a signed archive locally on a paired Mac for review without uploading, you can also use `simbox physical-ios export --method app-store-connect` (see [Export a signed iPhone app on a Mac](#export-a-signed-iphone-app-on-a-mac)).
+- **Note on `simbox dev ship`:** `simbox dev ship` delegates to the Linux `x86sim` toolchain (it runs on Linux `x86_64` only — not on macOS — and does not route to a Mac worker). Review [Apple licensing risks](../NOTICE.md#apple-licensing-risks) before using Linux packaging tools.
 
 ## Common questions
 

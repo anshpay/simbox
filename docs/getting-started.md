@@ -1,6 +1,6 @@
 # Getting started
 
-You can start using Simbox in under a minute — no Mac, no VM, no cloud account, and no Apple downloads needed for the local verification engine and MCP server.
+You can start using Simbox in under a minute — no Mac, no VM, no cloud account, and no Apple downloads needed for offline verification and workflows.
 
 ## Give your agent this prompt to set up Simbox
 
@@ -9,22 +9,29 @@ If you use **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable 
 ```text
 Set up Simbox v0.2.2 on my machine so you can use it to test and verify my code:
 
-1. Check my OS, CPU architecture, and whether `uv` and Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.2.2` (on Linux x86-64 or macOS
-   Intel/Apple Silicon, this includes both the Python CLI and the native Rust
-   verification engine + built-in MCP server; on Linux ARM64, it installs the
-   Python CLI only). Run `uv tool update-shell` if needed.
-3. If `simbox help` lists the native commands, connect Simbox's built-in stdio
-   MCP server (`simbox mcp`) in my agent's MCP configuration so you have all 13
-   tools (`simbox_discover`, `world_snap`, `world_fork`, `fault_arm`,
-   `clock_advance`, `fault_events`, `fault_replay`, `fault_stop`, `simbox_diff`,
-   `simbox_verify`, `simbox_equiv`, `simbox_shrink`, and `simbox_bisect`).
-4. Verify the install offline with `simbox --version` and a quick smoke test in
-   a temporary folder (`simbox init-spec` +
-   `simbox verify --spec example.simspec --world example.simspec.world --json`
-   when native commands are available, or `simbox fabric init` +
-   `simbox workflow run verify-pr --json` for Python-only installs).
-5. Report what is ready and ask what I want to set up next:
+1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
+   Python 3.12+ are installed.
+2. Install Simbox with `uv tool install simbox==0.2.2` (run `uv tool update-shell`
+   if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
+   macOS (Apple Silicon or Intel), this installs both the Python CLI and the
+   native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
+   or older glibc distros (such as Ubuntu 22.04 / Debian 12), it installs the
+   Python CLI only.
+3. Check whether `simbox help` lists native commands:
+   - If native commands are available, register Simbox's stdio MCP server
+     (`simbox mcp`) in my agent's MCP config (for Codex, run
+     `codex mcp add simbox -- simbox mcp`), then confirm `simbox_discover` /
+     `tools/list` exposes all 13 tools (`simbox_discover`, `world_snap`,
+     `world_fork`, `fault_arm`, `clock_advance`, `fault_events`, `fault_replay`,
+     `fault_stop`, `simbox_diff`, `simbox_verify`, `simbox_equiv`,
+     `simbox_shrink`, and `simbox_bisect`).
+   - Run an offline smoke test in a temporary folder: `simbox init-spec` and
+     `simbox verify --spec example.simspec --world example.simspec.world --json`.
+   - If this host received the Python-only wheel, run the offline workflow check
+     in a temporary folder instead: `simbox fabric init` and
+     `simbox workflow run verify-pr --json` (and note if I can build `simbox-v2`
+     from source with Cargo for native MCP support).
+4. Verify `simbox --version`, report what is ready, and ask what I want next:
    - Agent verification & MCP loop for my current repo
    - Linux Apple simulators (`simbox setup --dry-run`)
    - A macOS VM (`simbox doctor --profile macos26-x64`)
@@ -35,7 +42,9 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-Or add the MCP server to your agent config manually:
+Want to register the MCP server manually?
+
+**For JSON-based MCP clients (Claude Code, Cursor, Windsurf, Gemini, etc.):**
 
 ```json
 {
@@ -48,6 +57,12 @@ Or add the MCP server to your agent config manually:
 }
 ```
 
+**For Codex CLI (uses TOML config):**
+
+```bash
+codex mcp add simbox -- simbox mcp
+```
+
 ## Install manually
 
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer:
@@ -56,11 +71,14 @@ Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.
 uv tool install simbox==0.2.2
 ```
 
-- On **Linux x86-64 and macOS (Apple Silicon or Intel)**, this installs the `0.2.2` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel)**, this installs the `0.2.2` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12)**, `uv` installs the Python-only universal wheel. Build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) if you need native verification there.
 - From a **local Git checkout** (Python commands only), run `uv tool install .`.
 - If your shell says `simbox: command not found`, run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
 
 ## Try the AI-agent verification loop (offline, 5 seconds)
+
+Requires native commands (`simbox help` succeeds — included in the platform wheel on Linux x86-64 glibc 2.39+ and macOS). On Python-only installs, skip to [Run an offline multi-device workflow check](#run-an-offline-multi-device-workflow-check) below.
 
 Generate a starter spec and sample world, then verify it:
 
@@ -71,13 +89,13 @@ simbox init-spec
 simbox verify --spec example.simspec --world example.simspec.world --json
 ```
 
-Change a field inside `example.simspec.world/settings.json` and run the `verify` command again to see Simbox pinpoint the exact JSON Pointer that failed.
+Change a field inside `example.simspec.world/settings.json` and run that `verify` command again to see Simbox pinpoint the exact JSON Pointer that failed.
 
-Want to see your agent catch a real SQLite migration + duplicate-charge HTTP retry bug, minimize the failing trace, bisect the regression, and prove the fix? Run the [offline expense demo](../examples/offline-expense/README.md) or read the [native verification & MCP guide](../crates/simbox-cli/README.md).
+Want to see your agent catch a real SQLite migration + duplicate-charge HTTP retry bug, reduce the failing trace, bisect the regression, and check the fix? Run the [offline expense demo](../examples/offline-expense/README.md) or read the [native verification & MCP guide](../crates/simbox-cli/README.md).
 
 ## Run an offline multi-device workflow check
 
-Test declarative `simbox.toml` routing and visual sweep planning with zero devices or downloads:
+Works on every Python 3.12+ host with zero devices or Apple downloads:
 
 ```bash
 mkdir simbox-demo
@@ -88,7 +106,7 @@ simbox workflow list
 simbox workflow run verify-pr --json
 ```
 
-Look for `"ok": true` and `sweep_cases`: `48` (or `8` if you initialize with `simbox fabric init --no-duo`). This checks all references and expands your test matrix offline without booting devices or downloading Apple tools.
+Look for `"ok": true` and `"sweep_cases": {"pr-visual": 48}` (or `{"pr-visual": 8}` if you initialize with `simbox fabric init --no-duo`). This checks all references and expands your test matrix offline without booting devices or downloading Apple tools.
 
 Ready for a real cross-machine comparison? Follow [Build once on a Mac and compare on Linux](../examples/linux-mac/README.md) (it also includes a single-machine fixture test), or check [Backend capabilities](PARITY.md) for Android APK checks.
 
@@ -155,9 +173,18 @@ simbox stop
 - **Fork and diff saved app data in CI:** [Fork and checkpoint app files](state-fork.md) · [Compare saved app data](state-diff.md)
 - **Stuck on something?** [Troubleshooting](troubleshooting.md)
 
-Enable shell tab completion (replace `bash` with `zsh` or `fish` if needed):
+Enable shell tab completion for your shell:
 
 ```bash
+# Bash
 mkdir -p ~/.local/share/bash-completion/completions
 simbox completion bash > ~/.local/share/bash-completion/completions/simbox
+
+# Zsh (ensure ~/.zsh/completions is in your $fpath before compinit in ~/.zshrc)
+mkdir -p ~/.zsh/completions
+simbox completion zsh > ~/.zsh/completions/_simbox
+
+# Fish
+mkdir -p ~/.config/fish/completions
+simbox completion fish > ~/.config/fish/completions/simbox.fish
 ```

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shlex
 from pathlib import Path
@@ -340,17 +341,95 @@ class TestDocsContracts:
         assert rust_verify_flags == set(NATIVE_VERIFY_FLAGS)
 
         mcp_tools = extract_mcp_tool_names_from_rust()
-        assert len(mcp_tools) == 13
+        assert len(mcp_tools) == len(set(mcp_tools)) == 13
+
+        commands_md = (REPO_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        mcp_section = re.search(
+            r"^### simbox mcp\s*\n(?P<body>.*?)^### ",
+            commands_md,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert mcp_section is not None, "Missing '### simbox mcp' section in docs/commands.md"
+        documented_in_commands = re.findall(
+            r"^- `([a-z0-9_]+)`:", mcp_section.group("body"), re.MULTILINE
+        )
+        assert documented_in_commands == mcp_tools, (
+            f"MCP tool list in docs/commands.md drifted from mcp.rs: "
+            f"documented={documented_in_commands}, rust={mcp_tools}"
+        )
+
         for doc_path in (
             README_PATH,
             REPO_ROOT / "docs" / "getting-started.md",
-            REPO_ROOT / "docs" / "commands.md",
         ):
             text = doc_path.read_text(encoding="utf-8")
             for tool_name in mcp_tools:
                 assert f"`{tool_name}`" in text, (
                     f"MCP tool `{tool_name}` missing from {doc_path.name}"
                 )
+
+    def test_agent_setup_prompts_and_mcp_configs_are_valid_and_consistent(self) -> None:
+        parser = build_parser()
+        native_parser = build_native_parser()
+        getting_started = REPO_ROOT / "docs" / "getting-started.md"
+
+        prompts: dict[str, str] = {}
+        for doc_path in (README_PATH, getting_started):
+            text = doc_path.read_text(encoding="utf-8")
+            text_blocks = _extract_fenced_blocks(text, frozenset({"text"}))
+            assert text_blocks, f"Missing agent setup prompt block in {doc_path.name}"
+            prompt = text_blocks[0]
+            prompts[doc_path.name] = prompt
+
+            # Validate every inline `simbox ...` command inside the copy-paste agent prompt.
+            prompt_cmds = [
+                snippet
+                for snippet in _INLINE_CODE_RE.findall(prompt)
+                if snippet.startswith("simbox ")
+            ]
+            assert len(prompt_cmds) >= 6, (
+                f"Expected concrete simbox commands in {doc_path.name} agent prompt"
+            )
+            for snippet in prompt_cmds:
+                argv = shlex.split(snippet)[1:]
+                if argv == ["--version"]:
+                    with pytest.raises(SystemExit) as exc_info:
+                        parse_simbox_argv(
+                            argv,
+                            python_parser=parser,
+                            native_parser=native_parser,
+                        )
+                    assert exc_info.value.code == 0
+                    continue
+                try:
+                    parse_simbox_argv(
+                        argv,
+                        python_parser=parser,
+                        native_parser=native_parser,
+                    )
+                except SystemExit as exc:
+                    pytest.fail(
+                        f"Invalid command in {doc_path.name} agent prompt: "
+                        f"{snippet!r} (exit={exc.code})"
+                    )
+
+            # Validate the JSON MCP config block and Codex CLI registration example.
+            json_blocks = _extract_fenced_blocks(text, frozenset({"json"}))
+            assert json_blocks, f"Missing JSON MCP config snippet in {doc_path.name}"
+            mcp_cfg = json.loads(json_blocks[0])
+            assert mcp_cfg == {
+                "mcpServers": {
+                    "simbox": {
+                        "command": "simbox",
+                        "args": ["mcp"],
+                    }
+                }
+            }
+            assert "codex mcp add simbox -- simbox mcp" in text
+
+        assert prompts[README_PATH.name] == prompts[getting_started.name], (
+            "Agent setup prompt in README.md and docs/getting-started.md must stay in sync"
+        )
 
     def test_native_cli_parser_enforces_required_flags_and_boundaries(self) -> None:
         parsed_chaos = parse_simbox_argv(
@@ -389,10 +468,43 @@ class TestDocsContracts:
         assert parsed_equiv.old == ["python3", "old.py"]
         assert parsed_equiv.new == ["python3", "new.py"]
 
+        parsed_ipv6 = parse_simbox_argv(["chaos", "--upstream", "[::1]:9000", "--cmd", "true"])
+        assert parsed_ipv6.upstream == "[::1]:9000"
+
         for bad_argv in (
             ["fork", "0" * 64],  # missing --label
             ["mcp", "--bogus-flag"],
+            ["mcp", "--js"],  # abbreviated --json rejected (allow_abbrev=False)
+            ["help", "--json"],  # help does not accept --json
             ["verify", "--world", "dir"],  # missing --spec
+            ["snap", "dir", "--epoch", "1"],  # abbreviated long option
+            ["snap", "dir", "--epoch-ms", "2", "--epoch-ms", "3"],  # duplicate scalar flag
+            ["snap", "dir", "--epoch-ms", str(1 << 63)],  # i64 overflow
+            ["chaos", "--upstream", "invalid", "--cmd", "true"],  # invalid SocketAddr
+            ["chaos", "--upstream", "127.0.0.1:9000", "--count", "0", "--cmd", "true"],
+            [
+                "chaos",
+                "--upstream",
+                "127.0.0.1:9000",
+                "--seed",
+                "-1",
+                "--cmd",
+                "true",
+            ],  # negative u64
+            ["equiv", "--seed=-1", "--old", "a", "--new", "b", "--from", "."],  # negative u64
+            [
+                "equiv",
+                "--seed",
+                str(1 << 64),
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--from",
+                ".",
+            ],  # u64 overflow
+            ["shrink", "--trace", "t.json", "--cmd", "true", "--retries", "11"],
+            ["help", "bogus"],  # invalid help topic
             [
                 "equiv",
                 "--from",

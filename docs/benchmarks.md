@@ -4,7 +4,7 @@ Measure your own machine anytime with `simbox native benchmark <device>` (simula
 
 > **Scope note:** The tables below measure engine and host operations directly. End-to-end warm-pool commands (such as `simbox fabric pool warm iphone18 --backend linux-x86sim`) also include CLI startup, inventory checks, locking, and state updates. For native `v0.2.1` world `snap`/`fork` storage timings across APFS, Btrfs, ext4, and tmpfs, see [World recovery and storage evidence in 0.2.1](PARITY.md#world-recovery-and-storage-evidence-in-021).
 
-All results below were **live-verified** on an everyday `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**):
+The two benchmark tables below were **live-verified** on an everyday `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**). The hardware support matrix further down summarizes supported host configurations beyond that test laptop:
 
 - **Linux simulator speeds & RAM:** Measured on upstream [`x86Sim`](https://github.com/x86sim/x86sim) while orchestrated through `simbox native` and `simbox turbo`.
 - **Orchestration & VM speeds:** Measured across Simbox's QMP zero-CPU standby (`46.9 ms` pause, `0.00% CPU`), sub-second VM wake to live SSH (`316 ms` median on `reims-vgpu` KVM), `simbox dev` SwiftUI/XCTest loops, and RFC 2083 validated screenshot/accessibility captures.
@@ -37,6 +37,8 @@ Measured end-to-end on Linux without a Mac (`xtool` + `x86Sim` via `simbox dev`)
 | Slim 9-platform SDK | `xtool sdk install --slim` | All 9 Apple SDKs (`ready_sim: true`) | **3.1 GiB** |
 
 ## GPU & host hardware support
+
+Supported host configurations and automatic tuning across Linux GPUs and architectures (configuration matrix — not measurements from the AMD test laptop above):
 
 | Host Hardware | Simulators (`simbox native`) | macOS VMs (`simbox vm`) | Automatic Tuning |
 | --- | --- | --- | --- |
