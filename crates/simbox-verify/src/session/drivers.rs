@@ -107,9 +107,10 @@ fn remaining(deadline: Instant) -> DriverResult<Duration> {
 
 impl Drivers {
     pub fn local() -> Self {
+        let home = crate::world::home();
         Self::new(
-            DriverRegistry::default_local(),
-            crate::world::home(),
+            DriverRegistry::local_at(home.clone()),
+            home,
             CopyMode::from_env(),
         )
     }
@@ -172,18 +173,31 @@ impl Drivers {
         let preflight = || {
             // Match the complete live binding, including the current Android transport.
             let inventory = driver.list_devices(deadline)?;
-            let mut matches = inventory.iter().filter(|row| row.identity == identity);
-            let row = matches.next().ok_or_else(|| {
+            let stable = identity.lease_identity();
+            let mut matches = inventory
+                .iter()
+                .filter(|row| row.identity.lease_identity() == stable);
+            let row = matches.next();
+            if matches.next().is_some() {
+                return Err(DriverError::new(
+                    DriverErrorCode::IdentityAmbiguous,
+                    "multiple inventory rows claim the same device",
+                ));
+            }
+            let row = row.filter(|row| row.identity == identity).ok_or_else(|| {
                 DriverError::new(
                     DriverErrorCode::IdentityMismatch,
                     "device identity is absent or has changed",
                 )
             })?;
-            if matches.next().is_some() || row.ownership_unconfirmed {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityAmbiguous,
-                    "device identity is ambiguous or unconfirmed",
-                ));
+            if row.ownership_unconfirmed {
+                return Err(DriverError {
+                    ownership_unconfirmed: true,
+                    ..DriverError::new(
+                        DriverErrorCode::UnconfirmedEffect,
+                        "device ownership is unconfirmed, inspect outstanding effects before retrying",
+                    )
+                });
             }
             RunId::new(format!("local-{}", std::process::id()))
                 .map_err(|_| DriverError::new(DriverErrorCode::InvalidInput, "invalid lease owner"))

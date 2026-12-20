@@ -24,14 +24,22 @@ fn isolated(root: &Path) -> Command {
 }
 
 fn cli(root: &Path, args: &[&str], status: i32) -> Value {
-    let out = isolated(root).args(args).arg("--json").output().unwrap();
+    cli_command(isolated(root), args, status)
+}
+
+fn cli_command(mut command: Command, args: &[&str], status: i32) -> Value {
+    let out = command.args(args).arg("--json").output().unwrap();
     assert_eq!(out.status.code(), Some(status), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
 fn rpc(root: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
-    let mut child = isolated(root)
+    rpc_command(isolated(root), calls)
+}
+
+fn rpc_command(mut command: Command, calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut child = command
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -263,10 +271,7 @@ fn tier_zero_and_mcp_handshake_never_invoke_mobile_tools() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn emulated_build_requires_policy_and_stopped_device_is_fenced() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn x86sim_fixture(root: &Path) {
     fs::create_dir_all(root.join("sim/devices/Phone")).unwrap();
     script(
         root,
@@ -274,10 +279,26 @@ fn emulated_build_requires_policy_and_stopped_device_is_fenced() {
         r#"case "$1" in
 check) echo '{"schema":1,"ready":true,"checks":[]}' ;;
 runtime) echo '{"schema":1,"runtimes":[{"name":"iOS","downloaded":true}]}' ;;
-device) echo '{"schema":1,"phones":[{"name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","state":"stopped"}]}' ;;
+device) read -r inventory < "$HOME/inventory"; echo "$inventory" ;;
 *) exit 1 ;;
 esac"#,
     );
+    fs::write(
+        root.join("inventory"),
+        json!({"schema":1, "phones":[
+            {"name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","state":"stopped"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn emulated_build_requires_policy_and_stopped_device_is_fenced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
     let args = ["driver", "route", "build", "--backend", "linux-x86sim"];
     let report = cli(root, &args, 0);
     assert_eq!(report["driver"]["node"]["provenance"], "linux-emulated");
@@ -311,4 +332,164 @@ esac"#,
         assert_eq!(replies[i]["isError"], true);
         assert_eq!(&replies[i]["structuredContent"], expected);
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn restore_fence_survives_xdg_changes_across_cli_and_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
+    let command = |xdg: Option<&str>| {
+        let mut cmd = isolated(root);
+        cmd.env_remove("SIMBOX_HOME");
+        if let Some(dir) = xdg {
+            cmd.env("XDG_DATA_HOME", root.join(dir));
+        }
+        cmd
+    };
+    let run = |xdg, args: &[&str], status| cli_command(command(xdg), args, status);
+    let first = Some("xdg-a");
+    let listing = run(first, &["driver", "devices", "linux-x86sim"], 0);
+    let id = &listing["devices"][0]["identity"];
+    let identity = id.to_string();
+    let digest = "a".repeat(64);
+    let restore = [
+        "driver",
+        "restore",
+        "--identity",
+        &identity,
+        "--bundle-id",
+        "com.example.app",
+        "--snapshot-digest",
+        &digest,
+    ];
+    let reconcile = ["driver", "reconcile", "--identity", &identity];
+
+    // A missing snapshot gives us a real Acquire + Release. Replay only the
+    // Acquire prefix to simulate the writer exiting during restore.
+    let missing = run(first, &restore, 2);
+    let home = root.join(".local/share/simbox");
+    let journal = fs::read_dir(home.join("driver-leases"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entries = fs::read_to_string(&journal).unwrap();
+    assert_eq!(entries.lines().count(), 2);
+    fs::write(&journal, entries.split_inclusive('\n').next().unwrap()).unwrap();
+    let freeze = home.join("x86sim/freeze");
+    let intent = freeze.join("11111111-2222-4333-8444-555555555555.restoring");
+    fs::write(&intent, b"interrupted").unwrap();
+
+    for xdg in [Some("xdg-b"), None, first] {
+        assert_eq!(run(xdg, &reconcile, 1)["requires_reconciliation"], true);
+        let blocked = run(xdg, &restore, 1);
+        assert_eq!(blocked["code"], "unconfirmed_effect");
+        assert_eq!(blocked["ownership_unconfirmed"], true);
+        assert_eq!(blocked["requires_reconciliation"], true);
+        let replies = rpc_command(
+            command(xdg),
+            &[(
+                "driver_restore",
+                json!({
+                    "identity":id, "bundle_id":"com.example.app", "snapshot_digest":digest
+                }),
+            )],
+        );
+        assert_eq!(replies[0]["isError"], true);
+        assert_eq!(replies[0]["structuredContent"], blocked);
+        assert!(intent.is_file());
+    }
+    fs::remove_file(intent).unwrap();
+    fs::File::open(freeze).unwrap().sync_all().unwrap();
+    run(None, &reconcile, 0);
+    assert_eq!(run(Some("xdg-b"), &restore, 2), missing);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn duplicate_inventory_claims_are_identity_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
+    let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
+    let id = &listing["devices"][0]["identity"];
+    let phone = json!({"name":"Phone", "uuid":id["uuid"], "state":"stopped"});
+    fs::write(
+        root.join("inventory"),
+        json!({"schema":1,"phones":[phone, phone]}).to_string(),
+    )
+    .unwrap();
+    let error = cli(
+        root,
+        &["driver", "teardown", "--identity", &id.to_string()],
+        2,
+    );
+    assert_eq!(error["code"], "identity_ambiguous");
+    assert_eq!(error["ownership_unconfirmed"], false);
+    assert_eq!(error["requires_reconciliation"], false);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn exhausted_journal_after_release_exits_two_without_reconciliation() {
+    use simbox_verify::session::drivers::Sha256Digest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
+    let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
+    let id = &listing["devices"][0]["identity"];
+    let identity = id.to_string();
+    cli(
+        root,
+        &[
+            "driver",
+            "restore",
+            "--identity",
+            &identity,
+            "--bundle-id",
+            "com.example.app",
+            "--snapshot-digest",
+            &"a".repeat(64),
+        ],
+        2,
+    );
+    let journal = fs::read_dir(root.join("home/driver-leases"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entries = fs::read_to_string(&journal).unwrap();
+    // Pad the first record with valid JSON whitespace. Leave enough space
+    // in the 4 MiB file for Acquire and Release but not BeginCool.
+    let (first, rest) = entries.split_once('\n').unwrap();
+    let padding = 4 * 1024 * 1024 - entries.len() - 512;
+    let padded = format!("{}{}", &first[64..], " ".repeat(padding));
+    let checksum = Sha256Digest::of(padded.as_bytes());
+    fs::write(&journal, format!("{checksum}{padded}\n{rest}")).unwrap();
+    fs::write(
+        root.join("inventory"),
+        json!({"schema":1, "phones":[
+            {"name":"Phone","uuid":id["uuid"],"state":"running"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let error = cli(root, &["driver", "teardown", "--identity", &identity], 2);
+    assert_eq!(error["code"], "lease_fenced");
+    assert!(error["error"].as_str().unwrap().contains("exhausted"));
+    assert_eq!(error["ownership_unconfirmed"], false);
+    assert_eq!(error["requires_reconciliation"], false);
+    let log = fs::read_to_string(journal).unwrap();
+    assert_eq!(log.lines().count(), 4);
+    assert!(
+        log.lines()
+            .last()
+            .unwrap()
+            .contains("\"event\":\"release\"")
+    );
 }

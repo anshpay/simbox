@@ -6,6 +6,7 @@
 
 use std::{
     collections::BTreeMap,
+    env,
     fs::{File, Metadata},
     io,
     os::unix::fs::MetadataExt,
@@ -22,6 +23,19 @@ use crate::{
     manifest::{MANIFEST_LIMIT, WORLD_LIMIT},
     open_files::OpenFiles,
 };
+
+/// Native world storage, device leases and recovery records share one root.
+/// XDG_DATA_HOME can change where x86sim finds devices, never their fences.
+pub fn home() -> Option<PathBuf> {
+    env::var_os("SIMBOX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share/simbox"))
+        })
+}
 
 #[cfg(test)]
 mod gates;

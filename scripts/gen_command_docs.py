@@ -92,7 +92,7 @@ Omit `--backend` to consider all three drivers. A JSON `--policy` may deny steps
 Apple hardware for additional steps, e.g. `{"require_apple_hardware_for":["build"]}`.
 
 1. Run `simbox driver devices android --json` (or use `linux-x86sim` or `mac-native`).
-   Copy the entire running device's `identity` object as one JSON argument in `$identity`.
+   Copy the device's entire `identity` object as one JSON argument in `$identity`.
 2. Use `simbox driver capture --identity "$identity" --bundle-id com.example.app --json`.
    Optional `--epoch-ms` sets logical time. Android accepts `--device-snapshot-tag` for Quick Boot.
    The returned `capture.snapshot_digest` also works with `simbox fork`.
@@ -103,7 +103,12 @@ Apple hardware for additional steps, e.g. `{"require_apple_hardware_for":["build
 4. Only when you intend to stop the device, use `simbox driver teardown --identity "$identity"`.
    Capture, restore and teardown accept `--policy` and require admission for `verify`.
 
+The native world store, device leases and x86sim recovery records share `SIMBOX_HOME`
+(default `~/.local/share/simbox`). Keep this root fixed across calls.
+
 Exit 1 signals an uncertain effect or fenced lease. Inspect the device before retrying.
+If teardown releases the lease but cannot begin cooling, it exits 2 with
+`requires_reconciliation: false`. Correct the reported problem before retrying teardown.
 If release fails, `details.release_error` accompanies the committed `details.capture` or
 `details.restore`, or the original `details.operation_error`. Reconciliation requires a
 recovering lease and fresh evidence that all effects have cleared.
@@ -117,9 +122,11 @@ and acquiring a new lease with the current identity.
 
 After an interrupted x86sim restore, keep the device stopped. Check
 `$SIMBOX_HOME/x86sim/freeze/<uuid>.restoring` for the bundle, stage and backup names.
-Repair or verify the live `app-state/<bundle_id>` directory and sync its parent before
-removing the intent. Then run `simbox driver reconcile --identity "$identity"` with the
-original identity.
+Repair or verify the live `app-state/<bundle_id>` directory. Sync the contents of every
+repaired file, then sync all affected directories from the deepest nested directory up
+through the bundle directory and its `app-state` parent. Only after all syncs succeed,
+remove the restore intent and sync the `freeze` directory. Then run
+`simbox driver reconcile --identity "$identity"` with the original identity.
 
 MCP takes identity and policy as JSON objects. Both interfaces return the same driver errors.
 

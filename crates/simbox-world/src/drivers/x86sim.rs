@@ -155,10 +155,14 @@ pub struct X86SimConfig {
 
 impl X86SimConfig {
     pub fn default_host() -> Self {
+        Self::host_at(crate::world::home())
+    }
+
+    pub(super) fn host_at(home: Option<PathBuf>) -> Self {
         let Ok(node_id) = SafeSegment::new(DEFAULT_NODE_ID) else {
             unreachable!("fixed ASCII node ID is a valid segment")
         };
-        let simbox_home = default_simbox_home();
+        let simbox_home = home.unwrap_or_else(|| PathBuf::from("/tmp/simbox"));
         let x86sim_data_dir = default_x86sim_data_dir();
         Self {
             node_id,
@@ -2513,19 +2517,22 @@ impl WorldDriver for X86SimDriver {
             // The freeze lock serializes this intent with lease observations. Record
             // both possible locations of the old tree before the first rename.
             let backup_name = bounded_sibling_name(&req.bundle_id, "bak");
-            write_journal_record(
-                &freeze_dir,
-                &format!("{}.restoring", resolved.uuid),
-                &serde_json::json!({
-                    "schema": 1,
-                    "uuid": resolved.uuid,
-                    "device_name": resolved.device_name.as_str(),
-                    "bundle_id": req.bundle_id,
-                    "stage": stage_name,
-                    "backup": backup_name,
-                }),
-            )
-            .map_err(unconfirmed)?;
+            let filename = format!("{}.restoring", resolved.uuid);
+            let intent = serde_json::json!({
+                "schema": 1,
+                "uuid": resolved.uuid,
+                "device_name": resolved.device_name.as_str(),
+                "bundle_id": req.bundle_id,
+                "stage": stage_name,
+                "backup": backup_name,
+            });
+            let dir = cow::directory(&freeze_dir, true)?;
+            let bytes = journal_bytes(&intent)?;
+            atomic_write_private(&dir, &filename, &bytes).map_err(unconfirmed)?;
+            let clear_intent = || {
+                clear_restore_intent(self.container_io.as_ref(), &dir, &filename, &bytes)
+                    .map_err(unconfirmed)
+            };
             let previous = match atomic_swap_container(
                 self.container_io.as_ref(),
                 &app_state_fd,
@@ -2542,8 +2549,7 @@ impl WorldDriver for X86SimDriver {
                     self.container_io
                         .sync_parent(&app_state_fd)
                         .map_err(|e| unconfirmed(e.into()))?;
-                    clear_journal_files(&freeze_dir, &resolved.uuid, &[".restoring"])
-                        .map_err(unconfirmed)?;
+                    clear_intent()?;
                     return Err(err);
                 }
             };
@@ -2566,8 +2572,7 @@ impl WorldDriver for X86SimDriver {
                     }
                     failure
                 })?;
-            clear_journal_files(&freeze_dir, &resolved.uuid, &[".restoring"])
-                .map_err(unconfirmed)?;
+            clear_intent()?;
             if let Some(name) = previous
                 && let Err(err) = remove_dir_tree_anchored(&app_state_fd, name.as_ref())
             {
@@ -3117,22 +3122,6 @@ struct ProcStat {
     state: char,
     parent: u32,
     starttime_ticks: u64,
-}
-
-fn default_simbox_home() -> PathBuf {
-    if let Some(p) = env::var_os("SIMBOX_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
-    }
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("simbox");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("simbox");
-    }
-    PathBuf::from("/tmp/simbox")
 }
 
 fn default_x86sim_data_dir() -> PathBuf {
@@ -4088,6 +4077,10 @@ fn write_journal_record(
     record: &impl Serialize,
 ) -> DriverResult<()> {
     let dir = cow::directory(freeze_dir, true)?;
+    atomic_write_private(&dir, filename, &journal_bytes(record)?)
+}
+
+fn journal_bytes(record: &impl Serialize) -> DriverResult<Vec<u8>> {
     let bytes = serde_json::to_vec(record).map_err(|_| {
         DriverError::new(
             DriverErrorCode::IoError,
@@ -4100,7 +4093,7 @@ fn write_journal_record(
             "x86sim record exceeds the journal read limit",
         ));
     }
-    atomic_write_private(&dir, filename, &bytes)
+    Ok(bytes)
 }
 
 fn write_thaw_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
@@ -4111,6 +4104,28 @@ fn write_thaw_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
 
 fn clear_freeze_and_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
     clear_journal_files(freeze_dir, uuid, &[".json", ".thawing"])
+}
+
+fn clear_restore_intent(
+    io: &dyn ContainerIo,
+    dir: &File,
+    filename: &str,
+    intent: &[u8],
+) -> DriverResult<()> {
+    rfs::unlinkat(dir, filename, AtFlags::empty()).map_err(io::Error::from)?;
+    if let Err(sync) = io.sync_journal(dir) {
+        // An unlink is immediately visible even if it failed to persist.
+        // Restore the fence before releasing the freeze lock.
+        let mut failure = DriverError::from(sync);
+        failure.message = "failed to sync restore intent removal".into();
+        if let Err(republish) = atomic_write_private(dir, filename, intent) {
+            failure.hint = Some(format!(
+                "Could not confirm republication of {filename} ({republish}). Verify the container and journal before reconciliation."
+            ));
+        }
+        return Err(failure);
+    }
+    Ok(())
 }
 
 fn clear_journal_files(freeze_dir: &Path, uuid: &str, suffixes: &[&str]) -> DriverResult<()> {
@@ -4317,6 +4332,10 @@ pub trait ContainerIo: Send + Sync {
     /// Return false only if exchange is unsupported and neither name changed.
     fn try_exchange(&self, parent: &File, staged: &str, live: &str) -> io::Result<bool>;
     fn sync_parent(&self, parent: &File) -> io::Result<()>;
+    /// Persist removal of a restore intent after a durable commit or rollback.
+    fn sync_journal(&self, journal: &File) -> io::Result<()> {
+        journal.sync_all()
+    }
 }
 
 struct OsContainerIo;

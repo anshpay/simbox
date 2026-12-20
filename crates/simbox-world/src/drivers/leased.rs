@@ -6,6 +6,15 @@ use simbox_kernel::lease::FileJournal;
 use std::{fs::File, io, os::unix::fs::MetadataExt};
 
 impl DeviceIdentity {
+    /// Names, paths and transport IDs can change without creating a new device.
+    pub fn lease_identity(&self) -> (&'static str, String) {
+        match self {
+            Self::CoreSimulator { udid, .. } => ("core_simulator", udid.to_ascii_uppercase()),
+            Self::X86Sim { uuid, .. } => ("x86_sim", uuid.to_ascii_uppercase()),
+            Self::Android { serial, .. } => ("android", serial.clone()),
+        }
+    }
+
     pub fn selector(&self) -> DeviceSelector {
         let name = match self {
             Self::Android { avd_name, .. } => avd_name,
@@ -43,42 +52,35 @@ impl LeaseCoordinator<FileJournal> {
                 "invalid device identity",
             ));
         }
-        let stable_id = match device {
-            DeviceIdentity::CoreSimulator { udid, .. } => {
-                format!("core_simulator/{}", udid.to_ascii_uppercase())
-            }
-            DeviceIdentity::X86Sim { uuid, .. } => format!("x86_sim/{}", uuid.to_ascii_uppercase()),
+        if matches!(
+            device,
             DeviceIdentity::Android {
-                serial,
-                transport_id: Some(_),
+                transport_id: None,
                 ..
-            } => format!("android/{serial}"),
-            DeviceIdentity::Android { .. } => {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    "Android requires a transport_id",
-                ));
             }
-        };
+        ) {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "Android requires a transport_id",
+            ));
+        }
+        let (namespace, stable_id) = device.lease_identity();
         let key = |bytes: &[u8]| Sha256Digest::of(bytes).to_string();
-        let name = key(stable_id.as_bytes());
+        let name = key(format!("{namespace}/{stable_id}").as_bytes());
         let binding = SlotBinding {
             node_id: driver.node_id().clone(),
             backend: driver.backend(),
             device: device.clone(),
         };
-        let bytes = match device {
-            DeviceIdentity::Android { serial, .. } => {
-                serde_json::to_vec(&(&binding.node_id, binding.backend, serial))
-            }
-            _ => serde_json::to_vec(&(&binding.node_id, binding.backend, device)),
-        }
-        .map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "cannot encode device identity",
-            )
-        })?;
+        // Replay follows the same stable identifier as the locked file. The
+        // full live binding above is still checked on every dispatch.
+        let bytes =
+            serde_json::to_vec(&(&binding.node_id, binding.backend, stable_id)).map_err(|_| {
+                DriverError::new(
+                    DriverErrorCode::InvalidInput,
+                    "cannot encode device identity",
+                )
+            })?;
         let slot =
             SafeSegment::new(key(&bytes)).map_err(|_| map_lease_err(&LeaseError::InvalidLog))?;
         let dir = cow::directory(root, true)?;

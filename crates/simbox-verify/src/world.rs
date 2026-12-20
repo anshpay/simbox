@@ -3,7 +3,6 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -77,12 +76,7 @@ pub(crate) fn check_pin(label: &str, expected: &str, actual: &str) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn home() -> Option<PathBuf> {
-    env::var_os("SIMBOX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/simbox")))
-}
+pub(crate) use simbox_world::world::home;
 
 // Inspect every input before a copy or a SQLite WAL read can create scratch
 // directories. The nearest existing ancestor resolves symlinks and ".." even

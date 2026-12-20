@@ -447,10 +447,17 @@ pub struct DriverRegistry {
 
 impl DriverRegistry {
     pub fn default_local() -> Self {
+        Self::local_at(crate::world::home())
+    }
+
+    /// Pin the same root the caller uses for the lease journal and world store.
+    pub fn local_at(home: Option<PathBuf>) -> Self {
         Self {
             drivers: vec![
                 Box::new(mac_native::MacNativeDriver::new_default()),
-                Box::new(x86sim::X86SimDriver::new_default()),
+                Box::new(x86sim::X86SimDriver::with_config(
+                    x86sim::X86SimConfig::host_at(home),
+                )),
                 Box::new(android::AndroidDriver::new_default()),
             ],
         }
@@ -692,25 +699,34 @@ pub enum TeardownLeaseError {
     Uncertain(DriverError),
 }
 
-/// A one-shot caller discarded a live grant. Keep this journal condition
-/// separate from uncertainty about external effects and retain the cause.
+/// Only active and cooling grants enter recovery on reopen. Preserve the
+/// phase separately from the cause (all three can report LeaseFenced).
 #[derive(Debug, Error)]
-#[error("lease left active or cooling, reopen and reconcile before retrying")]
-struct AbandonedLease {
-    #[source]
-    cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+enum DiscardedGrant {
+    #[error("lease left active or cooling, reopen and reconcile before retrying")]
+    Abandoned(#[source] Option<Box<dyn std::error::Error + Send + Sync>>),
+    #[error("lease released before cooling began")]
+    Released(#[source] Option<Box<dyn std::error::Error + Send + Sync>>),
 }
 
 impl TeardownLeaseError {
     pub fn into_one_shot_error(self) -> DriverError {
         match self {
             Self::RetainedActive { mut error, .. } | Self::RetainedCooling { mut error, .. } => {
-                error.source = Some(Box::new(AbandonedLease {
-                    cause: error.source.take(),
-                }));
+                error.source = Some(Box::new(DiscardedGrant::Abandoned(error.source.take())));
                 error
             }
-            Self::RetainedReleased { error, .. } | Self::Uncertain(error) => error,
+            Self::RetainedReleased { mut error, .. } => {
+                if error.code == DriverErrorCode::LeaseFenced {
+                    error.hint = Some(
+                        "The lease was released. Address the refusal before retrying teardown."
+                            .into(),
+                    );
+                }
+                error.source = Some(Box::new(DiscardedGrant::Released(error.source.take())));
+                error
+            }
+            Self::Uncertain(error) => error,
         }
     }
 }
@@ -1128,15 +1144,18 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
 impl DriverError {
     /// A caller must resolve this boundary before attempting another mutation.
     pub fn requires_reconciliation(&self) -> bool {
-        self.ownership_unconfirmed
-            || self
-                .source
-                .as_deref()
-                .is_some_and(|cause| cause.is::<AbandonedLease>())
-            || matches!(
-                self.code,
-                DriverErrorCode::UnconfirmedEffect | DriverErrorCode::LeaseFenced
-            )
+        if self.ownership_unconfirmed || self.code == DriverErrorCode::UnconfirmedEffect {
+            return true;
+        }
+        match self
+            .source
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<DiscardedGrant>())
+        {
+            Some(DiscardedGrant::Abandoned(_)) => true,
+            Some(DiscardedGrant::Released(_)) => false,
+            None => self.code == DriverErrorCode::LeaseFenced,
+        }
     }
 
     pub fn new(code: DriverErrorCode, message: impl Into<String>) -> Self {

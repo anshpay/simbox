@@ -542,6 +542,113 @@ impl Journal for FailFirstBeginCoolLog {
 }
 
 #[test]
+fn local_lease_survives_renames_after_release_and_during_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    for backend in [LinuxX86Sim, MacNative] {
+        let root = tempfile::tempdir()?;
+        let driver = Mock::new("local", backend);
+        let device = |name: &str| {
+            if backend == MacNative {
+                DeviceIdentity::CoreSimulator {
+                    device_name: id(name),
+                    udid: uuid.into(),
+                }
+            } else {
+                DeviceIdentity::X86Sim {
+                    device_name: id(name),
+                    uuid: uuid.into(),
+                    device_dir: Path::new("/devices").join(name),
+                }
+            }
+        };
+        let open = |dev| LeaseCoordinator::open_local(&root.path().join("leases"), &driver, dev);
+        let owner = RunId::new("owner")?;
+        let old = device("before");
+        let renamed = device("after");
+        let initial = open(&old)?;
+        let grant = initial.acquire_leased(&driver, &old.selector(), owner.clone(), deadline())?;
+        initial.release_leased(grant)?;
+        let released = initial.snapshot()?;
+        drop(initial);
+
+        let next = open(&renamed)?;
+        assert_eq!(next.snapshot()?, released);
+        assert!(matches!(
+            next.acquire_leased(&driver, &old.selector(), owner.clone(), deadline()),
+            Err(e) if e.code == DriverErrorCode::IdentityMismatch
+        ));
+        let grant = next.acquire_leased(&driver, &renamed.selector(), owner.clone(), deadline())?;
+        assert!(grant.generation() > released.generation);
+        drop(next);
+
+        // The writer disappeared with a live grant, then the device was renamed again.
+        let current = device("latest");
+        let recovery = open(&current)?;
+        assert!(matches!(
+            recovery.snapshot()?.state,
+            SlotState::Recovering(_)
+        ));
+        assert!(matches!(
+            recovery.acquire_leased(&driver, &current.selector(), owner.clone(), deadline()),
+            Err(e) if e.code == DriverErrorCode::LeaseFenced
+        ));
+        assert!(
+            recovery
+                .reconcile_recovering(&driver, &current.selector(), deadline())
+                .is_err()
+        );
+        *driver.observation.lock().unwrap() = Observation::AllEffectsCleared;
+        recovery.reconcile_recovering(&driver, &current.selector(), deadline())?;
+        *driver.observation.lock().unwrap() = Observation::RunningAndUnfrozen;
+        let fresh = recovery.acquire_leased(&driver, &current.selector(), owner, deadline())?;
+        assert!(fresh.generation() > grant.generation());
+        recovery.release_leased(fresh)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn released_begin_cool_refusal_needs_no_one_shot_reconciliation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let driver = Mock::new("local", LinuxX86Sim);
+    let coordinator = LeaseCoordinator::new(
+        SlotBinding {
+            node_id: driver.node_id().clone(),
+            backend: driver.backend(),
+            device: selector("a").expected_identity.unwrap(),
+        },
+        LeaseFencingTable::open(id("a"), FailFirstBeginCoolLog::default())?,
+    );
+    let acquire = || {
+        coordinator.acquire_leased(
+            &driver,
+            &selector("a"),
+            RunId::new("owner").unwrap(),
+            deadline(),
+        )
+    };
+    let failure = coordinator
+        .cool_and_teardown(&driver, acquire()?, &teardown("a"))
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        TeardownLeaseError::RetainedReleased { .. }
+    ));
+    let error = failure.into_one_shot_error();
+    assert_eq!(error.code, DriverErrorCode::LeaseFenced);
+    assert!(!error.ownership_unconfirmed && !error.requires_reconciliation());
+    assert!(!error.hint.unwrap().contains("reconcile"));
+    assert_eq!(driver.calls(), 0);
+    assert!(matches!(
+        coordinator.snapshot()?.state,
+        SlotState::Released(_)
+    ));
+    coordinator.release_leased(acquire()?)?;
+    Ok(())
+}
+
+#[test]
 fn released_grant_retries_begin_cool_and_completes_teardown() {
     let a = Mock::new("first", LinuxX86Sim);
     let b = Mock::new("second", LinuxX86Sim);

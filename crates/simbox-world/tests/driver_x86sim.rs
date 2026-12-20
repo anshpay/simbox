@@ -3606,6 +3606,70 @@ fn fallback_restore_clears_intent_after_synced_commit_or_rollback()
 }
 
 #[test]
+fn failed_restore_intent_sync_keeps_reopened_lease_fenced() -> Result<(), Box<dyn std::error::Error>>
+{
+    struct FailedJournalSync(PathBuf);
+    impl ContainerIo for FailedJournalSync {
+        fn try_exchange(&self, _: &fs::File, _: &str, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn sync_parent(&self, parent: &fs::File) -> io::Result<()> {
+            assert!(self.0.is_file());
+            parent.sync_all()
+        }
+
+        fn sync_journal(&self, _: &fs::File) -> io::Result<()> {
+            assert!(!self.0.try_exists()?);
+            Err(rustix::io::Errno::IO.into())
+        }
+    }
+
+    let f = Fixture::new("stopped");
+    let req = f.restore_request();
+    let identity = req.selector.expected_identity.as_ref().ok_or("identity")?;
+    let root = f.env.simbox_home.join("driver-leases");
+    let journal = f.record_path().with_extension("restoring");
+    let parent = f.env.device_dir("phone").join("app-state");
+    let data = parent.join(BUNDLE_ID).join("Documents/test");
+    fs::write(&data, "old")?;
+    let driver = f
+        .driver
+        .with_container_io(Arc::new(FailedJournalSync(journal.clone())));
+    {
+        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let lease = writer.acquire_for_restore(
+            &driver,
+            &req.selector,
+            RunId::new("restore")?,
+            deadline(),
+        )?;
+        let error = lease.restore(&f.store, &req).unwrap_err();
+        assert!(error.ownership_unconfirmed && error.requires_reconciliation());
+        assert!(error.message.contains("sync restore intent removal"));
+    }
+    assert_eq!(fs::read_to_string(data)?, "fixture");
+    let intent: serde_json::Value = serde_json::from_slice(&fs::read(&journal)?)?;
+    let backup = parent.join(intent["backup"].as_str().ok_or("backup")?);
+    assert_eq!(fs::read_to_string(backup.join("Documents/test"))?, "old");
+    let recovery = LeaseCoordinator::open_local(&root, &driver, identity)?;
+    assert!(
+        recovery
+            .reconcile_recovering(&driver, &req.selector, deadline())
+            .is_err()
+    );
+    assert!(matches!(
+        recovery.snapshot()?.state,
+        SlotState::Recovering(_)
+    ));
+    fs::remove_file(&journal)?;
+    fs::File::open(journal.parent().ok_or("freeze directory")?)?.sync_all()?;
+    recovery.reconcile_recovering(&driver, &req.selector, deadline())?;
+    assert_eq!(recovery.snapshot()?.state, SlotState::Idle);
+    Ok(())
+}
+
+#[test]
 fn restore_sync_failure_after_first_or_fallback_publication_is_unconfirmed() {
     struct FailedSync;
     impl ContainerIo for FailedSync {

@@ -77,8 +77,9 @@ and inspect `copy_stats` and `copy_strategy` for actual transfers.
 | `linux-x86sim` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires `x86_64` Linux. `linux-emulated` never qualifies for `sign`, `archive`, `release`, `kmp-link` or `xcode-asset`. TCC privacy permissions are unsupported. The [non-Apple hardware licensing notice](../NOTICE.md#apple-licensing-risks) applies. |
 | `mac-native` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires genuine Apple hardware verified via `sysctl`. KVM, non-Apple VMs and inconclusive probes fail closed. `simctl privacy` updates are non-transactional and can fail after the container commits. No native `simctl` accessibility tree dump is available. |
 
-These commands target already running devices by complete identity. Teardown explicitly
-stops a device. It never deletes a simulator. No skipped hardware test counts toward
+Select devices by complete identity. Capture and teardown require a running device.
+Restore requires a stopped x86sim device or a running Android or CoreSimulator device.
+Teardown stops the device without deleting it. No skipped hardware test counts toward
 `EvidenceTier::LiveHardware`. There are no qualifying live run IDs or candidate SHA yet.
 Each driver needs [live evidence on the exact release candidate](v2/DRIVERS_SPEC.md)
 before production sign-off.
