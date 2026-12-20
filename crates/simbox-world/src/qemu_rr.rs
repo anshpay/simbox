@@ -947,6 +947,40 @@ fn artifact_size(file: &File, max: u64) -> Result<u64> {
     Ok(size)
 }
 
+// replay_finish() appends EVENT_END, then seeks back to write REPLAY_VERSION.
+// QEMU can exit successfully after a write error. Check both markers on the
+// pinned file without moving its cursor or decoding the intervening events.
+fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Result<()> {
+    deadline.remaining()?;
+    let size = artifact_size(file, MAX_ARTIFACT)?;
+    let mut header = [0; 12];
+    if size <= header.len() as u64 {
+        return Err(Error::InvalidImage);
+    }
+    deadline.remaining()?;
+    file.read_exact_at(&mut header, 0)?;
+    // QEMU replay/replay-internal.h numbers EVENT_END after all shutdown
+    // causes. QEMU 7.2 added snapshot-load without bumping the log version.
+    let event_end = match be_u32(&header, 0)? {
+        0x00e0_200a => 0x20, // QEMU 5.2–7.0
+        0x00e0_200c if qemu_version.starts_with("QEMU emulator version 7.1.") => 0x26,
+        0x00e0_200c..=0x00e0_200e => 0x27, // QEMU 7.2–11.1
+        _ => return Err(Error::InvalidImage),
+    };
+    // The recorder seeks over the reserved field in a freshly created file.
+    if be_u64(&header, 4)? != 0 {
+        return Err(Error::InvalidImage);
+    }
+    deadline.remaining()?;
+    let mut last = [0];
+    file.read_exact_at(&mut last, size - 1)?;
+    deadline.remaining()?;
+    if last != [event_end] {
+        return Err(Error::InvalidImage);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ArtifactState {
     dev: u64,
@@ -1290,6 +1324,7 @@ impl Controller {
             return Err(Error::InputChanged);
         }
         QcowReader::new(&snapshot.file, deadline)?.validate(true)?;
+        check_replay_log(&log.file, &capabilities.version, deadline)?;
         let replay = ReplayConfig {
             bundle: config.bundle.clone(),
             capabilities,
@@ -1346,6 +1381,7 @@ impl Controller {
             match name {
                 BOOT => check_image(&artifact.file)?,
                 SNAPSHOT => QcowReader::new(&artifact.file, deadline)?.validate(true)?,
+                LOG => check_replay_log(&artifact.file, &config.capabilities.version, deadline)?,
                 _ => (),
             }
             artifacts.push(artifact);
@@ -1544,6 +1580,40 @@ mod tests {
         reader.snapshots(1024, 32768, layout, false).unwrap();
         assert!(matches!(
             reader.snapshots(1024, 32769, layout, false),
+            Err(Error::InvalidImage)
+        ));
+    }
+
+    #[test]
+    fn replay_log_checks_version_specific_end_byte_deadline_and_size() {
+        let file = tempfile::tempfile().unwrap();
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        for (release, version, end) in [
+            ("5.2.0", 0x00e0_200au32, 0x20),
+            ("7.1.0", 0x00e0_200c, 0x26),
+            ("7.2.0", 0x00e0_200c, 0x27),
+            ("11.0.0", 0x00e0_200d, 0x27),
+            ("11.1.3", 0x00e0_200e, 0x27),
+        ] {
+            let qemu = format!("QEMU emulator version {release}");
+            file.write_all_at(&version.to_be_bytes(), 0).unwrap();
+            file.write_all_at(&[end], 12).unwrap();
+            check_replay_log(&file, &qemu, deadline).unwrap();
+            file.write_all_at(&[end ^ 1], 12).unwrap();
+            assert!(matches!(
+                check_replay_log(&file, &qemu, deadline),
+                Err(Error::InvalidImage)
+            ));
+        }
+        let qemu = "QEMU emulator version 11.1.3";
+        file.write_all_at(&[0x27], 12).unwrap();
+        assert!(matches!(
+            check_replay_log(&file, qemu, Deadline(Instant::now())),
+            Err(Error::Timeout)
+        ));
+        file.write_all_at(&[0x27], MAX_ARTIFACT).unwrap();
+        assert!(matches!(
+            check_replay_log(&file, qemu, deadline),
             Err(Error::InvalidImage)
         ));
     }

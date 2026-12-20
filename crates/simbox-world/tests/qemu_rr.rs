@@ -50,7 +50,7 @@ case "$1 ${2:-}" in
 "--version "*) echo 'QEMU emulator version fixture'; exit ;;
 esac
 case "$*" in
-  *rr=record,*) mode=record; cp "$0.recorded" disk.qcow2; echo rr > events.rr ;;
+  *rr=record,*) mode=record; cp "$0.recorded" disk.qcow2; cp "$0.log" events.rr ;;
   *rr=replay,*) mode=play; test -s events.rr ;;
   *) exit 2 ;;
 esac
@@ -147,11 +147,15 @@ fn qcow2(include_init: bool) -> Vec<u8> {
     bytes
 }
 
+// QEMU 11.1.3 header, init, reset, QMP quit, host signal and EVENT_END.
+const FINALIZED_LOG: &[u8] = b"\x00\xe0\x20\x0e\0\0\0\0\0\0\0\0\x25\x26\x0c\x0e\x27";
+
 fn fixture() -> (TempDir, Controller) {
     let tmp = private_home();
     let home = tmp.path().canonicalize().unwrap();
     let binary = home.join("qemu-system-x86_64");
     script(&binary, MONITOR);
+    fs::write(binary.with_extension("log"), FINALIZED_LOG).unwrap();
     fs::write(binary.with_extension("recorded"), qcow2(true)).unwrap();
     fs::write(home.join("qemu-img.template"), qcow2(false)).unwrap();
     script(&home.join("qemu-img"), r#"cp "$0.template" disk.qcow2"#);
@@ -240,6 +244,10 @@ fn force_copy_is_reported_through_public_record_api() {
 
 fn assert_unpublished(home: &Path) {
     assert!(!home.join("run-1").exists());
+    assert_no_stage(home);
+}
+
+fn assert_no_stage(home: &Path) {
     assert!(!fs::read_dir(home).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -287,6 +295,54 @@ fn recording_rejects_a_replaced_snapshot_even_with_identical_bytes() {
 fn recording_rejects_hard_linked_outputs() {
     for name in ["boot.bin", "disk.qcow2", "events.rr"] {
         reject_recording_mutation(&format!("ln {name} ../alias"));
+    }
+}
+
+#[test]
+fn incomplete_logs_are_never_published_or_launched_even_with_matching_digests() {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    let mut zero_version = FINALIZED_LOG.to_vec();
+    let mut unknown_version = FINALIZED_LOG.to_vec();
+    let mut reserved = FINALIZED_LOG.to_vec();
+    put_u32(&mut zero_version, 0, 0);
+    put_u32(&mut unknown_version, 0, 0x00e0_200f);
+    reserved[11] = 1;
+    let bad_logs: &[&[u8]] = &[
+        b"rr\n",
+        &FINALIZED_LOG[..12],
+        &zero_version,
+        &unknown_version,
+        &reserved,
+        &FINALIZED_LOG[..FINALIZED_LOG.len() - 1],
+        &[FINALIZED_LOG, b"\0"].concat(),
+    ];
+    for log in bad_logs {
+        fs::write(tool.with_extension("log"), log).unwrap();
+        let result = vm.record(&config());
+        assert!(
+            matches!(result, Err(Error::InvalidImage)),
+            "{log:x?}: {result:?}"
+        );
+        assert_unpublished(tmp.path());
+    }
+
+    fs::write(tool.with_extension("log"), FINALIZED_LOG).unwrap();
+    let mut plan = vm.record(&config()).unwrap();
+    script(
+        &tool,
+        &MONITOR.replace("mode=play", r#"touch "$0.launched"; mode=play"#),
+    );
+    for log in bad_logs {
+        fs::write(tmp.path().join("run-1/events.rr"), log).unwrap();
+        plan.rrfile = Sha256Digest::of(log);
+        let result = vm.replay(&plan);
+        assert!(
+            matches!(result, Err(Error::InvalidImage)),
+            "{log:x?}: {result:?}"
+        );
+        assert!(!tool.with_extension("launched").exists());
+        assert_no_stage(tmp.path());
     }
 }
 
@@ -787,7 +843,7 @@ fn oversized_log_write_fails_before_recording_finishes() {
     script(
         &tool,
         &MONITOR.replace(
-            "echo rr > events.rr",
+            r#"cp "$0.log" events.rr"#,
             r#"
         if dd if=/dev/zero of=events.rr bs=1 seek=268435456 count=1 conv=notrunc; then
             touch "$0.oversized"
