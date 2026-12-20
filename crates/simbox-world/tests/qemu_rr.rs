@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
@@ -83,9 +83,13 @@ done
 "#;
 
 fn private_home() -> TempDir {
+    private_home_in("/tmp")
+}
+
+fn private_home_in(parent: impl AsRef<Path>) -> TempDir {
     tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
+        .tempdir_in(parent)
         .unwrap()
 }
 
@@ -98,6 +102,9 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 const INIT: usize = 3 * 512;
+const VM_L1_ENTRY: usize = 4 * 512 + 64 * 8;
+const VM_L2: usize = 8 * 512;
+const VM_DATA: usize = 9 * 512;
 const ENTRY_LEN: usize = 40 + 24 + 1 + 4;
 
 fn qcow2(include_init: bool) -> Vec<u8> {
@@ -118,6 +125,10 @@ fn qcow2(include_init: bool) -> Vec<u8> {
     put_u32(&mut bytes, 100, 104);
     if include_init {
         // VM state starts beyond the virtual disk, growing both L1 tables.
+        bytes.resize(VM_DATA + 512, 0);
+        put_u64(&mut bytes, VM_L1_ENTRY, VM_L2 as u64);
+        put_u64(&mut bytes, VM_L2, VM_DATA as u64);
+        bytes[VM_DATA..VM_DATA + 8].copy_from_slice(b"QEVM\0\0\0\x03");
         let expanded = (l1_size + l1_size / 2) as u32;
         put_u32(&mut bytes, 36, expanded);
         put_u64(&mut bytes, 40, cluster * 6);
@@ -315,7 +326,7 @@ fn init_requires_a_unique_vm_snapshot_with_a_bounded_l1_table() {
         put_u64(&mut bytes, INIT, offset);
         reject(&bytes);
     }
-    for entries in [0, 64, 257, u32::MAX] {
+    for entries in [0, 64, 385, u32::MAX] {
         let mut bytes = qcow2(true);
         put_u32(&mut bytes, INIT + 8, entries);
         reject(&bytes);
@@ -343,6 +354,85 @@ fn init_requires_a_unique_vm_snapshot_with_a_bounded_l1_table() {
     bytes.copy_within(INIT..INIT + ENTRY_LEN, second);
     bytes[second + 64] = b'2';
     reject(&bytes);
+}
+
+#[test]
+fn init_requires_mapped_vm_state_with_a_migration_header() {
+    let (tmp, vm) = fixture();
+    let reject = |bytes: &[u8]| {
+        fs::write(tmp.path().join("qemu-system-x86_64.recorded"), bytes).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    };
+    for (field, value) in [
+        (VM_L1_ENTRY, 0), // The entire snapshot L1 is now empty.
+        (VM_L1_ENTRY, 5120),
+        (VM_L1_ENTRY, VM_L2 as u64 | 2),
+        (VM_L2, 0),
+        (VM_L2, VM_DATA as u64 | 1), // Reads as zero despite the data offset.
+        (VM_L2, 5120),
+        (VM_L2, (1 << 62) | 5120),
+        (VM_L2, (1 << 62) | VM_DATA as u64), // Raw header is not a deflate stream.
+        (INIT + 40, 7),
+        (VM_DATA, 3),
+        (VM_DATA, 0x5145_564d_0000_0002),
+    ] {
+        let mut bytes = qcow2(true);
+        put_u64(&mut bytes, field, value);
+        reject(&bytes);
+    }
+    let mut truncated = qcow2(true);
+    truncated.pop();
+    reject(&truncated);
+}
+
+#[test]
+fn compressed_vm_state_checks_the_decompressed_header() {
+    let (tmp, vm) = fixture();
+    let mut bytes = qcow2(true);
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&bytes[VM_DATA..]).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let offset = VM_DATA + 13;
+    bytes[VM_DATA..].fill(0);
+    bytes[offset..offset + compressed.len()].copy_from_slice(&compressed);
+    put_u64(&mut bytes, VM_L2, (1 << 62) | offset as u64);
+    fs::write(tmp.path().join("qemu-system-x86_64.recorded"), bytes).unwrap();
+    vm.record(&config()).unwrap();
+}
+
+#[test]
+fn extended_l2_requires_an_allocated_first_subcluster() {
+    let (tmp, vm) = fixture();
+    let recorded = tmp.path().join("qemu-system-x86_64.recorded");
+    let cluster = 1 << 14;
+    let mut bytes = qcow2(true);
+    bytes.resize(7 * cluster, 0);
+    put_u32(&mut bytes, 20, 14);
+    put_u32(&mut bytes, 36, 2);
+    put_u64(&mut bytes, 40, cluster as u64);
+    put_u64(&mut bytes, 48, (2 * cluster) as u64);
+    put_u64(&mut bytes, 64, (3 * cluster) as u64);
+    put_u64(&mut bytes, 72, 1 << 4);
+    bytes.copy_within(INIT..INIT + ENTRY_LEN, 3 * cluster);
+    put_u64(&mut bytes, 3 * cluster, (4 * cluster) as u64);
+    put_u32(&mut bytes, 3 * cluster + 8, 2);
+    put_u64(
+        &mut bytes,
+        4 * cluster + 8,
+        (1 << 63) | (5 * cluster) as u64,
+    );
+    put_u64(&mut bytes, 5 * cluster, (1 << 63) | (6 * cluster) as u64);
+    bytes[6 * cluster..6 * cluster + 8].copy_from_slice(b"QEVM\0\0\0\x03");
+    for bitmap in [0, 2, (1 << 32) | 1] {
+        put_u64(&mut bytes, 5 * cluster + 8, bitmap);
+        fs::write(&recorded, &bytes).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    }
+    put_u64(&mut bytes, 5 * cluster + 8, 1);
+    fs::write(&recorded, bytes).unwrap();
+    vm.record(&config()).unwrap();
 }
 
 #[test]
@@ -742,7 +832,8 @@ fn stalled_qmp_shutdown_times_out_and_reaps_the_process_group() {
 #[ignore = "requires a local x86 QEMU TCG/rr installation"]
 fn live_tiny_guest() {
     let binary = PathBuf::from(std::env::var_os("SIMBOX_QEMU").unwrap());
-    let tmp = private_home();
+    // Allow TMPDIR to select a reflink-capable filesystem for live runs.
+    let tmp = private_home_in(std::env::temp_dir());
     let mut rom = vec![0; 65536];
     // Reset vector: inc ax; jmp short -3.
     rom[65520..65523].copy_from_slice(&[0x40, 0xeb, 0xfd]);
@@ -750,6 +841,9 @@ fn live_tiny_guest() {
     let vm = controller(&tmp.path().canonicalize().unwrap(), &binary);
     let replay = vm.record(&config()).unwrap();
     eprintln!("{}", serde_json::to_string(&replay).unwrap());
+    if CopyMode::from_env() == CopyMode::ForceCopy {
+        assert_eq!(replay.copy_strategy, Some(CopyStrategy::Copy));
+    }
     for _ in 0..2 {
         let outcome = vm.replay(&replay).unwrap();
         assert!(matches!(outcome, Outcome::Matched { .. }), "{outcome:?}");

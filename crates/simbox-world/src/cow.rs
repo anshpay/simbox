@@ -460,13 +460,15 @@ impl Stage {
         }
     }
 
-    fn install(
+    fn install<E: From<io::Error>>(
         &mut self,
         name: &OsStr,
         publication: Publication,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
-    ) -> io::Result<()> {
+        verify: impl Fn(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.dir.sync_all()?;
+        verify(&self.dir)?;
         let sync = match self.rename(name) {
             Ok(()) => Ok(()),
             #[cfg(target_os = "macos")]
@@ -476,25 +478,26 @@ impl Stage {
                 // traversal while granting that right on the pinned stage.
                 let mode = self.dir.metadata()?.permissions();
                 if mode.mode() & 0o200 != 0 {
-                    return Err(e);
+                    return Err(e.into());
                 }
                 ensure_owned(&self.parent, &self.name, &self.dir)?;
                 self.dir.set_permissions(Permissions::from_mode(0o200))?;
+                verify(&self.dir)?;
                 self.rename(name)?;
                 if let Err(e) = self.dir.set_permissions(mode) {
-                    return self.rollback(e);
+                    return self.rollback(e).map_err(E::from);
                 }
                 self.dir.sync_all()
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         match sync.and_then(|()| sync_parent(&self.parent)) {
             Ok(()) => Ok(()),
             // Another reader can already hold the sealed snapshot. Never
             // retract it, even if syncing the seal or parent failed.
             Err(e) => match publication {
-                Publication::Snapshot => Err(unconfirmed(e)),
-                Publication::Tree => self.rollback(e),
+                Publication::Snapshot => Err(unconfirmed(e).into()),
+                Publication::Tree => self.rollback(e).map_err(E::from),
             },
         }
     }
@@ -504,11 +507,20 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.install(name, Publication::Snapshot, sync_parent)
+        self.install(name, Publication::Snapshot, sync_parent, |_| Ok(()))
     }
 
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
-        self.install(name, Publication::Tree, File::sync_all)
+        self.publish_checked(name, |_| Ok(()))
+    }
+
+    /// Recheck staged inputs after the directory sync, just before each rename.
+    pub fn publish_checked<E: From<io::Error>>(
+        &mut self,
+        name: &OsStr,
+        verify: impl Fn(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.install(name, Publication::Tree, File::sync_all, verify)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
@@ -849,10 +861,15 @@ mod tests {
         set_mode(&entry, 0o400).unwrap();
         set_mode(&stage.dir, 0o500).unwrap();
         let error = stage
-            .install(name, Publication::Tree, |_| {
-                assert!(tmp.path().join(name).exists());
-                Err(io::ErrorKind::StorageFull.into())
-            })
+            .install(
+                name,
+                Publication::Tree,
+                |_| {
+                    assert!(tmp.path().join(name).exists());
+                    Err(io::ErrorKind::StorageFull.into())
+                },
+                |_| Ok::<_, io::Error>(()),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(names(&parent).unwrap().is_empty());
@@ -865,11 +882,16 @@ mod tests {
         let mut stage = Stage::new(&parent).unwrap();
         let name = OsStr::new("fork");
         let error = stage
-            .install(name, Publication::Tree, |dir| {
-                fs::renameat(dir, name, dir, "moved")?;
-                mkdir(dir, name)?;
-                Err(io::ErrorKind::StorageFull.into())
-            })
+            .install(
+                name,
+                Publication::Tree,
+                |dir| {
+                    fs::renameat(dir, name, dir, "moved")?;
+                    mkdir(dir, name)?;
+                    Err(io::ErrorKind::StorageFull.into())
+                },
+                |_| Ok::<_, io::Error>(()),
+            )
             .unwrap_err();
         let failure = error
             .get_ref()

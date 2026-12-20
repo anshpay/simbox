@@ -630,6 +630,13 @@ fn check_image(image: &File) -> Result<()> {
 
 const MAX_L1_ENTRIES: u64 = 4 * 1024 * 1024; // QEMU limits L1 tables to 32 MiB.
 const MAX_SNAPSHOTS: u32 = 65_536;
+const MAX_REFCOUNT_BYTES: u64 = 8 << 20;
+const MAX_SNAPSHOT_BYTES: u64 = 64 << 20;
+const EXTENDED_L2: u64 = 1 << 4;
+const COPIED: u64 = 1 << 63;
+const COMPRESSED: u64 = 1 << 62;
+const CLUSTER_OFFSET: u64 = 0x00ff_ffff_ffff_fe00;
+const MIGRATION_HEADER: &[u8; 8] = b"QEVM\0\0\0\x03";
 
 fn be_u32(buf: &[u8], offset: usize) -> Result<u32> {
     buf.get(offset..offset + 4)
@@ -651,19 +658,17 @@ fn aligned_range(offset: u64, size: u64, cluster: u64, file_len: u64) -> bool {
         && offset.checked_add(size).is_some_and(|end| end <= file_len)
 }
 
-fn staged_artifact(dir: &File, name: &str) -> Result<File> {
-    let file = cow::regular(dir, name.as_ref()).map_err(|_| Error::InputChanged)?;
-    if file.metadata()?.nlink() != 1 {
-        return Err(Error::InputChanged);
-    }
-    Ok(file)
+#[derive(Clone, Copy)]
+struct QcowLayout {
+    cluster: u64,
+    disk: u64,
+    l2_entry_size: u64,
 }
 
-fn snapshot_file(dir: &File, require_init: bool, deadline: Deadline) -> Result<File> {
-    deadline.remaining()?;
-    let file = staged_artifact(dir, SNAPSHOT)?;
-    QcowReader::new(&file, deadline)?.validate(require_init)?;
-    Ok(file)
+impl QcowLayout {
+    fn coverage(self) -> u64 {
+        self.cluster * (self.cluster / self.l2_entry_size)
+    }
 }
 
 struct QcowReader<'a> {
@@ -694,15 +699,92 @@ impl<'a> QcowReader<'a> {
             .map_err(|_| Error::InvalidImage)
     }
 
-    fn check_l1(&self, offset: u64, entries: u64, cluster: u64, disk: u64, vm: u64) -> Result<()> {
-        // Each standard L2 table maps cluster / 8 clusters. VM state starts
-        // at the next L1 entry beyond the virtual disk, and QEMU can grow
-        // either table geometrically when saving it.
-        let coverage = cluster * (cluster / 8);
+    fn check_l1(&self, offset: u64, entries: u64, layout: QcowLayout, vm: u64) -> Result<()> {
+        let coverage = layout.coverage();
         if vm > MAX_ARTIFACT
-            || entries < disk.div_ceil(coverage) + vm.div_ceil(coverage)
+            || entries < layout.disk.div_ceil(coverage) + vm.div_ceil(coverage)
             || entries > MAX_L1_ENTRIES
-            || !aligned_range(offset, entries * 8, cluster, self.len)
+            || !aligned_range(offset, entries * 8, layout.cluster, self.len)
+        {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
+
+    fn mapped_cluster(&self, entry: u64, cluster: u64) -> Result<u64> {
+        let offset = entry & CLUSTER_OFFSET;
+        // Reject reserved bits and zero clusters, including preallocated zeros.
+        if entry & !(COPIED | CLUSTER_OFFSET) != 0
+            || !aligned_range(offset, cluster, cluster, self.len)
+        {
+            return Err(Error::InvalidImage);
+        }
+        Ok(offset)
+    }
+
+    fn check_vm_state(&self, l1: u64, layout: QcowLayout, vm: u64) -> Result<()> {
+        if vm < MIGRATION_HEADER.len() as u64 {
+            return Err(Error::InvalidImage);
+        }
+        // QEMU places VM state at the next L1 boundary after the guest disk.
+        // check_l1 already bounded this index in the snapshot's own table.
+        let cluster = layout.cluster;
+        let start = layout.disk.next_multiple_of(layout.coverage());
+        let l1_index = start / layout.coverage();
+        let l2_index = (start / cluster) % (cluster / layout.l2_entry_size);
+        let mut pointer = [0; 8];
+        self.read(l1 + l1_index * 8, &mut pointer)?;
+        let l2 = self.mapped_cluster(u64::from_be_bytes(pointer), cluster)?;
+        let mut entry = [0; 16];
+        self.read(
+            l2 + l2_index * layout.l2_entry_size,
+            &mut entry[..layout.l2_entry_size as usize],
+        )?;
+        let descriptor = be_u64(&entry, 0)?;
+        let bitmap = be_u64(&entry, 8)?;
+        if descriptor & COMPRESSED != 0 {
+            if bitmap != 0 || descriptor & COPIED != 0 {
+                return Err(Error::InvalidImage);
+            }
+            return self.check_compressed_vm_state(descriptor, cluster);
+        }
+        if layout.l2_entry_size == 16 {
+            // Low 32 bits allocate subclusters, high 32 bits mark zeroes.
+            let zero = bitmap >> 32;
+            if bitmap & 1 == 0 || bitmap & zero != 0 {
+                return Err(Error::InvalidImage);
+            }
+        }
+        let data = self.mapped_cluster(descriptor, cluster)?;
+        let mut header = [0; 8];
+        self.read(data, &mut header)?;
+        if &header != MIGRATION_HEADER {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
+
+    fn check_compressed_vm_state(&self, descriptor: u64, cluster: u64) -> Result<()> {
+        // QCOW2 encodes the number of additional 512-byte sectors above
+        // the unaligned byte offset. Only the default raw deflate is enabled.
+        let shift = 62 - (cluster.ilog2() - 8);
+        let offset = descriptor & ((1 << shift) - 1);
+        let sectors = ((descriptor & !COMPRESSED) >> shift) + 1;
+        let size = sectors * 512 - offset % 512;
+        if offset < cluster || size > cluster + 512 {
+            return Err(Error::InvalidImage);
+        }
+        let mut compressed = vec![0; size as usize];
+        self.read(offset, &mut compressed)?;
+        let mut data = vec![0; cluster as usize + 1];
+        let mut decoder = flate2::Decompress::new(false);
+        let status = decoder
+            .decompress(&compressed, &mut data, flate2::FlushDecompress::Finish)
+            .map_err(|_| Error::InvalidImage)?;
+        self.deadline.remaining()?;
+        if status != flate2::Status::StreamEnd
+            || decoder.total_out() != cluster
+            || !data.starts_with(MIGRATION_HEADER)
         {
             return Err(Error::InvalidImage);
         }
@@ -729,9 +811,12 @@ impl<'a> QcowReader<'a> {
         {
             return Err(Error::InvalidImage);
         }
+        let incompatible = be_u64(&header, 72)?;
         if version == 3 {
             let length = be_u32(&header, 100)? as usize;
-            if header[72..96] != [0; 24]
+            if incompatible & !EXTENDED_L2 != 0
+                || (incompatible & EXTENDED_L2 != 0 && cluster_bits < 14)
+                || header[80..96] != [0; 16]
                 || be_u32(&header, 96)? != 4
                 || !matches!(length, 104 | 112)
                 || header[104..length].iter().any(|&byte| byte != 0)
@@ -742,21 +827,19 @@ impl<'a> QcowReader<'a> {
             return Err(Error::InvalidImage);
         }
         let cluster = 1u64 << cluster_bits;
-        self.check_l1(
-            be_u64(&header, 40)?,
-            be_u32(&header, 36)? as u64,
+        let layout = QcowLayout {
             cluster,
-            virtual_size,
-            0,
-        )?;
-        let refcount_clusters = be_u32(&header, 56)? as u64;
-        if !(1..=1 << 20).contains(&refcount_clusters)
-            || !aligned_range(
-                be_u64(&header, 48)?,
-                refcount_clusters * cluster,
-                cluster,
-                self.len,
-            )
+            disk: virtual_size,
+            l2_entry_size: if incompatible & EXTENDED_L2 != 0 {
+                16
+            } else {
+                8
+            },
+        };
+        self.check_l1(be_u64(&header, 40)?, be_u32(&header, 36)? as u64, layout, 0)?;
+        let refcount_bytes = be_u32(&header, 56)? as u64 * cluster;
+        if !(1..=MAX_REFCOUNT_BYTES).contains(&refcount_bytes)
+            || !aligned_range(be_u64(&header, 48)?, refcount_bytes, cluster, self.len)
         {
             return Err(Error::InvalidImage);
         }
@@ -768,17 +851,17 @@ impl<'a> QcowReader<'a> {
         if !(1..=MAX_SNAPSHOTS).contains(&count) || !aligned_range(offset, 40, cluster, self.len) {
             return Err(Error::InvalidImage);
         }
-        self.snapshots(offset, count, cluster, virtual_size, require_init)
+        self.snapshots(offset, count, layout, require_init)
     }
 
     fn snapshots(
         &self,
         mut position: u64,
         count: u32,
-        cluster: u64,
-        disk: u64,
+        layout: QcowLayout,
         require_init: bool,
     ) -> Result<()> {
+        let start = position;
         let mut found_init = false;
         for _ in 0..count {
             let mut record = [0; 40];
@@ -789,9 +872,14 @@ impl<'a> QcowReader<'a> {
             if id_len > 1024 || name_len > 1024 || !matches!(extra, 0 | 8 | 16 | 24) {
                 return Err(Error::InvalidImage);
             }
-            let mut data = vec![0; extra + id_len + name_len];
+            let size = extra + id_len + name_len;
+            let next = (position + 40 + size as u64).next_multiple_of(8);
+            if next - start > MAX_SNAPSHOT_BYTES {
+                return Err(Error::InvalidImage);
+            }
+            let mut data = vec![0; size];
             self.read(position + 40, &mut data)?;
-            position = (position + 40 + data.len() as u64).next_multiple_of(8);
+            position = next;
 
             // QCowSnapshotExtraData holds large VM size, disk size and
             // instruction count, in that order. The first overrides the u32.
@@ -800,25 +888,21 @@ impl<'a> QcowReader<'a> {
             } else {
                 be_u32(&record, 32)? as u64
             };
-            if extra >= 16 && be_u64(&data, 8)? != disk {
+            if extra >= 16 && be_u64(&data, 8)? != layout.disk {
                 return Err(Error::InvalidImage);
             }
-            self.check_l1(
-                be_u64(&record, 0)?,
-                be_u32(&record, 8)? as u64,
-                cluster,
-                disk,
-                vm,
-            )?;
+            let l1 = be_u64(&record, 0)?;
+            self.check_l1(l1, be_u32(&record, 8)? as u64, layout, vm)?;
             let id = &data[extra..extra + id_len];
             let name = &data[extra + id_len..];
             if id.contains(&0) || name.contains(&0) || (id == b"init" && name != id) {
                 return Err(Error::InvalidImage);
             }
             if name == b"init" {
-                if found_init || vm == 0 {
+                if found_init {
                     return Err(Error::InvalidImage);
                 }
+                self.check_vm_state(l1, layout, vm)?;
                 found_init = true;
             }
         }
@@ -983,10 +1067,73 @@ fn digest_file(mut file: &File, max: u64, deadline: Deadline) -> Result<Sha256Di
     Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
-fn seal(file: &File, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
+// Keep the descriptor alive until publication or launch. Checking only its
+// metadata would miss a different inode installed under the same name.
+struct StagedArtifact {
+    name: &'static str,
+    file: File,
+    state: ArtifactState,
+}
+
+impl StagedArtifact {
+    fn pin(name: &'static str, file: File) -> Result<Self> {
+        let state = ArtifactState::capture(&file)?;
+        if state.nlink != 1 {
+            return Err(Error::InputChanged);
+        }
+        Ok(Self { name, file, state })
+    }
+
+    fn open(dir: &File, name: &'static str) -> Result<Self> {
+        let file = cow::regular(dir, name.as_ref()).map_err(|_| Error::InputChanged)?;
+        Self::pin(name, file)
+    }
+
+    fn verify_entry(&self, dir: &File) -> Result<()> {
+        let named = cow::regular(dir, self.name.as_ref()).map_err(|_| Error::InputChanged)?;
+        self.state.verify(&named)
+    }
+
+    fn digest(&self, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
+        let result = digest_file(&self.file, max, deadline);
+        self.state.verify(&self.file)?;
+        result
+    }
+
+    fn seal(&self, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
+        deadline.remaining()?;
+        self.file.sync_all()?;
+        self.digest(max, deadline)
+    }
+}
+
+fn verify_entries(dir: &File, artifacts: &[StagedArtifact], deadline: Deadline) -> Result<()> {
+    for artifact in artifacts {
+        artifact.verify_entry(dir)?;
+    }
     deadline.remaining()?;
-    file.sync_all()?;
-    digest_file(file, max, deadline)
+    Ok(())
+}
+
+// Consume the command so the parent closes its copies of the QMP socket
+// endpoints immediately after spawning, including on early child exit.
+fn spawn_checked(
+    mut cmd: Command,
+    dir: &File,
+    inputs: &[StagedArtifact],
+    deadline: Deadline,
+) -> Result<Process> {
+    verify_entries(dir, inputs, deadline)?;
+    Ok(Process(cmd.spawn()?))
+}
+
+fn publish_recording(
+    stage: &mut Stage,
+    name: &OsStr,
+    artifacts: &[StagedArtifact],
+    deadline: Deadline,
+) -> Result<()> {
+    stage.publish_checked(name, |dir| verify_entries(dir, artifacts, deadline))
 }
 
 pub struct Controller {
@@ -1101,9 +1248,9 @@ impl Controller {
             clone_artifact(&source, dir, BOOT, MAX_BOOT, self.copy_mode, || {
                 deadline.check()
             })?;
-        check_image(&boot)?;
-        let boot_state = ArtifactState::capture(&boot)?;
-        let firmware = seal(&boot, MAX_BOOT, deadline)?;
+        let boot = StagedArtifact::pin(BOOT, boot)?;
+        check_image(&boot.file)?;
+        let firmware = boot.seal(MAX_BOOT, deadline)?;
         deadline.remaining()?;
         Process(
             staged(&img, dir)?
@@ -1111,23 +1258,26 @@ impl Controller {
                 .spawn()?,
         )
         .wait(deadline)?;
-        snapshot_file(dir, false, deadline)?;
+        let initial = StagedArtifact::open(dir, SNAPSHOT)?;
+        QcowReader::new(&initial.file, deadline)?.validate(false)?;
+        initial.verify_entry(dir)?;
+        boot.verify_entry(dir)?;
         let checkpoints = self.run(dir, args, config.shift, config.checkpoints, None, deadline)?;
         source_state.verify(&source)?;
-        let named_boot = staged_artifact(dir, BOOT)?;
-        boot_state.verify(&named_boot)?;
-        if digest_file(&named_boot, MAX_BOOT, deadline)? != firmware {
+        boot.verify_entry(dir)?;
+        let snapshot = StagedArtifact::open(dir, SNAPSHOT)?;
+        let log = StagedArtifact::open(dir, LOG)?;
+        if boot.digest(MAX_BOOT, deadline)? != firmware {
             return Err(Error::InputChanged);
         }
-        let snapshot = snapshot_file(dir, true, deadline)?;
-        let log = staged_artifact(dir, LOG)?;
+        QcowReader::new(&snapshot.file, deadline)?.validate(true)?;
         let replay = ReplayConfig {
             bundle: config.bundle.clone(),
             capabilities,
             shift: config.shift,
             firmware,
-            snapshot: seal(&snapshot, MAX_ARTIFACT, deadline)?,
-            rrfile: seal(&log, MAX_ARTIFACT, deadline)?,
+            snapshot: snapshot.seal(MAX_ARTIFACT, deadline)?,
+            rrfile: log.seal(MAX_ARTIFACT, deadline)?,
             checkpoints,
             copy_strategy: Some(match boot_method {
                 CloneMethod::Reflink => CopyStrategy::Reflink,
@@ -1139,8 +1289,14 @@ impl Controller {
         let mut manifest = cow::create_file(dir, "ledger.json".as_ref())?;
         serde_json::to_writer(&mut manifest, &replay).map_err(io::Error::other)?;
         manifest.sync_all()?;
+        let ledger = StagedArtifact::pin("ledger.json", manifest)?;
         deadline.remaining()?;
-        stage.publish(segment(&config.bundle)?)?;
+        publish_recording(
+            &mut stage,
+            segment(&config.bundle)?,
+            &[boot, snapshot, log, ledger],
+            deadline,
+        )?;
         Ok(replay)
     }
 
@@ -1154,6 +1310,7 @@ impl Controller {
         }
         let bundle = cow::subdir(&self.home, segment(&config.bundle)?)?;
         let stage = stage(&self.home)?;
+        let mut artifacts = Vec::with_capacity(3);
         for (name, digest, max) in [
             (BOOT, config.firmware, MAX_BOOT),
             (SNAPSHOT, config.snapshot, MAX_ARTIFACT),
@@ -1163,18 +1320,23 @@ impl Controller {
             let (copy, _, _) = clone_artifact(&src, &stage.dir, name, max, self.copy_mode, || {
                 deadline.check()
             })?;
-            if digest_file(&copy, max, deadline)? != digest {
+            let artifact = StagedArtifact::pin(name, copy)?;
+            if artifact.digest(max, deadline)? != digest {
                 return Err(Error::InputChanged);
             }
+            match name {
+                BOOT => check_image(&artifact.file)?,
+                SNAPSHOT => QcowReader::new(&artifact.file, deadline)?.validate(true)?,
+                _ => (),
+            }
+            artifacts.push(artifact);
         }
-        check_image(&cow::regular(&stage.dir, BOOT.as_ref())?)?;
-        snapshot_file(&stage.dir, true, deadline)?;
         let observed = self.run(
             &stage.dir,
             args,
             config.shift,
             config.checkpoints.len(),
-            Some(config),
+            Some((config, &artifacts)),
             deadline,
         )?;
         config.compare(&observed)
@@ -1186,20 +1348,20 @@ impl Controller {
         args: Vec<String>,
         shift: u8,
         steps: usize,
-        replay: Option<&ReplayConfig>,
+        replay: Option<(&ReplayConfig, &[StagedArtifact])>,
         deadline: Deadline,
     ) -> Result<Vec<Checkpoint>> {
         use std::os::fd::OwnedFd;
         deadline.remaining()?;
         let (stream, socket) = UnixStream::pair()?;
         let channel = Channel::new(stream, deadline)?;
-        let process = Process(
-            staged(&self.binary, dir)?
-                .args(args)
-                .stdin(OwnedFd::from(socket.try_clone()?))
-                .stdout(OwnedFd::from(socket))
-                .spawn()?,
-        );
+        let mut cmd = staged(&self.binary, dir)?;
+        cmd.args(args)
+            .stdin(OwnedFd::from(socket.try_clone()?))
+            .stdout(OwnedFd::from(socket));
+        let inputs = replay.map_or(&[][..], |(_, inputs)| inputs);
+        let process = spawn_checked(cmd, dir, inputs, deadline)?;
+        let replay = replay.map(|(plan, _)| plan);
         let mut qmp = Qmp {
             reader: BufReader::new(channel),
             id: 0,
@@ -1282,6 +1444,92 @@ mod tests {
     }
 
     #[test]
+    fn replacing_verified_firmware_while_sealing_blocks_launch_and_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let root = File::open(home.path()).unwrap();
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        let mut stage = Stage::new(&root).unwrap();
+        let dir = &stage.dir;
+        let create = |name: &'static str| {
+            let mut file = cow::create_file(dir, name.as_ref()).unwrap();
+            file.write_all(b"identical bytes").unwrap();
+            StagedArtifact::pin(name, file).unwrap()
+        };
+        let boot = create(BOOT);
+        let disk = create(SNAPSHOT);
+        let log = create(LOG);
+        boot.seal(MAX_BOOT, deadline).unwrap();
+        boot.verify_entry(dir).unwrap();
+        disk.seal(MAX_ARTIFACT, deadline).unwrap();
+        // Replace the already verified name between the two later seals.
+        create("replacement");
+        rustix::fs::renameat(dir, "replacement", dir, BOOT).unwrap();
+        log.seal(MAX_ARTIFACT, deadline).unwrap();
+        let inputs = [boot, disk, log];
+        let mut cmd = staged(Path::new("/bin/sh"), dir).unwrap();
+        cmd.args(["-c", "touch launched"]);
+        assert!(matches!(
+            spawn_checked(cmd, dir, &inputs, deadline),
+            Err(Error::InputChanged)
+        ));
+        assert!(cow::kind(dir, "launched".as_ref()).is_err());
+        assert!(matches!(
+            publish_recording(&mut stage, "run".as_ref(), &inputs, deadline),
+            Err(Error::InputChanged)
+        ));
+        drop(stage);
+        assert!(!home.path().join("run").exists());
+        assert!(cow::names(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refcount_table_cannot_exceed_eight_mib_even_when_it_fits() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(1024 + (8 << 20) + 512).unwrap();
+        file.write_all_at(b"QFI\xfb", 0).unwrap();
+        for (offset, value) in [(4, 2u32), (20, 9), (36, 1), (56, 16384)] {
+            file.write_all_at(&value.to_be_bytes(), offset).unwrap();
+        }
+        for (offset, value) in [(24, 512u64), (40, 512), (48, 1024)] {
+            file.write_all_at(&value.to_be_bytes(), offset).unwrap();
+        }
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        let reader = QcowReader::new(&file, deadline).unwrap();
+        reader.validate(false).unwrap();
+        file.write_all_at(&16385u32.to_be_bytes(), 56).unwrap();
+        assert!(matches!(reader.validate(false), Err(Error::InvalidImage)));
+    }
+
+    #[test]
+    fn snapshot_table_limit_counts_all_records_and_padding() {
+        let mut file = tempfile::tempfile().unwrap();
+        let layout = QcowLayout {
+            cluster: 512,
+            disk: 512,
+            l2_entry_size: 8,
+        };
+        // Each valid record uses 2041 bytes rounded up to 2048. The first
+        // 32768 records exactly fill 64 MiB. One more still fits the file.
+        let mut record = [0; 2048];
+        record[..8].copy_from_slice(&512u64.to_be_bytes());
+        record[8..12].copy_from_slice(&1u32.to_be_bytes());
+        record[12..14].copy_from_slice(&1000u16.to_be_bytes());
+        record[14..16].copy_from_slice(&1001u16.to_be_bytes());
+        record[40..2041].fill(b'a');
+        file.write_all(&[0; 1024]).unwrap();
+        for _ in 0..=32768 {
+            file.write_all(&record).unwrap();
+        }
+        let deadline = Deadline(Instant::now() + Duration::from_secs(30));
+        let reader = QcowReader::new(&file, deadline).unwrap();
+        reader.snapshots(1024, 32768, layout, false).unwrap();
+        assert!(matches!(
+            reader.snapshots(1024, 32769, layout, false),
+            Err(Error::InvalidImage)
+        ));
+    }
+
+    #[test]
     fn snapshot_validation_checks_deadline_and_size_before_parsing() {
         let home = tempfile::tempdir().unwrap();
         let dir = File::open(home.path()).unwrap();
@@ -1290,7 +1538,16 @@ mod tests {
         file.set_len(MAX_ARTIFACT).unwrap();
         let reader = QcowReader::new(&file, expired).unwrap();
         assert!(matches!(
-            reader.snapshots(512, MAX_SNAPSHOTS, 512, 512, true),
+            reader.snapshots(
+                512,
+                MAX_SNAPSHOTS,
+                QcowLayout {
+                    cluster: 512,
+                    disk: 512,
+                    l2_entry_size: 8
+                },
+                true
+            ),
             Err(Error::Timeout)
         ));
         file.set_len(MAX_ARTIFACT + 1).unwrap();
