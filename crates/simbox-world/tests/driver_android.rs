@@ -2335,6 +2335,92 @@ fn restore_request(snapshot_digest: Sha256Digest) -> RestoreRequest {
 }
 
 #[test]
+fn missing_transport_blocks_device_commands_even_with_a_matching_serial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
+    fs::write(tmp.path().join("guest/files/data"), b"original").unwrap();
+    let cap = driver.capture(&store, &capture_request(None)).unwrap();
+    let apk = tmp.path().join("app.apk");
+    write_test_apk(&apk, BUNDLE, true);
+    {
+        let mut state = state.lock().unwrap();
+        state.devices[0].transport_id = None;
+        state.recorded_cmds.clear();
+    }
+    let devices = driver.list_devices(deadline()).unwrap();
+    assert!(devices[0].ownership_unconfirmed);
+    let mut selector = pixel_selector("emulator-5554");
+    selector.expected_identity = Some(DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".into(),
+        transport_id: None,
+    });
+    for tag in [None, Some("quick")] {
+        let mut req = capture_request(tag);
+        req.selector = selector.clone();
+        assert_eq!(
+            driver.capture(&store, &req).unwrap_err().code,
+            DriverErrorCode::IdentityMismatch
+        );
+    }
+    let mut restore = restore_request(cap.snapshot_digest);
+    restore.selector = selector.clone();
+    assert_eq!(
+        driver.restore(&store, &restore).unwrap_err().code,
+        DriverErrorCode::IdentityMismatch
+    );
+    assert_eq!(
+        driver
+            .install_app(&selector, &apk, Some(BUNDLE), TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::IdentityMismatch
+    );
+    selector.expected_identity = None;
+    assert_eq!(
+        driver
+            .boot(&BootRequest {
+                selector,
+                preset: None,
+                quick_boot: true,
+                gpu_mode: None,
+                timeout: TIMEOUT,
+            })
+            .unwrap_err()
+            .code,
+        DriverErrorCode::IdentityMismatch
+    );
+    for cmd in &state.lock().unwrap().recorded_cmds {
+        assert_eq!(cmd, &["adb", "devices", "-l"]);
+    }
+}
+
+#[test]
+fn restore_rejects_replacement_with_same_avd_and_serial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
+    fs::write(tmp.path().join("guest/files/data"), b"original").unwrap();
+    let cap = driver.capture(&store, &capture_request(None)).unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.devices[0].transport_id = Some("10".into());
+        state.recorded_cmds.clear();
+    }
+    let err = driver
+        .restore(&store, &restore_request(cap.snapshot_digest))
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+    let state = state.lock().unwrap();
+    assert_eq!(state.recorded_cmds.len(), 2);
+    assert_eq!(
+        state.recorded_cmds[1],
+        ["adb", "-t", "10", "emu", "avd", "name"]
+    );
+}
+
+#[test]
 fn restore_keeps_shell_metacharacters_out_of_adb_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());

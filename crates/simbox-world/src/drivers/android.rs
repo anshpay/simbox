@@ -359,38 +359,20 @@ fn validate_selector_identity(selector: &DeviceSelector) -> DriverResult<Option<
 struct ResolvedEmulator {
     avd_name: SafeSegment,
     serial: String,
-    transport_id: Option<String>,
+    transport_id: String,
     state: String,
 }
 
-#[derive(Clone, Debug)]
-struct AdbTarget {
-    serial: String,
-    transport_id: Option<String>,
-}
-
-impl AdbTarget {
-    fn from_device(dev: &ResolvedEmulator) -> Self {
-        Self {
-            serial: dev.serial.clone(),
-            transport_id: dev.transport_id.clone(),
-        }
-    }
-
-    fn args(&self) -> Vec<String> {
-        match &self.transport_id {
-            Some(transport_id) => vec!["-t".to_owned(), transport_id.clone()],
-            None => vec!["-s".to_owned(), self.serial.clone()],
-        }
-    }
-}
-
 impl ResolvedEmulator {
+    fn args(&self) -> Vec<String> {
+        vec!["-t".to_owned(), self.transport_id.clone()]
+    }
+
     fn identity(&self) -> DeviceIdentity {
         DeviceIdentity::Android {
             avd_name: self.avd_name.clone(),
             serial: self.serial.clone(),
-            transport_id: self.transport_id.clone(),
+            transport_id: Some(self.transport_id.clone()),
         }
     }
 }
@@ -413,6 +395,23 @@ struct RawAdbDevice {
     serial: String,
     adb_state: String,
     transport_id: Option<String>,
+}
+
+impl AdbInventory {
+    fn require_transport(&self, expected: Option<&ExpectedAndroid>) -> DriverResult<()> {
+        if self.unresolved.iter().any(|d| {
+            d.state == "device"
+                && d.transport_id.is_none()
+                && expected.is_none_or(|id| id.serial == d.serial)
+        }) {
+            return Err(err(
+                DriverErrorCode::IdentityMismatch,
+                "cannot confirm emulator identity without an ADB transport_id",
+                Some("Check that adb devices -l reports a transport_id for the emulator."),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn parse_adb_devices_output(stdout: &str) -> DriverResult<Vec<RawAdbDevice>> {
@@ -1255,6 +1254,15 @@ impl AndroidDriver {
                 });
                 continue;
             }
+            // A replacement emulator can reuse the serial even during the name query.
+            let Some(transport_id) = dev.transport_id.as_ref() else {
+                inv.unresolved.push(UnresolvedEmulator {
+                    serial: dev.serial,
+                    transport_id: None,
+                    state: dev.adb_state,
+                });
+                continue;
+            };
             let Ok(q_timeout) = remaining_budget(deadline, Duration::from_secs(5)) else {
                 inv.unresolved.push(UnresolvedEmulator {
                     serial: dev.serial,
@@ -1266,8 +1274,8 @@ impl AndroidDriver {
             let name_out = self.run_cmd(
                 adb,
                 vec![
-                    "-s".to_owned(),
-                    dev.serial.clone(),
+                    "-t".to_owned(),
+                    transport_id.clone(),
                     "emu".to_owned(),
                     "avd".to_owned(),
                     "name".to_owned(),
@@ -1285,7 +1293,7 @@ impl AndroidDriver {
                         inv.resolved.push(ResolvedEmulator {
                             avd_name,
                             serial: dev.serial,
-                            transport_id: dev.transport_id,
+                            transport_id: transport_id.clone(),
                             state: "running".to_owned(),
                         });
                     } else {
@@ -1316,6 +1324,7 @@ impl AndroidDriver {
     ) -> DriverResult<ResolvedEmulator> {
         let expected = validate_selector_identity(selector)?;
         let inv = self.scan_adb_inventory(adb, deadline)?;
+        inv.require_transport(expected.as_ref())?;
         if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 if found.avd_name != exp.avd_name {
@@ -1329,7 +1338,7 @@ impl AndroidDriver {
                     ));
                 }
                 if let Some(exp_tid) = &exp.transport_id
-                    && found.transport_id.as_deref() != Some(exp_tid.as_str())
+                    && &found.transport_id != exp_tid
                 {
                     return Err(err(
                         DriverErrorCode::IdentityMismatch,
@@ -1392,64 +1401,31 @@ impl AndroidDriver {
         }
     }
 
-    fn is_boot_completed(&self, adb: &Path, serial: &str, deadline: Instant) -> DriverResult<bool> {
+    fn is_boot_completed(
+        &self,
+        adb: &Path,
+        target: &ResolvedEmulator,
+        deadline: Instant,
+    ) -> DriverResult<bool> {
         let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
-        let out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                serial.to_owned(),
-                "shell".to_owned(),
-                "getprop".to_owned(),
-                "sys.boot_completed".to_owned(),
-            ],
-            None,
-            0,
-            timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut args = target.args();
+        args.extend([
+            "shell".to_owned(),
+            "getprop".to_owned(),
+            "sys.boot_completed".to_owned(),
+        ]);
+        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
         Ok(out.status_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "1")
     }
 
-    fn wait_boot_completed(&self, adb: &Path, serial: &str, deadline: Instant) -> DriverResult<()> {
-        loop {
-            if self.is_boot_completed(adb, serial, deadline)? {
-                return Ok(());
-            }
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(err(
-                    DriverErrorCode::Timeout,
-                    format!("timed out waiting for '{serial}' sys.boot_completed == 1"),
-                    None,
-                ));
-            };
-            if rem.is_zero() {
-                return Err(err(
-                    DriverErrorCode::Timeout,
-                    format!("timed out waiting for '{serial}' sys.boot_completed == 1"),
-                    None,
-                ));
-            }
-            thread::sleep(self.config.poll_interval.min(rem));
-        }
-    }
-
-    fn wait_boot_completed_target(
+    fn wait_boot_completed(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         deadline: Instant,
     ) -> DriverResult<()> {
         loop {
-            let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
-            let mut args = target.args();
-            args.extend([
-                "shell".to_owned(),
-                "getprop".to_owned(),
-                "sys.boot_completed".to_owned(),
-            ]);
-            let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
-            if out.status_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "1" {
+            if self.is_boot_completed(adb, target, deadline)? {
                 return Ok(());
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -1479,7 +1455,7 @@ impl AndroidDriver {
     fn force_stop_app(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
@@ -1510,7 +1486,7 @@ impl AndroidDriver {
     fn probe_run_as(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
@@ -1555,7 +1531,7 @@ impl AndroidDriver {
     fn run_as_cmd(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         subargs: &[&str],
         deadline: Instant,
@@ -1575,7 +1551,7 @@ impl AndroidDriver {
     fn run_as_test_exists(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         path: &str,
         deadline: Instant,
@@ -1600,7 +1576,7 @@ impl AndroidDriver {
     fn run_as_rm_rf(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         path: &str,
         deadline: Instant,
@@ -1623,7 +1599,7 @@ impl AndroidDriver {
     fn run_as_mv(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         src: &str,
         dst: &str,
@@ -1648,7 +1624,7 @@ impl AndroidDriver {
     fn cleanup_remote_staging(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         stage_name: &str,
         bak_name: &str,
@@ -1850,7 +1826,9 @@ impl AndroidDriver {
         // while holding this exact socket, without opening a second console.
         let devices = self.adb_devices(adb, deadline)?;
         if !devices.iter().any(|d| {
-            d.serial == *serial && d.adb_state == "device" && d.transport_id == target.transport_id
+            d.serial == *serial
+                && d.adb_state == "device"
+                && d.transport_id.as_ref() == Some(&target.transport_id)
         }) {
             return Err(err(
                 DriverErrorCode::IdentityMismatch,
@@ -2037,15 +2015,14 @@ impl AndroidDriver {
         req: &CaptureRequest,
         deadline: Instant,
     ) -> DriverResult<CaptureOutcome> {
-        let target = AdbTarget::from_device(dev);
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(adb, &target, &req.bundle_id, quiesce_deadline.min(deadline))?;
-        self.probe_run_as(adb, &target, &req.bundle_id, deadline)?;
+        self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
+        self.probe_run_as(adb, dev, &req.bundle_id, deadline)?;
 
         let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
         let mut enrolled_dirs = Vec::with_capacity(3);
         for root in ["databases", "shared_prefs", "files"] {
-            if self.run_as_test_exists(adb, &target, &req.bundle_id, root, deadline)? {
+            if self.run_as_test_exists(adb, dev, &req.bundle_id, root, deadline)? {
                 enrolled_dirs.push(root);
             }
         }
@@ -2056,7 +2033,7 @@ impl AndroidDriver {
                 None,
             ));
         }
-        let mut args = target.args();
+        let mut args = dev.args();
         args.extend([
             "exec-out".to_owned(),
             "run-as".to_owned(),
@@ -2152,7 +2129,6 @@ impl AndroidDriver {
         req: &CaptureRequest,
         deadline: Instant,
     ) -> DriverResult<CaptureOutcome> {
-        let target = AdbTarget::from_device(dev);
         let tag = SafeSegment::new(raw_tag).map_err(|_| {
             err(
                 DriverErrorCode::InvalidInput,
@@ -2181,7 +2157,7 @@ impl AndroidDriver {
 
         self.checkpoint_image(&avd_dir)?;
         let list_timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-        let mut list_args = target.args();
+        let mut list_args = dev.args();
         list_args.extend([
             "emu".to_owned(),
             "avd".to_owned(),
@@ -2209,10 +2185,10 @@ impl AndroidDriver {
         }
 
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(adb, &target, &req.bundle_id, quiesce_deadline.min(deadline))?;
+        self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
 
         let save_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let mut save_args = target.args();
+        let mut save_args = dev.args();
         save_args.extend([
             "emu".to_owned(),
             "avd".to_owned(),
@@ -2292,7 +2268,6 @@ impl AndroidDriver {
         warnings: Vec<String>,
         deadline: Instant,
     ) -> DriverResult<RestoreOutcome> {
-        let target = AdbTarget::from_device(dev);
         let avd_dir = self.locate_avd_dir(&dev.avd_name).ok_or_else(|| {
             err(
                 DriverErrorCode::InvalidArtifact,
@@ -2336,7 +2311,7 @@ impl AndroidDriver {
         }
 
         let load_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let mut load_args = target.args();
+        let mut load_args = dev.args();
         load_args.extend([
             "emu".to_owned(),
             "avd".to_owned(),
@@ -2363,7 +2338,7 @@ impl AndroidDriver {
                 None,
             ));
         }
-        self.wait_boot_completed_target(adb, &target, deadline)?;
+        self.wait_boot_completed(adb, dev, deadline)?;
         Ok(RestoreOutcome {
             identity: dev.identity(),
             files_restored: 0,
@@ -2389,10 +2364,9 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<RestoreOutcome> {
         let pkg = &req.bundle_id;
-        let target = AdbTarget::from_device(dev);
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(adb, &target, pkg, quiesce_deadline.min(deadline))?;
-        self.probe_run_as(adb, &target, pkg, deadline)?;
+        self.force_stop_app(adb, dev, pkg, quiesce_deadline.min(deadline))?;
+        self.probe_run_as(adb, dev, pkg, deadline)?;
 
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
         if tar_bytes.len() > MAX_SIMSTATE_DATA_BYTES as usize {
@@ -2408,22 +2382,11 @@ impl AndroidDriver {
         let bak_name = format!(".simbox-bak-{suffix}");
 
         for dir_name in [&stage_name, &bak_name] {
-            let out = self.run_as_cmd(
-                adb,
-                &target,
-                pkg,
-                &["mkdir", "-m", "0700", dir_name],
-                deadline,
-            )?;
+            let out =
+                self.run_as_cmd(adb, dev, pkg, &["mkdir", "-m", "0700", dir_name], deadline)?;
             if out.status_code != Some(0) {
-                let _ = self.cleanup_remote_staging(
-                    adb,
-                    &target,
-                    pkg,
-                    &stage_name,
-                    &bak_name,
-                    deadline,
-                );
+                let _ =
+                    self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
                 return Err(err(
                     DriverErrorCode::CommandFailed,
                     format!(
@@ -2440,7 +2403,7 @@ impl AndroidDriver {
         let exec_in_res = self.run_cmd(
             adb,
             {
-                let mut args = target.args();
+                let mut args = dev.args();
                 args.extend([
                     "exec-in".to_owned(),
                     "run-as".to_owned(),
@@ -2469,7 +2432,7 @@ impl AndroidDriver {
                 self.run_cmd(
                     adb,
                     {
-                        let mut args = target.args();
+                        let mut args = dev.args();
                         args.extend([
                             "shell".to_owned(),
                             "-T".to_owned(),
@@ -2494,20 +2457,13 @@ impl AndroidDriver {
         let stream_out = match stream_out {
             Ok(out) => out,
             Err(e) => {
-                let _ = self.cleanup_remote_staging(
-                    adb,
-                    &target,
-                    pkg,
-                    &stage_name,
-                    &bak_name,
-                    deadline,
-                );
+                let _ =
+                    self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
                 return Err(e);
             }
         };
         if stream_out.status_code != Some(0) {
-            let _ =
-                self.cleanup_remote_staging(adb, &target, pkg, &stage_name, &bak_name, deadline);
+            let _ = self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
             let stderr = String::from_utf8_lossy(&stream_out.stderr);
             let stdout = String::from_utf8_lossy(&stream_out.stdout);
             if is_run_as_refusal(&stderr, &stdout) {
@@ -2534,24 +2490,23 @@ impl AndroidDriver {
 
         // Verify exact staged file inventory & SHA-256 digests BEFORE touching live roots.
         if let Err(e) =
-            self.verify_remote_staging(adb, &target, pkg, &stage_name, &expected_digests, deadline)
+            self.verify_remote_staging(adb, dev, pkg, &stage_name, &expected_digests, deadline)
         {
-            let _ =
-                self.cleanup_remote_staging(adb, &target, pkg, &stage_name, &bak_name, deadline);
+            let _ = self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
             return Err(e);
         }
 
         // Probe initial existence of every enrolled root before any swap.
         let mut initial_exists = BTreeMap::new();
         for root in ENROLLED_ROOTS {
-            match self.run_as_test_exists(adb, &target, pkg, root, deadline) {
+            match self.run_as_test_exists(adb, dev, pkg, root, deadline) {
                 Ok(exists) => {
                     initial_exists.insert(root, exists);
                 }
                 Err(e) => {
                     let _ = self.cleanup_remote_staging(
                         adb,
-                        &target,
+                        dev,
                         pkg,
                         &stage_name,
                         &bak_name,
@@ -2570,13 +2525,13 @@ impl AndroidDriver {
             dispatched_roots.push(root);
             if initial_exists.get(root).copied().unwrap_or(false) {
                 let bak_target = format!("{bak_name}/{root}");
-                if let Err(e) = self.run_as_mv(adb, &target, pkg, root, &bak_target, deadline) {
+                if let Err(e) = self.run_as_mv(adb, dev, pkg, root, &bak_target, deadline) {
                     swap_error = Some(e);
                     break;
                 }
             }
             let staged_src = format!("{stage_name}/{root}");
-            if let Err(e) = self.run_as_mv(adb, &target, pkg, &staged_src, root, deadline) {
+            if let Err(e) = self.run_as_mv(adb, dev, pkg, &staged_src, root, deadline) {
                 swap_error = Some(e);
                 break;
             }
@@ -2586,7 +2541,7 @@ impl AndroidDriver {
             let rollback_deadline = Instant::now() + Duration::from_secs(30);
             self.reconcile_restore_rollback(
                 adb,
-                &target,
+                dev,
                 pkg,
                 &dispatched_roots,
                 &initial_exists,
@@ -2596,7 +2551,7 @@ impl AndroidDriver {
             )?;
             let _ = self.cleanup_remote_staging(
                 adb,
-                &target,
+                dev,
                 pkg,
                 &stage_name,
                 &bak_name,
@@ -2607,7 +2562,7 @@ impl AndroidDriver {
 
         warnings.extend(self.cleanup_remote_staging(
             adb,
-            &target,
+            dev,
             pkg,
             &stage_name,
             &bak_name,
@@ -2628,7 +2583,7 @@ impl AndroidDriver {
     fn verify_remote_staging(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         stage_name: &str,
         expected: &BTreeMap<String, String>,
@@ -2702,7 +2657,7 @@ impl AndroidDriver {
     fn reconcile_restore_rollback(
         &self,
         adb: &Path,
-        target: &AdbTarget,
+        target: &ResolvedEmulator,
         pkg: &str,
         dispatched_roots: &[&str],
         initial_exists: &BTreeMap<&str, bool>,
@@ -3166,10 +3121,11 @@ impl WorldDriver for AndroidDriver {
 
         // Pre-boot attachment snapshot.
         let pre_inv = self.scan_adb_inventory(&adb, deadline)?;
+        pre_inv.require_transport(expected.as_ref())?;
         let preexisting_serials: BTreeSet<(String, Option<String>)> = pre_inv
             .resolved
             .iter()
-            .map(|d| (d.serial.clone(), d.transport_id.clone()))
+            .map(|d| (d.serial.clone(), Some(d.transport_id.clone())))
             .chain(
                 pre_inv
                     .unresolved
@@ -3199,7 +3155,7 @@ impl WorldDriver for AndroidDriver {
                     || exp
                         .transport_id
                         .as_ref()
-                        .is_some_and(|t| existing.transport_id.as_deref() != Some(t.as_str())))
+                        .is_some_and(|t| &existing.transport_id != t))
             {
                 return Err(err(
                     DriverErrorCode::IdentityMismatch,
@@ -3214,7 +3170,7 @@ impl WorldDriver for AndroidDriver {
                     None,
                 ));
             }
-            self.wait_boot_completed(&adb, &existing.serial, deadline)?;
+            self.wait_boot_completed(&adb, existing, deadline)?;
             return Ok(BootOutcome {
                 identity: existing.identity(),
                 transition: LifecycleTransition::AlreadyRunning,
@@ -3335,7 +3291,7 @@ impl WorldDriver for AndroidDriver {
                     .filter(|d| {
                         d.avd_name == req.selector.name
                             && !preexisting_serials
-                                .contains(&(d.serial.clone(), d.transport_id.clone()))
+                                .contains(&(d.serial.clone(), Some(d.transport_id.clone())))
                     })
                     .collect();
                 if new_matches.len() > 1 {
@@ -3357,7 +3313,7 @@ impl WorldDriver for AndroidDriver {
                             || exp
                                 .transport_id
                                 .as_ref()
-                                .is_some_and(|t| found.transport_id.as_deref() != Some(t.as_str())))
+                                .is_some_and(|t| &found.transport_id != t))
                     {
                         if let Some(child) = spawned_child.as_mut() {
                             let _ = terminate_process_group_and_reap(child);
@@ -3376,7 +3332,7 @@ impl WorldDriver for AndroidDriver {
                         ));
                     }
                     if self
-                        .is_boot_completed(&adb, &found.serial, deadline)
+                        .is_boot_completed(&adb, found, deadline)
                         .unwrap_or(false)
                     {
                         return Ok(BootOutcome {
@@ -3446,13 +3402,12 @@ impl WorldDriver for AndroidDriver {
 
         let adb = self.require_adb()?;
         let dev = self.resolve_running_device(&adb, selector, deadline)?;
-        let target = AdbTarget::from_device(&dev);
 
         let install_dir = cow::directory(work.path(), false)?;
         cow::ensure_owned(&install_dir, OsStr::new("app.apk"), &staged)?;
         let install_timeout = remaining_budget(deadline, timeout)?;
         // Never pass `--` before `<abs_apk>`: `adb` forwards `--` to `pm` before `-S`.
-        let mut install_args = target.args();
+        let mut install_args = dev.args();
         install_args.extend(["install".to_owned(), "-r".to_owned(), apk_arg.to_owned()]);
         let out = self.run_cmd(
             &adb,
@@ -3604,7 +3559,7 @@ impl WorldDriver for AndroidDriver {
                     ));
                 }
                 if let Some(exp_tid) = &exp.transport_id
-                    && found.transport_id.as_deref() != Some(exp_tid.as_str())
+                    && &found.transport_id != exp_tid
                 {
                     return Err(err(
                         DriverErrorCode::IdentityMismatch,
@@ -3707,19 +3662,14 @@ impl WorldDriver for AndroidDriver {
         // Poll until `(serial, transport_id)` disappears from `adb devices -l`.
         loop {
             let check_inv = self.scan_adb_inventory(&adb, deadline)?;
-            let still_present = check_inv.resolved.iter().any(|d| {
-                d.serial == target.serial
-                    && target
-                        .transport_id
-                        .as_ref()
-                        .is_none_or(|t| d.transport_id.as_deref() == Some(t.as_str()))
-            }) || check_inv.unresolved.iter().any(|u| {
-                u.serial == target.serial
-                    && target
-                        .transport_id
-                        .as_ref()
-                        .is_none_or(|t| u.transport_id.as_deref() == Some(t.as_str()))
-            });
+            let still_present = check_inv
+                .resolved
+                .iter()
+                .any(|d| d.serial == target.serial && d.transport_id == target.transport_id)
+                || check_inv.unresolved.iter().any(|u| {
+                    u.serial == target.serial
+                        && u.transport_id.as_ref() == Some(&target.transport_id)
+                });
             if !still_present {
                 let transition = match req.mode {
                     TeardownMode::Freeze => LifecycleTransition::Frozen,
@@ -3775,7 +3725,7 @@ impl WorldDriver for AndroidDriver {
                 let tid_ok = exp
                     .transport_id
                     .as_ref()
-                    .is_none_or(|t| found.transport_id.as_deref() == Some(t.as_str()));
+                    .is_none_or(|t| &found.transport_id == t);
                 if found.avd_name == exp.avd_name && tid_ok {
                     Observation::RunningAndUnfrozen
                 } else {
