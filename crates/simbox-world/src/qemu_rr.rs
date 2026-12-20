@@ -628,7 +628,7 @@ fn check_image(image: &File) -> Result<()> {
     Ok(())
 }
 
-const QCOW_HEADER_LEN: usize = 104;
+const MAX_L1_ENTRIES: u64 = 4 * 1024 * 1024; // QEMU limits L1 tables to 32 MiB.
 const MAX_SNAPSHOTS: u32 = 65_536;
 
 fn be_u32(buf: &[u8], offset: usize) -> Result<u32> {
@@ -651,116 +651,182 @@ fn aligned_range(offset: u64, size: u64, cluster: u64, file_len: u64) -> bool {
         && offset.checked_add(size).is_some_and(|end| end <= file_len)
 }
 
-fn snapshot_file(dir: &File, require_init: bool) -> Result<File> {
-    let file = cow::regular(dir, SNAPSHOT.as_ref())?;
-    let file_len = file.metadata()?.len();
-    let mut header = [0; QCOW_HEADER_LEN];
-    file.read_exact_at(&mut header, 0)
-        .map_err(|_| Error::InvalidImage)?;
-    let version = be_u32(&header, 4)?;
-    let backing_offset = be_u64(&header, 8)?;
-    let backing_size = be_u32(&header, 16)? as u64;
-    let cluster_bits = be_u32(&header, 20)?;
-    let virtual_size = be_u64(&header, 24)?;
-    let crypt_method = be_u32(&header, 32)?;
-    let l1_size = be_u32(&header, 36)? as u64;
-    let l1_offset = be_u64(&header, 40)?;
-    let refcount_offset = be_u64(&header, 48)?;
-    let refcount_clusters = be_u32(&header, 56)? as u64;
-    let snapshot_count = be_u32(&header, 60)?;
-    let snapshot_offset = be_u64(&header, 64)?;
-    let cluster = 1u64.checked_shl(cluster_bits).ok_or(Error::InvalidImage)?;
-    let coverage = cluster
-        .checked_mul(cluster / 8)
-        .ok_or(Error::InvalidImage)?;
-    let expected_l1 = virtual_size.div_ceil(coverage);
-    if &header[..4] != b"QFI\xfb"
-        || !matches!(version, 2 | 3)
-        || !(9..=21).contains(&cluster_bits)
-        || !(512..=MAX_ARTIFACT).contains(&virtual_size)
-        || !virtual_size.is_multiple_of(512)
-        || crypt_method != 0
-        || l1_size != expected_l1
-        || l1_size > 1 << 24
-        || backing_offset != 0
-        || backing_size != 0
-        || refcount_clusters == 0
-        || refcount_clusters > 1 << 20
-        || snapshot_count > MAX_SNAPSHOTS
-        || file_len < cluster
-        || !aligned_range(
-            l1_offset,
-            l1_size.checked_mul(8).ok_or(Error::InvalidImage)?,
-            cluster,
-            file_len,
-        )
-        || !aligned_range(
-            refcount_offset,
-            refcount_clusters
-                .checked_mul(cluster)
-                .ok_or(Error::InvalidImage)?,
-            cluster,
-            file_len,
-        )
-    {
-        return Err(Error::InvalidImage);
-    }
-    if version == 3 {
-        if header[72..96] != [0; 24] || be_u32(&header, 96)? != 4 || be_u32(&header, 100)? != 104 {
-            return Err(Error::InvalidImage);
-        }
-    } else if header[72..104] != [0; 32] {
-        return Err(Error::InvalidImage);
-    }
-    if snapshot_count == 0 {
-        if snapshot_offset != 0 || require_init {
-            return Err(Error::InvalidImage);
-        }
-        return Ok(file);
-    }
-    if !aligned_range(snapshot_offset, 1, 8, file_len) {
-        return Err(Error::InvalidImage);
-    }
-    let mut position = snapshot_offset;
-    let mut found_init = false;
-    for _ in 0..snapshot_count {
-        let mut record = [0; 40];
-        file.read_exact_at(&mut record, position)
-            .map_err(|_| Error::InvalidImage)?;
-        let id_len = u16::from_be_bytes([record[12], record[13]]) as u64;
-        let name_len = u16::from_be_bytes([record[14], record[15]]) as u64;
-        let vm_state_size = be_u32(&record, 32)? as u64;
-        let extra_size = be_u32(&record, 36)? as u64;
-        if id_len > 1024 || name_len > 1024 || extra_size > 1 << 20 {
-            return Err(Error::InvalidImage);
-        }
-        let payload = id_len
-            .checked_add(name_len)
-            .and_then(|value| value.checked_add(extra_size))
-            .ok_or(Error::InvalidImage)?;
-        let total = 40u64.checked_add(payload).ok_or(Error::InvalidImage)?;
-        let end = position.checked_add(total).ok_or(Error::InvalidImage)?;
-        if end > file_len {
-            return Err(Error::InvalidImage);
-        }
-        let mut names = vec![0; (id_len + name_len) as usize];
-        file.read_exact_at(&mut names, position + 40 + extra_size)
-            .map_err(|_| Error::InvalidImage)?;
-        let name_start = id_len as usize;
-        let name_end = name_start + name_len as usize;
-        if names[name_start..name_end] == *b"init" {
-            found_init = true;
-        }
-        position = end.next_multiple_of(8);
-        if position > file_len {
-            return Err(Error::InvalidImage);
-        }
-        let _ = vm_state_size;
-    }
-    if require_init && !found_init {
-        return Err(Error::InvalidImage);
+fn staged_artifact(dir: &File, name: &str) -> Result<File> {
+    let file = cow::regular(dir, name.as_ref()).map_err(|_| Error::InputChanged)?;
+    if file.metadata()?.nlink() != 1 {
+        return Err(Error::InputChanged);
     }
     Ok(file)
+}
+
+fn snapshot_file(dir: &File, require_init: bool, deadline: Deadline) -> Result<File> {
+    deadline.remaining()?;
+    let file = staged_artifact(dir, SNAPSHOT)?;
+    QcowReader::new(&file, deadline)?.validate(require_init)?;
+    Ok(file)
+}
+
+struct QcowReader<'a> {
+    file: &'a File,
+    len: u64,
+    deadline: Deadline,
+}
+
+impl<'a> QcowReader<'a> {
+    fn new(file: &'a File, deadline: Deadline) -> Result<Self> {
+        Ok(Self {
+            file,
+            len: artifact_size(file, MAX_ARTIFACT)?,
+            deadline,
+        })
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.deadline.remaining()?;
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(Error::InvalidImage);
+        }
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|_| Error::InvalidImage)
+    }
+
+    fn check_l1(&self, offset: u64, entries: u64, cluster: u64, disk: u64, vm: u64) -> Result<()> {
+        // Each standard L2 table maps cluster / 8 clusters. VM state starts
+        // at the next L1 entry beyond the virtual disk, and QEMU can grow
+        // either table geometrically when saving it.
+        let coverage = cluster * (cluster / 8);
+        if vm > MAX_ARTIFACT
+            || entries < disk.div_ceil(coverage) + vm.div_ceil(coverage)
+            || entries > MAX_L1_ENTRIES
+            || !aligned_range(offset, entries * 8, cluster, self.len)
+        {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
+
+    fn validate(&self, require_init: bool) -> Result<()> {
+        let mut header = [0; 112];
+        self.read(0, &mut header)?;
+        let version = be_u32(&header, 4)?;
+        let cluster_bits = be_u32(&header, 20)?;
+        let virtual_size = be_u64(&header, 24)?;
+        let backing_offset = be_u64(&header, 8)?;
+        let backing_size = be_u32(&header, 16)?;
+        let crypt_method = be_u32(&header, 32)?;
+        if &header[..4] != b"QFI\xfb"
+            || !matches!(version, 2 | 3)
+            || !(9..=21).contains(&cluster_bits)
+            || !(512..=MAX_ARTIFACT).contains(&virtual_size)
+            || !virtual_size.is_multiple_of(512)
+            || backing_offset != 0
+            || backing_size != 0
+            || crypt_method != 0
+        {
+            return Err(Error::InvalidImage);
+        }
+        if version == 3 {
+            let length = be_u32(&header, 100)? as usize;
+            if header[72..96] != [0; 24]
+                || be_u32(&header, 96)? != 4
+                || !matches!(length, 104 | 112)
+                || header[104..length].iter().any(|&byte| byte != 0)
+            {
+                return Err(Error::InvalidImage);
+            }
+        } else if header[72..104] != [0; 32] {
+            return Err(Error::InvalidImage);
+        }
+        let cluster = 1u64 << cluster_bits;
+        self.check_l1(
+            be_u64(&header, 40)?,
+            be_u32(&header, 36)? as u64,
+            cluster,
+            virtual_size,
+            0,
+        )?;
+        let refcount_clusters = be_u32(&header, 56)? as u64;
+        if !(1..=1 << 20).contains(&refcount_clusters)
+            || !aligned_range(
+                be_u64(&header, 48)?,
+                refcount_clusters * cluster,
+                cluster,
+                self.len,
+            )
+        {
+            return Err(Error::InvalidImage);
+        }
+        let count = be_u32(&header, 60)?;
+        let offset = be_u64(&header, 64)?;
+        if count == 0 && offset == 0 && !require_init {
+            return Ok(());
+        }
+        if !(1..=MAX_SNAPSHOTS).contains(&count) || !aligned_range(offset, 40, cluster, self.len) {
+            return Err(Error::InvalidImage);
+        }
+        self.snapshots(offset, count, cluster, virtual_size, require_init)
+    }
+
+    fn snapshots(
+        &self,
+        mut position: u64,
+        count: u32,
+        cluster: u64,
+        disk: u64,
+        require_init: bool,
+    ) -> Result<()> {
+        let mut found_init = false;
+        for _ in 0..count {
+            let mut record = [0; 40];
+            self.read(position, &mut record)?;
+            let id_len = u16::from_be_bytes([record[12], record[13]]) as usize;
+            let name_len = u16::from_be_bytes([record[14], record[15]]) as usize;
+            let extra = be_u32(&record, 36)? as usize;
+            if id_len > 1024 || name_len > 1024 || !matches!(extra, 0 | 8 | 16 | 24) {
+                return Err(Error::InvalidImage);
+            }
+            let mut data = vec![0; extra + id_len + name_len];
+            self.read(position + 40, &mut data)?;
+            position = (position + 40 + data.len() as u64).next_multiple_of(8);
+
+            // QCowSnapshotExtraData holds large VM size, disk size and
+            // instruction count, in that order. The first overrides the u32.
+            let vm = if extra >= 8 {
+                be_u64(&data, 0)?
+            } else {
+                be_u32(&record, 32)? as u64
+            };
+            if extra >= 16 && be_u64(&data, 8)? != disk {
+                return Err(Error::InvalidImage);
+            }
+            self.check_l1(
+                be_u64(&record, 0)?,
+                be_u32(&record, 8)? as u64,
+                cluster,
+                disk,
+                vm,
+            )?;
+            let id = &data[extra..extra + id_len];
+            let name = &data[extra + id_len..];
+            if id.contains(&0) || name.contains(&0) || (id == b"init" && name != id) {
+                return Err(Error::InvalidImage);
+            }
+            if name == b"init" {
+                if found_init || vm == 0 {
+                    return Err(Error::InvalidImage);
+                }
+                found_init = true;
+            }
+        }
+        if require_init && !found_init {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
 }
 
 fn stage(home: &File) -> Result<Stage> {
@@ -867,7 +933,7 @@ fn clone_artifact(
     check()?;
     let size = artifact_size(src, max)?;
     state.verify(src)?;
-    let (copy, method) = cow::clone_into_with(
+    let transfer = cow::clone_into_with(
         src,
         dir,
         name.as_ref(),
@@ -887,8 +953,11 @@ fn clone_artifact(
                 |buf| out.write_all(buf),
             )
         },
-    )?;
+    );
+    // The fallback callback can only return io::Error. Check the source
+    // even on failure so a mid-copy change retains its domain error.
     state.verify(src)?;
+    let (copy, method) = transfer?;
     check()?;
     if copy.metadata()?.len() != size {
         return Err(Error::InputChanged);
@@ -1033,6 +1102,7 @@ impl Controller {
                 deadline.check()
             })?;
         check_image(&boot)?;
+        let boot_state = ArtifactState::capture(&boot)?;
         let firmware = seal(&boot, MAX_BOOT, deadline)?;
         deadline.remaining()?;
         Process(
@@ -1041,20 +1111,23 @@ impl Controller {
                 .spawn()?,
         )
         .wait(deadline)?;
-        snapshot_file(dir, false)?;
+        snapshot_file(dir, false, deadline)?;
         let checkpoints = self.run(dir, args, config.shift, config.checkpoints, None, deadline)?;
         source_state.verify(&source)?;
-        if digest_file(&boot, MAX_BOOT, deadline)? != firmware {
+        let named_boot = staged_artifact(dir, BOOT)?;
+        boot_state.verify(&named_boot)?;
+        if digest_file(&named_boot, MAX_BOOT, deadline)? != firmware {
             return Err(Error::InputChanged);
         }
-        snapshot_file(dir, true)?;
+        let snapshot = snapshot_file(dir, true, deadline)?;
+        let log = staged_artifact(dir, LOG)?;
         let replay = ReplayConfig {
             bundle: config.bundle.clone(),
             capabilities,
             shift: config.shift,
             firmware,
-            snapshot: seal(&snapshot_file(dir, true)?, MAX_ARTIFACT, deadline)?,
-            rrfile: seal(&cow::regular(dir, LOG.as_ref())?, MAX_ARTIFACT, deadline)?,
+            snapshot: seal(&snapshot, MAX_ARTIFACT, deadline)?,
+            rrfile: seal(&log, MAX_ARTIFACT, deadline)?,
             checkpoints,
             copy_strategy: Some(match boot_method {
                 CloneMethod::Reflink => CopyStrategy::Reflink,
@@ -1095,7 +1168,7 @@ impl Controller {
             }
         }
         check_image(&cow::regular(&stage.dir, BOOT.as_ref())?)?;
-        snapshot_file(&stage.dir, true)?;
+        snapshot_file(&stage.dir, true, deadline)?;
         let observed = self.run(
             &stage.dir,
             args,
@@ -1206,6 +1279,42 @@ mod tests {
         drop(stage);
         assert!(!home.path().join("run").exists());
         assert_eq!(fs::read(path.join(SNAPSHOT)).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn snapshot_validation_checks_deadline_and_size_before_parsing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = File::open(home.path()).unwrap();
+        let file = cow::create_file(&dir, SNAPSHOT.as_ref()).unwrap();
+        let expired = Deadline(Instant::now());
+        file.set_len(MAX_ARTIFACT).unwrap();
+        let reader = QcowReader::new(&file, expired).unwrap();
+        assert!(matches!(
+            reader.snapshots(512, MAX_SNAPSHOTS, 512, 512, true),
+            Err(Error::Timeout)
+        ));
+        file.set_len(MAX_ARTIFACT + 1).unwrap();
+        assert!(matches!(
+            QcowReader::new(&file, Deadline(Instant::now() + Duration::from_secs(5))),
+            Err(Error::InvalidImage)
+        ));
+    }
+
+    #[test]
+    fn fallback_copy_reports_source_changes_between_chunks() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = File::open(home.path()).unwrap();
+        let src = tempfile::tempfile().unwrap();
+        src.set_len(3 * 65536).unwrap();
+        let output = home.path().join(LOG);
+        let result = clone_artifact(&src, &dir, LOG, MAX_ARTIFACT, CopyMode::ForceCopy, || {
+            if output.try_exists()? && output.metadata()?.len() != 0 {
+                src.set_len(4 * 65536)?;
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::InputChanged)));
+        assert_eq!(output.metadata().unwrap().len(), 65536);
     }
 
     #[test]

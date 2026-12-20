@@ -50,7 +50,7 @@ case "$1 ${2:-}" in
 "--version "*) echo 'QEMU emulator version fixture'; exit ;;
 esac
 case "$*" in
-  *rr=record,*) mode=record; echo rr > events.rr ;;
+  *rr=record,*) mode=record; cp "$0.recorded" disk.qcow2; echo rr > events.rr ;;
   *rr=replay,*) mode=play; test -s events.rr ;;
   *) exit 2 ;;
 esac
@@ -97,6 +97,9 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
 }
 
+const INIT: usize = 3 * 512;
+const ENTRY_LEN: usize = 40 + 24 + 1 + 4;
+
 fn qcow2(include_init: bool) -> Vec<u8> {
     let cluster = 512u64;
     let virtual_size = 2 * 1024 * 1024u64;
@@ -111,34 +114,38 @@ fn qcow2(include_init: bool) -> Vec<u8> {
     put_u64(&mut bytes, 48, cluster * 2);
     put_u32(&mut bytes, 56, 1);
     put_u32(&mut bytes, 60, u32::from(include_init));
-    if include_init {
-        put_u64(&mut bytes, 64, cluster * 3);
-        let at = (cluster * 3) as usize;
-        put_u64(&mut bytes, at, cluster);
-        put_u32(&mut bytes, at + 8, l1_size as u32);
-        bytes[at + 12..at + 14].copy_from_slice(&(4u16).to_be_bytes());
-        bytes[at + 14..at + 16].copy_from_slice(&(4u16).to_be_bytes());
-        bytes[at + 40..at + 44].copy_from_slice(b"init");
-        bytes[at + 44..at + 48].copy_from_slice(b"init");
-    }
     put_u32(&mut bytes, 96, 4);
     put_u32(&mut bytes, 100, 104);
+    if include_init {
+        // VM state starts beyond the virtual disk, growing both L1 tables.
+        let expanded = (l1_size + l1_size / 2) as u32;
+        put_u32(&mut bytes, 36, expanded);
+        put_u64(&mut bytes, 40, cluster * 6);
+        put_u64(&mut bytes, 64, INIT as u64);
+        put_u32(&mut bytes, 100, 112);
+        put_u64(&mut bytes, INIT, cluster * 4);
+        put_u32(&mut bytes, INIT + 8, expanded);
+        bytes[INIT + 12..INIT + 14].copy_from_slice(&1u16.to_be_bytes());
+        bytes[INIT + 14..INIT + 16].copy_from_slice(&4u16.to_be_bytes());
+        put_u32(&mut bytes, INIT + 32, 512);
+        put_u32(&mut bytes, INIT + 36, 24);
+        put_u64(&mut bytes, INIT + 40, 512);
+        put_u64(&mut bytes, INIT + 48, virtual_size);
+        bytes[INIT + 64..INIT + ENTRY_LEN].copy_from_slice(b"1init");
+    }
     bytes
 }
 
-fn fixture_with_snapshot(include_init: bool) -> (TempDir, Controller) {
+fn fixture() -> (TempDir, Controller) {
     let tmp = private_home();
     let home = tmp.path().canonicalize().unwrap();
     let binary = home.join("qemu-system-x86_64");
     script(&binary, MONITOR);
-    fs::write(home.join("qemu-img.template"), qcow2(include_init)).unwrap();
+    fs::write(binary.with_extension("recorded"), qcow2(true)).unwrap();
+    fs::write(home.join("qemu-img.template"), qcow2(false)).unwrap();
     script(&home.join("qemu-img"), r#"cp "$0.template" disk.qcow2"#);
     fs::write(home.join("tiny.bin"), vec![0; 65536]).unwrap();
     (tmp, controller(&home, &binary))
-}
-
-fn fixture() -> (TempDir, Controller) {
-    fixture_with_snapshot(true)
 }
 
 #[test]
@@ -220,20 +227,9 @@ fn force_copy_is_reported_through_public_record_api() {
     assert_eq!(replay.copy_strategy, Some(CopyStrategy::Copy));
 }
 
-#[test]
-fn firmware_same_size_mutation_is_rejected_before_publication() {
-    let (tmp, vm) = fixture();
-    let tool = tmp.path().join("qemu-system-x86_64");
-    script(
-        &tool,
-        &MONITOR.replace(
-            "test -s boot.bin && test -s disk.qcow2",
-            "printf X | dd of=\"$(dirname \"$0\")/tiny.bin\" bs=1 seek=0 conv=notrunc 2>/dev/null\ntest -s boot.bin && test -s disk.qcow2",
-        ),
-    );
-    assert!(matches!(vm.record(&config()), Err(Error::InputChanged)));
-    assert!(!tmp.path().join("run-1").exists());
-    assert!(!fs::read_dir(tmp.path()).unwrap().any(|entry| {
+fn assert_unpublished(home: &Path) {
+    assert!(!home.join("run-1").exists());
+    assert!(!fs::read_dir(home).unwrap().any(|entry| {
         entry
             .unwrap()
             .file_name()
@@ -242,23 +238,126 @@ fn firmware_same_size_mutation_is_rejected_before_publication() {
     }));
 }
 
+fn reject_recording_mutation(command: &str) {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    let marker = "test -s boot.bin && test -s disk.qcow2";
+    script(
+        &tool,
+        &MONITOR.replace(marker, &format!("{marker}\n{command}")),
+    );
+    let result = vm.record(&config());
+    assert!(
+        matches!(result, Err(Error::InputChanged)),
+        "{command}: {result:?}"
+    );
+    assert_unpublished(tmp.path());
+}
+
 #[test]
-fn qcow2_header_geometry_and_init_snapshot_are_required() {
-    let (tmp, vm) = fixture_with_snapshot(false);
-    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
-    assert!(!tmp.path().join("run-1").exists());
+fn firmware_same_size_mutation_is_rejected_before_publication() {
+    reject_recording_mutation(
+        r#"printf X | dd of="$(dirname "$0")/tiny.bin" bs=1 seek=0 conv=notrunc 2>/dev/null"#,
+    );
+}
 
-    let (tmp, vm) = fixture();
-    let home = tmp.path().canonicalize().unwrap();
-    fs::write(home.join("qemu-img.template"), vec![0; 80]).unwrap();
-    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+#[test]
+fn replaced_staged_firmware_is_rejected_even_with_identical_bytes() {
+    reject_recording_mutation("cp boot.bin replacement && mv replacement boot.bin");
+    reject_recording_mutation("rm boot.bin && ln -s ../tiny.bin boot.bin");
+}
 
+#[test]
+fn recording_rejects_hard_linked_outputs() {
+    for name in ["boot.bin", "disk.qcow2", "events.rr"] {
+        reject_recording_mutation(&format!("ln {name} ../alias"));
+    }
+}
+
+#[test]
+fn qcow2_header_geometry_is_checked_before_arithmetic() {
     let (tmp, vm) = fixture();
-    let home = tmp.path().canonicalize().unwrap();
-    let mut invalid = qcow2(true);
-    invalid[20..24].copy_from_slice(&8u32.to_be_bytes());
-    fs::write(home.join("qemu-img.template"), invalid).unwrap();
-    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+    let template = tmp.path().join("qemu-img.template");
+    let reject = |bytes: &[u8]| {
+        fs::write(&template, bytes).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    };
+    reject(&[0; 80]);
+    reject(&[0; 104]);
+    for bits in [0, 1, 2, 8, 22, 64] {
+        let mut bytes = qcow2(false);
+        put_u32(&mut bytes, 20, bits);
+        reject(&bytes);
+    }
+    for entries in [63, 513, u32::MAX] {
+        let mut bytes = qcow2(false);
+        put_u32(&mut bytes, 36, entries);
+        reject(&bytes);
+    }
+    let mut bytes = qcow2(false);
+    put_u32(&mut bytes, 100, 112);
+    bytes[104] = 1;
+    reject(&bytes);
+}
+
+#[test]
+fn init_requires_a_unique_vm_snapshot_with_a_bounded_l1_table() {
+    let (tmp, vm) = fixture();
+    let reject = |bytes: &[u8]| {
+        fs::write(tmp.path().join("qemu-system-x86_64.recorded"), bytes).unwrap();
+        assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+        assert_unpublished(tmp.path());
+    };
+    reject(&qcow2(false));
+    for offset in [0, 2049, 3584, u64::MAX] {
+        let mut bytes = qcow2(true);
+        put_u64(&mut bytes, INIT, offset);
+        reject(&bytes);
+    }
+    for entries in [0, 64, 257, u32::MAX] {
+        let mut bytes = qcow2(true);
+        put_u32(&mut bytes, INIT + 8, entries);
+        reject(&bytes);
+    }
+    let mut bytes = qcow2(true);
+    put_u32(&mut bytes, INIT + 36, 25);
+    reject(&bytes);
+    let mut bytes = qcow2(true);
+    put_u64(&mut bytes, INIT + 48, 1024);
+    reject(&bytes);
+    let mut bytes = qcow2(true);
+    put_u64(&mut bytes, INIT + 40, u64::MAX);
+    reject(&bytes);
+    put_u64(&mut bytes, INIT + 40, 0); // Overrides the nonzero legacy size.
+    reject(&bytes);
+    put_u32(&mut bytes, INIT + 32, 0);
+    reject(&bytes);
+    put_u32(&mut bytes, INIT + 36, 0);
+    bytes.copy_within(INIT + 64..INIT + ENTRY_LEN, INIT + 40);
+    reject(&bytes);
+
+    let mut bytes = qcow2(true);
+    put_u32(&mut bytes, 60, 2);
+    let second = INIT + ENTRY_LEN.next_multiple_of(8);
+    bytes.copy_within(INIT..INIT + ENTRY_LEN, second);
+    bytes[second + 64] = b'2';
+    reject(&bytes);
+}
+
+#[test]
+fn vm_state_size_uses_the_extended_field_when_present() {
+    for extra in [0, 8, 16, 24] {
+        let (tmp, vm) = fixture();
+        let mut bytes = qcow2(true);
+        put_u32(&mut bytes, INIT + 36, extra);
+        if extra != 0 {
+            put_u32(&mut bytes, INIT + 32, 0);
+        }
+        bytes.copy_within(INIT + 64..INIT + ENTRY_LEN, INIT + 40 + extra as usize);
+        fs::write(tmp.path().join("qemu-system-x86_64.recorded"), bytes).unwrap();
+        vm.record(&config()).unwrap();
+    }
 }
 
 #[test]
@@ -440,21 +539,42 @@ fn hardware_image_and_deadline_refusals() {
     ));
 }
 
-#[test]
-fn timeout_kills_the_socket_holding_helper_after_launcher_exit() {
-    let (tmp, _) = fixture();
-    let home = tmp.path().canonicalize().unwrap();
-    let tool = home.join("launcher");
-    let fifo = home.join("launcher.ready");
+fn cleanup_witness(tool: &Path) -> fs::File {
+    let fifo = tool.with_extension("ready");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let mut reader = fs::File::from(
+    fs::File::from(
         rustix::fs::open(
             &fifo,
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )
         .unwrap(),
-    );
+    )
+}
+
+fn assert_writers_exited(mut reader: fs::File, expected: &[u8]) {
+    let mut ready = vec![0; expected.len()];
+    reader.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, expected);
+    let mut byte = [0];
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => panic!("helper did not close its descriptor: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn timeout_kills_the_socket_holding_helper_after_launcher_exit() {
+    let (tmp, _) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let tool = home.join("launcher");
+    let reader = cleanup_witness(&tool);
     // Only the helper holds the FIFO writer and the probe socket. Ignore TERM
     // to require escalation. EOF proves exit even if init hasn't reaped it yet.
     script(
@@ -470,19 +590,7 @@ fn timeout_kills_the_socket_holding_helper_after_launcher_exit() {
             .probe(),
         Err(Error::Timeout)
     ));
-    let mut byte = [0];
-    reader.read_exact(&mut byte).unwrap();
-    assert_eq!(&byte, b"R");
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => break,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => panic!("helper did not close its descriptor: {result:?}"),
-        }
-    }
+    assert_writers_exited(reader, b"R");
 }
 
 #[test]
@@ -607,32 +715,26 @@ fn oversized_and_truncated_qmp_frames_are_rejected() {
 fn stalled_qmp_shutdown_times_out_and_reaps_the_process_group() {
     let (tmp, vm) = fixture();
     let plan = vm.record(&config()).unwrap();
-    let tool = tmp.path().join("qemu-system-x86_64");
+    let home = tmp.path().canonicalize().unwrap();
+    let tool = home.join("qemu-system-x86_64");
+    let reader = cleanup_witness(&tool);
+    // Both processes hold fd 3 and ignore TERM. Require both readiness
+    // markers before accepting EOF as evidence of group cleanup.
     script(
         &tool,
         &MONITOR.replace(
             r#"*'"execute":"quit"'*) echo "{\"return\":{},\"id\":$id}"; exit ;;"#,
-            r#"*'"execute":"quit"'*) echo "$$" > "$0.pid"; sleep 30 ;;"#,
+            r#"*'"execute":"quit"'*)
+                trap '' TERM
+                exec 3>"$0.ready"
+                printf L >&3
+                (printf H >&3; exec sleep 30) &
+                wait ;;"#,
         ),
     );
-    let short = Controller::new(
-        &tmp.path().canonicalize().unwrap(),
-        &tool,
-        Duration::from_millis(250),
-    )
-    .unwrap();
+    let short = Controller::new(&home, &tool, Duration::from_secs(1)).unwrap();
     assert!(matches!(short.replay(&plan), Err(Error::Timeout)));
-    let pid_path = tool.with_extension("pid");
-    let pid: u32 = fs::read_to_string(pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && Path::new(&format!("/proc/{pid}")).exists() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_writers_exited(reader, b"LH");
 }
 
 /// Set SIMBOX_QEMU to a real, absolute qemu-system-x86_64 with sibling qemu-img.
@@ -645,7 +747,7 @@ fn live_tiny_guest() {
     // Reset vector: inc ax; jmp short -3.
     rom[65520..65523].copy_from_slice(&[0x40, 0xeb, 0xfd]);
     fs::write(tmp.path().join("tiny.bin"), rom).unwrap();
-    let vm = controller(tmp.path(), &binary);
+    let vm = controller(&tmp.path().canonicalize().unwrap(), &binary);
     let replay = vm.record(&config()).unwrap();
     eprintln!("{}", serde_json::to_string(&replay).unwrap());
     for _ in 0..2 {
