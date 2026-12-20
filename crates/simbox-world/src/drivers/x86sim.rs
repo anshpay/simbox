@@ -22,7 +22,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +51,7 @@ const MAX_PLIST_DEPTH: usize = 32;
 const MAX_APP_BUNDLE_ENTRIES: usize = 16_384;
 const DEFAULT_FREEZE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STOP_GRACE_PERIOD: Duration = Duration::from_millis(150);
+const STOP_CLEANUP_BUDGET: Duration = Duration::from_millis(150);
 
 const SUPPORTED_STEPS: &[StepKind] = &[
     StepKind::Preflight,
@@ -1662,41 +1663,92 @@ impl X86SimDriver {
         }))
     }
 
-    fn reap_remaining_bound_pids(
-        &self,
-        pinned: &[PinnedTask<'_>],
-        deadline: Instant,
-    ) -> DriverResult<()> {
-        for sig in [ProcessSignal::Term, ProcessSignal::Kill] {
-            for task in pinned {
-                if self.generation_alive(&task.identity)? {
-                    Self::remaining(deadline)?;
-                    task.handle.signal(sig)?;
-                }
+    // A stopped task cannot handle SIGTERM. Resuming it could let it fork
+    // outside the journaled cohort. A pidfd remains authoritative even if the
+    // parent exits or procfs becomes unreadable. Check every pin independently.
+    fn kill_remaining_bound_pids(&self, pinned: &[PinnedTask<'_>], deadline: Instant) {
+        for task in pinned {
+            if Instant::now() >= deadline {
+                break;
             }
-            let until = deadline.min(Instant::now() + STOP_GRACE_PERIOD);
-            for task in pinned {
-                while self.generation_alive(&task.identity)? {
-                    if Instant::now() >= until {
-                        break;
-                    }
-                    thread::sleep(
-                        self.cfg
-                            .freeze_poll_interval
-                            .min(until.saturating_duration_since(Instant::now())),
-                    );
-                }
+            if !matches!(self.generation_alive(&task.identity), Ok(false)) {
+                // Exit confirmation below handles both an exit race and a denied signal.
+                let _ = task.handle.signal(ProcessSignal::Kill);
             }
         }
+    }
+
+    fn finish_teardown(&self, uuid: &str, pinned: &[PinnedTask<'_>]) -> DriverResult<()> {
+        if pinned.is_empty() {
+            return Ok(());
+        }
+        // The tool may have consumed the entire request deadline. Give the
+        // whole cohort one bounded cleanup window before dropping its pins.
+        let until = Instant::now() + STOP_CLEANUP_BUDGET;
+        self.kill_remaining_bound_pids(pinned, until);
         for task in pinned {
-            if self.generation_alive(&task.identity)? {
+            Self::remaining(until)?;
+            while self.generation_alive(&task.identity)? {
+                if Instant::now() >= until {
+                    return Err(DriverError::new(
+                        DriverErrorCode::UnconfirmedEffect,
+                        format!(
+                            "cannot confirm exit of pinned simulator PID {}",
+                            task.identity.pid
+                        ),
+                    ));
+                }
+                thread::sleep(
+                    self.cfg
+                        .freeze_poll_interval
+                        .min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+        clear_journal_files(&self.freeze_dir(), uuid, &[".stopping"])
+    }
+
+    fn run_teardown_command(
+        &self,
+        binary: &Path,
+        args: Vec<String>,
+        command: &str,
+        deadline: Instant,
+        pinned: &[PinnedTask<'_>],
+    ) -> DriverResult<()> {
+        let run = || {
+            let out = self.run_x86sim(binary, args, Self::remaining(deadline)?)?;
+            if out.status_code != Some(0) {
                 return Err(DriverError::new(
-                    DriverErrorCode::UnconfirmedEffect,
-                    "cannot confirm exit of a pinned simulator process",
+                    DriverErrorCode::CommandFailed,
+                    format!("x86sim {command} failed: {}", truncate_stderr(&out.stderr)),
                 ));
             }
+            Ok(())
+        };
+        if pinned.is_empty() {
+            return run();
         }
-        Ok(())
+
+        // x86sim can send TERM to a boot process and wait for the device
+        // to turn off. Keep the pins on this thread so we can break that
+        // wait without extending the command deadline or detaching a thread.
+        thread::scope(|scope| {
+            let (done, completion) = mpsc::channel();
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                let result = run();
+                let _ = done.send(());
+                result
+            })?;
+            let grace =
+                STOP_GRACE_PERIOD.min(deadline.saturating_duration_since(Instant::now()) / 2);
+            if completion.recv_timeout(grace) == Err(mpsc::RecvTimeoutError::Timeout) {
+                self.kill_remaining_bound_pids(pinned, deadline);
+            }
+            worker
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
     }
 }
 
@@ -2672,25 +2724,17 @@ impl WorldDriver for X86SimDriver {
                     } else {
                         ("stop", vec!["stop".into(), name])
                     };
-                    let out = self
-                        .run_x86sim(
-                            &binary,
-                            args,
-                            Self::remaining(deadline).map_err(unconfirmed)?,
-                        )
-                        .map_err(unconfirmed)?;
-                    if out.status_code != Some(0) {
-                        return Err(unconfirmed(DriverError::new(
-                            DriverErrorCode::CommandFailed,
-                            format!("x86sim {command} failed: {}", truncate_stderr(&out.stderr)),
-                        )));
+                    let result =
+                        self.run_teardown_command(&binary, args, command, deadline, &pinned);
+                    let cleanup = self.finish_teardown(&resolved.uuid, &pinned);
+                    if let Err(mut err) = result {
+                        if let Err(cleanup) = cleanup {
+                            err.message
+                                .push_str(&format!("; teardown cleanup unconfirmed: {cleanup}"));
+                        }
+                        return Err(unconfirmed(err));
                     }
-                    self.reap_remaining_bound_pids(&pinned, deadline)
-                        .map_err(unconfirmed)?;
-                    if !pinned.is_empty() {
-                        clear_journal_files(&freeze_dir, &resolved.uuid, &[".stopping"])
-                            .map_err(unconfirmed)?;
-                    }
+                    cleanup.map_err(unconfirmed)?;
                 }
 
                 let post_rows = self

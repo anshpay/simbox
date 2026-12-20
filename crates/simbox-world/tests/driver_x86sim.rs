@@ -131,6 +131,8 @@ struct MockSignaler {
     recorded: Mutex<Vec<(u32, ProcessSignal)>>,
     honor_stop: AtomicBool,
     fail_resume: AtomicBool,
+    deny_kill: AtomicU32,
+    deny_pin: AtomicBool,
     reuse_on_pin: AtomicBool,
     fork_before_stop: AtomicBool,
     exit_before_stop: AtomicU32,
@@ -144,6 +146,8 @@ impl MockSignaler {
             recorded: Mutex::new(Vec::new()),
             honor_stop: AtomicBool::new(honor_stop),
             fail_resume: AtomicBool::new(false),
+            deny_kill: AtomicU32::new(0),
+            deny_pin: AtomicBool::new(false),
             reuse_on_pin: AtomicBool::new(false),
             fork_before_stop: AtomicBool::new(false),
             exit_before_stop: AtomicU32::new(0),
@@ -159,6 +163,10 @@ impl MockSignaler {
 impl ProcessSignaler for MockSignaler {
     fn pin(&self, root: &Path, pid: u32) -> io::Result<Box<dyn PinnedProcess + '_>> {
         assert_eq!(root, self.proc_root);
+        assert!(
+            !self.deny_pin.load(Ordering::SeqCst),
+            "must use the retained pin"
+        );
         if !root.join(pid.to_string()).exists() {
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -206,6 +214,10 @@ impl PinnedProcess for MockPin<'_> {
                 let raw = fs::read_to_string(&stat_path)?;
                 let updated = replace_proc_stat_state(&raw, 'R');
                 fs::write(&stat_path, updated)?;
+            }
+            ProcessSignal::Term if fs::read_to_string(&stat_path)?.contains(") T ") => {}
+            ProcessSignal::Kill if signaler.deny_kill.load(Ordering::SeqCst) == pid => {
+                return Err(io::ErrorKind::PermissionDenied.into());
             }
             ProcessSignal::Term | ProcessSignal::Kill => {
                 let _ = fs::remove_dir_all(signaler.proc_root.join(pid.to_string()));
@@ -2652,7 +2664,7 @@ fn only_verified_roots_and_unmarked_descendants_receive_signals() {
         ProcessSignal::Stop,
         ProcessSignal::Cont,
         ProcessSignal::Stop,
-        ProcessSignal::Term,
+        ProcessSignal::Kill,
     ]
     .into_iter()
     .flat_map(|sig| [46001, 46004, 46005].map(|pid| (pid, sig)))
@@ -2666,7 +2678,7 @@ fn pid_reuse_during_pin_refuses_stop_resume_and_teardown() {
     for signal in [
         ProcessSignal::Stop,
         ProcessSignal::Cont,
-        ProcessSignal::Term,
+        ProcessSignal::Kill,
     ] {
         let f = Fixture::new("running");
         f.add_process();
@@ -2883,7 +2895,7 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
         [
             (46001, ProcessSignal::Stop),
             (46002, ProcessSignal::Stop),
-            (46002, ProcessSignal::Term),
+            (46002, ProcessSignal::Kill),
         ]
     );
     assert_eq!(outcome.observation, Observation::AllEffectsCleared);
@@ -2942,7 +2954,7 @@ fn teardown_recovers_only_a_matching_completed_cgroup_thaw() {
         f.driver.teardown(&request).unwrap();
         assert_eq!(
             f.signaler.recorded(),
-            [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Term)]
+            [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Kill)]
         );
         assert!(!f.record_path().exists() && !intent.exists());
     }
@@ -3016,6 +3028,165 @@ fn resume_continues_past_an_exited_or_reused_pid() {
             assert_eq!(result.unwrap().transition, LifecycleTransition::Thawed);
             assert!(!f.record_path().exists());
         }
+    }
+}
+
+#[test]
+fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        for timeout in [false, true] {
+            let f = Fixture::new("running");
+            f.add_process();
+            let proc = f.env.proc_root.clone();
+            add_worker(&proc, 46001, 46002);
+            let signaler = f.signaler.clone();
+            let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+                if spec.args[1] == "list" {
+                    return ok_json(
+                        json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
+                    );
+                }
+                match mode {
+                    TeardownMode::Stop => assert_eq!(spec.args, ["stop", "phone"]),
+                    _ => assert_eq!(spec.args, ["device", "delete", "--stop", "phone", "--json"]),
+                }
+                signaler.deny_pin.store(true, Ordering::SeqCst);
+                fs::remove_dir_all(proc.join("46001")).unwrap();
+                let child = proc.join("46002/stat");
+                let stat = fs::read_to_string(&child).unwrap();
+                assert!(stat.contains(") T 46001 "));
+                fs::write(child, stat.replace(") T 46001 ", ") T 1 ")).unwrap();
+                if timeout {
+                    // The first kill attempt can fail while the command is still running.
+                    // Only the retained handle can finish cleanup after the deadline.
+                    signaler.deny_kill.store(46002, Ordering::SeqCst);
+                    thread::sleep(spec.timeout);
+                    signaler.deny_kill.store(0, Ordering::SeqCst);
+                    return Err(DriverErrorCode::Timeout);
+                }
+                let mut out = ok_text("")?;
+                out.status_code = Some(1);
+                out.stderr = b"failed after root exit".to_vec();
+                Ok(out)
+            });
+            let driver =
+                X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+            let mut req = f.teardown(mode);
+            if timeout {
+                req.timeout = Duration::from_millis(400);
+            }
+            let err = driver.teardown(&req).unwrap_err();
+            assert!(err.ownership_unconfirmed);
+            if timeout {
+                assert_eq!(err.code, DriverErrorCode::Timeout);
+            } else {
+                assert_eq!(err.code, DriverErrorCode::CommandFailed);
+                assert!(err.message.contains("failed after root exit"));
+            }
+            assert!(
+                f.signaler
+                    .recorded()
+                    .contains(&(46002, ProcessSignal::Kill))
+            );
+            assert!(!f.env.proc_root.join("46002").exists());
+            assert!(!f.record_path().with_extension("stopping").exists());
+        }
+    }
+}
+
+#[test]
+fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let proc = f.env.proc_root.clone();
+        add_worker(&proc, 46001, 46002);
+        add_worker(&proc, 46001, 46003);
+        f.signaler.deny_kill.store(46002, Ordering::SeqCst);
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+            if spec.args[1] != "list" {
+                fs::remove_dir_all(proc.join("46001")).unwrap();
+                for pid in [46002, 46003] {
+                    let path = proc.join(format!("{pid}/stat"));
+                    let stat = fs::read_to_string(&path).unwrap();
+                    fs::write(path, stat.replace(") T 46001 ", ") T 1 ")).unwrap();
+                }
+                return Err(DriverErrorCode::CommandFailed);
+            }
+            let state = if proc.join("46001").exists() {
+                "running"
+            } else {
+                "stopped"
+            };
+            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":state}]}))
+        });
+        let driver =
+            X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+        let req = f.teardown(mode);
+        let err = driver.teardown(&req).unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::CommandFailed);
+        assert!(err.ownership_unconfirmed && err.message.contains("mock runner error"));
+        assert!(err.message.contains("46002"));
+        assert!(f.env.proc_root.join("46002").exists());
+        assert!(!f.env.proc_root.join("46003").exists());
+        let journal = f.record_path().with_extension("stopping");
+        let record = fs::read(&journal).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&record).unwrap()["pids"][1],
+            json!({"pid":46002,"starttime_ticks":456})
+        );
+        let signals = f.signaler.recorded();
+        f.signaler.deny_kill.store(0, Ordering::SeqCst);
+        assert_eq!(
+            driver.teardown(&req).unwrap().observation,
+            Observation::Unknown
+        );
+        assert_eq!(fs::read(journal).unwrap(), record);
+        assert_eq!(
+            f.signaler.recorded(),
+            signals,
+            "journal alone cannot authorize a signal"
+        );
+    }
+}
+
+#[test]
+fn teardown_unblocks_a_command_waiting_for_a_stopped_root() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let proc = f.env.proc_root.clone();
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+            if spec.args[1] == "list" {
+                return if proc.join("46001").exists() {
+                    ok_json(
+                        json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
+                    )
+                } else {
+                    ok_json(json!({"schema":1,"phones":[]}))
+                };
+            }
+            let until = Instant::now() + spec.timeout;
+            while proc.join("46001").exists() {
+                if Instant::now() >= until {
+                    return Err(DriverErrorCode::Timeout);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            ok_text("stopped")
+        });
+        let driver =
+            X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+        let mut req = f.teardown(mode);
+        req.timeout = Duration::from_secs(1);
+        assert_eq!(
+            driver.teardown(&req).unwrap().observation,
+            Observation::AllEffectsCleared
+        );
+        assert_eq!(
+            f.signaler.recorded(),
+            [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Kill)]
+        );
     }
 }
 
