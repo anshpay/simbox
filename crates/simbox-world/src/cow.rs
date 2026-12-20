@@ -557,19 +557,42 @@ pub(crate) fn clone_into(
     name: &OsStr,
     mode: CopyMode,
 ) -> io::Result<(File, CloneMethod)> {
+    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, size| {
+        if io::copy(&mut src.take(size.saturating_add(1)), out)? != size {
+            return Err(invalid("source changed while copying"));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn clone_into_with(
+    src: &File,
+    dest: &File,
+    name: &OsStr,
+    accelerate: bool,
+    copy: impl FnOnce(&File, &mut File, u64) -> io::Result<()>,
+) -> io::Result<(File, CloneMethod)> {
     #[cfg(target_os = "macos")]
-    if mode == CopyMode::Auto
+    if accelerate
         && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok()
     {
         return Ok((regular(dest, name)?, CloneMethod::Reflink));
     }
-    let out = create_file(dest, name)?;
+    let mut out = create_file(dest, name)?;
     #[cfg(target_os = "linux")]
-    if mode == CopyMode::Auto && fs::ioctl_ficlone(&out, src).is_ok() {
+    if accelerate && fs::ioctl_ficlone(&out, src).is_ok() {
         return Ok((out, CloneMethod::Reflink));
     }
+    let size = src.metadata()?.len();
+    let space = fs::fstatvfs(dest)?;
+    if size > space.f_bavail.saturating_mul(space.f_frsize) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
     out.set_len(0)?;
-    copy_bytes(src, dest, &out)?;
+    copy(src, &mut out, size)?;
+    if src.metadata()?.len() != size {
+        return Err(invalid("source changed while copying"));
+    }
     Ok((out, CloneMethod::Copy))
 }
 

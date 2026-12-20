@@ -13,8 +13,9 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     os::unix::{
-        fs::{FileExt, PermissionsExt},
+        fs::{FileExt, MetadataExt, PermissionsExt},
         net::UnixStream,
+        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -22,8 +23,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::process::{
+    self, Pid, Resource, Rlimit, Signal, WaitId, WaitIdOptions, kill_process_group,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use simbox_kernel::Sha256Digest;
 
 use crate::cow::{self, Stage};
@@ -32,6 +37,7 @@ const BOOT: &str = "boot.bin";
 const SNAPSHOT: &str = "disk.qcow2";
 const LOG: &str = "events.rr";
 const MAX_STEPS: usize = 1024;
+const MAX_BOOT: u64 = 16 << 20;
 const MAX_ARTIFACT: u64 = 256 << 20;
 const MAX_FRAME: usize = 64 * 1024;
 
@@ -52,6 +58,11 @@ pub enum Error {
     Protocol,
     CommandRejected(&'static str),
     MissingObservation,
+    /// A mismatch was already observed when QMP quit or process exit failed.
+    DivergedDuringShutdown {
+        divergence: Box<Divergence>,
+        shutdown: Box<Error>,
+    },
     Io(io::Error),
 }
 
@@ -70,7 +81,15 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DivergedDuringShutdown { shutdown, .. } => Some(shutdown.as_ref()),
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -310,6 +329,12 @@ impl Deadline {
         }
     }
 
+    fn check(self) -> io::Result<()> {
+        self.remaining()
+            .map(|_| ())
+            .map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+
     fn pause(self) -> Result<()> {
         thread::sleep(self.remaining()?.min(Duration::from_millis(1)));
         Ok(())
@@ -319,22 +344,36 @@ impl Deadline {
 struct Process(Child);
 
 impl Process {
-    fn wait(&mut self, deadline: Deadline) -> Result<()> {
+    fn wait(self, deadline: Deadline) -> Result<()> {
+        // Leave the leader waitable until Drop has signalled the group. Reaping
+        // it first could allow its PID to be reused by an unrelated group.
+        let id = Pid::from_child(&self.0);
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         loop {
-            if let Some(status) = self.0.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(Error::ProcessFailed(status.code()))
-                };
+            deadline.remaining()?;
+            match process::waitid(WaitId::Pid(id), options) {
+                Ok(Some(status)) => {
+                    return match status.exit_status() {
+                        Some(0) => Ok(()),
+                        code => Err(Error::ProcessFailed(code)),
+                    };
+                }
+                Ok(None) => deadline.pause()?,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io::Error::from(e).into()),
             }
-            deadline.pause()?;
         }
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // A launcher can exit before helpers close QMP or stop writing files.
+        let group = Pid::from_child(&self.0);
+        if kill_process_group(group, Signal::TERM).is_ok() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = kill_process_group(group, Signal::KILL);
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -342,7 +381,8 @@ impl Drop for Process {
 
 fn command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.env("LC_ALL", "C")
+    cmd.process_group(0)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -400,7 +440,7 @@ fn capture(binary: &Path, args: &[&str], deadline: Deadline) -> Result<String> {
     deadline.remaining()?;
     let (stream, writer) = UnixStream::pair()?;
     let channel = Channel::new(stream, deadline)?;
-    let mut process = Process(
+    let process = Process(
         command(binary)
             .args(args)
             .stdout(std::os::fd::OwnedFd::from(writer))
@@ -524,25 +564,36 @@ impl Qmp {
     }
 }
 
-// Start with the pinned stage as cwd so QEMU only sees fixed relative names.
+fn private_directory(dir: &File) -> Result<()> {
+    let meta = dir.metadata()?;
+    if meta.uid() != process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(Error::UnsafePath);
+    }
+    Ok(())
+}
+
+// Bind both qemu-img and QEMU to the directory inode, even across a rename.
+#[allow(unsafe_code)]
 fn staged(binary: &Path, dir: &File) -> Result<Command> {
-    #[cfg(target_os = "linux")]
-    let path = {
-        use std::os::fd::AsRawFd;
-        crate::open_files::proc_fds()?;
-        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-    };
-    #[cfg(target_os = "macos")]
-    let path = {
-        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-        PathBuf::from(OsString::from_vec(
-            rustix::fs::getpath(dir)
-                .map_err(io::Error::from)?
-                .into_bytes(),
-        ))
+    private_directory(dir)?;
+    let cwd = rustix::io::fcntl_dupfd_cloexec(dir, 3).map_err(io::Error::from)?;
+    let inherited = process::getrlimit(Resource::Fsize);
+    let cap = Some(inherited.current.unwrap_or(MAX_ARTIFACT).min(MAX_ARTIFACT));
+    let limit = Rlimit {
+        current: cap,
+        maximum: cap,
     };
     let mut cmd = command(binary);
-    cmd.current_dir(path);
+    // SAFETY: Only fchdir and setrlimit run between fork and exec. Both are
+    // direct OS calls on Linux and Darwin. The captured CLOEXEC descriptor
+    // is owned by the command, above stdio, and no allocation or lock is used.
+    unsafe {
+        cmd.pre_exec(move || {
+            process::fchdir(&cwd)?;
+            process::setrlimit(Resource::Fsize, limit)?;
+            Ok(())
+        });
+    }
     Ok(cmd)
 }
 
@@ -565,7 +616,7 @@ fn executable(path: &Path, missing: Error) -> Result<()> {
 
 fn check_image(image: &File) -> Result<()> {
     let len = image.metadata()?.len();
-    if !(65536..=16 * 1024 * 1024).contains(&len) || len % 65536 != 0 {
+    if !(65536..=MAX_BOOT).contains(&len) || len % 65536 != 0 {
         return Err(Error::InvalidImage);
     }
     Ok(())
@@ -585,25 +636,93 @@ fn snapshot_file(dir: &File) -> Result<File> {
 }
 
 fn stage(home: &File) -> Result<Stage> {
+    private_directory(home)?;
     let space = rustix::fs::fstatvfs(home).map_err(io::Error::from)?;
-    if space.f_bavail.saturating_mul(space.f_frsize) < 256 * 1024 * 1024 {
+    // Check headroom for both the snapshot and the log, plus boot and ledger.
+    if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_ARTIFACT + MAX_BOOT + (1 << 20) {
         return Err(io::Error::from(io::ErrorKind::StorageFull).into());
     }
     Ok(Stage::new(home)?)
 }
 
-fn digest_file(mut file: &File) -> Result<Sha256Digest> {
-    if !(1..=MAX_ARTIFACT).contains(&file.metadata()?.len()) {
+fn artifact_size(file: &File, max: u64) -> Result<u64> {
+    let size = file.metadata()?.len();
+    if !(1..=max).contains(&size) {
         return Err(Error::InvalidImage);
     }
-    // A fallback copy leaves its output cursor at EOF, unlike a reflink.
-    file.rewind()?;
-    Ok(cow::hash(file)?)
+    Ok(size)
 }
 
-fn seal(file: &File) -> Result<Sha256Digest> {
+// Read exactly the preflighted extent, even if a source grows during the run.
+fn chunks(
+    mut file: &File,
+    size: u64,
+    mut check: impl FnMut() -> io::Result<()>,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buf = [0; 64 * 1024];
+    let mut left = size;
+    while left != 0 {
+        check()?;
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        check()?;
+        consume(&buf[..n])?;
+        left -= n as u64;
+    }
+    check()?;
+    if file.metadata()?.len() != size {
+        return Err(crate::invalid("artifact size changed during read"));
+    }
+    Ok(())
+}
+
+fn clone_artifact(
+    src: &File,
+    dir: &File,
+    name: &str,
+    max: u64,
+    accelerate: bool,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> Result<File> {
+    check()?;
+    let size = artifact_size(src, max)?;
+    let (copy, _) =
+        cow::clone_into_with(src, dir, name.as_ref(), accelerate, |src, out, current| {
+            if current != size {
+                return Err(crate::invalid("artifact size changed before copy"));
+            }
+            chunks(src, size, &mut check, |buf| out.write_all(buf))
+        })?;
+    check()?;
+    if copy.metadata()?.len() != size {
+        return Err(Error::InputChanged);
+    }
+    Ok(copy)
+}
+
+fn digest_file(mut file: &File, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
+    deadline.remaining()?;
+    let size = artifact_size(file, max)?;
+    // A fallback copy leaves its output cursor at EOF, unlike a reflink.
+    file.rewind()?;
+    let mut hasher = Sha256::new();
+    chunks(
+        file,
+        size,
+        || deadline.check(),
+        |buf| {
+            hasher.update(buf);
+            Ok(())
+        },
+    )?;
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+}
+
+fn seal(file: &File, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
+    deadline.remaining()?;
     file.sync_all()?;
-    digest_file(file)
+    digest_file(file, max, deadline)
 }
 
 pub struct Controller {
@@ -613,6 +732,7 @@ pub struct Controller {
 }
 
 impl Controller {
+    /// The home must be owned by the effective user and deny group/other writes.
     /// The tool path is trusted host configuration, separate from bundle data.
     /// Each probe/operation shares one wall-clock budget across child processes.
     pub fn new(home: &Path, binary: &Path, timeout: Duration) -> Result<Self> {
@@ -622,8 +742,10 @@ impl Controller {
         if timeout.is_zero() || timeout > Duration::from_secs(600) {
             return Err(Error::InvalidConfig);
         }
+        let home = cow::directory(home, false).map_err(|_| Error::UnsafePath)?;
+        private_directory(&home)?;
         Ok(Self {
-            home: cow::directory(home, false).map_err(|_| Error::UnsafePath)?,
+            home,
             binary: binary.to_owned(),
             timeout,
         })
@@ -640,6 +762,7 @@ impl Controller {
     }
 
     fn probe_until(&self, deadline: Deadline) -> Result<Capabilities> {
+        private_directory(&self.home)?;
         executable(&self.binary, Error::MissingQemu)?;
         let accels = capture(&self.binary, &["-accel", "help"], deadline)?;
         if !accels.lines().any(|s| s.trim() == "tcg") {
@@ -698,9 +821,9 @@ impl Controller {
         check_image(&source)?;
         let mut stage = stage(&self.home)?;
         let dir = &stage.dir;
-        let (boot, _) = cow::clone_into(&source, dir, BOOT.as_ref(), true)?;
+        let boot = clone_artifact(&source, dir, BOOT, MAX_BOOT, true, || deadline.check())?;
         check_image(&boot)?;
-        let firmware = seal(&boot)?;
+        let firmware = seal(&boot, MAX_BOOT, deadline)?;
         deadline.remaining()?;
         Process(
             staged(&img, dir)?
@@ -715,8 +838,8 @@ impl Controller {
             capabilities,
             shift: config.shift,
             firmware,
-            snapshot: seal(&snapshot_file(dir)?)?,
-            rrfile: seal(&cow::regular(dir, LOG.as_ref())?)?,
+            snapshot: seal(&snapshot_file(dir)?, MAX_ARTIFACT, deadline)?,
+            rrfile: seal(&cow::regular(dir, LOG.as_ref())?, MAX_ARTIFACT, deadline)?,
             checkpoints,
         };
         replay.validate()?;
@@ -724,6 +847,7 @@ impl Controller {
         let mut manifest = cow::create_file(dir, "ledger.json".as_ref())?;
         serde_json::to_writer(&mut manifest, &replay).map_err(io::Error::other)?;
         manifest.sync_all()?;
+        deadline.remaining()?;
         stage.publish(segment(&config.bundle)?)?;
         Ok(replay)
     }
@@ -739,16 +863,13 @@ impl Controller {
         let bundle = cow::subdir(&self.home, segment(&config.bundle)?)?;
         let stage = stage(&self.home)?;
         for (name, digest, max) in [
-            (BOOT, config.firmware, 16 << 20),
+            (BOOT, config.firmware, MAX_BOOT),
             (SNAPSHOT, config.snapshot, MAX_ARTIFACT),
             (LOG, config.rrfile, MAX_ARTIFACT),
         ] {
             let src = cow::regular(&bundle, name.as_ref())?;
-            if !(1..=max).contains(&src.metadata()?.len()) {
-                return Err(Error::InvalidImage);
-            }
-            let (copy, _) = cow::clone_into(&src, &stage.dir, name.as_ref(), true)?;
-            if digest_file(&copy)? != digest {
+            let copy = clone_artifact(&src, &stage.dir, name, max, true, || deadline.check())?;
+            if digest_file(&copy, max, deadline)? != digest {
                 return Err(Error::InputChanged);
             }
         }
@@ -759,7 +880,7 @@ impl Controller {
             args,
             config.shift,
             config.checkpoints.len(),
-            Some(&config.checkpoints),
+            Some(config),
             deadline,
         )?;
         config.compare(&observed)
@@ -771,14 +892,14 @@ impl Controller {
         args: Vec<String>,
         shift: u8,
         steps: usize,
-        replay: Option<&[Checkpoint]>,
+        replay: Option<&ReplayConfig>,
         deadline: Deadline,
     ) -> Result<Vec<Checkpoint>> {
         use std::os::fd::OwnedFd;
         deadline.remaining()?;
         let (stream, socket) = UnixStream::pair()?;
         let channel = Channel::new(stream, deadline)?;
-        let mut process = Process(
+        let process = Process(
             staged(&self.binary, dir)?
                 .args(args)
                 .stdin(OwnedFd::from(socket.try_clone()?))
@@ -805,7 +926,7 @@ impl Controller {
         let mut result = Vec::with_capacity(steps);
         let mut last = 0;
         for step in 0..steps {
-            let expected = replay.and_then(|plan| plan.get(step));
+            let expected = replay.and_then(|plan| plan.checkpoints.get(step));
             let target = expected.map_or(last, |c| c.icount);
             let actual = qmp.observe(mode, shift, target)?;
             last = actual.icount;
@@ -815,8 +936,76 @@ impl Controller {
                 break;
             }
         }
-        qmp.call("quit", json!({}))?;
-        process.wait(deadline)?;
+        let shutdown = qmp
+            .call("quit", json!({}))
+            .and_then(|_| process.wait(deadline));
+        if let Err(error) = shutdown {
+            if let Some(plan) = replay
+                && let Outcome::Diverged(divergence) = plan.compare(&result)?
+            {
+                return Err(Error::DivergedDuringShutdown {
+                    divergence,
+                    shutdown: Box::new(error),
+                });
+            }
+            return Err(error);
+        }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn stage_replacement_cannot_redirect_child_writes_or_publish() {
+        let home = tempfile::tempdir().unwrap();
+        let root = File::open(home.path()).unwrap();
+        let mut stage = Stage::new(&root).unwrap();
+        let mut cmd = staged(Path::new("/bin/sh"), &stage.dir).unwrap();
+        cmd.args(["-c", "printf original > disk.qcow2"]);
+
+        let path = fs::read_dir(home.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original = home.path().join("moved");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(SNAPSHOT), b"replacement").unwrap();
+        Process(cmd.spawn().unwrap())
+            .wait(Deadline(Instant::now() + Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(fs::read(original.join(SNAPSHOT)).unwrap(), b"original");
+        assert!(stage.publish("run".as_ref()).is_err());
+        drop(stage);
+        assert!(!home.path().join("run").exists());
+        assert_eq!(fs::read(path.join(SNAPSHOT)).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn fallback_copy_times_out_between_chunks() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = File::open(home.path()).unwrap();
+        let src = tempfile::tempfile().unwrap();
+        src.set_len(3 * 65536).unwrap();
+        let output = home.path().join(LOG);
+        let expired = Deadline(Instant::now());
+        // Expire exactly when the first chunk is on disk, independent of host speed.
+        let result = clone_artifact(&src, &dir, LOG, MAX_ARTIFACT, false, || {
+            if output.try_exists()? && output.metadata()?.len() != 0 {
+                expired.check()?;
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert_eq!(output.metadata().unwrap().len(), 65536);
+        (&src).rewind().unwrap();
+        let copy = clone_artifact(&src, &dir, SNAPSHOT, MAX_ARTIFACT, false, || Ok(())).unwrap();
+        assert_eq!(copy.metadata().unwrap().len(), 3 * 65536);
     }
 }

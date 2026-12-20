@@ -2,9 +2,10 @@
 
 use std::{
     fs,
+    io::{self, Read},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use simbox_kernel::Sha256Digest;
@@ -75,8 +76,15 @@ while IFS= read -r msg; do
 done
 "#;
 
+fn private_home() -> TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn fixture() -> (TempDir, Controller) {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_home();
     let home = tmp.path().canonicalize().unwrap();
     let binary = home.join("qemu-system-x86_64");
     script(&binary, MONITOR);
@@ -290,13 +298,133 @@ fn hardware_image_and_deadline_refusals() {
         controller(&home, &tool).probe(),
         Err(Error::NoPcMachine)
     ));
-    script(&tool, "exec sleep 10");
+}
+
+#[test]
+fn timeout_kills_the_socket_holding_helper_after_launcher_exit() {
+    let (tmp, _) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let tool = home.join("launcher");
+    let fifo = home.join("launcher.ready");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut reader = fs::File::from(
+        rustix::fs::open(
+            &fifo,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap(),
+    );
+    // Only the helper holds the FIFO writer and the probe socket. Ignore TERM
+    // to require escalation. EOF proves exit even if init hasn't reaped it yet.
+    script(
+        &tool,
+        r#"
+        (trap '' TERM; exec 3>"$0.ready"; printf R >&3; exec sleep 30) &
+        exit 0
+    "#,
+    );
     assert!(matches!(
-        Controller::new(&home, &tool, Duration::from_millis(50))
+        Controller::new(&home, &tool, Duration::from_millis(500))
             .unwrap()
             .probe(),
         Err(Error::Timeout)
     ));
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"R");
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => panic!("helper did not close its descriptor: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn shared_home_is_refused_even_if_permissions_change_after_open() {
+    let (tmp, vm) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    for mode in [0o770, 0o707] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(
+            Controller::new(
+                &home,
+                &home.join("qemu-system-x86_64"),
+                Duration::from_secs(1)
+            ),
+            Err(Error::UnsafePath)
+        ));
+        assert!(matches!(vm.probe(), Err(Error::UnsafePath)));
+        assert!(matches!(vm.record(&config()), Err(Error::UnsafePath)));
+    }
+    assert!(!home.join("run-1").exists());
+}
+
+#[test]
+fn oversized_log_write_fails_before_recording_finishes() {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    script(
+        &tool,
+        &MONITOR.replace(
+            "echo rr > events.rr",
+            r#"
+        if dd if=/dev/zero of=events.rr bs=1 seek=268435456 count=1 conv=notrunc; then
+            touch "$0.oversized"
+        else
+            touch "$0.limited"
+            exit 1
+        fi
+    "#,
+        ),
+    );
+    assert!(matches!(vm.record(&config()), Err(Error::Protocol)));
+    assert!(tool.with_extension("limited").exists());
+    assert!(!tool.with_extension("oversized").exists());
+    assert!(!tmp.path().join("run-1").exists());
+}
+
+#[test]
+fn replay_preserves_first_mismatch_on_quit_and_exit_failure() {
+    let (tmp, vm) = fixture();
+    let plan = vm.record(&config()).unwrap();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    for reject in [true, false] {
+        let shutdown = if reject {
+            r#"echo "{\"error\":{},\"id\":$id}"; exit"#
+        } else {
+            r#"echo "{\"return\":{},\"id\":$id}"; exit 19"#
+        };
+        let monitor = MONITOR.replace(r#"echo "{\"return\":{},\"id\":$id}"; exit"#, shutdown);
+        script(&tool, &monitor.replace("EIP=123", "EIP=456"));
+        let Error::DivergedDuringShutdown {
+            divergence,
+            shutdown,
+        } = vm.replay(&plan).unwrap_err()
+        else {
+            panic!("missing divergence");
+        };
+        assert_eq!(divergence.step, 0);
+        assert_eq!(divergence.replay, plan);
+        let mut observed = plan.checkpoints[0].clone();
+        observed.registers = Sha256Digest::of(b"EIP=456");
+        assert_eq!(divergence.observed, observed);
+        if reject {
+            assert!(matches!(*shutdown, Error::CommandRejected("quit")));
+        } else {
+            assert!(matches!(*shutdown, Error::ProcessFailed(Some(19))));
+        }
+        script(&tool, &monitor);
+        assert!(matches!(
+            vm.replay(&plan),
+            Err(Error::CommandRejected("quit") | Error::ProcessFailed(Some(19)))
+        ));
+    }
 }
 
 #[test]
@@ -315,7 +443,7 @@ fn wrong_qmp_id_never_publishes_partial_recording() {
 #[ignore = "requires a local x86 QEMU TCG/rr installation"]
 fn live_tiny_guest() {
     let binary = PathBuf::from(std::env::var_os("SIMBOX_QEMU").unwrap());
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_home();
     let mut rom = vec![0; 65536];
     // Reset vector: inc ax; jmp short -3.
     rom[65520..65523].copy_from_slice(&[0x40, 0xeb, 0xfd]);
