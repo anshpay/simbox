@@ -557,11 +557,8 @@ pub(crate) fn clone_into(
     name: &OsStr,
     mode: CopyMode,
 ) -> io::Result<(File, CloneMethod)> {
-    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, size| {
-        if io::copy(&mut src.take(size.saturating_add(1)), out)? != size {
-            return Err(invalid("source changed while copying"));
-        }
-        Ok(())
+    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, _| {
+        copy_bytes(src, dest, out)
     })
 }
 
@@ -573,9 +570,7 @@ pub(crate) fn clone_into_with(
     copy: impl FnOnce(&File, &mut File, u64) -> io::Result<()>,
 ) -> io::Result<(File, CloneMethod)> {
     #[cfg(target_os = "macos")]
-    if accelerate
-        && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok()
-    {
+    if accelerate && fs::fclonefileat(src, dest, name, fs::CloneFlags::NOOWNERCOPY).is_ok() {
         return Ok((regular(dest, name)?, CloneMethod::Reflink));
     }
     let mut out = create_file(dest, name)?;
