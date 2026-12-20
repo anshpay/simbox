@@ -59,6 +59,24 @@ pub struct Cooperative;
 
 struct Locked(File);
 
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing so a
+        // concurrent fork/posix_spawn child holding a duplicated CLOEXEC
+        // descriptor cannot keep the flock alive until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Debug)]
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Pause for Locked {
     fn check(&self, deadline: Instant) -> io::Result<()> {
         self.0.metadata()?;
@@ -208,13 +226,13 @@ impl MultiWorld {
         Ok(())
     }
 
-    fn writer(&self, deadline: Instant) -> io::Result<File> {
+    fn writer(&self, deadline: Instant) -> io::Result<WriterLock> {
         check_time(deadline)?;
         self.check_store()?;
         // A fresh open file description also excludes threads sharing this handle.
         let lock = cow::subdir(&self.root, ".".as_ref())?;
         lock.try_lock().map_err(io::Error::from)?;
-        Ok(lock)
+        Ok(WriterLock(lock))
     }
 
     // Refuse gaps, aliases and duplicate generations. A stage is never a cut.
@@ -251,7 +269,7 @@ impl MultiWorld {
         generation: MonotonicGen,
         digest: Sha256Digest,
         deadline: Instant,
-        writer: Option<&File>,
+        writer: Option<&WriterLock>,
     ) -> io::Result<File> {
         let name = cut_name(generation, digest);
         let before = fs::statat(&self.cuts, &name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -283,7 +301,7 @@ impl MultiWorld {
         self.current(deadline, None)
     }
 
-    fn current(&self, deadline: Instant, writer: Option<&File>) -> io::Result<MonotonicGen> {
+    fn current(&self, deadline: Instant, writer: Option<&WriterLock>) -> io::Result<MonotonicGen> {
         let history = self.history(deadline)?;
         let generation = MonotonicGen::new(history.len() as u64);
         if let Some(&digest) = history.last() {
@@ -425,7 +443,7 @@ impl MultiWorld {
         generation: MonotonicGen,
         deadline: Instant,
         fork: Option<&File>,
-        writer: Option<&File>,
+        writer: Option<&WriterLock>,
     ) -> io::Result<Snapshot> {
         let index = generation
             .get()
@@ -865,6 +883,32 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_unlock_releases_flock_even_with_cloned_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let writer = world.writer(deadline).unwrap();
+        let inherited = writer.0.try_clone().unwrap();
+        assert_eq!(
+            world.writer(deadline).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(writer);
+        let _next = world.writer(deadline).unwrap();
+        drop(inherited);
+
+        let root = cow::mkdir(&File::open(tmp.path()).unwrap(), "participant".as_ref()).unwrap();
+        let lock = cow::subdir(&root, ".".as_ref()).unwrap();
+        lock.try_lock().unwrap();
+        let inherited = lock.try_clone().unwrap();
+        let guard = Locked(lock);
+        assert!(Cooperative.pause(&root, deadline).unwrap().is_none());
+        drop(guard);
+        assert!(Cooperative.pause(&root, deadline).unwrap().is_some());
+        drop(inherited);
+    }
 
     #[test]
     fn joint_walk_rejects_reopened_children_and_store_aliases() {

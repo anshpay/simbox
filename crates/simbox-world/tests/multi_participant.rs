@@ -394,6 +394,7 @@ fn interrupted_write_only_generation_needs_fence_and_full_verification() {
         io::ErrorKind::WouldBlock
     );
     assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o200);
+    writer.unlock().unwrap();
     drop(writer);
     let first = store.inspect(Gen::new(1), deadline()).unwrap();
     assert_eq!(first.manifest.request, request(0));
@@ -453,7 +454,9 @@ fn final_deadline_releases_pauses_and_defers_populated_stage() {
         io::ErrorKind::TimedOut
     );
     for path in &paths {
-        File::open(path).unwrap().try_lock_shared().unwrap();
+        let probe = File::open(path).unwrap();
+        probe.try_lock_shared().unwrap();
+        probe.unlock().unwrap();
     }
     // No recursive deletion on timeout. Assert the exact remaining work
     // instead of relying on a timing threshold for slow filesystems.
@@ -488,9 +491,12 @@ fn seeded_writer_interleavings_fence_the_world_and_release_all_pauses() {
             participant: members[2].id.clone()
         }
     );
+    busy.unlock().unwrap();
     drop(busy);
     for p in &members {
-        File::open(p.root).unwrap().try_lock_shared().unwrap();
+        let probe = File::open(p.root).unwrap();
+        probe.try_lock_shared().unwrap();
+        probe.unlock().unwrap();
     }
     let (start, run) = mpsc::channel();
     let (done, wait) = mpsc::channel();
