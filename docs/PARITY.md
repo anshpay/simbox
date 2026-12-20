@@ -100,8 +100,11 @@ test-manager execution or log capture. Live acceptance is pending.
 
 ### Flutter and signed iOS artifacts
 
-Flutter uses the debug JIT engine on both Linux and Mac iOS simulators.
-Use a physical iPhone for release or profile builds. For signed device IPAs,
+Stock Flutter uses the debug JIT engine on Linux and Mac iOS simulators.
+The [experimental Dart AOT workflow](building-apps.md#compile-dart-ahead-of-time-for-x86sim)
+requires a custom simulator engine and a matching snapshot compiler. Live
+execution remains unverified. Use a physical iPhone to measure performance.
+For signed device IPAs,
 `physical-ios` passes the archive to the paired Mac's `devicectl` unchanged.
 A Mac simulator needs an unpacked simulator `.app`. x86Sim can modify device
 packages. See [private iOS QA](building-apps.md#run-private-ios-qa-from-a-linux-controller)

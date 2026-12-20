@@ -62,10 +62,43 @@ uses the JIT engine on the simulator. Without `--simulator`, it produces an unsi
 release `build/ios-linux/Runner.ipa` for a physical iPhone. That device engine can
 show a black screen on x86Sim. Unpacking the IPA won't turn it into a simulator build.
 
-Neither `--profile` nor `--release` is supported by this command. Moving to a Mac
-simulator won't enable those [Flutter build modes](https://docs.flutter.dev/testing/build-modes).
-Use a physical iPhone with Flutter's profile mode to measure performance. Debug timings
-on x86Sim can't predict release performance.
+### Compile Dart ahead of time for x86Sim
+
+The experimental `--simulator --release` and `--simulator --profile` builds
+require a custom Flutter engine. Even the [official release and profile
+archives](https://github.com/flutter/flutter/blob/stable/engine/src/flutter/ci/builders/mac_ios_engine.json)
+use a debug JIT engine for their simulator slices. If you have only a stock
+Flutter SDK, use the debug command above.
+
+1. Use an x86Sim version with the [simulator Flutter builder](https://github.com/x86sim/x86sim/blob/80e1a9cea72e442dba0dbb2b0d568c026f8f1b3b/tools/launcher/core/src/dev/build/flutter.rs).
+   Point `FLUTTER` at the matching SDK's `bin/flutter`, especially for FVM projects.
+2. Obtain a trusted, matching **arm64 iOS Simulator** engine build. An engine builder
+   with Xcode can use the [Flutter engine build instructions](https://github.com/flutter/flutter/blob/main/docs/engine/contributing/Compiling-the-engine.md)
+   with GN options `--ios --simulator --simulator-cpu=arm64 --runtime-mode=release`
+   or `--runtime-mode=profile`. Keep `args.gn` and the thin `Flutter.framework/Flutter`
+   together in the GN output directory. Simbox does not download an engine.
+3. For release, run `simbox dev setup flutter` to build the Linux-hosted iOS
+   snapshot compiler. For profile, supply a matching profile-mode compiler
+   as `gen_snapshot_arm64` in the engine directory. A compiler there takes
+   precedence over the SDK's mode-specific compiler. Use the same Dart and
+   engine revisions throughout.
+
+```bash
+simbox dev flutter build . --simulator --release --engine-dir /opt/flutter/out/ios_release_sim_arm64
+simbox native install iphone build/ios-linux-sim/Runner.app
+simbox dev flutter build . --simulator --profile --engine-dir /opt/flutter/out/ios_profile_sim_arm64
+```
+
+You can also set `SIMBOX_FLUTTER_ENGINE` to the GN output directory. Each build
+reuses the same output path. Simbox runs Flutter's simulator asset pipeline with
+the requested Dart mode, compiles the kernel to assembly and links App.framework
+against the simulator SDK. x86Sim builds the native Runner and plugins in its
+usual Debug configuration and signs the bundle. A failure stops the command
+without falling back to JIT or a device IPA.
+
+The custom engine workflow is outside [Flutter's supported simulator modes](https://docs.flutter.dev/testing/build-modes).
+It requires compatible tools and has no live performance validation. Use a
+physical iPhone for representative performance measurements.
 
 ## Run private iOS QA from a Linux controller
 

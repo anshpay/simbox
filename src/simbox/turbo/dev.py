@@ -600,6 +600,8 @@ class TurboDevMixin(TurboRuntimeBase):
         *,
         install: bool = False,
         simulator: bool = False,
+        mode: str | None = None,
+        engine_dir: Path | str | None = None,
         dart_defines: Sequence[str] = (),
         timeout: float = 1800.0,
     ) -> str:
@@ -609,6 +611,10 @@ class TurboDevMixin(TurboRuntimeBase):
                 "Conflicting dev flutter build options: "
                 "--install cannot be combined with --simulator"
             )
+        if mode is not None and (mode not in ("release", "profile") or not simulator):
+            raise HostCheckError("Dart AOT modes require --simulator and --release or --profile")
+        if engine_dir is not None and mode is None:
+            raise HostCheckError("--engine-dir requires --simulator and --release or --profile")
         if isinstance(dart_defines, (str, bytes)) or not isinstance(dart_defines, Sequence):
             raise HostCheckError("dart_defines must be a sequence of KEY=VALUE strings")
         if len(dart_defines) > _MAX_PASSTHROUGH_ARGS:
@@ -622,6 +628,20 @@ class TurboDevMixin(TurboRuntimeBase):
         positional: list[str] = []
         if project_dir is not None:
             positional.append(_validate_abs_path_arg(project_dir, "Flutter project directory"))
+        if mode is not None:
+            from simbox.turbo.flutter_aot import build_flutter_aot
+
+            project = Path(positional[0]) if positional else Path(".")
+            return build_flutter_aot(
+                self.binary,
+                clean_defines,
+                project,
+                mode=mode,
+                engine_dir=engine_dir,
+                home=self._paths.home,
+                overrides=self._effective_env() or {},
+                timeout=timeout,
+            )
         positional.extend(clean_defines)
         if positional:
             args.append("--")

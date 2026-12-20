@@ -34,21 +34,6 @@ _strip_leading_double_dash = strip_leading_double_dash
 _resolve_attr = resolve_attr
 
 
-class _UnsupportedFlutterMode(argparse.Action):
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: object,
-        option_string: str | None = None,
-    ) -> None:
-        parser.error(
-            f"{option_string} is unsupported. Use 'simbox dev flutter build --simulator' "
-            "for a debug (JIT) app on x86Sim. Omit --simulator for a release device IPA. "
-            "Use a physical iPhone for performance profiling."
-        )
-
-
 def register_dev_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
@@ -326,7 +311,7 @@ def register_dev_parsers(
     dev_fl_bd = dev_fl_sub.add_parser(
         "build",
         parents=[json_parent],
-        help="Build a Flutter release device .ipa or debug simulator .app.",
+        help="Build a Flutter release device .ipa or a simulator .app.",
     )
     dev_fl_bd.add_argument(
         "project_dir", nargs="?", default=None, help="Flutter project directory."
@@ -337,10 +322,20 @@ def register_dev_parsers(
     dev_fl_bd.add_argument(
         "--simulator",
         action="store_true",
-        help="Build Runner.app for iOS Simulator (debug JIT only, no release or profile).",
+        help="Build Runner.app for iOS Simulator (debug JIT by default).",
     )
+    modes = dev_fl_bd.add_mutually_exclusive_group()
+    for mode in ("release", "profile"):
+        modes.add_argument(
+            f"--{mode}",
+            dest="flutter_mode",
+            action="store_const",
+            const=mode,
+            help=f"Compile Dart in {mode} AOT mode (requires --simulator and a custom engine).",
+        )
     dev_fl_bd.add_argument(
-        "--release", "--profile", action=_UnsupportedFlutterMode, nargs=0, help=argparse.SUPPRESS
+        "--engine-dir",
+        help="Flutter simulator engine GN output directory (default: SIMBOX_FLUTTER_ENGINE).",
     )
     dev_fl_bd.add_argument(
         "--define",
@@ -712,6 +707,8 @@ def handle_dev_command(
                 proj,
                 install=args.install,
                 simulator=args.simulator,
+                mode=args.flutter_mode,
+                engine_dir=_optional_path(args.engine_dir, "--engine-dir"),
                 dart_defines=args.define,
                 timeout=eff_timeout,
             )

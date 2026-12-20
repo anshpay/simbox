@@ -1029,11 +1029,14 @@ Print Swift-expression lldb and iPhoneOS SDK path.
 
 #### `simbox dev flutter build`
 
-Build a Flutter release device .ipa or debug simulator .app.
+Build a Flutter release device .ipa or a simulator .app.
 
 - `project_dir` (optional): Flutter project directory.
 - `--install`: Install built app on a connected USB iPhone.
-- `--simulator`: Build Runner.app for iOS Simulator (debug JIT only, no release or profile).
+- `--simulator`: Build Runner.app for iOS Simulator (debug JIT by default).
+- `--release`: Compile Dart in release AOT mode (requires --simulator and a custom engine).
+- `--profile`: Compile Dart in profile AOT mode (requires --simulator and a custom engine).
+- `--engine-dir` `ENGINE_DIR`: Flutter simulator engine GN output directory (default: SIMBOX_FLUTTER_ENGINE).
 - `--define` `KEY=VALUE`: Dart define passed as KEY=VALUE (repeatable).
 - `--timeout` `TIMEOUT`: Timeout in seconds (default: 1800).
 
