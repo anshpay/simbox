@@ -1,6 +1,10 @@
 use std::{
     fs,
+    io::{BufRead, BufReader, Lines, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub const IMAGE_DIR: &str = "system-images/android-35/google_apis/x86_64";
@@ -118,22 +122,59 @@ pub fn paired_layout(root: &Path) -> PathBuf {
     avd
 }
 
+/// Bound both accept and reads so a missing command fails the test.
+pub fn accept_console(listener: &TcpListener) -> (TcpStream, Lines<BufReader<TcpStream>>) {
+    let timeout = Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("expected console connection: {e}"),
+        }
+    };
+    listener.set_nonblocking(false).unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let commands = BufReader::new(stream.try_clone().unwrap()).lines();
+    (stream, commands)
+}
+
+/// Capture and rejected restores must resume and disconnect without loading.
+pub fn pin_console(listener: &TcpListener) -> thread::JoinHandle<()> {
+    serve_console(listener.try_clone().unwrap(), None, || unreachable!())
+}
+
 /// Serve one in-place load. A reconnect cannot satisfy the post-load queries.
 pub fn quick_boot_console(
-    listener: std::net::TcpListener,
+    listener: TcpListener,
     tag: &'static str,
     on_load: impl FnOnce() -> &'static str + Send + 'static,
-) -> std::thread::JoinHandle<()> {
-    use std::io::{BufRead, BufReader, Write};
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut commands = BufReader::new(stream.try_clone().unwrap()).lines();
+) -> thread::JoinHandle<()> {
+    serve_console(listener, Some(tag), on_load)
+}
+
+fn serve_console(
+    listener: TcpListener,
+    load: Option<&'static str>,
+    on_load: impl FnOnce() -> &'static str + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
         stream.write_all(b"OK\n").unwrap();
         assert_eq!(commands.next().unwrap().unwrap(), "avd name");
         stream.write_all(b"pixel9\nOK\n").unwrap();
+        for expected in ["avd stop", "avd start"] {
+            assert_eq!(commands.next().unwrap().unwrap(), expected);
+            stream.write_all(b"OK\n").unwrap();
+        }
+        let Some(tag) = load else {
+            assert!(commands.next().is_none(), "unexpected command after resume");
+            return;
+        };
         assert_eq!(
             commands.next().unwrap().unwrap(),
             format!("avd snapshot load {tag}")
@@ -147,7 +188,7 @@ pub fn quick_boot_console(
     })
 }
 
-pub fn assert_no_console_connection(listener: std::net::TcpListener) {
+pub fn assert_no_console_connection(listener: TcpListener) {
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),

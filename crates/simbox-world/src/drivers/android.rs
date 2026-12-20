@@ -1938,6 +1938,76 @@ impl AndroidDriver {
         Ok((image, avd, bases))
     }
 
+    /// Keep the verified socket through resume and any subsequent load. The
+    /// guest can dirty active QCOW2 clusters even after a successful save.
+    fn quiesced_quick_boot_pin(
+        &self,
+        adb: &Path,
+        dev: &ResolvedEmulator,
+        deadline: Instant,
+        pin: impl FnOnce() -> DriverResult<QuickBootPin>,
+    ) -> DriverResult<(QuickBootPin, BufReader<TcpStream>)> {
+        // No pause dispatched yet. Both the flag and UnconfirmedEffect
+        // independently trigger lease recovery.
+        let mut console = self.bind_console(adb, dev, deadline).map_err(|mut error| {
+            error.ownership_unconfirmed = false;
+            if error.code == DriverErrorCode::UnconfirmedEffect {
+                error.code = DriverErrorCode::IoError;
+            }
+            error
+        })?;
+        let mut command = |line: &str, until| {
+            send_console_line(console.get_mut(), line, until).map_err(|mut error| {
+                if error.ownership_unconfirmed {
+                    error.code = DriverErrorCode::UnconfirmedEffect;
+                }
+                error.message = format!("{line} failed for '{}': {}", dev.serial, error.message);
+                error
+            })?;
+            let (_, status) = read_console_response(&mut console, until);
+            let message = || {
+                format!(
+                    "bound console {line} failed for '{}' ({status:?})",
+                    dev.serial
+                )
+            };
+            match status {
+                ConsoleStatus::Ok => Ok(()),
+                ConsoleStatus::Ko => Err(err(DriverErrorCode::QuiescenceFailed, message(), None)),
+                ConsoleStatus::Timeout => {
+                    Err(unconfirmed_err(DriverErrorCode::Timeout, message(), None))
+                }
+                _ => Err(unconfirmed_err(
+                    DriverErrorCode::UnconfirmedEffect,
+                    message(),
+                    None,
+                )),
+            }
+        };
+        command("avd stop", deadline)?;
+
+        // Never propagate a pin error until we've attempted to resume. The
+        // hash may have consumed the entire operation budget.
+        let result = pin();
+        if let Err(mut error) = command("avd start", Instant::now() + Duration::from_secs(15)) {
+            // Even a clean refusal leaves the emulator potentially paused.
+            error.ownership_unconfirmed = true;
+            if error.code != DriverErrorCode::Timeout {
+                error.code = DriverErrorCode::UnconfirmedEffect;
+            }
+            if let Err(pin_error) = result {
+                error
+                    .message
+                    .push_str(&format!(". Quick Boot pin also failed: {pin_error}"));
+                error.source = Some(Box::new(pin_error));
+            }
+            return Err(error);
+        }
+        let pin = result?;
+        remaining_budget(deadline, Duration::MAX)?;
+        Ok((pin, console))
+    }
+
     fn quick_boot_pin(
         &self,
         avd_dir: &Path,
@@ -2318,7 +2388,9 @@ impl AndroidDriver {
             ));
         }
 
-        let pin = self.quick_boot_pin(&avd_dir, &tag, deadline)?;
+        let (pin, _) = self.quiesced_quick_boot_pin(adb, dev, deadline, || {
+            self.quick_boot_pin(&avd_dir, &tag, deadline)
+        })?;
 
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-qb")?;
         let empty_src = work.path().join("empty");
@@ -2386,14 +2458,15 @@ impl AndroidDriver {
             deadline,
         )?;
 
-        let actual = self
-            .quick_boot_pin(&avd_dir, &pin.qb_tag, deadline)
-            .map_err(|mut e| {
-                if e.code != DriverErrorCode::Timeout {
-                    e.code = DriverErrorCode::InvalidArtifact;
-                }
-                e
-            })?;
+        let (actual, mut console) = self.quiesced_quick_boot_pin(adb, dev, deadline, || {
+            self.quick_boot_pin(&avd_dir, &pin.qb_tag, deadline)
+                .map_err(|mut e| {
+                    if e.code != DriverErrorCode::Timeout {
+                        e.code = DriverErrorCode::InvalidArtifact;
+                    }
+                    e
+                })
+        })?;
         if actual.qb_image_sha256 != pin.qb_image_sha256 {
             return Err(err(
                 DriverErrorCode::InvalidArtifact,
@@ -2412,15 +2485,6 @@ impl AndroidDriver {
             ));
         }
 
-        // Unlike teardown, setup here precedes any device mutation. Both
-        // the flag and UnconfirmedEffect independently trigger recovery.
-        let mut console = self.bind_console(adb, dev, deadline).map_err(|mut error| {
-            error.ownership_unconfirmed = false;
-            if error.code == DriverErrorCode::UnconfirmedEffect {
-                error.code = DriverErrorCode::IoError;
-            }
-            error
-        })?;
         // Once load is dispatched, even a lost reply can mean the whole
         // device was restored. Never reconnect or release on uncertain state.
         let restored = self

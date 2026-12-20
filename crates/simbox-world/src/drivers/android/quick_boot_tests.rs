@@ -79,8 +79,11 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
-    let server = expect_load
-        .then(|| quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9"));
+    let server = if expect_load {
+        quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9")
+    } else {
+        pin_console(&listener)
+    };
     let seg = |name: &str| SafeSegment::new(name).unwrap();
     let driver = AndroidDriver::with_config(
         seg("android"),
@@ -120,11 +123,13 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
         deadline,
     );
     assert!(WRITES.take().is_empty());
-    if let Some(server) = server {
+    server.join().unwrap();
+    if expect_load {
         result.unwrap();
-        server.join().unwrap();
     } else {
-        assert_eq!(result.unwrap_err().code, DriverErrorCode::InvalidArtifact);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, DriverErrorCode::InvalidArtifact);
+        assert!(!error.requires_reconciliation());
     }
     assert_no_console_connection(listener);
 }
@@ -149,4 +154,63 @@ fn quick_boot_rechecks_saved_cluster_changed_during_restore_hash() {
     restore_with_writes(&[live], true);
     restore_with_writes(&[saved], false);
     restore_with_writes(&[live, saved], false);
+}
+
+#[test]
+fn quick_boot_never_pins_without_acknowledged_stop_and_resumes_after_expiry() {
+    for (reply, expected, uncertain) in [
+        (
+            Some("KO: already stopped\n"),
+            DriverErrorCode::QuiescenceFailed,
+            false,
+        ),
+        (None, DriverErrorCode::UnconfirmedEffect, true),
+        (Some(""), DriverErrorCode::Timeout, true),
+        (Some("OK\n"), DriverErrorCode::Timeout, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
+        let driver = AndroidDriver::with_runner(
+            SafeSegment::new("android").unwrap(),
+            Arc::new(Adb {
+                serial: serial.clone(),
+            }),
+        );
+        let dev = ResolvedEmulator {
+            avd_name: SafeSegment::new("pixel9").unwrap(),
+            serial,
+            transport_id: "9".into(),
+            state: "device".into(),
+        };
+        let stopped = reply == Some("OK\n");
+        let server = thread::spawn(move || {
+            let (mut stream, mut commands) = accept_console(&listener);
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            stream.write_all(b"pixel9\nOK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+            let Some(reply) = reply else { return };
+            stream.write_all(reply.as_bytes()).unwrap();
+            if stopped {
+                assert_eq!(commands.next().unwrap().unwrap(), "avd start");
+                stream.write_all(b"OK\n").unwrap();
+            }
+            assert!(commands.next().is_none());
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut pinned = false;
+        let error = driver
+            .quiesced_quick_boot_pin(Path::new("adb"), &dev, deadline, || {
+                pinned = true;
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                remaining_budget(deadline, Duration::MAX)?;
+                unreachable!()
+            })
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(pinned, stopped);
+        assert_eq!(error.code, expected);
+        assert_eq!(error.ownership_unconfirmed, uncertain);
+        assert_eq!(error.requires_reconciliation(), uncertain);
+    }
 }

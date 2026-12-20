@@ -1456,37 +1456,43 @@ fn mode_a_restore_reconciled_rollback_and_ambiguous_triad_preservation() {
     );
 }
 
+fn pin_capture(
+    driver: &AndroidDriver,
+    store: &WorldStore,
+    listener: &TcpListener,
+    tag: &str,
+) -> DriverResult<CaptureOutcome> {
+    let mut req = capture_request(Some(tag));
+    req.selector = pixel_selector(&format!(
+        "emulator-{}",
+        listener.local_addr().unwrap().port()
+    ));
+    let server = pin_console(listener);
+    let result = driver.capture(store, &req);
+    server.join().unwrap();
+    result
+}
+
+fn assert_invalid_checkpoint(
+    driver: &AndroidDriver,
+    store: &WorldStore,
+    listener: &TcpListener,
+    req: &RestoreRequest,
+) {
+    let server = pin_console(listener);
+    let error = driver.restore(store, req).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code, DriverErrorCode::InvalidArtifact);
+    assert!(!error.requires_reconciliation());
+}
+
 #[test]
 fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     let tmp = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
     let avd_dir = tmp.path().join("avds/pixel9.avd");
-    let (runner, _) = FakeAndroidRunner::new(FakeAndroidState {
-        has_adb: true,
-        has_emulator: true,
-        devices: vec![pixel_device(&serial)],
-        avd_dir: Some(avd_dir.clone()),
-        ..Default::default()
-    });
-    let driver = AndroidDriver::with_config(seg("local-android"), runner, pixel_config(tmp.path()));
-    let store = WorldStore::open(tmp.path().join("store")).unwrap();
-    let sel = pixel_selector(&serial);
-
-    // Capture Quick Boot checkpoint "qb1".
-    let cap = driver
-        .capture(
-            &store,
-            &CaptureRequest {
-                selector: sel.clone(),
-                bundle_id: BUNDLE.to_owned(),
-                epoch_ms: 500,
-                device_snapshot_tag: Some("qb1".to_owned()),
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap();
+    let cap = pin_capture(&driver, &store, &listener, "qb1").unwrap();
     assert_eq!(
         cap.consistency,
         ConsistencyBoundary::QuiescentDeviceSnapshot
@@ -1501,96 +1507,234 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     assert!(snap_meta.contains_key("simbox.driver.android.qb_image_sha256"));
     assert!(snap_meta.contains_key("simbox.driver.android.qb_payload_sha256"));
 
-    // Refuses reusing existing tag "qb1".
-    let reuse_err = driver
-        .capture(
-            &store,
-            &CaptureRequest {
-                selector: sel.clone(),
-                bundle_id: BUNDLE.to_owned(),
-                epoch_ms: 600,
-                device_snapshot_tag: Some("qb1".to_owned()),
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap_err();
+    let mut reuse = capture_request(Some("qb1"));
+    reuse.selector = selector.clone();
+    let reuse_err = driver.capture(&store, &reuse).unwrap_err();
     assert_eq!(reuse_err.code, DriverErrorCode::InvalidInput);
 
-    // Untampered restore succeeds.
-    let server = quick_boot_console(listener, "qb1", || "pixel9");
-    driver
-        .restore(
-            &store,
-            &RestoreRequest {
-                selector: sel.clone(),
-                bundle_id: BUNDLE.to_owned(),
-                snapshot_digest: cap.snapshot_digest,
-                strict_permissions: false,
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap();
-
+    let mut restore = restore_request(cap.snapshot_digest);
+    restore.selector = selector;
+    let server = quick_boot_console(listener.try_clone().unwrap(), "qb1", || "pixel9");
+    driver.restore(&store, &restore).unwrap();
     server.join().unwrap();
-    // Tamper ONLY ram.bin while leaving snapshot.pb unchanged -> InvalidArtifact!
-    fs::write(avd_dir.join("snapshots/qb1/ram.bin"), b"tampered-ram-bytes").unwrap();
-    let tamper_err = driver
-        .restore(
-            &store,
-            &RestoreRequest {
-                selector: sel.clone(),
-                bundle_id: BUNDLE.to_owned(),
-                snapshot_digest: cap.snapshot_digest,
-                strict_permissions: false,
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap_err();
-    assert_eq!(tamper_err.code, DriverErrorCode::InvalidArtifact);
 
-    // Capture Mode B when snapshot directory only has snapshot.pb (missing RAM/disk payloads)
-    // fails closed with CapabilityUnsupported!
+    // Tamper only ram.bin while leaving snapshot.pb unchanged.
+    fs::write(avd_dir.join("snapshots/qb1/ram.bin"), b"tampered-ram-bytes").unwrap();
+    assert_invalid_checkpoint(&driver, &store, &listener, &restore);
+
     let snap_only_pb = avd_dir.join("snapshots/qb_no_ram");
     fs::create_dir_all(&snap_only_pb).unwrap();
     fs::write(snap_only_pb.join("snapshot.pb"), b"pb-only").unwrap();
-    let no_ram_err = driver
-        .capture(
-            &store,
-            &CaptureRequest {
-                selector: sel.clone(),
-                bundle_id: BUNDLE.to_owned(),
-                epoch_ms: 700,
-                device_snapshot_tag: Some("qb_no_ram".to_owned()),
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap_err();
+    let no_ram_err = pin_capture(&driver, &store, &listener, "qb_no_ram").unwrap_err();
     assert_eq!(no_ram_err.code, DriverErrorCode::CapabilityUnsupported);
+    assert!(!no_ram_err.requires_reconciliation());
 
-    // Capture Mode B with symlink inside snapshot directory fails closed with ContainerViolation!
     let snap_sym = avd_dir.join("snapshots/qb_symlink");
     fs::create_dir_all(&snap_sym).unwrap();
     fs::write(snap_sym.join("snapshot.pb"), b"pb").unwrap();
     fs::write(snap_sym.join("ram.bin"), b"ram").unwrap();
     symlink(avd_dir.join("config.ini"), snap_sym.join("evil_link")).unwrap();
-    let sym_err = driver
-        .capture(
-            &store,
-            &CaptureRequest {
-                selector: sel,
-                bundle_id: BUNDLE.to_owned(),
-                epoch_ms: 800,
-                device_snapshot_tag: Some("qb_symlink".to_owned()),
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap_err();
+    let sym_err = pin_capture(&driver, &store, &listener, "qb_symlink").unwrap_err();
     assert_eq!(sym_err.code, DriverErrorCode::ContainerViolation);
+    assert!(!sym_err.requires_reconciliation());
+}
+
+#[test]
+fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut config = pixel_config(&root);
+    let token = root.join(".emulator_console_auth_token");
+    fs::write(&token, "test-token\n").unwrap();
+    config.console_auth_token_paths = Some(vec![token]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
+    let adb = root.join("sdk/platform-tools/adb");
+    fs::create_dir_all(adb.parent().unwrap()).unwrap();
+    fs::write(
+        &adb,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+    "devices -l") echo "{serial} device transport_id:9" ;;
+    "-t 9 emu avd name") echo pixel9 ;;
+    "-t 9 emu avd snapshot list") echo OK ;;
+    "-t 9 shell am force-stop {BUNDLE}") exit 0 ;;
+    "-t 9 emu avd snapshot save paired") : > "$0.saved"; echo OK ;;
+    "-t 9 shell getprop sys.boot_completed") echo 1 ;;
+    *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+    let driver = AndroidDriver::with_config(
+        seg("local-android"),
+        Arc::new(simbox_world::drivers::DefaultToolRunner),
+        config,
+    );
+    let store = WorldStore::open(root.join("store")).unwrap();
+    let overlay = paired_layout(&root).join("userdata-qemu.img.qcow2");
+    let saved = fs::read(&overlay).unwrap();
+    // Leave a regular but unreadable-as-QCOW2 overlay whenever the VM runs.
+    fs::write(&overlay, b"running").unwrap();
+    let server = thread::spawn(move || {
+        for restore in [false, true] {
+            let (mut stream, mut commands) = accept_console(&listener);
+            assert!(adb.with_extension("saved").exists());
+            stream
+                .write_all(b"Android Console: Authentication required\nOK\n")
+                .unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "auth test-token");
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            stream.write_all(b"pixel9\nOK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+            fs::write(&overlay, &saved).unwrap();
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd start");
+            fs::write(&overlay, b"running").unwrap();
+            stream.write_all(b"OK\n").unwrap();
+            if restore {
+                assert_eq!(
+                    commands.next().unwrap().unwrap(),
+                    "avd snapshot load paired"
+                );
+                stream.write_all(b"OK\n").unwrap();
+                for _ in 0..2 {
+                    assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+                    stream.write_all(b"pixel9\nOK\n").unwrap();
+                }
+            }
+            assert!(commands.next().is_none());
+        }
+    });
+    let mut capture = capture_request(Some("paired"));
+    capture.selector = pixel_selector(&serial);
+    let cap = driver.capture(&store, &capture).unwrap();
+    let mut restore = restore_request(cap.snapshot_digest);
+    restore.selector = capture.selector;
+    let outcome = driver.restore(&store, &restore).unwrap();
+    server.join().unwrap();
+    assert_eq!(outcome.identity, cap.identity);
+}
+
+#[test]
+fn quick_boot_resume_failure_retains_lease_and_reports_pin_failure() {
+    for corrupt in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, state, store) = fixture(tmp.path());
+        let (listener, selector) = bind_pixel(&state);
+        let avd = paired_layout(tmp.path());
+        let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
+        if corrupt {
+            fs::write(avd.join("userdata-qemu.img.qcow2"), b"bad header").unwrap();
+        }
+        let mut request = restore_request(cap.snapshot_digest);
+        request.selector = selector;
+        let root = tmp.path().join("leases");
+        let mut coord = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
+        let grant = coord
+            .acquire_leased(
+                &driver,
+                &request.selector,
+                RunId::new("resume").unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, mut commands) = accept_console(&listener);
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            stream.write_all(b"pixel9\nOK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd start");
+            if corrupt {
+                stream.write_all(b"KO: cannot resume\n").unwrap();
+                assert!(commands.next().is_none());
+            } // Otherwise drop the response.
+        });
+        let error = coord
+            .restore_leased(&driver, &grant, &store, &request)
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.code, DriverErrorCode::UnconfirmedEffect);
+        assert!(error.ownership_unconfirmed);
+        assert!(error.message.contains("avd start"));
+        assert_eq!(error.message.contains("InvalidArtifact"), corrupt);
+        assert_eq!(error.message.contains("pinned snapshot disks"), corrupt);
+        assert_eq!(coord.binding().device, cap.identity);
+        assert!(matches!(
+            coord.snapshot().unwrap().state,
+            SlotState::Leased(_)
+        ));
+        drop(coord);
+        let reopened = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
+        assert!(matches!(
+            reopened.snapshot().unwrap().state,
+            SlotState::Recovering(_)
+        ));
+    }
+}
+
+#[test]
+fn quick_boot_refuses_identity_drift_and_stop_rejection_before_pinning() {
+    for case in ["wrong-avd", "transport-drift", "stop-refused"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (driver, state, store) = fixture(tmp.path());
+        let (listener, selector) = bind_pixel(&state);
+        let cap = pin_capture(&driver, &store, &listener, "verified").unwrap();
+        let mut request = restore_request(cap.snapshot_digest);
+        request.selector = selector;
+        let root = tmp.path().join("leases");
+        let mut coord = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
+        let grant = coord
+            .acquire_leased(
+                &driver,
+                &request.selector,
+                RunId::new("refused").unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, mut commands) = accept_console(&listener);
+            stream.write_all(b"OK\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+            if case == "transport-drift" {
+                state.lock().unwrap().devices[0].transport_id = Some("10".into());
+            }
+            let avd = if case == "wrong-avd" {
+                "other"
+            } else {
+                "pixel9"
+            };
+            writeln!(stream, "{avd}\nOK").unwrap();
+            if case == "stop-refused" {
+                assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+                stream.write_all(b"KO: already stopped\n").unwrap();
+            }
+            assert!(commands.next().is_none());
+        });
+        let error = coord
+            .restore_leased(&driver, &grant, &store, &request)
+            .unwrap_err();
+        server.join().unwrap();
+        let expected = if case == "stop-refused" {
+            DriverErrorCode::QuiescenceFailed
+        } else {
+            DriverErrorCode::IdentityMismatch
+        };
+        assert_eq!(error.code, expected);
+        assert!(!error.requires_reconciliation());
+        assert_eq!(coord.binding().device, cap.identity);
+        coord.release_leased(grant).unwrap();
+        assert!(matches!(
+            coord.snapshot().unwrap().state,
+            SlotState::Released(_)
+        ));
+    }
 }
 
 #[test]
@@ -1620,9 +1764,11 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
         .unwrap();
     let mut capture = capture_request(Some("first"));
     capture.selector = selector.clone();
+    let server = pin_console(&listener);
     let cap = coord
         .capture_leased(&driver, &grant, &store, &capture)
         .unwrap();
+    server.join().unwrap();
     let mut restore = restore_request(cap.snapshot_digest);
     restore.selector = selector.clone();
     let loaded = state.clone();
@@ -1665,6 +1811,7 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
 
     capture.selector = outcome.identity.selector();
     capture.device_snapshot_tag = Some("second".into());
+    let server = pin_console(&listener);
     assert_eq!(
         coord
             .capture_leased(&driver, &grant, &store, &capture)
@@ -1672,6 +1819,7 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
             .identity,
         expected
     );
+    server.join().unwrap();
     teardown.selector = outcome.identity.selector();
     let killed = state.clone();
     let server = thread::spawn(move || {
@@ -1713,9 +1861,7 @@ fn quick_boot_rotation_refuses_a_different_avd_on_the_same_serial() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let (listener, selector) = bind_pixel(&state);
-    let mut capture = capture_request(Some("replaced"));
-    capture.selector = selector.clone();
-    let cap = driver.capture(&store, &capture).unwrap();
+    let cap = pin_capture(&driver, &store, &listener, "replaced").unwrap();
     let mut coord =
         LeaseCoordinator::open_local(&tmp.path().join("leases"), &driver, &cap.identity).unwrap();
     let grant = coord
@@ -1760,9 +1906,8 @@ fn quick_boot_rotation_refuses_a_different_avd_on_the_same_serial() {
 fn refused_quick_boot_console_allows_clean_lease_release_before_load() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
-    let capture = driver
-        .capture(&store, &capture_request(Some("qb-refused")))
-        .unwrap();
+    let (listener, _) = bind_pixel(&state);
+    let capture = pin_capture(&driver, &store, &listener, "qb-refused").unwrap();
 
     let (_socket, serial) = refused_console();
     state.lock().unwrap().devices[0].serial = serial.clone();
@@ -1797,12 +1942,9 @@ fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
     let (driver, state, store) = fixture(tmp.path());
     fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
     fs::write(tmp.path().join("guest/files/data"), b"original").unwrap();
-    let capture = driver
-        .capture(&store, &capture_request(Some("qb-recovery")))
-        .unwrap();
-    state.lock().unwrap().timeout_boot_query = true;
-
     let (listener, selector) = bind_pixel(&state);
+    let capture = pin_capture(&driver, &store, &listener, "qb-recovery").unwrap();
+    state.lock().unwrap().timeout_boot_query = true;
     let server = quick_boot_console(listener, "qb-recovery", || "pixel9");
     let identity = selector.expected_identity.clone().unwrap();
     let root = tmp.path().join("driver-leases");
@@ -2747,10 +2889,8 @@ fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
     let (driver, state, store) = fixture(tmp.path());
     let avd = paired_layout(tmp.path());
     let overlay = avd.join("userdata-qemu.img.qcow2");
-    let cap = driver
-        .capture(&store, &capture_request(Some("paired")))
-        .unwrap();
     let (listener, selector) = bind_pixel(&state);
+    let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
     let mut req = restore_request(cap.snapshot_digest);
     req.selector = selector;
     let mut live = fs::read(&overlay).unwrap();
@@ -2772,11 +2912,7 @@ fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
         let mut b = fs::read(path).unwrap();
         b[at] ^= 1;
         fs::write(path, &b).unwrap();
-        assert_eq!(
-            driver.restore(&store, &req).unwrap_err().code,
-            DriverErrorCode::InvalidArtifact,
-            "{path:?} offset {at}"
-        );
+        assert_invalid_checkpoint(&driver, &store, &listener, &req);
         b[at] ^= 1;
         fs::write(path, b).unwrap();
     }
@@ -2788,9 +2924,8 @@ fn quick_boot_rejects_relocated_saved_l1_before_load() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
-    let cap = driver
-        .capture(&store, &capture_request(Some("paired")))
-        .unwrap();
+    let (listener, selector) = bind_pixel(&state);
+    let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
     let mut bytes = fs::read(&overlay).unwrap();
     let new_l1 = bytes.len() as u64;
     bytes.extend_from_within(5 * CLUSTER..6 * CLUSTER);
@@ -2798,13 +2933,9 @@ fn quick_boot_rejects_relocated_saved_l1_before_load() {
     // The running emulator still holds the old L1 offset.
     bytes[5 * CLUSTER..5 * CLUSTER + 8].fill(0);
     fs::write(&overlay, bytes).unwrap();
-    let (listener, selector) = bind_pixel(&state);
     let mut request = restore_request(cap.snapshot_digest);
     request.selector = selector;
-    assert_eq!(
-        driver.restore(&store, &request).unwrap_err().code,
-        DriverErrorCode::InvalidArtifact
-    );
+    assert_invalid_checkpoint(&driver, &store, &listener, &request);
     assert_no_console_connection(listener);
 }
 
@@ -2841,11 +2972,9 @@ fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
         b[4 * CLUSTER + 57..4 * CLUSTER + 63].copy_from_slice(b"before");
         b[4 * CLUSTER + 64 + 56] = b'2';
         fs::write(&overlay, b).unwrap();
-        let cap = driver
-            .capture(&store, &capture_request(Some("paired")))
-            .unwrap();
         let (listener, selector) = bind_pixel(&state);
-        let server = quick_boot_console(listener, "paired", || "pixel9");
+        let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
+        let server = quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9");
         let mut req = restore_request(cap.snapshot_digest);
         req.selector = selector;
         driver.restore(&store, &req).unwrap();
@@ -2854,10 +2983,7 @@ fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
             let mut bytes = fs::read(&base).unwrap();
             bytes[9 * CLUSTER] ^= 1;
             fs::write(&base, bytes).unwrap();
-            assert_eq!(
-                driver.restore(&store, &req).unwrap_err().code,
-                DriverErrorCode::InvalidArtifact
-            );
+            assert_invalid_checkpoint(&driver, &store, &listener, &req);
         }
     }
 }
@@ -2903,7 +3029,8 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
         "reserved",
     ] {
         let tmp = tempfile::tempdir().unwrap();
-        let (driver, _, store) = fixture(tmp.path());
+        let (driver, state, store) = fixture(tmp.path());
+        let (listener, selector) = bind_pixel(&state);
         let avd = paired_layout(tmp.path());
         let path = avd.join("userdata-qemu.img.qcow2");
         let mut b = fs::read(&path).unwrap();
@@ -2978,11 +3105,20 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
             _ => unreachable!(),
         }
         fs::write(path, b).unwrap();
+        let result = match case {
+            "unpaired" | "base-hardlink" | "base-symlink" | "stray-ram" | "hardlink"
+            | "symlink" => {
+                // These are rejected by the pre-save disk inventory.
+                let mut req = capture_request(Some("paired"));
+                req.selector = selector;
+                let result = driver.capture(&store, &req);
+                assert_no_console_connection(listener);
+                result
+            }
+            _ => pin_capture(&driver, &store, &listener, "paired"),
+        };
         assert_eq!(
-            driver
-                .capture(&store, &capture_request(Some("paired")))
-                .unwrap_err()
-                .code,
+            result.unwrap_err().code,
             DriverErrorCode::CapabilityUnsupported,
             "{case}"
         );
@@ -2993,6 +3129,7 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
 fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
     let avd = tmp.path().join("avds/pixel9.avd");
     let sdk = tmp.path().join("sdk").join(IMAGE_DIR);
     let bad = avd.join("snapshots/textures");
@@ -3004,8 +3141,7 @@ fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     .unwrap();
     fs::write(bad.join("textures.bin"), b"textures").unwrap();
     assert_eq!(
-        driver
-            .capture(&store, &capture_request(Some("textures")))
+        pin_capture(&driver, &store, &listener, "textures")
             .unwrap_err()
             .code,
         DriverErrorCode::CapabilityUnsupported
@@ -3021,25 +3157,18 @@ fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     fs::write(external.join("ram.bin"), b"ram").unwrap();
     fs::write(external.join("unrelated.img"), b"unrelated").unwrap();
     assert_eq!(
-        driver
-            .capture(&store, &capture_request(Some("external")))
+        pin_capture(&driver, &store, &listener, "external")
             .unwrap_err()
             .code,
         DriverErrorCode::CapabilityUnsupported
     );
 
-    let cap = driver
-        .capture(&store, &capture_request(Some("valid")))
-        .unwrap();
+    let cap = pin_capture(&driver, &store, &listener, "valid").unwrap();
     let mut req = restore_request(cap.snapshot_digest);
-    let (listener, selector) = bind_pixel(&state);
     req.selector = selector;
     let overlay = avd.join("userdata-qemu.img.qcow2");
     fs::write(&overlay, b"outside the pinned path").unwrap();
-    assert_eq!(
-        driver.restore(&store, &req).unwrap_err().code,
-        DriverErrorCode::InvalidArtifact
-    );
+    assert_invalid_checkpoint(&driver, &store, &listener, &req);
     let mut overlay_capture = capture_request(Some("overlay"));
     overlay_capture.selector = req.selector.clone();
     assert_eq!(
@@ -3056,24 +3185,15 @@ fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     ] {
         let original = fs::read(&path).unwrap();
         fs::write(&path, vec![0x55; original.len()]).unwrap();
-        assert_eq!(
-            driver.restore(&store, &req).unwrap_err().code,
-            DriverErrorCode::InvalidArtifact
-        );
+        assert_invalid_checkpoint(&driver, &store, &listener, &req);
         fs::write(&path, original).unwrap();
     }
     let disk = avd.join("snapshots/valid/userdata-qemu.img");
     fs::remove_file(&disk).unwrap();
-    assert_eq!(
-        driver.restore(&store, &req).unwrap_err().code,
-        DriverErrorCode::InvalidArtifact
-    );
+    assert_invalid_checkpoint(&driver, &store, &listener, &req);
     fs::write(disk, b"raw-disk-v1").unwrap();
     fs::remove_dir_all(&sdk).unwrap();
-    assert_eq!(
-        driver.restore(&store, &req).unwrap_err().code,
-        DriverErrorCode::InvalidArtifact
-    );
+    assert_invalid_checkpoint(&driver, &store, &listener, &req);
     let mut absent_capture = capture_request(Some("absent"));
     absent_capture.selector = req.selector.clone();
     assert_eq!(
