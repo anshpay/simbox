@@ -1,10 +1,5 @@
 use super::*;
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    os::unix::fs::FileExt,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{cell::RefCell, collections::VecDeque, net::TcpListener, os::unix::fs::FileExt};
 
 #[path = "../../../tests/common/android_quick_boot.rs"]
 mod fixture;
@@ -29,9 +24,8 @@ pub(super) fn after_saved_read(path: &Path) {
     }
 }
 
-#[derive(Default)]
 struct Adb {
-    loads: AtomicUsize,
+    serial: String,
 }
 
 impl ToolRunner for Adb {
@@ -40,14 +34,18 @@ impl ToolRunner for Adb {
     }
 
     fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
-        if spec.args.iter().any(|arg| arg == "load") {
-            self.loads.fetch_add(1, Ordering::Relaxed);
+        let stdout = if spec.args == ["devices", "-l"] {
+            format!("{} device transport_id:9\n", self.serial).into_bytes()
         } else {
-            assert_eq!(spec.args.last().unwrap(), "sys.boot_completed");
-        }
+            assert_eq!(
+                spec.args,
+                ["-t", "9", "shell", "getprop", "sys.boot_completed"]
+            );
+            b"1\n".to_vec()
+        };
         Ok(CommandOutput {
             status_code: Some(0),
-            stdout: b"1\n".to_vec(),
+            stdout,
             stderr: vec![],
             stdout_truncated: false,
             stderr_truncated: false,
@@ -79,11 +77,16 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
     pb.extend(encode_images([(8, cache)]));
     fs::write(metadata, pb).unwrap();
 
-    let adb = Arc::new(Adb::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
+    let server = expect_load
+        .then(|| quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9"));
     let seg = |name: &str| SafeSegment::new(name).unwrap();
     let driver = AndroidDriver::with_config(
         seg("android"),
-        adb.clone(),
+        Arc::new(Adb {
+            serial: serial.clone(),
+        }),
         AndroidDriverConfig {
             host_arch: "x86_64".into(),
             avd_home_dirs: Some(vec![root.join("avds")]),
@@ -94,7 +97,7 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
     );
     let device = ResolvedEmulator {
         avd_name: seg("pixel9"),
-        serial: "emulator-5554".into(),
+        serial,
         transport_id: "9".into(),
         state: "device".into(),
     };
@@ -117,12 +120,13 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
         deadline,
     );
     assert!(WRITES.take().is_empty());
-    if expect_load {
+    if let Some(server) = server {
         result.unwrap();
+        server.join().unwrap();
     } else {
         assert_eq!(result.unwrap_err().code, DriverErrorCode::InvalidArtifact);
     }
-    assert_eq!(adb.loads.load(Ordering::Relaxed), usize::from(expect_load));
+    assert_no_console_connection(listener);
 }
 
 #[test]

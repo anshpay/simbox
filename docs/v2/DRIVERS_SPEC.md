@@ -786,21 +786,31 @@ impl<J: Journal> LeaseCoordinator<J> {
         driver: &dyn WorldDriver,
         grant: &LeaseGrant,
         selector: &DeviceSelector,
-        op: impl FnOnce(&dyn WorldDriver, &DeviceIdentity) -> DriverResult<T>,
+        op: impl FnOnce(&dyn WorldDriver) -> DriverResult<T>,
     ) -> DriverResult<T> {
         self.verify_binding(driver, selector)?;
-        self.lock_table()?.check(grant).map_err(|e| map_lease_err(&e))?;
-        op(driver, &self.binding.device)
+        {
+            let guard = self.lock_table()?;
+            Self::verify_active_slot(&guard, grant)?;
+            guard.check(grant).map_err(|e| map_lease_err(&e))?;
+        }
+        op(driver)
     }
 
     pub fn restore_leased(
-        &self,
+        &mut self,
         driver: &dyn WorldDriver,
         grant: &LeaseGrant,
         store: &WorldStore,
         req: &RestoreRequest,
     ) -> DriverResult<RestoreOutcome> {
-        self.run_leased(driver, grant, &req.selector, |bound, _| bound.restore(store, req))
+        // Only a verified in-place Android Quick Boot load can change
+        // the bound transport. See §4.1 for continuity and outcome checks.
+        let outcome = self.run_leased(driver, grant, &req.selector, |bound| {
+            bound.restore(store, req)
+        })?;
+        self.confirm_restore_identity(store, req, &outcome.identity)?;
+        Ok(outcome)
     }
 
     /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`.
@@ -1092,11 +1102,11 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
 **Boot reservation.** For a new device without an `expected_identity`, the coordinator uses two phases.
 
 1. Under the slot lock, `acquire_boot_reservation` durably reserves an idle slot for one owner keyed by `(node_id, backend, canonical pre-boot selector)` (Android AVD name in §4.1). Pin the slot and revision. Block competing reservations and acquisitions for that key or slot. The reservation authorizes only the matching typed boot request. The kernel issues no `LeaseGrant` yet.
-2. On confirmed boot, require one complete `DeviceIdentity` matching the reserved driver and selector. Under the same lock, recheck owner, key, slot and revision, reject conflicting bindings and atomically replace the reservation with an immutable `SlotBinding` and grant using fresh pinned `RunningAndUnfrozen` evidence. Preserve `ownership_confirmed = false` for `AlreadyRunning`. Never release the reservation between boot and binding.
+2. On confirmed boot, require one complete `DeviceIdentity` matching the reserved driver and selector. Under the same lock, recheck owner, key, slot and revision, reject conflicting bindings and atomically replace the reservation with a `SlotBinding` and grant using fresh pinned `RunningAndUnfrozen` evidence. Preserve `ownership_confirmed = false` for `AlreadyRunning`. Never release the reservation between boot and binding.
 
 On failure, cancellation or ambiguous binding, keep the reservation exclusive during cleanup. Before a grant exists, roll back only proven boot effects (such as the spawned process group), never dispatch teardown by name. Require fresh `AllEffectsCleared` evidence before reuse. Persist uncertain reservations across restart until reconciled. After grant issuance, use the normal release, cooling and teardown path below.
 
-**Leased dispatch.** For already identified targets, `acquire_leased` requires the full binding. Every non-boot dispatch requires a bound `DeviceIdentity` and `verify_binding`. `DeviceIdentity::valid_for` checks backend-specific identity syntax. Stage 1 (`c9ae51e`) exposes the generic `run_leased` callback publicly. Integration must restrict it to the coordinator as shown above. Expose typed boot, install, capture and restore methods only. Each derives the selector from the exact immutable request it dispatches (for install, pass the same selector reference). Reject a foreign name, backend, node or canonical identity before invoking the driver. Never accept an independent selector or caller closure. Teardown uses the grant transitions below.
+**Leased dispatch.** For already identified targets, `acquire_leased` requires the full binding. Every non-boot dispatch requires a bound `DeviceIdentity` and `verify_binding`. `DeviceIdentity::valid_for` checks backend-specific identity syntax. Stage 1 (`c9ae51e`) exposes the generic `run_leased` callback publicly. Integration must restrict it to the coordinator as shown above. Expose typed boot, install, capture and restore methods only. Each derives the selector from the exact immutable request it dispatches (for install, pass the same selector reference). Reject a foreign name, backend, node, canonical identity or active grant slot with `IdentityMismatch` before invoking the driver. A stale generation still returns `LeaseFenced`. Only a verified Android Quick Boot restore can update the bound transport (§4.1). Never accept an independent selector or caller closure. Teardown uses the grant transitions below.
 
 **Teardown recovery.** Retry `RetainedActive` with `cool_and_teardown`, `RetainedReleased` with `cool_released_and_teardown` and `RetainedCooling` with `finish_cooling_teardown`. Pass the returned grant back to the same coordinator. A recoverable teardown failure leaves the slot unavailable in `Cooling` until retry succeeds. On `Uncertain`, stop dispatching, reopen the same journal with `recover` and call `reconcile_recovering` with fresh evidence. A crashed cooling slot remains unavailable until `AllEffectsCleared` permits `Idle`. Recovery can run in process.
 
@@ -1244,10 +1254,11 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
      - **every** checkpoint payload file in the snapshot directory (`snapshot.pb`, `ram.bin`, `ram.bin.dirty`, `textures.bin`, and every QCOW2/disk state overlay referenced by the AVD snapshot) into a canonical sorted payload manifest digest (`qb_payload_sha256`).
      - For paired disks beside `config.ini`, match each `snapshot.pb` path lexically to a verified local image. Each overlay must name its paired backing file and declare its format exactly once in header extension `0xe2792aca`. Accept `raw` or, only for a standalone `userdata-qemu.img` with no further backing file or snapshots, `qcow2`. Reject missing, duplicate and unsupported formats.
      - Hash the entire backing file under `avd/<name>` before hashing the named internal snapshot under `avd/<name>.qcow2`. Bind the saved L1 table offset, L1 and L2 mappings, and referenced data clusters. Exclude active mappings, snapshot directory placement and the L2 `COPIED` bit that QEMU recalculates from refcounts.
-     - Recheck that both files retain their device and inode and have exactly one link. The backing length and modification time must stay fixed. If the active emulator grows or updates the overlay during hashing, retry within the original deadline for at most three passes total. Accept a pass with unchanged length and modification time or two consecutive identical saved snapshot digests. Reject unstable results before load.
+     - Recheck that both files retain their device and inode and have exactly one link. The backing length and modification time must stay fixed. Each overlay gets up to three attempts to complete one hash with unchanged length and modification time. Matching digests alone cannot establish stability. Then recheck all pairs together. If any overlay changed, rehash each changed overlay, require its saved snapshot digest to match the pin and restart the full metadata check. Allow up to three such rehash rounds within the original deadline. Reject the checkpoint unless one full check finishes without a change.
      - **Fail-closed honesty rule:** Require local RAM and either raw disks within the tag or verified local disk pairs. Refuse parent snapshots, external chains, compressed overlay clusters and layouts whose payload integrity cannot be verified under exclusive ownership. Return `CapabilityUnsupported` on capture and `InvalidArtifact` on restore.
      - Record `(qb_tag, qb_image_sha256, qb_payload_sha256)` plus the per-file payload table in `driver_manifest.json` AND `WorldStore::snap_with_metadata`, with explicit limitation: *"AVD Quick Boot snapshots are host/ABI/image-bound and non-portable."*
-  4. **Verified restore under exclusive ownership:** While holding the exclusive AVD checkpoint lock **through** `adb -s <serial> emu avd snapshot load <tag>`, re-verify `qb_image_sha256` AND re-hash every pinned checkpoint file (`snapshot.pb` plus all RAM/disk payload files) against `qb_payload_sha256`. Any mismatch — including modified RAM or disk payload bytes with unchanged `snapshot.pb` — **fails closed** with `DriverErrorCode::InvalidArtifact` before invoking `snapshot load`. After `snapshot load`, re-verify `sys.boot_completed == 1` and release the lock.
+  4. **Verified restore under exclusive ownership.** Hold the exclusive AVD checkpoint lock through boot confirmation. Re-verify `qb_image_sha256` and re-hash every pinned checkpoint file against `qb_payload_sha256`. Any mismatch, including modified RAM or disk bytes with unchanged `snapshot.pb`, returns `InvalidArtifact` before load.
+  5. **Transport continuity.** Open the emulator console as for teardown, authenticate if required, verify `avd name` and recheck the original serial and transport in `adb devices -l`. Send `avd snapshot load <tag>` on that socket. A guest restart can rotate the ADB transport. Wait for the same serial in state `device`, confirm the AVD name on the still-open socket, and query `sys.boot_completed` via the current transport. Require `1` and recheck inventory and console identity before returning. A lost connection or identity mismatch after dispatch leaves ownership unconfirmed. On success, `restore_leased` refreshes only the transport. Use the returned identity's selector with the same grant for subsequent operations.
 
 #### Teardown & Identity-Safe Cleanup
 1. Resolve live `adb devices -l` -> `(serial, transport_id)`.

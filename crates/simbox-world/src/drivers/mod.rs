@@ -644,9 +644,10 @@ impl DriverRegistry {
     }
 }
 
-/// Immutable binding of one `LeaseFencingTable` slot to its exact driver and canonical
+/// Binding of one `LeaseFencingTable` slot to its exact driver and canonical
 /// device identity. Prevents a grant for slot A from ever dispatching against device B
-/// or crediting device B's teardown observation to slot A.
+/// or crediting device B's teardown observation to slot A. Only a verified
+/// in-place Quick Boot restore can refresh the live Android transport.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotBinding {
     pub node_id: SafeSegment,
@@ -832,6 +833,16 @@ impl<J: Journal> LeaseCoordinator<J> {
         Ok(evidence)
     }
 
+    fn verify_active_slot(table: &LeaseFencingTable<J>, grant: &LeaseGrant) -> DriverResult<()> {
+        if table.snapshot().is_ok_and(|s| &s.slot != grant.slot()) {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "active grant belongs to a different device slot",
+            ));
+        }
+        Ok(())
+    }
+
     /// Scoped leased mutation dispatch: keeps `&LeaseGrant` borrowed across verification
     /// and execution, verifying slot↔(driver, device) binding AND `LeaseFencingTable::check`
     /// under the writer lock immediately before invoking `op`.
@@ -845,6 +856,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         self.verify_binding(driver, selector)?;
         {
             let guard = self.lock_table()?;
+            Self::verify_active_slot(&guard, grant)?;
             guard.check(grant).map_err(|e| map_lease_err(&e))?;
         }
         op(driver)
@@ -888,6 +900,9 @@ impl<J: Journal> LeaseCoordinator<J> {
                 Ok(g) => g,
                 Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
             };
+            if let Err(error) = Self::verify_active_slot(&guard, &grant) {
+                return Err(TeardownLeaseError::RetainedActive { grant, error });
+            }
             let released = match guard.release(grant) {
                 Ok(r) => r,
                 Err(LeaseOpError::Retained { grant, error }) => {

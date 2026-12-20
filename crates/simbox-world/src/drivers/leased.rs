@@ -115,14 +115,14 @@ impl LeaseCoordinator<FileJournal> {
 
 /// A stopped-device grant must never be used for boot, capture or teardown.
 pub struct RestoreLease<'a, J: Journal> {
-    coordinator: &'a LeaseCoordinator<J>,
+    coordinator: &'a mut LeaseCoordinator<J>,
     driver: &'a dyn WorldDriver,
     grant: LeaseGrant,
 }
 
 impl<J: Journal> RestoreLease<'_, J> {
     pub fn restore(
-        &self,
+        &mut self,
         store: &WorldStore,
         request: &RestoreRequest,
     ) -> DriverResult<RestoreOutcome> {
@@ -137,7 +137,7 @@ impl<J: Journal> RestoreLease<'_, J> {
 
 impl<J: Journal> LeaseCoordinator<J> {
     pub fn acquire_for_restore<'a>(
-        &'a self,
+        &'a mut self,
         driver: &'a dyn WorldDriver,
         selector: &DeviceSelector,
         owner: RunId,
@@ -235,17 +235,60 @@ impl<J: Journal> LeaseCoordinator<J> {
         })
     }
 
+    /// A verified Quick Boot restore may restart adbd. Exclusive access
+    /// prevents dispatch with the old transport during the handoff. Use
+    /// the returned identity's selector with the same grant from now on.
     pub fn restore_leased(
-        &self,
+        &mut self,
         driver: &dyn WorldDriver,
         grant: &LeaseGrant,
         store: &WorldStore,
         request: &RestoreRequest,
     ) -> DriverResult<RestoreOutcome> {
-        self.run_leased(driver, grant, &request.selector, |bound| {
-            let outcome = bound.restore(store, request)?;
-            self.confirm_outcome(&outcome.identity)?;
-            Ok(outcome)
-        })
+        let outcome = self.run_leased(driver, grant, &request.selector, |bound| {
+            bound.restore(store, request)
+        })?;
+        self.confirm_restore_identity(store, request, &outcome.identity)?;
+        Ok(outcome)
+    }
+
+    fn confirm_restore_identity(
+        &mut self,
+        store: &WorldStore,
+        request: &RestoreRequest,
+        identity: &DeviceIdentity,
+    ) -> DriverResult<()> {
+        if identity == &self.binding.device {
+            return Ok(());
+        }
+        // Do not infer a device-wide restore from a changed transport alone.
+        // Check the digest-bound capture metadata even for a custom driver.
+        if let (
+            DeviceIdentity::Android {
+                avd_name,
+                serial,
+                transport_id: Some(_),
+            },
+            DeviceIdentity::Android {
+                avd_name: restored_avd,
+                serial: restored_serial,
+                transport_id: Some(_),
+            },
+        ) = (&self.binding.device, identity)
+            && avd_name == restored_avd
+            && serial == restored_serial
+            && identity.valid_for(self.binding.backend)
+            && store
+                .inspect(&request.snapshot_digest.to_string())
+                .is_ok_and(|manifest| {
+                    manifest
+                        .metadata
+                        .contains_key("simbox.driver.android.qb_tag")
+                })
+        {
+            self.binding.device = identity.clone();
+            return Ok(());
+        }
+        self.confirm_outcome(identity)
     }
 }

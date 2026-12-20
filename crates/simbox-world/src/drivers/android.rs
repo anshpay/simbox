@@ -1770,14 +1770,13 @@ impl AndroidDriver {
         None
     }
 
-    fn kill_bound_console(
+    fn bind_console(
         &self,
         adb: &Path,
         target: &ResolvedEmulator,
         deadline: Instant,
-    ) -> DriverResult<()> {
+    ) -> DriverResult<BufReader<TcpStream>> {
         let serial = &target.serial;
-        let expected_avd = &target.avd_name;
         let Some(port) = parse_emulator_port(serial) else {
             return Err(err(
                 DriverErrorCode::IdentityMismatch,
@@ -1835,26 +1834,7 @@ impl AndroidDriver {
                 ));
             }
         }
-        send_console_line(reader.get_mut(), "avd name", deadline)?;
-        let (name_lines, name_status) = read_console_response(&mut reader, deadline);
-        if name_status != ConsoleStatus::Ok {
-            return Err(unconfirmed_err(
-                DriverErrorCode::CommandFailed,
-                format!("bound console AVD identity query failed for '{serial}' ({name_status:?})"),
-                None,
-            ));
-        }
-        let actual_avd = parse_avd_name_output(&name_lines.join("\n"));
-        if actual_avd.as_ref() != Some(expected_avd) {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                format!(
-                    "refusing to kill '{serial}': bound console belongs to AVD {:?}, not '{expected_avd}'",
-                    actual_avd.map(|s| s.to_string())
-                ),
-                Some("Re-resolve device inventory; another AVD rebound this console port."),
-            ));
-        }
+        Self::verify_console_avd(&mut reader, target, deadline)?;
         // A replacement can have the same AVD name. Recheck the transport
         // while holding this exact socket, without opening a second console.
         let devices = self.adb_devices(adb, deadline)?;
@@ -1869,6 +1849,47 @@ impl AndroidDriver {
                 None,
             ));
         }
+        Ok(reader)
+    }
+
+    fn verify_console_avd(
+        reader: &mut BufReader<TcpStream>,
+        target: &ResolvedEmulator,
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        let serial = &target.serial;
+        let expected_avd = &target.avd_name;
+        send_console_line(reader.get_mut(), "avd name", deadline)?;
+        let (name_lines, name_status) = read_console_response(reader, deadline);
+        if name_status != ConsoleStatus::Ok {
+            return Err(unconfirmed_err(
+                DriverErrorCode::CommandFailed,
+                format!("bound console AVD identity query failed for '{serial}' ({name_status:?})"),
+                None,
+            ));
+        }
+        let actual_avd = parse_avd_name_output(&name_lines.join("\n"));
+        if actual_avd.as_ref() != Some(expected_avd) {
+            return Err(err(
+                DriverErrorCode::IdentityMismatch,
+                format!(
+                    "refusing command for '{serial}': bound console belongs to AVD {:?}, not '{expected_avd}'",
+                    actual_avd.map(|s| s.to_string())
+                ),
+                Some("Re-resolve device inventory; another AVD rebound this console port."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn kill_bound_console(
+        &self,
+        adb: &Path,
+        target: &ResolvedEmulator,
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        let serial = &target.serial;
+        let mut reader = self.bind_console(adb, target, deadline)?;
         send_console_line(reader.get_mut(), "kill", deadline)?;
         let (kill_lines, kill_status) = read_console_response(&mut reader, deadline);
         if !matches!(kill_status, ConsoleStatus::Ok | ConsoleStatus::Eof) {
@@ -2391,44 +2412,17 @@ impl AndroidDriver {
             ));
         }
 
-        let load_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let mut load_args = dev.args();
-        load_args.extend([
-            "emu".to_owned(),
-            "avd".to_owned(),
-            "snapshot".to_owned(),
-            "load".to_owned(),
-            pin.qb_tag.to_string(),
-        ]);
-        let load_out = self.run_cmd(adb, load_args, None, 0, load_timeout, DEFAULT_STDIO_LIMIT)?;
-        let load_stdout = String::from_utf8_lossy(&load_out.stdout);
-        if load_out.status_code != Some(0) || load_stdout.contains("KO:") {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "adb emu avd snapshot load '{}' failed: {}",
-                    pin.qb_tag,
-                    sanitize_single_line(
-                        &format!(
-                            "{load_stdout} {}",
-                            String::from_utf8_lossy(&load_out.stderr)
-                        ),
-                        256
-                    )
-                ),
-                None,
-            ));
-        }
-        // A successful snapshot-load command has already dispatched a
-        // device-wide restore. Until boot completion is observed affirmatively,
-        // every polling failure must keep the lease in recovery.
-        self.wait_boot_completed(adb, dev, deadline)
-            .map_err(|mut error| {
-                error.ownership_unconfirmed = true;
-                error
+        let mut console = self.bind_console(adb, dev, deadline)?;
+        // Once load is dispatched, even a lost reply can mean the whole
+        // device was restored. Never reconnect or release on uncertain state.
+        let restored = self
+            .load_quick_boot(adb, dev, &mut console, &pin.qb_tag, deadline)
+            .map_err(|error| DriverError {
+                ownership_unconfirmed: true,
+                ..error
             })?;
         Ok(RestoreOutcome {
-            identity: dev.identity(),
+            identity: restored.identity(),
             files_restored: 0,
             total_bytes: 0,
             copy_stats: CopyStats::default(),
@@ -2437,6 +2431,68 @@ impl AndroidDriver {
             permissions,
             warnings,
         })
+    }
+
+    fn load_quick_boot(
+        &self,
+        adb: &Path,
+        dev: &ResolvedEmulator,
+        console: &mut BufReader<TcpStream>,
+        tag: &SafeSegment,
+        deadline: Instant,
+    ) -> DriverResult<ResolvedEmulator> {
+        let load_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
+        send_console_line(
+            console.get_mut(),
+            &format!("avd snapshot load {tag}"),
+            load_deadline,
+        )?;
+        let (_, status) = read_console_response(console, load_deadline);
+        if status != ConsoleStatus::Ok {
+            return Err(err(
+                if status == ConsoleStatus::Timeout {
+                    DriverErrorCode::Timeout
+                } else {
+                    DriverErrorCode::CommandFailed
+                },
+                format!("bound console snapshot load '{tag}' failed ({status:?})"),
+                None,
+            ));
+        }
+
+        // adbd may restart after the first post-load inventory. Poll by
+        // serial and bind each candidate to the original console socket.
+        loop {
+            let devices = self.adb_devices(adb, deadline)?;
+            if let Some(row) = devices
+                .into_iter()
+                .find(|d| d.serial == dev.serial && d.adb_state == "device")
+            {
+                let transport_id = row.transport_id.ok_or_else(|| {
+                    err(
+                        DriverErrorCode::IdentityMismatch,
+                        "restored emulator has no ADB transport ID",
+                        None,
+                    )
+                })?;
+                let candidate = ResolvedEmulator {
+                    transport_id,
+                    ..dev.clone()
+                };
+                Self::verify_console_avd(console, &candidate, deadline)?;
+                if self.is_boot_completed(adb, &candidate, deadline)?
+                    && self.adb_devices(adb, deadline)?.iter().any(|d| {
+                        d.serial == dev.serial
+                            && d.adb_state == "device"
+                            && d.transport_id.as_ref() == Some(&candidate.transport_id)
+                    })
+                {
+                    Self::verify_console_avd(console, &candidate, deadline)?;
+                    return Ok(candidate);
+                }
+            }
+            thread::sleep(remaining_budget(deadline, self.config.poll_interval)?);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

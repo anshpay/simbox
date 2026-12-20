@@ -117,3 +117,40 @@ pub fn paired_layout(root: &Path) -> PathBuf {
     .unwrap();
     avd
 }
+
+/// Serve one in-place load. A reconnect cannot satisfy the post-load queries.
+pub fn quick_boot_console(
+    listener: std::net::TcpListener,
+    tag: &'static str,
+    on_load: impl FnOnce() -> &'static str + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut commands = BufReader::new(stream.try_clone().unwrap()).lines();
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(
+            commands.next().unwrap().unwrap(),
+            format!("avd snapshot load {tag}")
+        );
+        let avd = on_load();
+        stream.write_all(b"OK\n").unwrap();
+        for command in commands {
+            assert_eq!(command.unwrap(), "avd name");
+            writeln!(stream, "{avd}\nOK").unwrap();
+        }
+    })
+}
+
+pub fn assert_no_console_connection(listener: std::net::TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

@@ -3511,8 +3511,8 @@ fn interrupted_fallback_restore_fences_reconciliation_until_repaired()
         .driver
         .with_container_io(Arc::new(InterruptedSwap(journal.clone())));
     {
-        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
-        let lease = writer.acquire_for_restore(
+        let mut writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let mut lease = writer.acquire_for_restore(
             &driver,
             &req.selector,
             RunId::new("restore")?,
@@ -3632,8 +3632,8 @@ fn restore_rollback_reports_original_error_when_cleanup_sync_also_fails()
     fs::write(&data, "old")?;
     let driver = f.driver.with_container_io(Arc::new(CleanupFailure));
     {
-        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
-        let lease = writer.acquire_for_restore(
+        let mut writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let mut lease = writer.acquire_for_restore(
             &driver,
             &req.selector,
             RunId::new("restore")?,
@@ -3702,8 +3702,8 @@ fn failed_restore_intent_sync_keeps_reopened_lease_fenced() -> Result<(), Box<dy
         .driver
         .with_container_io(Arc::new(FailedJournalSync(journal.clone())));
     {
-        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
-        let lease = writer.acquire_for_restore(
+        let mut writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let mut lease = writer.acquire_for_restore(
             &driver,
             &req.selector,
             RunId::new("restore")?,
@@ -3769,8 +3769,8 @@ fn failed_restore_republication_leaves_independent_recovery_evidence()
         journal: journal.clone(),
     }));
     {
-        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
-        let lease = writer.acquire_for_restore(
+        let mut writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let mut lease = writer.acquire_for_restore(
             &driver,
             &req.selector,
             RunId::new("restore")?,

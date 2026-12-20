@@ -168,7 +168,7 @@ impl Drivers {
             )
         })?;
         let selector = identity.selector();
-        let coordinator =
+        let mut coordinator =
             LeaseCoordinator::open_local(&home.join("driver-leases"), driver, &identity)?;
         let preflight = || {
             // Match the complete live binding, including the current Android transport.
@@ -267,7 +267,7 @@ impl Drivers {
                 strict_permissions,
             } => {
                 let store = container()?;
-                let lease =
+                let mut lease =
                     coordinator.acquire_for_restore(driver, &selector, preflight()?, deadline)?;
                 let result = remaining(deadline).and_then(|timeout| {
                     lease.restore(
