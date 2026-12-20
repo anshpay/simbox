@@ -228,6 +228,10 @@ pub struct DeviceRecord {
     pub state: String, // "running" | "frozen" | "stopped" | "offline" | "unauthorized"
     pub runtime: Option<String>,
     pub ownership_unconfirmed: bool,
+    /// The authoritative inventory contained another conflicting identity claim,
+    /// including claims filtered out before a usable device row was returned.
+    #[serde(default)]
+    pub identity_ambiguous: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1980,6 +1984,11 @@ mod container {
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
+        // `cow::mkdir` deliberately leaves directory durability to the caller.
+        // Sync every nested directory bottom-up before publishing the stage so
+        // a crash cannot expose a tree whose intermediate parents were never
+        // committed.
+        cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;
         Ok(stats)
     }
@@ -2055,6 +2064,7 @@ mod container {
         if escaped != manifest.escaped_paths.len() {
             return Err(violation("unexpected escaped path entries"));
         }
+        cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;
         Ok((manifest, stats))
     }

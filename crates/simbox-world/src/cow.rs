@@ -687,6 +687,23 @@ pub(crate) fn descend(root: &File, relative: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+/// Fsync a directory tree bottom-up. Directory creation and entry publication
+/// are separate operations, so syncing only the leaf containing a file does not
+/// make deeper parent names durable after a crash.
+pub(crate) fn sync_tree(root: &File) -> io::Result<()> {
+    fn sync_dir(dir: &File) -> io::Result<()> {
+        for name in names(dir)? {
+            if kind(dir, &name)? == FileType::Directory {
+                let child = subdir(dir, &name)?;
+                sync_dir(&child)?;
+            }
+        }
+        dir.sync_all()
+    }
+
+    sync_dir(root)
+}
+
 pub(crate) fn parent(root: &File, path: &Path) -> io::Result<File> {
     descend(
         root,

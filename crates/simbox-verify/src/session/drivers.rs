@@ -190,6 +190,12 @@ impl Drivers {
                     "device identity is absent or has changed",
                 )
             })?;
+            if row.identity_ambiguous {
+                return Err(DriverError::new(
+                    DriverErrorCode::IdentityAmbiguous,
+                    "device identity is ambiguous in the authoritative inventory",
+                ));
+            }
             if row.ownership_unconfirmed {
                 return Err(DriverError {
                     ownership_unconfirmed: true,

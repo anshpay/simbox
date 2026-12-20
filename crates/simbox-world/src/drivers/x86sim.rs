@@ -1982,6 +1982,7 @@ impl WorldDriver for X86SimDriver {
                 || freeze_scan.teardowns.contains_key(&uuid)
                 || freeze_scan.restores.contains(&uuid)
                 || freeze_scan.incomplete;
+            let identity_ambiguous = uuid_counts.get(uuid.as_str()).copied().unwrap_or(0) > 1;
             records.push(DeviceRecord {
                 identity: DeviceIdentity::X86Sim {
                     device_name: row.name.clone(),
@@ -1991,6 +1992,7 @@ impl WorldDriver for X86SimDriver {
                 state: normalize_device_state(&row.state, frozen),
                 runtime: row.runtime.clone(),
                 ownership_unconfirmed,
+                identity_ambiguous,
             });
         }
         Ok(records)
@@ -2497,6 +2499,12 @@ impl WorldDriver for X86SimDriver {
             )?;
             defaults_written = true;
         }
+        // Defaults are added after `restore_container` publishes the stage,
+        // so sync the complete tree again. This covers newly-created nested
+        // `Library/Preferences` directories before the live replacement is
+        // committed and the restore fence can be cleared.
+        let staged_fd = cow::subdir(&app_state_fd, stage_name.as_ref())?;
+        cow::sync_tree(&staged_fd)?;
 
         // x86sim has no standalone app termination command. Recheck the bound
         // device after staging and refuse to resume stale file descriptors.
@@ -2546,11 +2554,30 @@ impl WorldDriver for X86SimDriver {
                 Err(err) => {
                     // Either no rename happened or the original was rolled back.
                     // A rollback must also be durable before dropping the intent.
-                    self.container_io
+                    let mut original = err;
+                    if let Err(cleanup) = self
+                        .container_io
                         .sync_parent(&app_state_fd)
-                        .map_err(|e| unconfirmed(e.into()))?;
-                    clear_intent()?;
-                    return Err(err);
+                        .map_err(|e| unconfirmed(e.into()))
+                    {
+                        original.ownership_unconfirmed |= cleanup.ownership_unconfirmed;
+                        original.message.push_str(&format!(
+                            "; rollback directory sync failed while preserving original error: {cleanup}"
+                        ));
+                        if original.hint.is_none() {
+                            original.hint = cleanup.hint;
+                        }
+                    }
+                    if let Err(cleanup) = clear_intent() {
+                        original.ownership_unconfirmed |= cleanup.ownership_unconfirmed;
+                        original.message.push_str(&format!(
+                            "; restore-intent cleanup failed while preserving original error: {cleanup}"
+                        ));
+                        if original.hint.is_none() {
+                            original.hint = cleanup.hint;
+                        }
+                    }
+                    return Err(original);
                 }
             };
             // After exchange the stage name holds the old tree. Keep it until
@@ -2846,7 +2873,32 @@ impl WorldDriver for X86SimDriver {
             });
         }
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
-        let observation = match self.resolve_target_device(&rows, selector, &freeze_scan) {
+        // Reconciliation is the one narrowly scoped path allowed to clear an
+        // interrupted teardown. Authenticate the current inventory against the
+        // expected identity, then clear `.stopping` only after every recorded
+        // process generation has exited. A surviving generation keeps the
+        // recovery fence in place.
+        let mut effective_scan = freeze_scan.clone();
+        if let Some(expected) = expected.as_ref()
+            && let Some(record) = freeze_scan.teardowns.get(&expected.uuid)
+        {
+            let mut identity_scan = freeze_scan.clone();
+            identity_scan.teardowns.remove(&expected.uuid);
+            if let Ok(resolved) = self.resolve_target_device(&rows, selector, &identity_scan)
+                && resolved.state == "stopped"
+                && self.reconcile_teardown(
+                    &freeze_scan,
+                    &resolved.uuid,
+                    &resolved.device_name,
+                    &resolved.device_dir,
+                    &[],
+                )?
+            {
+                debug_assert_eq!(record.uuid, resolved.uuid);
+                effective_scan.teardowns.remove(&expected.uuid);
+            }
+        }
+        let observation = match self.resolve_target_device(&rows, selector, &effective_scan) {
             Ok(resolved) => {
                 let has_freeze_state = resolved.frozen_record.is_some()
                     || freeze_scan.has_intent_for(&resolved.uuid)
@@ -3085,7 +3137,7 @@ impl FreezeRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TeardownRecord {
     schema: u32,
@@ -3095,7 +3147,7 @@ struct TeardownRecord {
     pids: Vec<BoundPid>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FreezeJournalScan {
     teardowns: BTreeMap<String, TeardownRecord>,
     restores: BTreeSet<String>,
@@ -3982,6 +4034,21 @@ fn scan_freeze_journal_unlocked(freeze_dir: &Path) -> DriverResult<FreezeJournal
         if s == ".freeze.lock" || s.starts_with(".tmp-") {
             continue;
         }
+        if let Some(stem) = s.strip_suffix(".restoring-removal") {
+            // This marker is written before unlinking the restore intent. It
+            // remains recovery evidence if the unlink sync or any attempted
+            // republication fails. A confirmed marker is safe to ignore after
+            // the intent removal was durably synced.
+            if parse_canonical_uuid(stem).as_deref() == Some(stem)
+                && read_anchored_file(&dir, &name, MAX_FREEZE_RECORD_BYTES)
+                    .ok()
+                    .as_deref()
+                    != Some(b"confirmed\n")
+            {
+                scan.restores.insert(stem.to_owned());
+            }
+            continue;
+        }
         if let Some(stem) = s.strip_suffix(".restoring") {
             // Presence alone fences the device, even if the repair details are
             // damaged or unreadable. Never follow a journal symlink.
@@ -4112,6 +4179,11 @@ fn clear_restore_intent(
     filename: &str,
     intent: &[u8],
 ) -> DriverResult<()> {
+    // Keep independent evidence across the visibility window between unlink
+    // and directory-sync. If the original intent cannot be republished, this
+    // marker still fences recovery when the filesystem becomes readable again.
+    let pending = format!("{filename}-removal");
+    atomic_write_private(dir, &pending, intent)?;
     rfs::unlinkat(dir, filename, AtFlags::empty()).map_err(io::Error::from)?;
     if let Err(sync) = io.sync_journal(dir) {
         // An unlink is immediately visible even if it failed to persist.
@@ -4120,11 +4192,20 @@ fn clear_restore_intent(
         failure.message = "failed to sync restore intent removal".into();
         if let Err(republish) = atomic_write_private(dir, filename, intent) {
             failure.hint = Some(format!(
-                "Could not confirm republication of {filename} ({republish}). Verify the container and journal before reconciliation."
+                "Could not confirm republication of {filename} ({republish}); {pending} remains as recovery evidence. Verify the container and journal before reconciliation."
             ));
+        } else {
+            // The original fence is back in place, so the independent marker
+            // is no longer needed for this failed removal attempt.
+            let _ = rfs::unlinkat(dir, pending.as_str(), AtFlags::empty());
         }
         return Err(failure);
     }
+    // The primary intent removal is durable. Mark the independent evidence as
+    // confirmed before best-effort cleanup. If cleanup itself is interrupted,
+    // a confirmed marker is harmless and will not fence a later reconciliation.
+    atomic_write_private(dir, &pending, b"confirmed\n")?;
+    let _ = rfs::unlinkat(dir, pending.as_str(), AtFlags::empty());
     Ok(())
 }
 

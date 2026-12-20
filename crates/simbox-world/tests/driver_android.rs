@@ -1626,6 +1626,59 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     assert_eq!(sym_err.code, DriverErrorCode::ContainerViolation);
 }
 
+#[test]
+fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
+    fs::write(tmp.path().join("guest/files/data"), b"original").unwrap();
+    let capture = driver
+        .capture(&store, &capture_request(Some("qb-recovery")))
+        .unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.devices[0].boot_completed = false;
+    }
+
+    let identity = pixel_selector("emulator-5554")
+        .expected_identity
+        .clone()
+        .unwrap();
+    let root = tmp.path().join("driver-leases");
+    let mut request = restore_request(capture.snapshot_digest);
+    request.timeout = Duration::from_millis(20);
+    request.quiesce_timeout = Duration::from_millis(20);
+    {
+        let writer = LeaseCoordinator::open_local(&root, &driver, &identity).unwrap();
+        let lease = writer
+            .acquire_for_restore(
+                &driver,
+                &request.selector,
+                RunId::new("restore").unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        let error = lease.restore(&store, &request).unwrap_err();
+        assert_eq!(error.code, DriverErrorCode::Timeout);
+        assert!(error.ownership_unconfirmed);
+    }
+
+    let recovery = LeaseCoordinator::open_local(&root, &driver, &identity).unwrap();
+    assert!(matches!(
+        recovery.snapshot().unwrap().state,
+        SlotState::Recovering(_)
+    ));
+    assert!(
+        recovery
+            .reconcile_recovering(&driver, &request.selector, deadline())
+            .is_err()
+    );
+    assert!(matches!(
+        recovery.snapshot().unwrap().state,
+        SlotState::Recovering(_)
+    ));
+}
+
 // ============================================================================
 // 4. Non-debuggable refusal, real BrokenPipe diagnostics, ambiguous/mismatched
 //    serials, invalid package names, and symlink/traversal/hard-link rejection

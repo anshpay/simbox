@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fs, io,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     panic::{AssertUnwindSafe, catch_unwind, panic_any},
     path::{Path, PathBuf},
     sync::{
@@ -3606,6 +3606,32 @@ fn fallback_restore_clears_intent_after_synced_commit_or_rollback()
 }
 
 #[test]
+fn restore_rollback_reports_original_error_when_cleanup_sync_also_fails() {
+    struct CleanupFailure;
+    impl ContainerIo for CleanupFailure {
+        fn try_exchange(&self, parent: &fs::File, staged: &str, _: &str) -> io::Result<bool> {
+            // Move the stage away so the fallback replacement fails after the
+            // live tree has been backed up, while rollback can still succeed.
+            rustix::fs::renameat(parent, staged, parent, "unavailable")?;
+            Ok(false)
+        }
+
+        fn sync_parent(&self, _: &fs::File) -> io::Result<()> {
+            Err(io::Error::other("injected rollback sync failure"))
+        }
+    }
+
+    let f = Fixture::new("stopped");
+    let req = f.restore_request();
+    let driver = f.driver.with_container_io(Arc::new(CleanupFailure));
+    let error = driver.restore(&f.store, &req).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::IoError);
+    assert!(error.message.contains("rolled back cleanly"));
+    assert!(error.message.contains("rollback directory sync failed"));
+    assert!(error.ownership_unconfirmed);
+}
+
+#[test]
 fn failed_restore_intent_sync_keeps_reopened_lease_fenced() -> Result<(), Box<dyn std::error::Error>>
 {
     struct FailedJournalSync(PathBuf);
@@ -3664,6 +3690,75 @@ fn failed_restore_intent_sync_keeps_reopened_lease_fenced() -> Result<(), Box<dy
     ));
     fs::remove_file(&journal)?;
     fs::File::open(journal.parent().ok_or("freeze directory")?)?.sync_all()?;
+    recovery.reconcile_recovering(&driver, &req.selector, deadline())?;
+    assert_eq!(recovery.snapshot()?.state, SlotState::Idle);
+    Ok(())
+}
+
+#[test]
+fn failed_restore_republication_leaves_independent_recovery_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct FailedRemoval {
+        journal: PathBuf,
+    }
+    impl ContainerIo for FailedRemoval {
+        fn try_exchange(&self, _: &fs::File, _: &str, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn sync_parent(&self, parent: &fs::File) -> io::Result<()> {
+            parent.sync_all()
+        }
+
+        fn sync_journal(&self, _: &fs::File) -> io::Result<()> {
+            let dir = self
+                .journal
+                .parent()
+                .ok_or_else(|| io::Error::other("journal parent"))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o500))?;
+            Err(rustix::io::Errno::IO.into())
+        }
+    }
+
+    let f = Fixture::new("stopped");
+    let req = f.restore_request();
+    let identity = req.selector.expected_identity.as_ref().ok_or("identity")?;
+    let root = f.env.simbox_home.join("driver-leases");
+    let journal = f.record_path().with_extension("restoring");
+    let freeze_dir = journal.parent().ok_or("freeze directory")?.to_path_buf();
+    let driver = f.driver.with_container_io(Arc::new(FailedRemoval {
+        journal: journal.clone(),
+    }));
+    {
+        let writer = LeaseCoordinator::open_local(&root, &driver, identity)?;
+        let lease = writer.acquire_for_restore(
+            &driver,
+            &req.selector,
+            RunId::new("restore")?,
+            deadline(),
+        )?;
+        let error = lease.restore(&f.store, &req).unwrap_err();
+        assert!(error.ownership_unconfirmed);
+    }
+
+    assert!(!journal.exists());
+    let marker = freeze_dir.join(format!("{UUID_A}.restoring-removal"));
+    assert!(marker.is_file(), "independent recovery marker must remain");
+    fs::set_permissions(&freeze_dir, fs::Permissions::from_mode(0o700))?;
+
+    let recovery = LeaseCoordinator::open_local(&root, &driver, identity)?;
+    assert!(
+        recovery
+            .reconcile_recovering(&driver, &req.selector, deadline())
+            .is_err()
+    );
+    assert!(matches!(
+        recovery.snapshot()?.state,
+        SlotState::Recovering(_)
+    ));
+
+    fs::remove_file(&marker)?;
+    fs::File::open(&freeze_dir)?.sync_all()?;
     recovery.reconcile_recovering(&driver, &req.selector, deadline())?;
     assert_eq!(recovery.snapshot()?.state, SlotState::Idle);
     Ok(())

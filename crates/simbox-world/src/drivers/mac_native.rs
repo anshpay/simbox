@@ -1061,6 +1061,7 @@ impl WorldDriver for MacNativeDriver {
                     state,
                     runtime: dev.runtime,
                     ownership_unconfirmed: false,
+                    identity_ambiguous: false,
                 }
             })
             .collect())

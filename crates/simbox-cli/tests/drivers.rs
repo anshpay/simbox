@@ -434,6 +434,109 @@ fn duplicate_inventory_claims_are_identity_errors() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn filtered_conflicting_uuid_claims_stay_identity_ambiguous_in_cli_and_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
+    let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
+    let identity = listing["devices"][0]["identity"].to_string();
+    fs::write(
+        root.join("inventory"),
+        json!({"schema":1, "phones":[
+            {"name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","state":"stopped"},
+            {"name":"Sibling","uuid":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","udid":"11111111-2222-4333-8444-555555555555","path":"/tmp/not-an-x86sim-device","state":"stopped"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let cli_error = cli(root, &["driver", "teardown", "--identity", &identity], 2);
+    assert_eq!(cli_error["code"], "identity_ambiguous");
+    assert_eq!(cli_error["ownership_unconfirmed"], false);
+
+    let replies = rpc(
+        root,
+        &[(
+            "driver_teardown",
+            json!({"identity":serde_json::from_str::<Value>(&identity).unwrap()}),
+        )],
+    );
+    assert_eq!(replies[0]["isError"], true);
+    assert_eq!(
+        replies[0]["structuredContent"]["code"],
+        "identity_ambiguous"
+    );
+    assert_eq!(
+        replies[0]["structuredContent"]["ownership_unconfirmed"],
+        false
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn reconcile_clears_interrupted_x86sim_stop_after_recorded_generations_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    x86sim_fixture(root);
+    let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
+    let identity = listing["devices"][0]["identity"].clone();
+    let identity_text = identity.to_string();
+
+    // Leave a real lease journal in the active state, then publish the same
+    // durable stop record a crashed teardown would have left behind.
+    cli(
+        root,
+        &[
+            "driver",
+            "restore",
+            "--identity",
+            &identity_text,
+            "--bundle-id",
+            "com.example.app",
+            "--snapshot-digest",
+            &"a".repeat(64),
+        ],
+        2,
+    );
+    let lease_journal = fs::read_dir(root.join("home/driver-leases"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entries = fs::read_to_string(&lease_journal).unwrap();
+    fs::write(
+        &lease_journal,
+        entries.split_inclusive('\n').next().unwrap(),
+    )
+    .unwrap();
+    let freeze = root.join("home/x86sim/freeze");
+    fs::create_dir_all(&freeze).unwrap();
+    let uuid = identity["uuid"].as_str().unwrap();
+    fs::write(
+        freeze.join(format!("{uuid}.stopping")),
+        json!({
+            "schema":1,
+            "uuid":uuid,
+            "device_name":"Phone",
+            "device_dir":identity["device_dir"],
+            "pids":[{"pid":999999,"starttime_ticks":1}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reconciled = cli(
+        root,
+        &["driver", "reconcile", "--identity", &identity_text],
+        0,
+    );
+    assert_eq!(reconciled["reconcile"]["kind"], "x86_sim");
+    assert!(!freeze.join(format!("{uuid}.stopping")).exists());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn exhausted_journal_after_release_exits_two_without_reconciliation() {
     use simbox_verify::session::drivers::Sha256Digest;
 
