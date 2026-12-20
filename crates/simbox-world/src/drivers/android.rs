@@ -45,6 +45,7 @@ use crate::cow;
 
 const ENROLLED_ROOTS: [&str; 3] = ["databases", "shared_prefs", "files"];
 const DEFAULT_STDIO_LIMIT: usize = 256 * 1024;
+// Allow bounded framing (headers, padding and terminators) beyond the file data cap.
 const TAR_STREAM_LIMIT: usize = MAX_SIMSTATE_DATA_BYTES as usize + 8 * 1024 * 1024;
 const MAX_APK_CENTRAL_DIR_BYTES: usize = 8 * 1024 * 1024;
 const MAX_APK_XML_BYTES: usize = 4 * 1024 * 1024;
@@ -2019,7 +2020,6 @@ impl AndroidDriver {
         self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
         self.probe_run_as(adb, dev, &req.bundle_id, deadline)?;
 
-        let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
         let mut enrolled_dirs = Vec::with_capacity(3);
         for root in ["databases", "shared_prefs", "files"] {
             if self.run_as_test_exists(adb, dev, &req.bundle_id, root, deadline)? {
@@ -2043,11 +2043,12 @@ impl AndroidDriver {
             "-".to_owned(),
         ]);
         args.extend(enrolled_dirs.into_iter().map(str::to_owned));
+        let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
         let out = self.run_cmd(adb, args, None, 0, timeout, TAR_STREAM_LIMIT)?;
         if out.stdout_truncated {
             return Err(err(
                 DriverErrorCode::ContainerViolation,
-                "Android app container tar stream exceeded maximum size limit (64 MiB)",
+                "Android app container tar stream exceeded the encoded archive limit",
                 Some("Reduce app data size or use Quick Boot checkpoints."),
             ));
         }
@@ -2369,10 +2370,10 @@ impl AndroidDriver {
         self.probe_run_as(adb, dev, pkg, deadline)?;
 
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
-        if tar_bytes.len() > MAX_SIMSTATE_DATA_BYTES as usize {
+        if tar_bytes.len() > TAR_STREAM_LIMIT {
             return Err(err(
                 DriverErrorCode::ContainerViolation,
-                "encoded Android restore archive exceeds 64 MiB stdin cap",
+                "Android restore tar stream exceeded the encoded archive limit",
                 None,
             ));
         }
@@ -2417,7 +2418,7 @@ impl AndroidDriver {
                 args
             },
             Some(tar_bytes.clone()),
-            MAX_SIMSTATE_DATA_BYTES as usize,
+            TAR_STREAM_LIMIT,
             stream_timeout,
             DEFAULT_STDIO_LIMIT,
         );
@@ -2447,7 +2448,7 @@ impl AndroidDriver {
                         args
                     },
                     Some(tar_bytes),
-                    MAX_SIMSTATE_DATA_BYTES as usize,
+                    TAR_STREAM_LIMIT,
                     retry_timeout,
                     DEFAULT_STDIO_LIMIT,
                 )
@@ -2839,6 +2840,35 @@ fn read_console_response(
             Err(_) => return (lines, ConsoleStatus::Error),
         }
     }
+}
+
+fn reap_on_exit(mut child: Child) -> DriverResult<()> {
+    // Keep ownership until the waiter exists so thread creation failure can still
+    // follow the failed-boot cleanup path.
+    let (sender, receiver) = std::sync::mpsc::channel::<Child>();
+    let waiter = thread::Builder::new()
+        .name("android-emulator-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+            }
+        });
+    if let Err(error) = waiter {
+        let _ = terminate_process_group_and_reap(&mut child);
+        return Err(unconfirmed_err(
+            DriverErrorCode::CommandFailed,
+            format!("failed to start emulator reaper: {error}"),
+            None,
+        ));
+    }
+    sender.send(child).map_err(|mut error| {
+        let _ = terminate_process_group_and_reap(&mut error.0);
+        unconfirmed_err(
+            DriverErrorCode::CommandFailed,
+            "emulator reaper disconnected",
+            None,
+        )
+    })
 }
 
 fn terminate_process_group_and_reap(child: &mut Child) -> bool {
@@ -3335,6 +3365,9 @@ impl WorldDriver for AndroidDriver {
                         .is_boot_completed(&adb, found, deadline)
                         .unwrap_or(false)
                     {
+                        if let Some(child) = spawned_child {
+                            reap_on_exit(child)?;
+                        }
                         return Ok(BootOutcome {
                             identity: found.identity(),
                             transition: LifecycleTransition::Booted,
@@ -3661,7 +3694,12 @@ impl WorldDriver for AndroidDriver {
 
         // Poll until `(serial, transport_id)` disappears from `adb devices -l`.
         loop {
-            let check_inv = self.scan_adb_inventory(&adb, deadline)?;
+            let check_inv =
+                self.scan_adb_inventory(&adb, deadline)
+                    .map_err(|error| DriverError {
+                        ownership_unconfirmed: true,
+                        ..error
+                    })?;
             let still_present = check_inv
                 .resolved
                 .iter()
@@ -5014,4 +5052,23 @@ fn build_android_restore_tar(
     // Two 512-byte zero blocks terminate the tar archive.
     tar.resize(tar.len() + 1024, 0);
     Ok((tar, digests))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::test_kill_process;
+
+    #[test]
+    fn successful_launch_reaper_collects_exited_child() -> Result<(), Box<dyn std::error::Error>> {
+        let child = Command::new("/bin/true").process_group(0).spawn()?;
+        let pid = Pid::from_raw(child.id() as i32).ok_or("invalid child PID")?;
+        reap_on_exit(child)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while test_kill_process(pid).is_ok() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+        Ok(())
+    }
 }

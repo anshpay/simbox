@@ -24,10 +24,11 @@ use simbox_kernel::{
 use simbox_world::{
     WorldStore,
     drivers::{
-        BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
-        DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode, DriverReadiness,
-        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
-        TeardownLeaseError, TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
+        BootRequest, CaptureOutcome, CaptureRequest, CommandOutput, CommandSpec,
+        ConsistencyBoundary, DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode,
+        DriverReadiness, DriverRegistry, LeaseCoordinator, LifecycleTransition,
+        MAX_SIMSTATE_DATA_BYTES, RestoreRequest, SlotBinding, TeardownLeaseError, TeardownMode,
+        TeardownRequest, ToolRunner, WorldDriver,
         android::{AndroidDriver, AndroidDriverConfig, is_valid_android_package},
     },
 };
@@ -378,6 +379,7 @@ struct FakeAndroidState {
     attach_on_launch: Option<FakeDevice>,
     /// Count of `emu kill` invocations
     kill_calls: usize,
+    fail_inventory: bool,
 }
 
 struct FakeAndroidRunner {
@@ -451,6 +453,9 @@ impl ToolRunner for FakeAndroidRunner {
             "adb" => match args.as_slice() {
                 ["version"] => ok_out("Android Debug Bridge version 1.0.41\nVersion 35.0.2\n"),
                 ["devices", "-l"] => {
+                    if s.fail_inventory {
+                        return err_out(1, "inventory unavailable");
+                    }
                     if let Some(original) = s.replace_apk_on_inventory.take() {
                         let replacement = original.with_extension("replacement");
                         write_test_apk(&replacement, "com.example.other", true);
@@ -524,8 +529,8 @@ impl ToolRunner for FakeAndroidRunner {
                     if !s.debuggable_pkgs.contains(*pkg) {
                         return err_out(1, format!("run-as: package not debuggable: {pkg}\n"));
                     }
-                    if let Some(custom) = &s.override_capture_tar {
-                        return ok_out(custom.clone());
+                    if let Some(custom) = s.override_capture_tar.take() {
+                        return ok_out(custom);
                     }
                     let root = s.guest_data_dir.as_ref().unwrap();
                     let bytes = tar_dir_to_bytes(root, roots);
@@ -556,6 +561,7 @@ impl ToolRunner for FakeAndroidRunner {
                     }
                     let root = s.guest_data_dir.as_ref().unwrap();
                     let stdin = spec.stdin.as_deref().unwrap_or_default();
+                    assert!(stdin.len() <= spec.max_stdin_bytes);
                     extract_tar_into(stdin, &root.join(stage));
                     ok_out("")
                 }
@@ -1755,35 +1761,36 @@ fn non_debuggable_refusal_and_invalid_package_and_ambiguous_serials() {
     assert_eq!(amb.code, DriverErrorCode::IdentityAmbiguous);
 }
 
+fn capture_archive(
+    driver: &AndroidDriver,
+    state: &Mutex<FakeAndroidState>,
+    store: &WorldStore,
+    tar: Vec<u8>,
+) -> DriverResult<CaptureOutcome> {
+    state.lock().unwrap().override_capture_tar = Some(tar);
+    let result = driver.capture(store, &capture_request(None));
+    assert!(
+        state.lock().unwrap().override_capture_tar.is_none(),
+        "exec-out run-as tar did not consume the fixture"
+    );
+    result
+}
+
+fn archive_fixture(tmp: &Path) -> (AndroidDriver, Arc<Mutex<FakeAndroidState>>, WorldStore) {
+    let (driver, state, store) = fixture(tmp);
+    fs::create_dir_all(tmp.join("guest/files")).unwrap();
+    fs::create_dir_all(tmp.join("guest/databases")).unwrap();
+    let mut valid = Vec::new();
+    append_tar_entry(&mut valid, "files/test", b'0', b"bytes", "");
+    finish_tar(&mut valid);
+    capture_archive(&driver, &state, &store, valid).unwrap();
+    (driver, state, store)
+}
+
 #[test]
 fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots() {
     let tmp = tempfile::tempdir().unwrap();
-    let id = DeviceIdentity::Android {
-        avd_name: seg("pixel9"),
-        serial: "emulator-5554".to_owned(),
-        transport_id: Some("1".to_owned()),
-    };
-    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
-        has_adb: true,
-        has_emulator: true,
-        accel_ok: true,
-        devices: vec![FakeDevice {
-            serial: "emulator-5554".to_owned(),
-            avd: "pixel9".to_owned(),
-            transport_id: Some("1".to_owned()),
-            adb_state: "device".to_owned(),
-            boot_completed: true,
-        }],
-        debuggable_pkgs: BTreeSet::from([BUNDLE.to_owned()]),
-        ..Default::default()
-    });
-    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
-    let store = WorldStore::open(tmp.path().join("store")).unwrap();
-    let sel = DeviceSelector {
-        name: seg("pixel9"),
-        expected_identity: Some(id),
-    };
-
+    let (driver, state, store) = archive_fixture(tmp.path());
     let cases: [(&str, u8, &[u8], &str); 7] = [
         ("databases/escape", b'2', b"", "/etc/passwd"),
         ("databases/hardlink", b'1', b"", "databases/app.db"),
@@ -1798,20 +1805,7 @@ fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots(
         let mut tar = Vec::new();
         append_tar_entry(&mut tar, name, typeflag, data, linkname);
         finish_tar(&mut tar);
-        state.lock().unwrap().override_capture_tar = Some(tar);
-        let err = driver
-            .capture(
-                &store,
-                &CaptureRequest {
-                    selector: sel.clone(),
-                    bundle_id: BUNDLE.to_owned(),
-                    epoch_ms: 1,
-                    device_snapshot_tag: None,
-                    quiesce_timeout: TIMEOUT,
-                    timeout: TIMEOUT,
-                },
-            )
-            .unwrap_err();
+        let err = capture_archive(&driver, &state, &store, tar).unwrap_err();
         assert_eq!(
             err.code,
             DriverErrorCode::ContainerViolation,
@@ -1820,20 +1814,7 @@ fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots(
     }
 
     // Empty tar stream (broken exec-out) is also rejected fail-closed!
-    state.lock().unwrap().override_capture_tar = Some(vec![]);
-    let empty_err = driver
-        .capture(
-            &store,
-            &CaptureRequest {
-                selector: sel,
-                bundle_id: BUNDLE.to_owned(),
-                epoch_ms: 1,
-                device_snapshot_tag: None,
-                quiesce_timeout: TIMEOUT,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap_err();
+    let empty_err = capture_archive(&driver, &state, &store, vec![]).unwrap_err();
     assert_eq!(empty_err.code, DriverErrorCode::ContainerViolation);
 }
 
@@ -2610,17 +2591,15 @@ fn avd_inventory_requires_matching_abi_and_complete_boot_files() {
 #[test]
 fn malformed_pax_record_lengths_are_refused_without_panicking() {
     let tmp = tempfile::tempdir().unwrap();
-    let (driver, state, store) = fixture(tmp.path());
+    let (driver, state, store) = archive_fixture(tmp.path());
     for len in [usize::MAX, 0, 1, 2, 3, 4] {
         let mut tar = Vec::new();
         let records = format!("6 x=a\n{len} path=files/test\n");
         append_tar_entry(&mut tar, "PaxHeader", b'x', records.as_bytes(), "");
         append_tar_entry(&mut tar, "files/test", b'0', b"bytes", "");
         finish_tar(&mut tar);
-        state.lock().unwrap().override_capture_tar = Some(tar);
         assert_eq!(
-            driver
-                .capture(&store, &capture_request(None))
+            capture_archive(&driver, &state, &store, tar)
                 .unwrap_err()
                 .code,
             DriverErrorCode::ContainerViolation
@@ -2762,4 +2741,56 @@ fn bound_console_refuses_same_name_replacement_and_unterminated_overflow() {
         }
         assert_eq!(state.lock().unwrap().kill_calls, 0);
     }
+}
+
+#[test]
+fn acknowledged_kill_with_failed_inventory_leaves_ownership_unconfirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let serial = format!("emulator-{}", listener.local_addr().unwrap().port());
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        devices: vec![pixel_device(&serial)],
+        ..Default::default()
+    });
+    let mut cfg = test_config(tmp.path());
+    cfg.console_shutdown_enabled = true;
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, cfg);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "kill");
+        state.lock().unwrap().fail_inventory = true;
+        stream.write_all(b"OK\n").unwrap();
+    });
+    let error = driver.teardown(&teardown_request(&serial)).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code, DriverErrorCode::CommandFailed);
+    assert!(error.message.contains("inventory unavailable"));
+    assert!(error.ownership_unconfirmed);
+}
+
+#[test]
+fn mode_a_restores_maximum_payload_with_tar_framing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, _, store) = fixture(tmp.path());
+    let dir = tmp.path().join("guest/files");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("payload.bin");
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(MAX_SIMSTATE_DATA_BYTES)
+        .unwrap();
+    let mut capture = capture_request(None);
+    capture.timeout = Duration::from_secs(120);
+    let cap = driver.capture(&store, &capture).unwrap();
+    fs::remove_file(&file).unwrap();
+    let mut restore = restore_request(cap.snapshot_digest);
+    restore.timeout = capture.timeout;
+    driver.restore(&store, &restore).unwrap();
+    assert_eq!(fs::metadata(file).unwrap().len(), MAX_SIMSTATE_DATA_BYTES);
 }

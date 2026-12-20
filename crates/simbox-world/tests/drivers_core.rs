@@ -348,8 +348,14 @@ fn offline_stubs_have_no_steps_and_no_effects() {
         ));
         assert!(r.licensing_notice.is_some());
     }
+    // The live Android driver may be ready on an SDK-equipped host.
+    let offline = DriverRegistry::from_drivers(vec![
+        Box::new(mac_native::MacNativeDriver::new_default()),
+        Box::new(x86sim::X86SimDriver::new_default()),
+    ])
+    .unwrap();
     assert_eq!(
-        route(&registry, Boot, &PolicyConfig::default()),
+        route(&offline, Boot, &PolicyConfig::default()),
         Err(DriverErrorCode::MissingCapability)
     );
 }
