@@ -1,0 +1,388 @@
+//! Read only the QCOW2 v2/v3 standard-cluster subset used by Android.
+//! See QEMU docs/interop/qcow2.rst (header, snapshots and cluster mapping).
+//! The active tree, refcounts and snapshot directory can all change after save.
+
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    os::unix::fs::{FileExt, MetadataExt},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use super::{
+    DriverResult, SafeSegment, Sha256Digest, lexical_path, remaining_budget,
+    unsupported_checkpoint as invalid,
+};
+
+const COPIED: u64 = 1 << 63;
+const OFFSET: u64 = 0x00ff_ffff_ffff_fe00;
+const ZERO: u64 = 1;
+
+// Fixed-width, big-endian fields. Offsets below are local to the structure.
+fn field<const N: usize>(buf: &[u8], at: usize) -> DriverResult<[u8; N]> {
+    buf.get(at..at + N)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(invalid)
+}
+fn u32_at(buf: &[u8], at: usize) -> DriverResult<u32> {
+    Ok(u32::from_be_bytes(field(buf, at)?))
+}
+fn u64_at(buf: &[u8], at: usize) -> DriverResult<u64> {
+    Ok(u64::from_be_bytes(field(buf, at)?))
+}
+
+struct Reader<'a> {
+    file: &'a File,
+    len: u64,
+    deadline: Instant,
+}
+
+impl<'a> Reader<'a> {
+    fn new(file: &'a File, deadline: Instant) -> DriverResult<Self> {
+        let meta = file.metadata()?;
+        if meta.nlink() != 1 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            file,
+            len: meta.len(),
+            deadline,
+        })
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> DriverResult<()> {
+        remaining_budget(self.deadline, Duration::MAX)?;
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(invalid());
+        }
+        self.file.read_exact_at(buf, offset).map_err(|_| invalid())
+    }
+
+    fn header(&self, paired: Option<&Path>) -> DriverResult<Header> {
+        let mut h = [0; 104];
+        self.read(0, &mut h)?;
+        let version = u32_at(&h, 4)?;
+        let bits = u32_at(&h, 20)?;
+        let size = u64_at(&h, 24)?;
+        if &h[..4] != b"QFI\xfb"
+            || !matches!(version, 2 | 3)
+            || !(9..=21).contains(&bits)
+            || size == 0
+            || size % 512 != 0
+            || u32_at(&h, 32)? != 0
+        {
+            return Err(invalid());
+        }
+        let cluster = 1u64 << bits;
+        let mut first = vec![0; cluster as usize];
+        self.read(0, &mut first)?;
+        if first[..h.len()] != h {
+            return Err(invalid());
+        }
+        let start = if version == 3 {
+            // No incompatible, compatible or autoclear features (including
+            // external data, encryption, compression types and extended L2).
+            let length = u32_at(&h, 100)? as usize;
+            if h[72..96] != [0; 24]
+                || u32_at(&h, 96)? > 6
+                || !matches!(length, 104 | 112)
+                || first[104..length].iter().any(|&b| b != 0)
+            {
+                return Err(invalid());
+            }
+            length
+        } else {
+            72
+        };
+        let off = u64_at(&h, 8)?;
+        let len = u32_at(&h, 16)? as u64;
+        let end = if len == 0 {
+            if off != 0 {
+                return Err(invalid());
+            }
+            cluster as usize
+        } else {
+            let expected = paired.ok_or_else(invalid)?;
+            if len > 1023
+                || off < start as u64
+                || off % 8 != 0
+                || off.checked_add(len).is_none_or(|end| end > cluster)
+            {
+                return Err(invalid());
+            }
+            let name = std::str::from_utf8(&first[off as usize..(off + len) as usize])
+                .map_err(|_| invalid())?;
+            verify_backing(Path::new(name), expected)?;
+            off as usize
+        };
+        let qcow_base = backing_format(&first[start..end], len > 0)?;
+        Ok(Header {
+            version,
+            cluster,
+            size,
+            qcow_base,
+            has_backing: len != 0,
+            count: u32_at(&h, 60)?,
+            table: u64_at(&h, 64)?,
+        })
+    }
+
+    fn find(&self, h: &Header, tag: &SafeSegment) -> DriverResult<Snapshot> {
+        h.check_cluster(h.table)?;
+        if !(1..=65536).contains(&h.count) {
+            return Err(invalid());
+        }
+        let mut found = None;
+        let mut pos = h.table;
+        for _ in 0..h.count {
+            let mut record = [0; 40];
+            self.read(pos, &mut record)?;
+            let id_len = u16::from_be_bytes(field(&record, 12)?) as usize;
+            let name_len = u16::from_be_bytes(field(&record, 14)?) as usize;
+            let extra = u32_at(&record, 36)? as usize;
+            if !matches!(extra, 0 | 8 | 16 | 24) || id_len > 1024 || name_len > 1024 {
+                return Err(invalid());
+            }
+            let mut data = vec![0; extra + id_len + name_len];
+            self.read(pos + 40, &mut data)?;
+            pos = (pos + 40 + data.len() as u64).next_multiple_of(8);
+            if pos - h.table > 64 * 1024 * 1024 {
+                return Err(invalid());
+            }
+            let name = &data[extra + id_len..];
+            let id = &data[extra..extra + id_len];
+            if name.contains(&0) || id.contains(&0) || (id == tag.as_str().as_bytes() && name != id)
+            {
+                return Err(invalid());
+            }
+            if name == tag.as_str().as_bytes() {
+                if found.is_some() {
+                    return Err(invalid());
+                }
+                found = Some(Snapshot {
+                    l1: u64_at(&record, 0)?,
+                    entries: u32_at(&record, 8)?,
+                    vm_size: if extra >= 8 {
+                        u64_at(&data, 0)?
+                    } else {
+                        u32_at(&record, 32)? as u64
+                    },
+                    size: if extra >= 16 {
+                        u64_at(&data, 8)?
+                    } else {
+                        h.size
+                    },
+                });
+            }
+        }
+        found.ok_or_else(invalid)
+    }
+}
+
+fn verify_backing(path: &Path, expected: &Path) -> DriverResult<()> {
+    if path.as_os_str() == expected.file_name().ok_or_else(invalid)? {
+        return Ok(());
+    }
+    if !path.is_absolute() || lexical_path(path)? != expected {
+        return Err(invalid());
+    }
+    // Unlike protobuf metadata, QEMU opens this path. A cancelled prefix
+    // (link/..) could jump outside the AVD. Only allow parent steps through
+    // directories already traversed with O_NOFOLLOW.
+    let parent = expected.parent().ok_or_else(invalid)?;
+    let mut prefix = std::path::PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            if !parent.starts_with(&prefix) || !prefix.pop() {
+                return Err(invalid());
+            }
+        } else {
+            prefix.push(part);
+        }
+    }
+    Ok(())
+}
+
+// Header extensions are padded to eight bytes. Only understand an explicit
+// backing format and the descriptive feature-name table.
+fn backing_format(mut bytes: &[u8], has_backing: bool) -> DriverResult<bool> {
+    let mut format = None;
+    while !bytes.is_empty() {
+        let kind = u32_at(bytes, 0)?;
+        let length = u32_at(bytes, 4)? as usize;
+        bytes = &bytes[8..];
+        let value = bytes.get(..length).ok_or_else(invalid)?;
+        match kind {
+            0 if length == 0 => break,
+            0x6803_f857 if length.is_multiple_of(48) => (),
+            0xe279_2aca if has_backing && format.is_none() => {
+                format = Some(match value {
+                    b"raw" => false,
+                    b"qcow2" => true,
+                    _ => return Err(invalid()),
+                })
+            }
+            _ => return Err(invalid()),
+        }
+        bytes = bytes
+            .get(length.next_multiple_of(8)..)
+            .ok_or_else(invalid)?;
+    }
+    Ok(format.unwrap_or(false))
+}
+
+struct Header {
+    version: u32,
+    cluster: u64,
+    size: u64,
+    qcow_base: bool,
+    has_backing: bool,
+    count: u32,
+    table: u64,
+}
+
+impl Header {
+    fn check_cluster(&self, off: u64) -> DriverResult<()> {
+        if off == 0 || off & !OFFSET != 0 || !off.is_multiple_of(self.cluster) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+struct Snapshot {
+    l1: u64,
+    entries: u32,
+    size: u64,
+    vm_size: u64,
+}
+
+impl Snapshot {
+    fn hash(&self, r: &Reader<'_>, h: &Header, hash: &mut Sha256) -> DriverResult<()> {
+        h.check_cluster(self.l1)?;
+        let coverage = h.cluster * (h.cluster / 8);
+        // VM state may occupy mappings beyond the guest disk (Android stores
+        // it on cache.img). Walk the entire saved L1, including those entries.
+        if self.size != h.size
+            || self.entries > 4 * 1024 * 1024
+            || u64::from(self.entries)
+                < self.size.div_ceil(coverage) + self.vm_size.div_ceil(coverage)
+        {
+            return Err(invalid());
+        }
+        hash.update(self.size.to_be_bytes());
+        hash.update(self.vm_size.to_be_bytes());
+        hash.update(self.entries.to_be_bytes());
+        let mut l1 = vec![0; h.cluster as usize];
+        let mut l2 = vec![0; h.cluster as usize];
+        let mut data = vec![0; h.cluster as usize];
+        let bytes = u64::from(self.entries) * 8;
+        for at in (0..bytes).step_by(l1.len()) {
+            let n = (bytes - at).min(h.cluster) as usize;
+            r.read(self.l1 + at, &mut l1[..n])?;
+            hash.update(&l1[..n]);
+            for &entry in l1[..n].as_chunks::<8>().0 {
+                let pointer = u64::from_be_bytes(entry);
+                if pointer == 0 {
+                    continue;
+                }
+                let off = pointer & !COPIED;
+                h.check_cluster(off)?;
+                r.read(off, &mut l2)?;
+                hash.update(&l2);
+                for &mapping in l2.as_chunks::<8>().0 {
+                    let value = u64::from_be_bytes(mapping);
+                    if value == 0 || (value == ZERO && h.version == 3) {
+                        continue;
+                    }
+                    // A zero cluster with an allocation still owns its bytes.
+                    // Leave compressed/reserved bits set for check_cluster.
+                    let flags = if h.version == 3 {
+                        COPIED | ZERO
+                    } else {
+                        COPIED
+                    };
+                    let off = value & !flags;
+                    h.check_cluster(off)?;
+                    r.read(off, &mut data)?;
+                    hash.update(&data);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn pin(
+    overlay: &File,
+    base: &File,
+    path: &Path,
+    tag: &SafeSegment,
+    deadline: Instant,
+) -> DriverResult<Sha256Digest> {
+    let r = Reader::new(overlay, deadline)?;
+    let h = r.header(Some(path))?;
+    let backing = Reader::new(base, deadline)?;
+    let mut magic = [0; 4];
+    backing.read(0, &mut magic)?;
+    if h.qcow_base {
+        // API 35 can ship a standalone QCOW2 userdata-qemu.img. Permit
+        // only this explicitly typed leaf, never a second backing edge.
+        let leaf = backing.header(None)?;
+        if path.file_name() != Some("userdata-qemu.img".as_ref())
+            || leaf.count != 0
+            || leaf.table != 0
+            || leaf.size != h.size
+        {
+            return Err(invalid());
+        }
+    } else if &magic == b"QFI\xfb" {
+        return Err(invalid());
+    }
+
+    let snapshot = r.find(&h, tag)?;
+    let mut hash = Sha256::new();
+    hash.update(h.version.to_be_bytes());
+    hash.update(h.cluster.trailing_zeros().to_be_bytes());
+    hash.update([h.has_backing as u8, h.qcow_base as u8]);
+    snapshot.hash(&r, &h, &mut hash)?;
+    remaining_budget(deadline, Duration::MAX)?;
+    Ok(Sha256Digest::from_bytes(hash.finalize().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backing_path_cannot_hide_an_external_link_behind_parent_steps() {
+        let disk = Path::new("/home/avd/phone.avd/data.img");
+        for path in ["data.img", "/home/avd/../avd/phone.avd//data.img"] {
+            verify_backing(Path::new(path), disk).unwrap();
+        }
+        for path in [
+            "/tmp/data.img",
+            "dir/../data.img",
+            "/home/avd/phone.avd/link/../data.img",
+        ] {
+            assert!(verify_backing(Path::new(path), disk).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_overflow_and_expired_reads() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut buf = [0; 8];
+        let reader = Reader::new(file.as_file(), Instant::now() + Duration::from_secs(1)).unwrap();
+        assert!(reader.read(u64::MAX, &mut buf).is_err());
+        let expired = Reader::new(file.as_file(), Instant::now()).unwrap();
+        assert_eq!(
+            expired.read(0, &mut buf).unwrap_err().code,
+            super::super::DriverErrorCode::Timeout
+        );
+    }
+}

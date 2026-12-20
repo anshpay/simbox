@@ -43,6 +43,8 @@ use simbox_kernel::{
 use super::*;
 use crate::cow;
 
+mod qcow2;
+
 const ENROLLED_ROOTS: [&str; 3] = ["databases", "shared_prefs", "files"];
 const DEFAULT_STDIO_LIMIT: usize = 256 * 1024;
 // Allow bounded framing (headers, padding and terminators) beyond the file data cap.
@@ -603,7 +605,8 @@ fn parse_snapshot_list_tags(stdout: &str) -> BTreeSet<String> {
         }
         let cols: Vec<&str> = line.split_whitespace().collect();
         // Format: `<ID> <TAG> <VM SIZE> <DATE> <TIME> <VM CLOCK>`
-        if cols.len() >= 2 && cols[0].bytes().all(|b| b.is_ascii_digit()) {
+        // Emulator 37.3 uses "--" when the per-disk snapshot IDs differ.
+        if cols.len() >= 2 && (cols[0] == "--" || cols[0].bytes().all(|b| b.is_ascii_digit())) {
             tags.insert(cols[1].to_owned());
         } else if cols.len() == 1 {
             tags.insert(cols[0].to_owned());
@@ -655,9 +658,9 @@ fn unsupported_image() -> DriverError {
 fn unsupported_checkpoint() -> DriverError {
     err(
         DriverErrorCode::CapabilityUnsupported,
-        "Quick Boot requires verifiable SDK images, local RAM and self-contained snapshot disks",
+        "Quick Boot requires verifiable SDK images, local RAM and pinned snapshot disks",
         Some(
-            "External disk overlays, parent snapshots and unknown image layouts cannot be verified.",
+            "Use raw tag-local disks or paired local QCOW2 overlays with a matching internal snapshot.",
         ),
     )
 }
@@ -751,12 +754,30 @@ fn snapshot_images(mut bytes: &[u8]) -> Option<BTreeMap<u64, MountedImage<'_>>> 
     Some(images)
 }
 
-// Only SDK inputs and raw writable images inside this tag can be pinned.
-// Do not follow paths supplied by the protobuf or a QCOW backing chain.
+// Treat metadata paths only as assertions about already opened files. Never
+// open a path from snapshot.pb or the QCOW2 header.
+fn lexical_path(path: &Path) -> DriverResult<PathBuf> {
+    use std::path::Component;
+    let mut result = PathBuf::new();
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(unsupported_checkpoint());
+    }
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::Normal(_) => result.push(part),
+            Component::CurDir => (),
+            Component::ParentDir if result.pop() => (),
+            _ => return Err(unsupported_checkpoint()),
+        }
+    }
+    Ok(result)
+}
+
 fn verify_image_references(
     pb: &[u8],
     sdk: &Path,
     snapshot: &Path,
+    mut pairs: BTreeSet<PathBuf>,
     pinned: &BTreeMap<PathBuf, u64>,
 ) -> DriverResult<()> {
     let images = snapshot_images(pb).ok_or_else(unsupported_checkpoint)?;
@@ -766,7 +787,8 @@ fn verify_image_references(
         return Err(unsupported_checkpoint());
     }
     for (kind, MountedImage { path, size }) in images {
-        let actual = pinned.get(path).ok_or_else(unsupported_checkpoint)?;
+        let path = lexical_path(path)?;
+        let actual = pinned.get(&path).ok_or_else(unsupported_checkpoint)?;
         if size.is_some_and(|n| n != *actual) {
             return Err(unsupported_checkpoint());
         }
@@ -781,7 +803,9 @@ fn verify_image_references(
             7 => name == "ramdisk.img",
             10 => name == "vendor.img",
             4 | 6 | 8 | 9 | 11 => {
-                if path.parent() != Some(snapshot) || !name.ends_with(".img") {
+                if !name.ends_with(".img")
+                    || (path.parent() != Some(snapshot) && !pairs.remove(&path))
+                {
                     return Err(unsupported_checkpoint());
                 }
                 continue;
@@ -791,6 +815,9 @@ fn verify_image_references(
         if !valid || path.parent() != Some(sdk) {
             return Err(unsupported_checkpoint());
         }
+    }
+    if !pairs.is_empty() {
+        return Err(unsupported_checkpoint());
     }
     Ok(())
 }
@@ -821,7 +848,10 @@ fn checkpoint_digest(mut file: File, deadline: Instant, disk: bool) -> DriverRes
         hasher.update(&buf[..n]);
     }
     let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
+    if after.nlink() != 1
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+    {
         return Err(unsupported_checkpoint());
     }
     Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
@@ -1852,18 +1882,37 @@ impl AndroidDriver {
         Ok(())
     }
 
-    fn checkpoint_image(&self, avd_dir: &Path) -> DriverResult<AvdImage> {
+    fn checkpoint_image(
+        &self,
+        avd_dir: &Path,
+    ) -> DriverResult<(AvdImage, File, BTreeSet<PathBuf>)> {
         let image = self.resolve_avd_image(avd_dir)?;
         let avd = cow::directory(avd_dir, false)?;
-        // Emulator disk overlays often live beside config.ini. They are
-        // mutable independently of the tag, even if snapshot.pb is unchanged.
+        let mut bases = BTreeSet::new();
+        let mut overlays = BTreeSet::new();
         for entry in cow::names(&avd)? {
             let name = entry.to_str().ok_or_else(unsupported_checkpoint)?;
-            if name.ends_with(".qcow2") || name.ends_with(".img") || name.starts_with("ram.bin") {
+            if name.starts_with("ram.bin") {
+                return Err(unsupported_checkpoint());
+            }
+            if let Some(base) = name.strip_suffix(".qcow2") {
+                overlays.insert(avd_dir.join(base));
+            } else if name.ends_with(".img") {
+                bases.insert(avd_dir.join(name));
+            } else {
+                continue;
+            }
+            let file = cow::regular(&avd, &entry).map_err(|_| unsupported_checkpoint())?;
+            if file.metadata()?.nlink() != 1 {
                 return Err(unsupported_checkpoint());
             }
         }
-        Ok(image)
+        // Reject stray disks before issuing save. After save, snapshot.pb
+        // must account for every pair exactly once.
+        if bases != overlays || bases.len() > 5 {
+            return Err(unsupported_checkpoint());
+        }
+        Ok((image, avd, bases))
     }
 
     fn quick_boot_pin(
@@ -1872,7 +1921,7 @@ impl AndroidDriver {
         tag: &SafeSegment,
         deadline: Instant,
     ) -> DriverResult<QuickBootPin> {
-        let image = self.checkpoint_image(avd_dir)?;
+        let (image, avd, pairs) = self.checkpoint_image(avd_dir)?;
         let mut pinned = BTreeMap::new();
         let mut hasher = Sha256::new();
         hasher.update(Sha256Digest::of(image.config.as_bytes()).as_bytes());
@@ -1990,7 +2039,35 @@ impl AndroidDriver {
         if !has_ram {
             return Err(unsupported_checkpoint());
         }
-        verify_image_references(&metadata, &image.path, &snap_dir, &pinned)?;
+        for path in &pairs {
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or_else(unsupported_checkpoint)?;
+            let overlay_name = format!("{name}.qcow2");
+            let base = cow::regular(&avd, name.as_ref())?;
+            let overlay = cow::regular(&avd, overlay_name.as_ref())?;
+            let before = base.metadata()?;
+            let internal = qcow2::pin(&overlay, &base, path, tag, deadline)?;
+            let backing = checkpoint_digest(base.try_clone()?, deadline, false)?;
+            let after = base.metadata()?;
+            if before.len() != after.len() || before.modified()? != after.modified()? {
+                return Err(unsupported_checkpoint());
+            }
+            cow::ensure_owned(&avd, name.as_ref(), &base)?;
+            cow::ensure_owned(&avd, overlay_name.as_ref(), &overlay)?;
+            pinned.insert(path.clone(), before.len());
+            // Reserve a distinct logical namespace for AVD-level payloads.
+            for (file, digest) in [(name, backing), (overlay_name.as_str(), internal)] {
+                let key = SafeRelPath::new(format!("avd/{file}"))
+                    .map_err(|_| unsupported_checkpoint())?;
+                if payloads.insert(key, digest).is_some() {
+                    return Err(unsupported_checkpoint());
+                }
+            }
+        }
+        verify_image_references(&metadata, &image.path, &snap_dir, pairs, &pinned)?;
+        remaining_budget(deadline, Duration::MAX)?;
 
         let mut agg = Sha256::new();
         for (path, digest) in &payloads {
@@ -3108,7 +3185,7 @@ impl WorldDriver for AndroidDriver {
                     .to_owned(),
                 "Android Keystore / Keychain hardware-backed credentials are excluded from app-container captures."
                     .to_owned(),
-                "Quick Boot requires local RAM and raw disks within the snapshot tag. External overlays and parent snapshots are unsupported."
+                "Quick Boot requires local RAM and raw tag-local disks or paired AVD disks with a verifiable internal snapshot. External backing files and parent snapshots are unsupported."
                     .to_owned(),
             ],
             warnings,
@@ -5078,6 +5155,28 @@ fn build_android_restore_tar(
 mod tests {
     use super::*;
     use rustix::process::test_kill_process;
+
+    #[test]
+    fn snapshot_list_accepts_shared_and_per_disk_ids() {
+        let tags = parse_snapshot_list_tags(
+            "ID  TAG  VM SIZE\r\n--  gate  75M\r\n2  other  30M\r\nOK\r\n",
+        );
+        assert_eq!(
+            tags,
+            BTreeSet::from(["gate".to_owned(), "other".to_owned()])
+        );
+    }
+
+    #[test]
+    fn lexical_paths_reject_root_escape_and_nul() {
+        assert_eq!(
+            lexical_path(Path::new("/avd//./../avd/disk.img")).unwrap(),
+            Path::new("/avd/disk.img")
+        );
+        for path in ["/../avd/disk.img", "../disk.img", "/avd/evil\0/../disk.img"] {
+            assert!(lexical_path(Path::new(path)).is_err());
+        }
+    }
 
     #[test]
     fn successful_launch_reaper_collects_exited_child() -> Result<(), Box<dyn std::error::Error>> {
