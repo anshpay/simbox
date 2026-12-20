@@ -86,10 +86,22 @@ Apple hardware for additional steps, e.g. `{"require_apple_hardware_for":["build
 
 Exit 1 signals an uncertain effect or fenced lease. Inspect the device before retrying.
 If release fails, `details.release_error` accompanies the committed `details.capture` or
-`details.restore`, or the original `details.operation_error`. A new Android transport ID
-for the same emulator serial still shares the lease.
-After clearing outstanding effects, use `simbox driver reconcile --identity "$identity"`
-with the original identity. This only resolves a recovering lease with fresh driver evidence.
+`details.restore`, or the original `details.operation_error`. Reconciliation requires a
+recovering lease and fresh evidence that all effects have cleared.
+
+If Android reconnects with the same serial and a new `transport_id`, the lease stays
+fenced under both identities. Reconciliation succeeds only after the device leaves inventory.
+Disconnect the device or stop the emulator and confirm its serial is absent from
+`adb devices -l`. Then run `simbox driver reconcile --identity "$identity"` with the
+**original** identity, including the old `transport_id`. Wait for success before reconnecting
+and acquiring a new lease with the current identity.
+
+After an interrupted x86sim restore, keep the device stopped. Check
+`$SIMBOX_HOME/x86sim/freeze/<uuid>.restoring` for the bundle, stage and backup names.
+Repair or verify the live `app-state/<bundle_id>` directory and sync its parent before
+removing the intent. Then run `simbox driver reconcile --identity "$identity"` with the
+original identity.
+
 MCP takes identity and policy as JSON objects. Both interfaces return the same driver errors.
 
 ### simbox init-spec

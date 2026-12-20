@@ -614,6 +614,14 @@ impl X86SimDriver {
             ));
         }
 
+        if freeze_scan.restores.contains(&uuid) {
+            return Err(unconfirmed(DriverError::new(
+                DriverErrorCode::UnconfirmedEffect,
+                format!(
+                    "inspect {uuid}.restoring and repair or confirm the app container before reuse"
+                ),
+            )));
+        }
         let frozen_record = freeze_scan.records.get(&uuid).cloned();
         if frozen_record
             .as_ref()
@@ -1968,6 +1976,7 @@ impl WorldDriver for X86SimDriver {
                     .get(&uuid)
                     .is_some_and(|r| r.ownership_unconfirmed)
                 || freeze_scan.teardowns.contains_key(&uuid)
+                || freeze_scan.restores.contains(&uuid)
                 || freeze_scan.incomplete;
             records.push(DeviceRecord {
                 identity: DeviceIdentity::X86Sim {
@@ -2426,6 +2435,8 @@ impl WorldDriver for X86SimDriver {
                 ));
             }
         };
+        // Persist the app-state entry too, including on retry after a failed mkdir sync.
+        dev_fd.sync_all()?;
         let app_state_path = resolved.device_dir.join("app-state");
 
         // Pre-validate snapshot and stage into a sibling directory inside `app-state/`
@@ -2499,14 +2510,43 @@ impl WorldDriver for X86SimDriver {
         warnings.extend(q_warnings);
 
         quiesce_guard.run(|| {
-            // Atomically swap staged sibling into `<device_dir>/app-state/<bundle_id>`.
-            let previous = atomic_swap_container(
+            // The freeze lock serializes this intent with lease observations. Record
+            // both possible locations of the old tree before the first rename.
+            let backup_name = bounded_sibling_name(&req.bundle_id, "bak");
+            write_journal_record(
+                &freeze_dir,
+                &format!("{}.restoring", resolved.uuid),
+                &serde_json::json!({
+                    "schema": 1,
+                    "uuid": resolved.uuid,
+                    "device_name": resolved.device_name.as_str(),
+                    "bundle_id": req.bundle_id,
+                    "stage": stage_name,
+                    "backup": backup_name,
+                }),
+            )
+            .map_err(unconfirmed)?;
+            let previous = match atomic_swap_container(
                 self.container_io.as_ref(),
                 &app_state_fd,
                 &app_state_path,
                 &stage_name,
                 &req.bundle_id,
-            )?;
+                &backup_name,
+            ) {
+                Ok(previous) => previous,
+                Err(err) if err.ownership_unconfirmed => return Err(err),
+                Err(err) => {
+                    // Either no rename happened or the original was rolled back.
+                    // A rollback must also be durable before dropping the intent.
+                    self.container_io
+                        .sync_parent(&app_state_fd)
+                        .map_err(|e| unconfirmed(e.into()))?;
+                    clear_journal_files(&freeze_dir, &resolved.uuid, &[".restoring"])
+                        .map_err(unconfirmed)?;
+                    return Err(err);
+                }
+            };
             // After exchange the stage name holds the old tree. Keep it until
             // the replacement is durable, just like a fallback backup.
             stage_cleanup.disarmed = true;
@@ -2526,6 +2566,8 @@ impl WorldDriver for X86SimDriver {
                     }
                     failure
                 })?;
+            clear_journal_files(&freeze_dir, &resolved.uuid, &[".restoring"])
+                .map_err(unconfirmed)?;
             if let Some(name) = previous
                 && let Err(err) = remove_dir_tree_anchored(&app_state_fd, name.as_ref())
             {
@@ -2783,11 +2825,15 @@ impl WorldDriver for X86SimDriver {
         let binary = self.require_binary()?;
         Self::remaining(deadline)?;
         let expected = self.validate_expected_identity(selector)?;
-        // A stop must not run between reading its journal and observing inventory.
+        // A stop or restore must not run between the journal and inventory reads.
         let freeze_dir = self.freeze_dir();
         let _freeze_lock = FreezeDirLock::acquire(&freeze_dir, deadline)?;
         let freeze_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
-        if freeze_scan.incomplete {
+        if freeze_scan.incomplete
+            || expected
+                .as_ref()
+                .is_some_and(|exp| freeze_scan.restores.contains(&exp.uuid))
+        {
             return Ok(Evidence {
                 slot: slot.clone(),
                 revision,
@@ -3047,6 +3093,7 @@ struct TeardownRecord {
 #[derive(Default)]
 struct FreezeJournalScan {
     teardowns: BTreeMap<String, TeardownRecord>,
+    restores: BTreeSet<String>,
     records: BTreeMap<String, FreezeRecord>,
     intents: BTreeSet<String>,
     incomplete: bool,
@@ -3057,6 +3104,7 @@ impl FreezeJournalScan {
         self.incomplete
             || self.records.contains_key(uuid)
             || self.has_intent_for(uuid)
+            || self.restores.contains(uuid)
             || self.teardowns.contains_key(uuid)
     }
 
@@ -3945,6 +3993,16 @@ fn scan_freeze_journal_unlocked(freeze_dir: &Path) -> DriverResult<FreezeJournal
         if s == ".freeze.lock" || s.starts_with(".tmp-") {
             continue;
         }
+        if let Some(stem) = s.strip_suffix(".restoring") {
+            // Presence alone fences the device, even if the repair details are
+            // damaged or unreadable. Never follow a journal symlink.
+            if parse_canonical_uuid(stem).as_deref() == Some(stem) {
+                scan.restores.insert(stem.to_owned());
+            } else {
+                scan.incomplete = true;
+            }
+            continue;
+        }
         if let Some(stem) = s.strip_suffix(".stopping") {
             let record = read_anchored_file(&dir, &name, MAX_FREEZE_RECORD_BYTES)
                 .ok()
@@ -4292,6 +4350,7 @@ fn atomic_swap_container(
     app_state_path: &Path,
     staged_name: &str,
     bundle_id: &str,
+    backup_name: &str,
 ) -> DriverResult<Option<String>> {
     match cow::kind(app_state_fd, bundle_id.as_ref()) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -4334,15 +4393,11 @@ fn atomic_swap_container(
     }
 
     // Fallback: backup-rename + replacement + rollback (preserving backup on rollback failure).
-    let backup_name = bounded_sibling_name(bundle_id, "bak");
-    rfs::renameat(app_state_fd, bundle_id, app_state_fd, backup_name.as_str())
-        .map_err(io::Error::from)?;
+    rfs::renameat(app_state_fd, bundle_id, app_state_fd, backup_name).map_err(io::Error::from)?;
     if let Err(install_err) = rfs::renameat(app_state_fd, staged_name, app_state_fd, bundle_id) {
         let install_io = io::Error::from(install_err);
-        if let Err(rb_err) =
-            rfs::renameat(app_state_fd, backup_name.as_str(), app_state_fd, bundle_id)
-        {
-            let preserved = app_state_path.join(&backup_name);
+        if let Err(rb_err) = rfs::renameat(app_state_fd, backup_name, app_state_fd, bundle_id) {
+            let preserved = app_state_path.join(backup_name);
             return Err(DriverError {
                 code: DriverErrorCode::IoError,
                 message: format!(
@@ -4363,7 +4418,7 @@ fn atomic_swap_container(
             source: Some(Box::new(install_io)),
         });
     }
-    Ok(Some(backup_name))
+    Ok(Some(backup_name.to_owned()))
 }
 
 // ---------------------------------------------------------------------------

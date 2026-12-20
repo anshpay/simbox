@@ -103,6 +103,9 @@ module lease_fencing {
     .then(attempt("crash", "a", 1, true))
     .then(attempt("stoppedRestore", "b", 1, true))
     .expect(slot.phase == "recovering" and inv)
+    // A surviving restore intent prevents affirmative evidence even when stopped.
+    .then(attempt("resolve", "a", 1, false))
+    .expect(slot.phase == "recovering" and recovery == Set(("a", 1)) and inv)
     .then(attempt("resolve", "a", 1, true))
     .then(attempt("stoppedRestore", "b", 1, true))
     .expect(slot.gen == 2 and slot.owner == "b" and inv)
