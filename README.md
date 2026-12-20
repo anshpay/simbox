@@ -127,7 +127,16 @@ uv tool install simbox==0.2.2
 ```
 
 - **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.2.2` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
-- **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. For native verification commands without a compatible wheel, build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) or check standalone binaries on [GitHub Releases](https://github.com/anshpay/simbox/releases) (see [crates/simbox-cli/README.md](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md)).
+- **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
+
+  ```bash
+  git clone https://github.com/anshpay/simbox.git
+  cd simbox
+  cargo install --path crates/simbox-cli --locked --bin simbox-v2
+  ```
+
+  You can also check [GitHub Releases](https://github.com/anshpay/simbox/releases) for standalone binaries. See the [native CLI guide](https://github.com/anshpay/simbox/blob/main/crates/simbox-cli/README.md).
+
 - **From a local Git checkout (Python commands only):**
 
 ```bash
@@ -179,7 +188,7 @@ simbox init-spec
 simbox verify --spec example.simspec --world example.simspec.world --json
 ```
 
-Edit `example.simspec.world/settings.json` and re-run that `verify` command to see the exact failing JSON Pointer. Run `simbox help` to list all native verification commands.
+In `example.simspec.world/settings.json`, change `enabled` under `sync` from `true` to `false`. Run the same `verify` command again. Simbox reports the failing JSON Pointer `/sync/enabled`. Run `simbox help` to list all native verification commands.
 
 ### Option B: Multi-device project workflow check (offline, every Python 3.12+ host)
 

@@ -33,8 +33,9 @@ ARCHITECTURE_PATH = REPO_ROOT / "ARCHITECTURE.md"
 README_PATH = REPO_ROOT / "README.md"
 ROADMAP_PATH = REPO_ROOT / "ROADMAP.md"
 PARITY_PATH = REPO_ROOT / "docs" / "PARITY.md"
+BUILDING_APPS_PATH = REPO_ROOT / "docs" / "building-apps.md"
 
-_DOC_PATHS: tuple[Path, ...] = (README_PATH, PARITY_PATH, ROADMAP_PATH)
+_DOC_PATHS: tuple[Path, ...] = (README_PATH, PARITY_PATH, ROADMAP_PATH, BUILDING_APPS_PATH)
 
 _FENCED_BLOCK_RE = re.compile(
     r"^```(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n(?P<body>.*?)^```[ \t]*$",

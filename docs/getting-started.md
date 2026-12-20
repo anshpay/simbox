@@ -98,7 +98,14 @@ uv tool install simbox==0.2.2
 ```
 
 - On **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel)**, this installs the `0.2.2` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
-- On **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12)**, `uv` installs the Python-only universal wheel. Build `simbox-v2` from source with Cargo (`cargo install --path crates/simbox-cli --bin simbox-v2`) if you need native verification there.
+- On **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12)**, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
+
+  ```bash
+  git clone https://github.com/anshpay/simbox.git
+  cd simbox
+  cargo install --path crates/simbox-cli --locked --bin simbox-v2
+  ```
+
 - From a **local Git checkout** (Python commands only), run `uv tool install .`.
 - If your shell says `simbox: command not found`, run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
 
@@ -115,7 +122,7 @@ simbox init-spec
 simbox verify --spec example.simspec --world example.simspec.world --json
 ```
 
-Change a field inside `example.simspec.world/settings.json` and run that `verify` command again to see Simbox pinpoint the exact JSON Pointer that failed.
+In `example.simspec.world/settings.json`, change `enabled` under `sync` from `true` to `false`. Run the same `verify` command again. Simbox reports the failing JSON Pointer `/sync/enabled`.
 
 Want to see your agent catch a real SQLite migration + duplicate-charge HTTP retry bug, reduce the failing trace, bisect the regression, and check the fix? Run the [offline expense demo](../examples/offline-expense/README.md) or read the [native verification & MCP guide](../crates/simbox-cli/README.md).
 
