@@ -1,0 +1,2136 @@
+#![cfg(test)]
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use flate2::{Compression, Crc, write::DeflateEncoder};
+use simbox_kernel::{
+    MonotonicGen, RunId, SafeSegment, Sha256Digest,
+    lease::{Journal, LeaseError, LeaseFencingTable, Observation, SlotState, Transition},
+    provenance::{BackendKind, HardwareProvenance, PolicyConfig, StepKind::*},
+};
+use simbox_world::{
+    WorldStore,
+    drivers::{
+        BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
+        DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode, DriverReadiness,
+        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
+        TeardownLeaseError, TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
+        android::{AndroidDriver, AndroidDriverConfig, is_valid_android_package},
+    },
+};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const BUNDLE: &str = "com.example.demo";
+
+fn seg(s: &str) -> SafeSegment {
+    SafeSegment::new(s).unwrap()
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TIMEOUT
+}
+
+fn ok_out(stdout: impl Into<Vec<u8>>) -> DriverResult<CommandOutput> {
+    Ok(CommandOutput {
+        status_code: Some(0),
+        stdout: stdout.into(),
+        stderr: vec![],
+        stdout_truncated: false,
+        stderr_truncated: false,
+    })
+}
+
+fn err_out(code: i32, stderr: impl Into<Vec<u8>>) -> DriverResult<CommandOutput> {
+    Ok(CommandOutput {
+        status_code: Some(code),
+        stdout: vec![],
+        stderr: stderr.into(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    })
+}
+
+type DriverResult<T> = Result<T, DriverError>;
+
+// ============================================================================
+// Helper: Build valid POSIX ustar tar streams for tests (including malicious ones)
+// ============================================================================
+
+fn make_tar_header(name: &str, size: u64, typeflag: u8, linkname: &str) -> [u8; 512] {
+    let mut hdr = [0u8; 512];
+    hdr[..name.len()].copy_from_slice(name.as_bytes());
+    let mode = if typeflag == b'5' { 0o700 } else { 0o600 };
+    hdr[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
+    hdr[108..115].copy_from_slice(b"0000000");
+    hdr[116..123].copy_from_slice(b"0000000");
+    hdr[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+    hdr[136..147].copy_from_slice(b"00000000000");
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    if !linkname.is_empty() {
+        hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+    }
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+    hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    hdr
+}
+
+fn append_tar_entry(out: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8], linkname: &str) {
+    let hdr = make_tar_header(name, data.len() as u64, typeflag, linkname);
+    out.extend_from_slice(&hdr);
+    if !data.is_empty() {
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+}
+
+fn finish_tar(out: &mut Vec<u8>) {
+    out.resize(out.len() + 1024, 0);
+}
+
+fn tar_dir_to_bytes(root: &Path, subdirs: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &sub in subdirs {
+        let p = root.join(sub);
+        if !p.exists() {
+            continue;
+        }
+        append_tar_entry(&mut out, &format!("{sub}/"), b'5', &[], "");
+        let mut stack = vec![(sub.to_owned(), p)];
+        while let Some((rel, dir)) = stack.pop() {
+            let mut entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let child_rel = format!("{rel}/{name}");
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    append_tar_entry(&mut out, &format!("{child_rel}/"), b'5', &[], "");
+                    stack.push((child_rel, entry.path()));
+                } else if ft.is_file() {
+                    let bytes = fs::read(entry.path()).unwrap();
+                    append_tar_entry(&mut out, &child_rel, b'0', &bytes, "");
+                }
+            }
+        }
+    }
+    finish_tar(&mut out);
+    out
+}
+
+fn extract_tar_into(bytes: &[u8], dest: &Path) {
+    let mut pos = 0usize;
+    let mut pax_path: Option<String> = None;
+    while pos + 512 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 512];
+        pos += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let typeflag = hdr[156];
+        let size_str = std::str::from_utf8(&hdr[124..136])
+            .unwrap()
+            .trim_matches(|c| c == '\0' || c == ' ');
+        let size = u64::from_str_radix(size_str, 8).unwrap_or(0) as usize;
+        let padded = size.div_ceil(512) * 512;
+        let payload = &bytes[pos..pos + size];
+        pos += padded;
+        if typeflag == b'x' {
+            let text = std::str::from_utf8(payload).unwrap();
+            if let Some((_, rest)) = text.split_once("path=") {
+                pax_path = Some(rest.trim_end_matches('\n').to_owned());
+            }
+            continue;
+        }
+        let name = if let Some(p) = pax_path.take() {
+            p
+        } else {
+            let end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            std::str::from_utf8(&hdr[..end]).unwrap().to_owned()
+        };
+        let target = dest.join(name.trim_end_matches('/'));
+        if typeflag == b'5' {
+            fs::create_dir_all(&target).unwrap();
+        } else if typeflag == b'0' || typeflag == 0 {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, payload).unwrap();
+        }
+    }
+}
+
+// ============================================================================
+// Helper: Build valid binary AXML AndroidManifest.xml + ZIP APK in memory
+// ============================================================================
+
+fn build_axml_manifest(package: &str) -> Vec<u8> {
+    let strings = ["manifest", "package", package];
+    let mut sp_data = Vec::new();
+    let mut offsets = Vec::new();
+    for s in strings {
+        offsets.push(sp_data.len() as u32);
+        let utf16_units = s.encode_utf16().count() as u8;
+        sp_data.push(utf16_units);
+        sp_data.push(s.len() as u8);
+        sp_data.extend_from_slice(s.as_bytes());
+        sp_data.push(0);
+    }
+    while !sp_data.len().is_multiple_of(4) {
+        sp_data.push(0);
+    }
+    let header_size = 28u32;
+    let strings_start = header_size + (strings.len() as u32) * 4;
+    let sp_size = strings_start + sp_data.len() as u32;
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&1u16.to_le_bytes()); // RES_STRING_POOL_TYPE
+    sp.extend_from_slice(&(header_size as u16).to_le_bytes());
+    sp.extend_from_slice(&sp_size.to_le_bytes());
+    sp.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes()); // styleCount
+    sp.extend_from_slice(&0x100u32.to_le_bytes()); // UTF-8 flag
+    sp.extend_from_slice(&strings_start.to_le_bytes());
+    sp.extend_from_slice(&0u32.to_le_bytes()); // stylesStart
+    for off in offsets {
+        sp.extend_from_slice(&off.to_le_bytes());
+    }
+    sp.extend_from_slice(&sp_data);
+
+    // START_ELEMENT <manifest package="...">
+    let mut start_el = Vec::new();
+    let attr_count = 1u16;
+    let start_size = 36u32 + u32::from(attr_count) * 20;
+    start_el.extend_from_slice(&0x0102u16.to_le_bytes());
+    start_el.extend_from_slice(&16u16.to_le_bytes());
+    start_el.extend_from_slice(&start_size.to_le_bytes());
+    start_el.extend_from_slice(&1u32.to_le_bytes()); // line
+    start_el.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
+    start_el.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+    start_el.extend_from_slice(&0u32.to_le_bytes()); // name = "manifest"
+    start_el.extend_from_slice(&20u16.to_le_bytes()); // attrStart
+    start_el.extend_from_slice(&20u16.to_le_bytes()); // attrSize
+    start_el.extend_from_slice(&attr_count.to_le_bytes());
+    start_el.extend_from_slice(&0u16.to_le_bytes()); // idIndex
+    start_el.extend_from_slice(&0u16.to_le_bytes()); // classIndex
+    start_el.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
+    // Attribute: package = strings[2]
+    start_el.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // attr_ns
+    start_el.extend_from_slice(&1u32.to_le_bytes()); // key = "package"
+    start_el.extend_from_slice(&2u32.to_le_bytes()); // raw = package
+    start_el.extend_from_slice(&8u16.to_le_bytes()); // typed value size
+    start_el.push(0); // reserved
+    start_el.push(3); // TYPE_STRING
+    start_el.extend_from_slice(&2u32.to_le_bytes()); // value = package
+
+    // END_ELEMENT </manifest>
+    let mut end_el = Vec::new();
+    end_el.extend_from_slice(&0x0103u16.to_le_bytes());
+    end_el.extend_from_slice(&16u16.to_le_bytes());
+    end_el.extend_from_slice(&24u32.to_le_bytes());
+    end_el.extend_from_slice(&2u32.to_le_bytes()); // line
+    end_el.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comment
+    end_el.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ns
+    end_el.extend_from_slice(&0u32.to_le_bytes()); // name = "manifest"
+
+    let total = 8 + sp.len() + start_el.len() + end_el.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&3u16.to_le_bytes()); // RES_XML_TYPE
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&sp);
+    out.extend_from_slice(&start_el);
+    out.extend_from_slice(&end_el);
+    out
+}
+
+fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data, deflate) in entries {
+        let local_offset = out.len() as u32;
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+        let (method, payload) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            (8u16, enc.finish().unwrap())
+        } else {
+            (0u16, data.to_vec())
+        };
+        let comp_len = payload.len() as u32;
+        let uncomp_len = data.len() as u32;
+        let name_bytes = name.as_bytes();
+
+        // Local file header
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&payload);
+
+        // Central directory header
+        cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        cd.extend_from_slice(&0x031eu16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc32.to_le_bytes());
+        cd.extend_from_slice(&comp_len.to_le_bytes());
+        cd.extend_from_slice(&uncomp_len.to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+        cd.extend_from_slice(&local_offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    // EOCD
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn write_test_apk(path: &Path, package: &str, deflate: bool) {
+    let xml = build_axml_manifest(package);
+    let zip = build_zip(&[("AndroidManifest.xml", &xml, deflate)]);
+    fs::write(path, zip).unwrap();
+}
+
+// ============================================================================
+// Stateful Fake Android Host / ToolRunner for Deterministic End-to-End Tests
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct FakeDevice {
+    serial: String,
+    avd: String,
+    transport_id: Option<String>,
+    adb_state: String,
+    boot_completed: bool,
+}
+
+#[derive(Default)]
+struct FakeAndroidState {
+    has_adb: bool,
+    has_emulator: bool,
+    accel_ok: bool,
+    avds: Vec<String>,
+    devices: Vec<FakeDevice>,
+    debuggable_pkgs: BTreeSet<String>,
+    guest_data_dir: Option<PathBuf>,
+    snapshots: BTreeSet<String>,
+    avd_dir: Option<PathBuf>,
+    recorded_cmds: Vec<Vec<String>>,
+    /// Optional custom tar bytes to return from `exec-out run-as ... tar`
+    override_capture_tar: Option<Vec<u8>>,
+    /// Fail `adb install` with custom stderr/stdout
+    fail_install_output: Option<String>,
+    /// Corrupt sha256sum output for staging verification testing
+    corrupt_sha256: bool,
+    /// Simulate failure on `mv` matching this target substring
+    fail_mv_containing: Option<String>,
+    /// When failing `mv`, still perform the guest filesystem move first (simulates ADB lost reply!)
+    perform_mv_before_fail: bool,
+    /// Simulate an ambiguous triad during rollback (plant all 3 paths simultaneously)
+    plant_ambiguous_triad_for: Option<String>,
+    /// Boot sequence: when `emulator -avd <name>` is invoked, attach this device
+    attach_on_launch: Option<FakeDevice>,
+    /// Count of `emu kill` invocations
+    kill_calls: usize,
+}
+
+struct FakeAndroidRunner {
+    state: Arc<Mutex<FakeAndroidState>>,
+}
+
+impl FakeAndroidRunner {
+    fn new(state: FakeAndroidState) -> (Arc<Self>, Arc<Mutex<FakeAndroidState>>) {
+        let shared = Arc::new(Mutex::new(state));
+        (
+            Arc::new(Self {
+                state: Arc::clone(&shared),
+            }),
+            shared,
+        )
+    }
+}
+
+impl ToolRunner for FakeAndroidRunner {
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        let s = self.state.lock().unwrap();
+        match name {
+            "adb" if s.has_adb => Some(PathBuf::from("/fake/sdk/platform-tools/adb")),
+            "emulator" if s.has_emulator => Some(PathBuf::from("/fake/sdk/emulator/emulator")),
+            _ => None,
+        }
+    }
+
+    fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+        let mut s = self.state.lock().unwrap();
+        let prog = spec
+            .program
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut full = vec![prog.clone()];
+        full.extend(spec.args.clone());
+        s.recorded_cmds.push(full);
+
+        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        match prog.as_str() {
+            "emulator" => match args.as_slice() {
+                ["-accel-check"] => {
+                    if s.accel_ok {
+                        ok_out("accel:\n0\nKVM (version 12) is installed and usable.\naccel\n")
+                    } else {
+                        err_out(1, "accel:\n1\nKVM is required to run this AVD.\n")
+                    }
+                }
+                ["-list-avds"] => ok_out(s.avds.join("\n") + "\n"),
+                ["-avd", _, ..] => {
+                    if let Some(dev) = s.attach_on_launch.take() {
+                        s.devices.push(dev);
+                    }
+                    ok_out("")
+                }
+                _ => err_out(1, format!("unexpected emulator args: {args:?}")),
+            },
+            "adb" => match args.as_slice() {
+                ["version"] => ok_out("Android Debug Bridge version 1.0.41\nVersion 35.0.2\n"),
+                ["devices", "-l"] => {
+                    let mut out = String::from("List of devices attached\n");
+                    for d in &s.devices {
+                        if let Some(tid) = &d.transport_id {
+                            out.push_str(&format!(
+                                "{} {} product:sdk_gphone transport_id:{}\n",
+                                d.serial, d.adb_state, tid
+                            ));
+                        } else {
+                            out.push_str(&format!("{} {}\n", d.serial, d.adb_state));
+                        }
+                    }
+                    ok_out(out)
+                }
+                ["-s", serial, "emu", "avd", "name"] => {
+                    if let Some(d) = s.devices.iter().find(|d| d.serial == *serial) {
+                        if d.adb_state == "device" {
+                            ok_out(format!("{}\nOK\n", d.avd))
+                        } else {
+                            err_out(1, "error: device offline")
+                        }
+                    } else {
+                        err_out(1, "error: device not found")
+                    }
+                }
+                ["-s", serial, "shell", "getprop", "sys.boot_completed"] => {
+                    if let Some(d) = s.devices.iter().find(|d| d.serial == *serial) {
+                        ok_out(if d.boot_completed { "1\n" } else { "0\n" })
+                    } else {
+                        err_out(1, "error: device not found")
+                    }
+                }
+                ["-s", serial, "install", "-r", apk_path] => {
+                    assert!(
+                        !apk_path.starts_with('-'),
+                        "install path must not start with dash"
+                    );
+                    if let Some(fail) = &s.fail_install_output {
+                        return ok_out(fail.clone());
+                    }
+                    if s.devices.iter().any(|d| d.serial == *serial) {
+                        ok_out("Performing Streamed Install\nSuccess\n")
+                    } else {
+                        err_out(1, "error: device not found")
+                    }
+                }
+                ["-s", _, "shell", "am", "force-stop", _] => ok_out(""),
+                ["-s", _, "shell", "run-as", pkg, "id"] => {
+                    if s.debuggable_pkgs.contains(*pkg) {
+                        ok_out("uid=10123(u0_a123) gid=10123(u0_a123)\n")
+                    } else {
+                        err_out(1, format!("run-as: package not debuggable: {pkg}\n"))
+                    }
+                }
+                [
+                    "-s",
+                    _,
+                    "exec-out",
+                    "run-as",
+                    pkg,
+                    "tar",
+                    "-cf",
+                    "-",
+                    "databases",
+                    "shared_prefs",
+                    "files",
+                ] => {
+                    if !s.debuggable_pkgs.contains(*pkg) {
+                        return err_out(1, format!("run-as: package not debuggable: {pkg}\n"));
+                    }
+                    if let Some(custom) = &s.override_capture_tar {
+                        return ok_out(custom.clone());
+                    }
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let bytes = tar_dir_to_bytes(root, &["databases", "shared_prefs", "files"]);
+                    ok_out(bytes)
+                }
+                ["-s", _, "shell", "run-as", pkg, "mkdir", "-m", "0700", dir] => {
+                    if !s.debuggable_pkgs.contains(*pkg) {
+                        return err_out(1, format!("run-as: package not debuggable: {pkg}\n"));
+                    }
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    fs::create_dir_all(root.join(dir)).unwrap();
+                    ok_out("")
+                }
+                [
+                    "-s",
+                    _,
+                    "exec-in",
+                    "run-as",
+                    pkg,
+                    "tar",
+                    "-xf",
+                    "-",
+                    "-C",
+                    stage,
+                ] => {
+                    if !s.debuggable_pkgs.contains(*pkg) {
+                        return err_out(1, format!("run-as: package not debuggable: {pkg}\n"));
+                    }
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let stdin = spec.stdin.as_deref().unwrap_or_default();
+                    extract_tar_into(stdin, &root.join(stage));
+                    ok_out("")
+                }
+                ["-s", _, "shell", "run-as", _, "find", stage, "-type", "f"] => {
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let stage_root = root.join(stage);
+                    let mut found = Vec::new();
+                    let mut stack = vec![((*stage).to_owned(), stage_root)];
+                    while let Some((rel, dir)) = stack.pop() {
+                        if let Ok(rd) = fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                let next = format!("{rel}/{name}");
+                                if e.file_type().unwrap().is_dir() {
+                                    stack.push((next, e.path()));
+                                } else if e.file_type().unwrap().is_file() {
+                                    found.push(next);
+                                }
+                            }
+                        }
+                    }
+                    found.sort();
+                    ok_out(found.join("\n") + "\n")
+                }
+                ["-s", _, "shell", "run-as", _, "sha256sum", rest @ ..] => {
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let mut lines = Vec::new();
+                    for p in rest {
+                        let bytes = fs::read(root.join(p)).unwrap();
+                        let digest = if s.corrupt_sha256 {
+                            "0".repeat(64)
+                        } else {
+                            Sha256Digest::of(&bytes).to_string()
+                        };
+                        lines.push(format!("{digest}  {p}"));
+                    }
+                    ok_out(lines.join("\n") + "\n")
+                }
+                ["-s", _, "shell", "run-as", _, "test", "-e", path] => {
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    if root.join(path).exists() {
+                        ok_out("")
+                    } else {
+                        err_out(1, "")
+                    }
+                }
+                ["-s", _, "shell", "run-as", _, "mv", src, dst] => {
+                    let root = s.guest_data_dir.as_ref().unwrap().clone();
+                    let should_fail = s
+                        .fail_mv_containing
+                        .as_deref()
+                        .is_some_and(|pat| src.contains(pat) || dst.contains(pat));
+                    if should_fail {
+                        if s.perform_mv_before_fail {
+                            fs::rename(root.join(src), root.join(dst)).unwrap();
+                        }
+                        if let Some(amb) = s.plant_ambiguous_triad_for.take() {
+                            // Create all 3 paths {live, backup, staging} simultaneously.
+                            let _ = fs::create_dir_all(root.join(&amb));
+                            let stage_prefix = src.split('/').next().unwrap_or("");
+                            let bak_prefix = dst.split('/').next().unwrap_or("");
+                            if stage_prefix.starts_with(".simbox-stage-") {
+                                let _ = fs::create_dir_all(root.join(stage_prefix).join(&amb));
+                            }
+                            if bak_prefix.starts_with(".simbox-bak-") {
+                                let _ = fs::create_dir_all(root.join(bak_prefix).join(&amb));
+                            }
+                        }
+                        s.fail_mv_containing = None;
+                        return err_out(1, "simulated adb mv transport timeout");
+                    }
+                    fs::rename(root.join(src), root.join(dst)).unwrap();
+                    ok_out("")
+                }
+                ["-s", _, "shell", "run-as", _, "rm", "-rf", path] => {
+                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let target = root.join(path);
+                    if target.is_dir() {
+                        fs::remove_dir_all(&target).unwrap();
+                    } else if target.exists() {
+                        fs::remove_file(&target).unwrap();
+                    }
+                    ok_out("")
+                }
+                ["-s", _, "emu", "avd", "snapshot", "list"] => {
+                    let mut out = String::from(
+                        "List of snapshots present on all disks:\nID  TAG  VM SIZE  DATE  VM CLOCK\n",
+                    );
+                    for (idx, tag) in s.snapshots.iter().enumerate() {
+                        out.push_str(&format!(
+                            "{} {} 10M 2026-12-20 12:00:00 00:01:00.000\n",
+                            idx + 1,
+                            tag
+                        ));
+                    }
+                    out.push_str("OK\n");
+                    ok_out(out)
+                }
+                ["-s", _, "emu", "avd", "snapshot", "save", tag] => {
+                    s.snapshots.insert((*tag).to_owned());
+                    if let Some(avd_dir) = &s.avd_dir {
+                        let snap_dir = avd_dir.join("snapshots").join(tag);
+                        fs::create_dir_all(&snap_dir).unwrap();
+                        if !snap_dir.join("snapshot.pb").exists() {
+                            fs::write(snap_dir.join("snapshot.pb"), b"pb-header-v1").unwrap();
+                            fs::write(snap_dir.join("ram.bin"), b"ram-payload-bytes-v1").unwrap();
+                            fs::write(snap_dir.join("disk.qcow2"), b"qcow2-overlay-v1").unwrap();
+                        }
+                    }
+                    ok_out("OK\n")
+                }
+                ["-s", _, "emu", "avd", "snapshot", "load", tag] => {
+                    if s.snapshots.contains(*tag) {
+                        ok_out("OK\n")
+                    } else {
+                        ok_out("KO: snapshot not found\n")
+                    }
+                }
+                ["-t", tid, "emu", "kill"] => {
+                    s.kill_calls += 1;
+                    s.devices
+                        .retain(|d| d.transport_id.as_deref() != Some(*tid));
+                    ok_out("OK\n")
+                }
+                ["-s", serial, "emu", "kill"] => {
+                    s.kill_calls += 1;
+                    s.devices.retain(|d| d.serial != *serial);
+                    ok_out("OK\n")
+                }
+                _ => err_out(1, format!("unexpected adb args: {args:?}")),
+            },
+            _ => err_out(1, format!("unexpected program: {prog}")),
+        }
+    }
+}
+
+fn test_config(tmp: &Path) -> AndroidDriverConfig {
+    AndroidDriverConfig {
+        host_os: "linux".to_owned(),
+        host_arch: "x86_64".to_owned(),
+        sdk_roots: Some(vec![]),
+        avd_home_dirs: Some(vec![]),
+        simbox_home: Some(tmp.join("simbox-home")),
+        kvm_override: Some(true),
+        gpu_override: Some(None),
+        console_auth_token_paths: Some(vec![]),
+        console_shutdown_enabled: false,
+        launch_via_tool_runner: true,
+        poll_interval: Duration::from_millis(1),
+    }
+}
+
+// ============================================================================
+// 1. Missing-tool fallback & host capability probing
+// ============================================================================
+
+#[test]
+fn missing_tools_return_clean_tier0_refusal_without_panics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, _) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: false,
+        has_emulator: false,
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Unsupported);
+    assert!(!report.node.ready);
+    assert!(report.node.supported_steps.is_empty());
+    assert!(report.licensing_notice.is_none());
+    assert_eq!(report.node.backend, BackendKind::Android);
+    assert_eq!(report.node.provenance, HardwareProvenance::AndroidHost);
+
+    // Every mutating / inventory method returns MissingTool cleanly.
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: None,
+    };
+    assert_eq!(
+        driver.list_devices(deadline()).unwrap_err().code,
+        DriverErrorCode::MissingTool
+    );
+    assert_eq!(
+        driver
+            .boot(&BootRequest {
+                selector: sel.clone(),
+                preset: None,
+                quick_boot: true,
+                gpu_mode: None,
+                timeout: TIMEOUT,
+            })
+            .unwrap_err()
+            .code,
+        DriverErrorCode::MissingTool
+    );
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    assert_eq!(
+        driver
+            .capture(
+                &store,
+                &CaptureRequest {
+                    selector: sel.clone(),
+                    bundle_id: BUNDLE.to_owned(),
+                    epoch_ms: 1000,
+                    device_snapshot_tag: None,
+                    quiesce_timeout: TIMEOUT,
+                    timeout: TIMEOUT,
+                }
+            )
+            .unwrap_err()
+            .code,
+        DriverErrorCode::MissingTool
+    );
+    assert_eq!(
+        driver
+            .teardown(&TeardownRequest {
+                selector: sel.clone(),
+                mode: TeardownMode::Stop,
+                require_confirmed_identity: false,
+                timeout: TIMEOUT,
+            })
+            .unwrap_err()
+            .code,
+        DriverErrorCode::MissingTool
+    );
+    assert_eq!(
+        driver
+            .observe_lease_state(&sel, &seg("slot1"), MonotonicGen::ZERO, deadline())
+            .unwrap_err()
+            .code,
+        DriverErrorCode::MissingTool
+    );
+}
+
+#[test]
+fn unsupported_host_spawns_zero_subprocesses_and_degraded_no_kvm_uses_swiftshader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        ..Default::default()
+    });
+    let mut cfg = test_config(tmp.path());
+    cfg.host_os = "windows".to_owned();
+    let unsupported = AndroidDriver::with_config(seg("win-android"), runner, cfg);
+    let r = unsupported.probe(deadline());
+    assert_eq!(r.readiness, DriverReadiness::Unsupported);
+    assert!(!r.node.ready);
+    assert!(
+        state.lock().unwrap().recorded_cmds.is_empty(),
+        "unsupported host must spawn zero subprocesses"
+    );
+
+    // Linux without KVM -> Degraded, ready = false, swiftshader warning present.
+    let (runner2, _) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: false,
+        avds: vec!["pixel9".to_owned()],
+        ..Default::default()
+    });
+    let mut cfg2 = test_config(tmp.path());
+    cfg2.kvm_override = Some(false);
+    cfg2.gpu_override = Some(None);
+    let degraded = AndroidDriver::with_config(seg("no-kvm"), runner2, cfg2);
+    let r2 = degraded.probe(deadline());
+    assert_eq!(r2.readiness, DriverReadiness::Degraded);
+    assert!(!r2.node.ready);
+    assert!(!r2.gpu_available);
+    assert!(!r2.kvm_available);
+    assert!(
+        r2.warnings
+            .iter()
+            .any(|w| w.contains("cpu-only") && w.contains("swiftshader"))
+    );
+}
+
+// ============================================================================
+// 2. Provenance, capability probe, ABI filtering & Apple-step refusal
+// ============================================================================
+
+#[test]
+fn probe_reports_android_capabilities_filters_abis_and_refuses_apple_steps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sdk = tmp.path().join("sdk");
+    fs::create_dir_all(sdk.join("system-images/android-35/google_apis/x86_64")).unwrap();
+    fs::write(
+        sdk.join("system-images/android-35/google_apis/x86_64/system.img"),
+        b"img",
+    )
+    .unwrap();
+    fs::create_dir_all(sdk.join("system-images/android-35/google_apis/arm64-v8a")).unwrap();
+    fs::write(
+        sdk.join("system-images/android-35/google_apis/arm64-v8a/system.img"),
+        b"img",
+    )
+    .unwrap();
+
+    let avd_home = tmp.path().join("avds");
+    fs::create_dir_all(avd_home.join("pixel_x64.avd")).unwrap();
+    fs::write(
+        avd_home.join("pixel_x64.avd/config.ini"),
+        "abi.type=x86_64\n",
+    )
+    .unwrap();
+    fs::create_dir_all(avd_home.join("pixel_arm.avd")).unwrap();
+    fs::write(
+        avd_home.join("pixel_arm.avd/config.ini"),
+        "abi.type=arm64-v8a\n",
+    )
+    .unwrap();
+
+    let (runner, _) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        avds: vec!["pixel_x64".to_owned(), "pixel_arm".to_owned()],
+        ..Default::default()
+    });
+    let mut cfg = test_config(tmp.path());
+    cfg.sdk_roots = Some(vec![sdk]);
+    cfg.avd_home_dirs = Some(vec![avd_home]);
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, cfg);
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Ready);
+    assert!(report.node.ready);
+    assert!(report.provenance_verified);
+    assert!(report.licensing_notice.is_none());
+    assert_eq!(report.node.provenance, HardwareProvenance::AndroidHost);
+    assert_eq!(
+        report.node.supported_steps,
+        vec![Preflight, Boot, DevRun, Verify, Sweep]
+    );
+    assert!(
+        report
+            .supported_runtimes
+            .iter()
+            .any(|r| r == "system-images;android-35;google_apis;x86_64")
+    );
+    assert!(
+        !report
+            .supported_runtimes
+            .iter()
+            .any(|r| r.contains("arm64-v8a") || r == "avd:pixel_arm"),
+        "incompatible arm64-v8a image/AVD must be excluded on x86_64 host"
+    );
+    assert!(
+        report
+            .supported_runtimes
+            .iter()
+            .any(|r| r == "avd:pixel_x64")
+    );
+
+    // Route through DriverRegistry: Android steps succeed; Apple steps fail closed!
+    let registry = DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap();
+    for ok_step in [Preflight, Boot, DevRun, Verify, Sweep] {
+        let (selected, _) = registry
+            .route(ok_step, &PolicyConfig::default(), deadline())
+            .unwrap();
+        assert_eq!(selected.backend(), BackendKind::Android);
+    }
+    for apple_step in [Sign, Archive, Release, KmpLink, XcodeAsset] {
+        let err = registry
+            .route(apple_step, &PolicyConfig::default(), deadline())
+            .err()
+            .unwrap();
+        assert_eq!(err.code, DriverErrorCode::MissingCapability);
+    }
+    // Policy tightening requiring Apple hardware for Boot -> ProvenanceRefused!
+    let strict_policy = PolicyConfig {
+        require_apple_hardware_for: vec![Boot],
+        deny: vec![],
+    };
+    let err = registry
+        .route(Boot, &strict_policy, deadline())
+        .err()
+        .unwrap();
+    assert_eq!(err.code, DriverErrorCode::ProvenanceRefused);
+}
+
+// ============================================================================
+// 3. Boot, APK verification/install, capture -> WorldStore -> restore round trip
+// ============================================================================
+
+#[test]
+fn boot_cold_and_already_running_and_apk_install_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        avds: vec!["pixel9".to_owned()],
+        // Pre-existing unrelated emulator must be ignored by fresh boot!
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "other-avd".to_owned(),
+            transport_id: Some("1".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        attach_on_launch: Some(FakeDevice {
+            serial: "emulator-5556".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("7".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+
+    // Invalid GPU mode rejected before spawning.
+    let bad_gpu = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: None,
+            },
+            preset: None,
+            quick_boot: false,
+            gpu_mode: Some("--evil".to_owned()),
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(bad_gpu.code, DriverErrorCode::InvalidInput);
+
+    // Cold boot (quick_boot = false -> passes -no-snapshot-load and -gpu swiftshader_indirect).
+    let outcome = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: None,
+            },
+            preset: None,
+            quick_boot: false,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(outcome.transition, LifecycleTransition::Booted);
+    assert!(outcome.ownership_confirmed);
+    assert_eq!(
+        outcome.identity,
+        DeviceIdentity::Android {
+            avd_name: seg("pixel9"),
+            serial: "emulator-5556".to_owned(),
+            transport_id: Some("7".to_owned()),
+        }
+    );
+    {
+        let cmds = &state.lock().unwrap().recorded_cmds;
+        assert!(cmds.iter().any(|c| {
+            c.first().map(String::as_str) == Some("emulator")
+                && c.contains(&"-no-snapshot-load".to_owned())
+                && c.contains(&"swiftshader_indirect".to_owned())
+        }));
+    }
+
+    // Second boot sees already-running emulator -> AlreadyRunning with ownership_confirmed = false!
+    let second = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: Some(outcome.identity.clone()),
+            },
+            preset: None,
+            quick_boot: true,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(second.transition, LifecycleTransition::AlreadyRunning);
+    assert!(!second.ownership_confirmed);
+
+    // APK verification: valid deflated APK succeeds; mismatched package / symlink / zip bomb fail closed!
+    let apk_path = tmp.path().join("app-debug.apk");
+    write_test_apk(&apk_path, BUNDLE, true);
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(outcome.identity.clone()),
+    };
+    let installed_id = driver
+        .install_app(&sel, &apk_path, Some(BUNDLE), TIMEOUT)
+        .unwrap();
+    assert_eq!(installed_id, outcome.identity);
+
+    // Mismatched expected_bundle_id refused before invoking adb install.
+    let mismatch = driver
+        .install_app(&sel, &apk_path, Some("com.example.other"), TIMEOUT)
+        .unwrap_err();
+    assert_eq!(mismatch.code, DriverErrorCode::InvalidArtifact);
+
+    // Symlinked APK refused.
+    let link_apk = tmp.path().join("link.apk");
+    symlink(&apk_path, &link_apk).unwrap();
+    assert_eq!(
+        driver
+            .install_app(&sel, &link_apk, Some(BUNDLE), TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+
+    // Zip-bomb ratio (>200x) refused before inflating.
+    let bomb_xml = vec![0u8; 100 * 1024];
+    let bomb_zip = build_zip(&[("AndroidManifest.xml", &bomb_xml, true)]);
+    let bomb_path = tmp.path().join("bomb.apk");
+    fs::write(&bomb_path, bomb_zip).unwrap();
+    assert_eq!(
+        driver
+            .install_app(&sel, &bomb_path, None, TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+
+    // Failure [INSTALL_FAILED_*] in adb output -> CommandFailed.
+    state.lock().unwrap().fail_install_output =
+        Some("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]".to_owned());
+    assert_eq!(
+        driver
+            .install_app(&sel, &apk_path, Some(BUNDLE), TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::CommandFailed
+    );
+}
+
+#[test]
+fn mode_a_capture_to_worldstore_and_restore_roundtrip_is_byte_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guest_root = tmp.path().join("guest_app_data");
+    fs::create_dir_all(guest_root.join("databases")).unwrap();
+    fs::create_dir_all(guest_root.join("shared_prefs")).unwrap();
+    fs::create_dir_all(guest_root.join("files/nested")).unwrap();
+
+    let orig_db = b"SQLite format 3\0original-db-bytes";
+    let orig_prefs = b"<map><string name=\"token\">v1</string></map>";
+    let orig_spaced = b"escaped filename payload";
+    fs::write(guest_root.join("databases/app.db"), orig_db).unwrap();
+    fs::write(guest_root.join("databases/keychain.db"), b"secret-keychain").unwrap();
+    fs::write(guest_root.join("shared_prefs/prefs.xml"), orig_prefs).unwrap();
+    fs::write(guest_root.join("files/nested/my note.txt"), orig_spaced).unwrap();
+
+    let id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("3".to_owned()),
+    };
+    let (runner, _state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("3".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        debuggable_pkgs: BTreeSet::from([BUNDLE.to_owned()]),
+        guest_data_dir: Some(guest_root.clone()),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(id.clone()),
+    };
+
+    // Capture into WorldStore.
+    let cap = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 1_700_000_000_000,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(cap.consistency, ConsistencyBoundary::QuiescentAppContainer);
+    assert_eq!(cap.identity, id);
+    assert_eq!(cap.files_captured, 3);
+    assert_eq!(cap.excluded_paths, vec!["databases/keychain.db".to_owned()]);
+    assert!(cap.copy_stats.reflink_files + cap.copy_stats.copy_files >= 3);
+
+    // Mutate guest state and plant stale WAL + extra file.
+    fs::write(guest_root.join("databases/app.db"), b"MUTATED").unwrap();
+    fs::write(guest_root.join("databases/app.db-wal"), b"STALE-WAL").unwrap();
+    fs::write(guest_root.join("files/extra.tmp"), b"EXTRA").unwrap();
+    fs::remove_file(guest_root.join("files/nested/my note.txt")).unwrap();
+
+    // Restore from WorldStore snapshot digest.
+    let res = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel,
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(res.identity, id);
+    assert_eq!(res.files_restored, 3);
+
+    // Byte-exact verification + stale WAL/extra files cleared + staging/bak cleaned up.
+    assert_eq!(
+        fs::read(guest_root.join("databases/app.db")).unwrap(),
+        orig_db
+    );
+    assert_eq!(
+        fs::read(guest_root.join("shared_prefs/prefs.xml")).unwrap(),
+        orig_prefs
+    );
+    assert_eq!(
+        fs::read(guest_root.join("files/nested/my note.txt")).unwrap(),
+        orig_spaced
+    );
+    assert!(!guest_root.join("databases/app.db-wal").exists());
+    assert!(!guest_root.join("files/extra.tmp").exists());
+    assert!(!guest_root.join("databases/keychain.db").exists());
+    let leftovers: Vec<_> = fs::read_dir(&guest_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".simbox-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+}
+
+#[test]
+fn mode_a_restore_reconciled_rollback_and_ambiguous_triad_preservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guest_root = tmp.path().join("guest_rollback");
+    fs::create_dir_all(guest_root.join("databases")).unwrap();
+    fs::create_dir_all(guest_root.join("shared_prefs")).unwrap();
+    fs::create_dir_all(guest_root.join("files")).unwrap();
+    fs::write(guest_root.join("databases/a.db"), b"snap-db").unwrap();
+    fs::write(guest_root.join("shared_prefs/p.xml"), b"snap-prefs").unwrap();
+    fs::write(guest_root.join("files/f.txt"), b"snap-file").unwrap();
+
+    let id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("4".to_owned()),
+    };
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("4".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        debuggable_pkgs: BTreeSet::from([BUNDLE.to_owned()]),
+        guest_data_dir: Some(guest_root.clone()),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(id),
+    };
+
+    let cap = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 100,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+
+    // Replace live guest content with "pre-restore" bytes.
+    fs::write(guest_root.join("databases/a.db"), b"live-db-v2").unwrap();
+    fs::write(guest_root.join("shared_prefs/p.xml"), b"live-prefs-v2").unwrap();
+    fs::write(guest_root.join("files/f.txt"), b"live-file-v2").unwrap();
+
+    // Case 1: Staging sha256sum mismatch aborts BEFORE touching live roots.
+    state.lock().unwrap().corrupt_sha256 = true;
+    let err_sha = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_sha.code, DriverErrorCode::ContainerViolation);
+    assert_eq!(
+        fs::read(guest_root.join("databases/a.db")).unwrap(),
+        b"live-db-v2"
+    );
+    state.lock().unwrap().corrupt_sha256 = false;
+
+    // Case 2: Lost reply AFTER guest moved `shared_prefs` -> `.simbox-bak/shared_prefs`
+    // (databases already swapped to staged!). Reconciled rollback restores BOTH!
+    {
+        let mut s = state.lock().unwrap();
+        s.fail_mv_containing = Some("shared_prefs".to_owned());
+        s.perform_mv_before_fail = true;
+    }
+    let err_mv = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_mv.code, DriverErrorCode::CommandFailed);
+    assert!(!err_mv.ownership_unconfirmed);
+    assert_eq!(
+        fs::read(guest_root.join("databases/a.db")).unwrap(),
+        b"live-db-v2"
+    );
+    assert_eq!(
+        fs::read(guest_root.join("shared_prefs/p.xml")).unwrap(),
+        b"live-prefs-v2"
+    );
+
+    // Case 3: Ambiguous triad (all 3 paths exist simultaneously) -> fail closed with
+    // UnconfirmedEffect + ownership_unconfirmed = true AND preserve backup/staging dirs!
+    {
+        let mut s = state.lock().unwrap();
+        s.fail_mv_containing = Some("shared_prefs".to_owned());
+        s.perform_mv_before_fail = true;
+        s.plant_ambiguous_triad_for = Some("shared_prefs".to_owned());
+    }
+    let err_amb = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel,
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_amb.code, DriverErrorCode::UnconfirmedEffect);
+    assert!(err_amb.ownership_unconfirmed);
+    let preserved: Vec<_> = fs::read_dir(&guest_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".simbox-bak-") || n.starts_with(".simbox-stage-"))
+        .collect();
+    assert_eq!(
+        preserved.len(),
+        2,
+        "ambiguous triad must preserve both .simbox-bak-* and .simbox-stage-*"
+    );
+}
+
+#[test]
+fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let avd_home = tmp.path().join("avds");
+    let avd_dir = avd_home.join("pixel9.avd");
+    fs::create_dir_all(&avd_dir).unwrap();
+    fs::write(
+        avd_dir.join("config.ini"),
+        "abi.type=x86_64\nhw.cpu.arch=x86_64\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+    )
+    .unwrap();
+
+    let id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("9".to_owned()),
+    };
+    let (runner, _state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("9".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        avd_dir: Some(avd_dir.clone()),
+        ..Default::default()
+    });
+    let mut cfg = test_config(tmp.path());
+    cfg.avd_home_dirs = Some(vec![avd_home]);
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, cfg);
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(id),
+    };
+
+    // Capture Quick Boot checkpoint "qb1".
+    let cap = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 500,
+                device_snapshot_tag: Some("qb1".to_owned()),
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cap.consistency,
+        ConsistencyBoundary::QuiescentDeviceSnapshot
+    );
+    let snap_meta = &cap.snapshot.as_ref().unwrap().manifest.metadata;
+    assert_eq!(
+        snap_meta
+            .get("simbox.driver.android.qb_tag")
+            .map(String::as_str),
+        Some("qb1")
+    );
+    assert!(snap_meta.contains_key("simbox.driver.android.qb_image_sha256"));
+    assert!(snap_meta.contains_key("simbox.driver.android.qb_payload_sha256"));
+
+    // Refuses reusing existing tag "qb1".
+    let reuse_err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 600,
+                device_snapshot_tag: Some("qb1".to_owned()),
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(reuse_err.code, DriverErrorCode::InvalidInput);
+
+    // Untampered restore succeeds.
+    driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+
+    // Tamper ONLY ram.bin while leaving snapshot.pb unchanged -> InvalidArtifact!
+    fs::write(avd_dir.join("snapshots/qb1/ram.bin"), b"tampered-ram-bytes").unwrap();
+    let tamper_err = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: cap.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(tamper_err.code, DriverErrorCode::InvalidArtifact);
+
+    // Capture Mode B when snapshot directory only has snapshot.pb (missing RAM/disk payloads)
+    // fails closed with CapabilityUnsupported!
+    let snap_only_pb = avd_dir.join("snapshots/qb_no_ram");
+    fs::create_dir_all(&snap_only_pb).unwrap();
+    fs::write(snap_only_pb.join("snapshot.pb"), b"pb-only").unwrap();
+    let no_ram_err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 700,
+                device_snapshot_tag: Some("qb_no_ram".to_owned()),
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(no_ram_err.code, DriverErrorCode::CapabilityUnsupported);
+
+    // Capture Mode B with symlink inside snapshot directory fails closed with ContainerViolation!
+    let snap_sym = avd_dir.join("snapshots/qb_symlink");
+    fs::create_dir_all(&snap_sym).unwrap();
+    fs::write(snap_sym.join("snapshot.pb"), b"pb").unwrap();
+    fs::write(snap_sym.join("ram.bin"), b"ram").unwrap();
+    symlink(avd_dir.join("config.ini"), snap_sym.join("evil_link")).unwrap();
+    let sym_err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel,
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 800,
+                device_snapshot_tag: Some("qb_symlink".to_owned()),
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(sym_err.code, DriverErrorCode::ContainerViolation);
+}
+
+// ============================================================================
+// 4. Non-debuggable refusal, real BrokenPipe diagnostics, ambiguous/mismatched
+//    serials, invalid package names, and symlink/traversal/hard-link rejection
+// ============================================================================
+
+#[test]
+fn non_debuggable_refusal_and_invalid_package_and_ambiguous_serials() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(is_valid_android_package("com.example.app_1"));
+    for bad in [
+        "",
+        "singleword",
+        "com..empty",
+        "com.1digit.bad",
+        "-flag.inject",
+        "com.example;rm -rf /",
+        "com.example.bad-hyphen",
+    ] {
+        assert!(!is_valid_android_package(bad), "expected invalid: {bad}");
+    }
+
+    let id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("2".to_owned()),
+    };
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("2".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        // Empty debuggable_pkgs -> non-debuggable release app!
+        debuggable_pkgs: BTreeSet::new(),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(id),
+    };
+
+    let rel_err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: "com.example.release".to_owned(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(rel_err.code, DriverErrorCode::CapabilityUnsupported);
+    assert!(
+        rel_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("debuggable=true") && h.contains("device_snapshot_tag"))
+    );
+
+    // Invalid package ID rejected before ADB.
+    let bad_pkg = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel,
+                bundle_id: "com.evil;id".to_owned(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(bad_pkg.code, DriverErrorCode::InvalidInput);
+
+    // Mismatched transport_id -> IdentityMismatch.
+    let wrong_tid = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("pixel9"),
+                    expected_identity: Some(DeviceIdentity::Android {
+                        avd_name: seg("pixel9"),
+                        serial: "emulator-5554".to_owned(),
+                        transport_id: Some("999".to_owned()),
+                    }),
+                },
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(wrong_tid.code, DriverErrorCode::IdentityMismatch);
+
+    // Ambiguous running emulators with same AVD name and no expected_identity -> IdentityAmbiguous.
+    state.lock().unwrap().devices.push(FakeDevice {
+        serial: "emulator-5556".to_owned(),
+        avd: "pixel9".to_owned(),
+        transport_id: Some("5".to_owned()),
+        adb_state: "device".to_owned(),
+        boot_completed: true,
+    });
+    let amb = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("pixel9"),
+                    expected_identity: None,
+                },
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(amb.code, DriverErrorCode::IdentityAmbiguous);
+}
+
+#[test]
+fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("1".to_owned()),
+    };
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("1".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        debuggable_pkgs: BTreeSet::from([BUNDLE.to_owned()]),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(id),
+    };
+
+    let cases: [(&str, u8, &[u8], &str); 7] = [
+        ("databases/escape", b'2', b"", "/etc/passwd"),
+        ("databases/hardlink", b'1', b"", "databases/app.db"),
+        ("databases/../evil.txt", b'0', b"x", ""),
+        ("/etc/passwd", b'0', b"x", ""),
+        ("databases\\evil.txt", b'0', b"x", ""),
+        ("cache/outside.bin", b'0', b"x", ""),
+        ("databases/pipe", b'6', b"", ""),
+    ];
+
+    for (name, typeflag, data, linkname) in cases {
+        let mut tar = Vec::new();
+        append_tar_entry(&mut tar, name, typeflag, data, linkname);
+        finish_tar(&mut tar);
+        state.lock().unwrap().override_capture_tar = Some(tar);
+        let err = driver
+            .capture(
+                &store,
+                &CaptureRequest {
+                    selector: sel.clone(),
+                    bundle_id: BUNDLE.to_owned(),
+                    epoch_ms: 1,
+                    device_snapshot_tag: None,
+                    quiesce_timeout: TIMEOUT,
+                    timeout: TIMEOUT,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            DriverErrorCode::ContainerViolation,
+            "malicious tar entry {name:?} (type {typeflag}) must be rejected"
+        );
+    }
+
+    // Empty tar stream (broken exec-out) is also rejected fail-closed!
+    state.lock().unwrap().override_capture_tar = Some(vec![]);
+    let empty_err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel,
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(empty_err.code, DriverErrorCode::ContainerViolation);
+}
+
+#[test]
+fn real_default_tool_runner_preserves_run_as_broken_pipe_diagnostics() {
+    // Exercise Stage 1's real DefaultToolRunner with a fake `adb` shell script that
+    // closes stdin immediately and exits non-zero during `exec-in` (triggering real EPIPE)
+    // while streaming a large (>256 KiB) tar payload from a real WorldStore snapshot!
+    let tmp = tempfile::tempdir().unwrap();
+    let sdk = tmp.path().join("sdk");
+    fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+    fs::create_dir_all(sdk.join("emulator")).unwrap();
+    let fake_adb = sdk.join("platform-tools/adb");
+    let fake_emu = sdk.join("emulator/emulator");
+    fs::write(&fake_emu, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_emu, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create a valid snapshot in WorldStore with a 512 KiB file so stdin exceeds OS pipe buffer.
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("files")).unwrap();
+    fs::write(src.join("files/big.bin"), vec![b'A'; 512 * 1024]).unwrap();
+    let stage = tmp.path().join("stage");
+    let mut manifest =
+        simbox_world::drivers::DriverCaptureManifest::new(BackendKind::Android, BUNDLE);
+    simbox_world::drivers::stage_container(&src, &stage, &mut manifest, store.copy_mode()).unwrap();
+    let snap = store
+        .snap_with_metadata(&stage, 1, manifest.metadata().unwrap())
+        .unwrap();
+    let digest: Sha256Digest = snap.digest.parse().unwrap();
+
+    let script = r#"#!/bin/sh
+case "$*" in
+  "devices -l")
+    printf 'List of devices attached\nemulator-5554 device transport_id:11\n'
+    exit 0
+    ;;
+  *"emu avd name")
+    printf 'pixel9\nOK\n'
+    exit 0
+    ;;
+  *"am force-stop"*)
+    exit 0
+    ;;
+  *"run-as com.example.demo id"*)
+    printf 'uid=10001\n'
+    exit 0
+    ;;
+  *"mkdir -m 0700"*|*"rm -rf"*)
+    exit 0
+    ;;
+  *"exec-in"*)
+    printf 'run-as: package not debuggable: com.example.demo\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#;
+    fs::write(&fake_adb, script).unwrap();
+    fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = AndroidDriverConfig {
+        host_os: "linux".to_owned(),
+        host_arch: "x86_64".to_owned(),
+        sdk_roots: Some(vec![sdk]),
+        avd_home_dirs: Some(vec![]),
+        simbox_home: Some(tmp.path().join("simbox-home")),
+        kvm_override: Some(true),
+        gpu_override: Some(None),
+        console_auth_token_paths: Some(vec![]),
+        console_shutdown_enabled: false,
+        launch_via_tool_runner: true,
+        poll_interval: Duration::from_millis(1),
+    };
+    let driver = AndroidDriver::with_config(
+        seg("local-android"),
+        Arc::new(simbox_world::drivers::DefaultToolRunner),
+        cfg,
+    );
+    let err = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: DeviceSelector {
+                    name: seg("pixel9"),
+                    expected_identity: Some(DeviceIdentity::Android {
+                        avd_name: seg("pixel9"),
+                        serial: "emulator-5554".to_owned(),
+                        transport_id: Some("11".to_owned()),
+                    }),
+                },
+                bundle_id: BUNDLE.to_owned(),
+                snapshot_digest: digest,
+                strict_permissions: false,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported);
+    assert!(
+        err.message.contains("package not debuggable"),
+        "expected BrokenPipe-preserved stderr diagnostic, got: {}",
+        err.message
+    );
+}
+
+// ============================================================================
+// 5. Identity-safe teardown, bound TCP console & LeaseCoordinator integration
+// ============================================================================
+
+#[test]
+fn teardown_refuses_unconfirmed_and_mismatched_and_unresolved_devices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "foreign-avd".to_owned(),
+            transport_id: Some("10".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+
+    // Missing expected_identity when require_confirmed_identity == true -> IdentityMismatch.
+    let unconf = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: None,
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(unconf.code, DriverErrorCode::IdentityMismatch);
+    assert_eq!(state.lock().unwrap().kill_calls, 0);
+
+    // Foreign AVD bound to same serial -> IdentityMismatch, zero kill dispatched!
+    let foreign = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: Some(DeviceIdentity::Android {
+                    avd_name: seg("pixel9"),
+                    serial: "emulator-5554".to_owned(),
+                    transport_id: Some("10".to_owned()),
+                }),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(foreign.code, DriverErrorCode::IdentityMismatch);
+    assert_eq!(state.lock().unwrap().kill_calls, 0);
+
+    // Unresolved offline emulator prevents falsely claiming AllEffectsCleared!
+    state.lock().unwrap().devices = vec![FakeDevice {
+        serial: "emulator-5558".to_owned(),
+        avd: "unknown".to_owned(),
+        transport_id: Some("12".to_owned()),
+        adb_state: "offline".to_owned(),
+        boot_completed: false,
+    }];
+    let unresolved = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: Some(DeviceIdentity::Android {
+                    avd_name: seg("pixel9"),
+                    serial: "emulator-5554".to_owned(),
+                    transport_id: Some("10".to_owned()),
+                }),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(unresolved.code, DriverErrorCode::UnconfirmedEffect);
+    assert!(unresolved.ownership_unconfirmed);
+    assert_eq!(state.lock().unwrap().kill_calls, 0);
+}
+
+#[test]
+fn bound_tcp_console_authenticates_verifies_avd_and_blocks_port_rebind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token_path = tmp.path().join(".emulator_console_auth_token");
+    fs::write(&token_path, "secret-token-42\n").unwrap();
+
+    // Test A: Happy path over real loopback TCP listener with auth + avd name + kill.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serial = format!("emulator-{port}");
+
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: serial.clone(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("21".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        ..Default::default()
+    });
+    let state_for_server = Arc::clone(&state);
+    let kill_received = Arc::new(AtomicBool::new(false));
+    let kill_flag = Arc::clone(&kill_received);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer
+            .write_all(b"Android Console: Authentication required\r\nOK\r\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "auth secret-token-42");
+        writer.write_all(b"OK\r\n").unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "avd name");
+        writer.write_all(b"pixel9\r\nOK\r\n").unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "kill");
+        kill_flag.store(true, Ordering::SeqCst);
+        state_for_server.lock().unwrap().devices.clear();
+        writer
+            .write_all(b"OK: killing emulator, bye bye\r\n")
+            .unwrap();
+    });
+
+    let mut cfg = test_config(tmp.path());
+    cfg.console_shutdown_enabled = true;
+    cfg.console_auth_token_paths = Some(vec![token_path.clone()]);
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, cfg);
+    let expected_id = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: serial.clone(),
+        transport_id: Some("21".to_owned()),
+    };
+    let out = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: Some(expected_id.clone()),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    server.join().unwrap();
+    assert!(kill_received.load(Ordering::SeqCst));
+    assert_eq!(out.transition, LifecycleTransition::Stopped);
+    assert_eq!(out.observation, Observation::AllEffectsCleared);
+    assert_eq!(out.identity, Some(expected_id));
+
+    // Test B: Rebound console (TOCTOU attack where another AVD took the console port) ->
+    // refuses kill and returns IdentityMismatch!
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let serial2 = format!("emulator-{port2}");
+    let (runner2, state2) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: serial2.clone(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("22".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        ..Default::default()
+    });
+    let rebound_kill = Arc::new(AtomicBool::new(false));
+    let rebound_flag = Arc::clone(&rebound_kill);
+    let server2 = thread::spawn(move || {
+        let (stream, _) = listener2.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer
+            .write_all(b"Android Console: ready\r\nOK\r\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "avd name");
+        // Different AVD answers on the bound console socket!
+        writer.write_all(b"hijacked-other-avd\r\nOK\r\n").unwrap();
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) > 0 && line.trim() == "kill" {
+            rebound_flag.store(true, Ordering::SeqCst);
+        }
+    });
+    let mut cfg2 = test_config(tmp.path());
+    cfg2.console_shutdown_enabled = true;
+    let driver2 = AndroidDriver::with_config(seg("local-android"), runner2, cfg2);
+    let rebound_err = driver2
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("pixel9"),
+                expected_identity: Some(DeviceIdentity::Android {
+                    avd_name: seg("pixel9"),
+                    serial: serial2,
+                    transport_id: Some("22".to_owned()),
+                }),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    server2.join().unwrap();
+    assert_eq!(rebound_err.code, DriverErrorCode::IdentityMismatch);
+    assert!(!rebound_kill.load(Ordering::SeqCst));
+    assert_eq!(state2.lock().unwrap().kill_calls, 0);
+}
+
+struct FlakyJournal {
+    entries: Mutex<Vec<Transition>>,
+    fail_on_append_num: AtomicUsize,
+    appends: AtomicUsize,
+}
+
+impl FlakyJournal {
+    fn new(fail_on_append_num: usize) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            fail_on_append_num: AtomicUsize::new(fail_on_append_num),
+            appends: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Journal for FlakyJournal {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        Ok(self.entries.lock().unwrap().clone())
+    }
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        let n = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.fail_on_append_num.load(Ordering::SeqCst) {
+            // Exhausted is a retained pre-commit error so LeaseCoordinator retains the grant!
+            return Err(LeaseError::Exhausted);
+        }
+        self.entries.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn lease_coordinator_cool_and_cool_released_and_teardown_safety() {
+    let tmp = tempfile::tempdir().unwrap();
+    let device = DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: "emulator-5554".to_owned(),
+        transport_id: Some("30".to_owned()),
+    };
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("30".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+
+    let slot = seg("android-slot-1");
+    let binding = SlotBinding {
+        node_id: seg("local-android"),
+        backend: BackendKind::Android,
+        device: device.clone(),
+    };
+    // Fail the 3rd append (BeginCool: 1=Acquire, 2=Release, 3=BeginCool) with Exhausted
+    // so `cool_and_teardown` returns `RetainedReleased` and we prove `cool_released_and_teardown`
+    // completes cooling + teardown safely without skipping cooling or double-killing!
+    let table = LeaseFencingTable::open(slot, FlakyJournal::new(3)).unwrap();
+    let coord = LeaseCoordinator::new(binding, table);
+    let sel = DeviceSelector {
+        name: seg("pixel9"),
+        expected_identity: Some(device.clone()),
+    };
+
+    let owner = RunId::new("run-android-01").unwrap();
+    let grant = coord
+        .acquire_leased(&driver, &sel, owner, deadline())
+        .unwrap();
+    let listed = coord
+        .run_leased(&driver, &grant, &sel, |d, bound_id| {
+            assert_eq!(bound_id, &device);
+            d.list_devices(deadline())
+        })
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let req = TeardownRequest {
+        selector: sel,
+        mode: TeardownMode::Stop,
+        require_confirmed_identity: true,
+        timeout: TIMEOUT,
+    };
+
+    // First attempt commits Release, fails BeginCool cleanly -> RetainedReleased, ZERO kill!
+    let released_grant = match coord.cool_and_teardown(&driver, grant, &req) {
+        Err(TeardownLeaseError::RetainedReleased { grant, .. }) => grant,
+        other => panic!("expected RetainedReleased, got {other:?}"),
+    };
+    assert_eq!(state.lock().unwrap().kill_calls, 0);
+
+    // Retry via `cool_released_and_teardown` -> commits BeginCool, kills bound emulator, commits FinishCool!
+    let outcome = coord
+        .cool_released_and_teardown(&driver, released_grant, &req)
+        .unwrap();
+    assert_eq!(outcome.transition, LifecycleTransition::Stopped);
+    assert_eq!(outcome.observation, Observation::AllEffectsCleared);
+    assert_eq!(state.lock().unwrap().kill_calls, 1);
+    assert_eq!(coord.snapshot().unwrap().state, SlotState::Idle);
+}
