@@ -84,11 +84,12 @@ CARGO_BUILD_JOBS=2 cargo test --workspace --locked
 
 Exact case counts enumerated by the wired Rust tests:
 
-- `lease::refinement::lease_edges_match_quint` checks **230** transitions.
+- `lease::refinement::lease_edges_match_quint` checks **395** transitions.
   Each of five phases gets one crash, six releases and six cooldown starts.
-  For each of three scans it also gets one resolve, four acquisitions (two
-  owners × running or stopped restore) and six cooldown finishes. The scans
-  are current unknown, current affirmative and one revision stale affirmative.
+  For each of six scans it also gets one resolve, four acquisitions (two
+  owners × running or stopped restore) and six cooldown finishes. Each scan
+  pairs one of the three observation kinds with either the current revision
+  or the previous one. This gives 5 × (13 + 6 × 11) cases.
 - `refinement_harness::route_step_matches_quint`: **8,736** single-candidate
   policy cases (13 step kinds × 7 backends × 6 hardware provenances ×
   16 readiness/support/denial/extra-floor boolean combinations), plus
@@ -109,10 +110,11 @@ CBMC 6.11.0 and `nightly-2026-08-21-x86_64-unknown-linux-gnu`
 ```bash
 CARGO_BUILD_JOBS=2 cargo kani --version
 CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib
+CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib --harness lease::refinement::kani_lease_refinement
 ```
 
-**All nine harnesses below passed locally and in CI** on the proof sources
-in `3ce614e6089f5b0f5ed4229261b588b4b6f77f85`. The
+The full local run and CI covered all nine harnesses at
+`3ce614e6089f5b0f5ed4229261b588b4b6f77f85`. The
 [rebased `protocols` job](https://github.com/anshpay/simbox/actions/runs/50680099380/job/156383467344)
 ran `cargo kani -p simbox-kernel --lib` with Kani 0.68.0. Both runs reported
 `Complete - 9 successfully verified harnesses, 0 failures, 9 total.`
@@ -120,14 +122,16 @@ The [pre-rebase job](https://github.com/anshpay/simbox/actions/runs/50597224150/
 for `bb05f8a7e4c1867418856115341dc8fec3a4736e` also passed nine harnesses,
 before the lease harness gained independent scan revisions and stopped restores.
 
-The individual check counts come from the local run.
-Kani warned about `caller_location` and a foreign function during compilation.
-Neither was reachable in these checks. The table reports unreachable checks
-separately.
+After the lease harness gained independent observation kinds, the focused
+local run verified **one harness with zero failures**. The earlier CI runs
+did not exercise mismatched affirmative observations. The table uses the
+focused result for the lease refinement row and the full local run for the
+other eight rows. Kani warned about `caller_location` and foreign functions
+during compilation. These constructs were unreachable in the checked paths.
 
 | Harness | Category | Bounds / domain | Local checks |
 | --- | --- | --- | --- |
-| `lease::refinement::kani_lease_refinement` | Production lease refinement | `#[kani::unwind(5)]`, `generation < u64::MAX`, `revision < u64::MAX`, all phases and requests, independent `u64` scan revision | 0 of 898 failed (4 unreachable) |
+| `lease::refinement::kani_lease_refinement` | Production lease refinement | `#[kani::unwind(5)]`, `generation < u64::MAX`, `revision < u64::MAX`, all phases and requests, independent `u64` scan revision and all three observation kinds | 0 of 868 failed (4 unreachable) |
 | `refinement_harness::kani_policy_refinement` | Production routing refinement | `#[kani::unwind(5)]`, all `StepKind`, `BackendKind`, `HardwareProvenance` and 4 booleans | 0 of 550 failed (4 unreachable) |
 | `refinement_harness::kani_world_refinement` | Abstract-only obligation | All `(parent: u16, bit: bool)` widened to `u32` | 0 of 12 failed |
 | `refinement_harness::kani_fault_proxy_refinement` | Abstract-only obligation | All `(online, [Status; 2], id, payload, Mode)` | 0 of 500 failed (10 unreachable) |
@@ -164,7 +168,7 @@ and this host had Java 17.
 | --- | --- | --- |
 | Rust compiler | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | Workspace unit tests and clippy |
 | Cargo | `cargo 1.99.1 (5f94df478 2026-08-27)` | Workspace gates (`CARGO_BUILD_JOBS=2`) |
-| Kani | `0.68.0` (CBMC `6.11.0`) | Verified 9/9 `simbox-kernel` harnesses (`0` failures) |
+| Kani | `0.68.0` (CBMC `6.11.0`) | Full run 9/9 at `3ce614e`, then focused lease rerun 1/1 |
 | Quint | `0.35.0` via `npx` (Node `v24.22.0`, npm `11.19.1`) | Typechecks, directed tests and seeded runs passed for all four models |
 | Apalache | Not run (host has Java `17.0.21.1`; requires Java 21) | Optional local check only; not pinned or run in CI |
 | Verus | Unavailable | Source obligations under `specs/verus/` are present and unexecuted |
@@ -173,7 +177,7 @@ and this host had Java 17.
 The artifact SHA-256 digests at the time of this record are
 
 ```text
-a584103c81d8edda50b330b7f0872b4c201e2974bb4440cddc098e253b9d499d  crates/simbox-kernel/proofs/lease_refinement.rs
+65db44052d90c0946d6fe34dbfbcae6c585f933a6b61ced84ce15e9e63c6be1a  crates/simbox-kernel/proofs/lease_refinement.rs
 bd14ff7b3468e9525db146559a565e860b6f6f8f73021ee15ddc3945d293c416  crates/simbox-kernel/proofs/refinement_harness.rs
 7f8e4a76062aa92c9a27ee2cc5761c853dd99e6920f9826e226f905d58c9ebcd  specs/verus/fault_proxy.rs
 6a631ed5d3e97766b6338972060b3892727ab9649286086dff626082be9549cd  specs/verus/lease_fencing.rs
@@ -209,21 +213,25 @@ df5da00bfd404818e6c0978d7ee7ad8403d2016d1edcf47559ea1292cde9e6b2  specs/verus/RE
 
 ### Evidence freshness
 
-The lease harness maps Quint's `fresh` to an affirmative observation **and**
-a matching snapshot revision. The earlier harness always supplied the current
-revision, so its negative scan tested only `Unknown`. Kani now chooses the
-scan revision independently over all `u64` values. Even with the required
-observation, an older or future revision must block `acquire`,
-`acquire_stopped_restore`, `finish_cool` and `reconcile` and leave the
-snapshot unchanged. Running acquisition requires `RunningAndUnfrozen`. The
-other three operations require `AllEffectsCleared`.
+The lease harness sets Quint's `fresh` only when the scan revision matches
+the snapshot and the observation matches the operation. Kani selects
+`Unknown`, `RunningAndUnfrozen` or `AllEffectsCleared` independently of the
+request and of the scan revision, which ranges over all `u64` values.
 
-The harness fixes the evidence slot to the target and supplies either the
-required observation or `Unknown`. It checks acceptance and the resulting
-snapshot, without distinguishing rejection codes. It assumes `uncertain == false`
-and successful appends. It excludes wrong-slot scans, inventory collection,
-journal I/O, filesystem durability, scheduling, network encryption, hardware
-attestation and external Apple effects.
+| Operation | Required observation | Rejected even at the current revision |
+| --- | --- | --- |
+| `acquire` | `RunningAndUnfrozen` | `AllEffectsCleared`, `Unknown` |
+| `acquire_stopped_restore`, `finish_cool`, `reconcile` | `AllEffectsCleared` | `RunningAndUnfrozen`, `Unknown` |
+
+The Rust test pairs each refusal with the required observation under the
+same phase, owner and generation. Older and future revisions must also fail
+even with the correct observation. Every refusal must preserve the snapshot.
+
+The harness fixes the evidence slot to the target. It checks acceptance and
+the resulting snapshot without distinguishing rejection codes. It assumes
+`uncertain == false` and successful appends. It excludes wrong-slot scans,
+inventory collection, journal I/O, filesystem durability, scheduling,
+network encryption, hardware attestation and external Apple effects.
 
 ## Trusted computing base and assumptions
 
@@ -242,6 +250,12 @@ unbounded theorem, and it makes no claims about liveness, arbitrary filesystem
 crash consistency, or uncontrolled external devices.
 
 ## Replayable divergence
+
+In four separate local mutations, one operation at a time accepted either
+affirmative observation at the current revision. The test below caught all
+four. It rejected `AllEffectsCleared` for running acquisition on an idle slot
+and `RunningAndUnfrozen` for stopped restore, cooldown completion and recovery
+on idle, cooling and recovering slots respectively.
 
 A local mutation check in a disposable copy removed only
 `|| evidence.revision != current.revision` from `LeaseFencingTable::confirm`.

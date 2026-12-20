@@ -36,7 +36,7 @@ struct Credentials {
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 struct Scan {
     revision: u64,
-    affirmative: bool,
+    observation: Observation,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +87,14 @@ fn check_lease(
 
     // Allowed edges of the Quint phase graph. Missing edges stutter.
     // Quint's fresh bit requires both the right observation and its pinned revision.
-    let fresh = scan.affirmative && scan.revision == revision;
+    let fresh = scan.revision == revision
+        && match request {
+            Acquire { restore: false, .. } => scan.observation == Observation::RunningAndUnfrozen,
+            Acquire { restore: true, .. } | FinishCool(_) | Resolve => {
+                scan.observation == Observation::AllEffectsCleared
+            }
+            Release(_) | BeginCool(_) | Crash => false,
+        };
     let matches = |c: Credentials| !c.other && c.generation == generation;
     let target = match (phase, request) {
         (Idle | Released, Acquire { other, .. }) if fresh => {
@@ -109,36 +116,28 @@ fn check_lease(
         journal: SuccessfulAppend,
         uncertain: false,
     };
-    let evidence = |required| Evidence {
+    let evidence = Evidence {
         slot: slot.clone(),
         revision: MonotonicGen::new(scan.revision),
-        observation: if scan.affirmative {
-            required
-        } else {
-            Observation::Unknown
-        },
+        observation: scan.observation,
     };
     let accepted = match request {
         Acquire { other, restore } => {
             let actor = RunId::new(if other { "b" } else { "a" })?;
             if restore {
-                table.acquire_stopped_restore(actor, &evidence(Observation::AllEffectsCleared))
+                table.acquire_stopped_restore(actor, &evidence)
             } else {
-                table.acquire(actor, &evidence(Observation::RunningAndUnfrozen))
+                table.acquire(actor, &evidence)
             }
             .is_ok()
         }
         Release(c) => table.release(grant(&slot, c)?).is_ok(),
         BeginCool(c) => table.begin_cool(grant(&slot, c)?).is_ok(),
-        FinishCool(c) => table
-            .finish_cool(grant(&slot, c)?, &evidence(Observation::AllEffectsCleared))
-            .is_ok(),
+        FinishCool(c) => table.finish_cool(grant(&slot, c)?, &evidence).is_ok(),
         // The same canonical journal entry used on reopen. Idle has no owner
         // and rejects the placeholder just like any other crash identity.
         Crash => table.commit(Event::Crash, owner, before.generation).is_ok(),
-        Resolve => table
-            .reconcile(&evidence(Observation::AllEffectsCleared))
-            .is_ok(),
+        Resolve => table.reconcile(&evidence).is_ok(),
     };
     assert_eq!(accepted, target.is_some(), "{phase:?} {request:?} {scan:?}");
     let expected = match target {
@@ -181,18 +180,11 @@ fn lease_edges_match_quint() -> Result<(), ValidationError> {
         (Cooling, 3),
         (Recovering, 4),
     ] {
-        let check = |request| {
-            check_lease(
-                phase,
-                1,
-                revision,
-                Scan {
-                    revision,
-                    affirmative: true,
-                },
-                request,
-            )
+        let no_scan = Scan {
+            revision,
+            observation: Observation::Unknown,
         };
+        let check = |request| check_lease(phase, 1, revision, no_scan, request);
         check(Crash)?;
         for other in [false, true] {
             for generation in 0..=2 {
@@ -201,20 +193,27 @@ fn lease_edges_match_quint() -> Result<(), ValidationError> {
                 check(BeginCool(grant))?;
             }
         }
-        // Pair every affirmative current scan with an otherwise identical stale one.
-        for (observed, affirmative) in [(revision, false), (revision, true), (revision - 1, true)] {
-            let scan = Scan {
-                revision: observed,
-                affirmative,
-            };
-            let check_scan = |request| check_lease(phase, 1, revision, scan, request);
-            check_scan(Resolve)?;
-            for other in [false, true] {
-                for restore in [false, true] {
-                    check_scan(Acquire { other, restore })?;
-                }
-                for generation in 0..=2 {
-                    check_scan(FinishCool(Credentials { other, generation }))?;
+        // At the current revision, each affirmative kind is a negative control
+        // for the operations that require the other kind.
+        for observed in [revision, revision - 1] {
+            for observation in [
+                Observation::Unknown,
+                Observation::RunningAndUnfrozen,
+                Observation::AllEffectsCleared,
+            ] {
+                let scan = Scan {
+                    revision: observed,
+                    observation,
+                };
+                let check_scan = |request| check_lease(phase, 1, revision, scan, request);
+                check_scan(Resolve)?;
+                for other in [false, true] {
+                    for restore in [false, true] {
+                        check_scan(Acquire { other, restore })?;
+                    }
+                    for generation in 0..=2 {
+                        check_scan(FinishCool(Credentials { other, generation }))?;
+                    }
                 }
             }
         }
