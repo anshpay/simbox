@@ -240,6 +240,39 @@ def may_suppress(expr: ast.expr, bindings: Bindings) -> bool:
     )
 
 
+def walk_with(
+    node: ast.With | ast.AsyncWith,
+    bindings: Bindings,
+    exits: list[Exit],
+    suppressible: list[list[Bindings]],
+    block: Callable[[Iterable[ast.AST], Bindings], Walk],
+) -> Walk:
+    start = len(exits)
+    snapshots: list[Bindings] | None = None
+    for item in node.items:
+        # An entered manager protects its own target assignment and all later entries.
+        if snapshots is not None:
+            snapshots.append(bindings.copy())
+            yield from block([item], bindings)
+            snapshots.append(bindings.copy())
+            continue
+        can_suppress = may_suppress(item.context_expr, bindings)
+        yield from block([item.context_expr], bindings)
+        if can_suppress:
+            snapshots = []
+            suppressible.append(snapshots)
+        if item.optional_vars:
+            yield from block([item.optional_vars], bindings)
+    stopped = yield from block(node.body, bindings)
+    if snapshots is None:
+        return stopped
+    suppressible.pop()
+    if not stopped:
+        snapshots.append(bindings)
+    snapshots.extend(state for end, state in exits[start:] if isinstance(end, ast.Raise))
+    return join_paths(bindings, snapshots)
+
+
 def python_calls(
     scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     enclosing: dict[str, set[str]],
@@ -281,18 +314,27 @@ def python_calls(
         return join_paths(bindings, outcomes)
 
     def visit(node: ast.AST, bindings: Bindings) -> Walk:
-        # Evaluation can fail before a return or assignment takes effect.
-        if suppressible and isinstance(
-            node,
+        # Control transfers only raise through their operands. Even a name load can fail.
+        if suppressible and (
             (
-                ast.Call,
-                ast.Attribute,
-                ast.Subscript,
-                ast.BinOp,
-                ast.UnaryOp,
-                ast.Compare,
-                ast.Await,
-            ),
+                isinstance(node, ast.expr)
+                and not isinstance(node, ast.Constant)
+                and not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
+            )
+            or isinstance(
+                node,
+                (
+                    ast.Assert,
+                    ast.Import,
+                    ast.ImportFrom,
+                    ast.AugAssign,
+                    ast.Delete,
+                    ast.ClassDef,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.Match,
+                ),
+            )
         ):
             for snapshots in suppressible:
                 snapshots.append(bindings.copy())
@@ -376,19 +418,7 @@ def python_calls(
         elif isinstance(node, ast.Call) and (callees := call_targets(node.func, bindings)):
             yield node, callees
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            can_suppress = False
-            for item in node.items:
-                can_suppress |= may_suppress(item.context_expr, bindings)
-                yield from visit(item, bindings)
-            if not can_suppress:
-                return (yield from block(node.body, bindings))
-            start = len(exits)
-            suppressible.append([])
-            stopped = yield from block(node.body, bindings)
-            outcomes = [] if stopped else [bindings]
-            outcomes.extend(suppressible.pop())
-            outcomes.extend(state for end, state in exits[start:] if isinstance(end, ast.Raise))
-            return join_paths(bindings, outcomes)
+            return (yield from walk_with(node, bindings, exits, suppressible, block))
         if isinstance(node, (ast.ExceptHandler, ast.match_case)):
             return (yield from block(ast.iter_child_nodes(node), bindings))
         for child in ast.iter_child_nodes(node):
@@ -553,15 +583,18 @@ def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str
         yield full, match[2] or leaf
 
 
-def rust_target(scope: ChainMap[str, str], name: str) -> str:
-    target = scope.get(name, "")
-    seen = {name}
-    while target:
-        root, sep, rest = target.partition("::")
-        if root == "std" or root in seen or root not in scope:
-            break
-        seen.add(root)
-        target = scope[root] + sep + rest
+def rust_target(
+    scope: ChainMap[str, str], modules: dict[str, ChainMap[str, str]], path: str
+) -> str:
+    root, *parts = path.split("::")
+    target = root if root in {"std", "crate"} else scope.get(root, "")
+    for part in parts:
+        if target in modules:
+            target = modules[target].get(part, "")
+        elif target in {"std", "std::thread"}:
+            target = f"{target}::{part}"
+        else:
+            return ""
     return target
 
 
@@ -572,56 +605,68 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
 
     # Rust use items apply throughout their block, but not in child modules.
     scope: ChainMap[str, str] = ChainMap()
-    modules = [scope]
+    module = "crate"
+    modules = {module: scope}
     parents = []
     imports = []
     calls = []
     for token in re.finditer(
         r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
-        r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
+        r"|\bmod\s+(?P<module>\w+)\s*\{|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
     ):
         if items := token["items"]:
             for full, alias in rust_use_paths("", items):
-                if not full.startswith(("super::", "self::")):
-                    scope[alias] = full
-                    continue
-                parts = full.split("::")
-                depth = len(modules) - 1
-                while parts and parts[0] in {"self", "super"}:
-                    if parts.pop(0) == "super":
-                        depth -= 1
-                if parts and depth >= 0:
-                    imports.append((depth, scope, modules[depth], parts, alias))
+                if full.startswith(("self::", "super::")):
+                    base = module
+                    full = full.removeprefix("self::")
+                    while full.startswith("super::"):
+                        base = base.rpartition("::")[0]
+                        full = full.removeprefix("super::")
+                    if not base:
+                        continue
+                    full = f"{base}::{full}"
+                if alias != "*":
+                    scope[alias] = ""
+                imports.append((scope, full, alias))
         elif token["module"] or token[0] == "{":
-            parents.append(scope)
-            if token["module"]:
+            parents.append((scope, module))
+            if child := token["module"]:
+                module = f"{module}::{child}"
+                scope[child] = module
                 scope = ChainMap()
-                modules.append(scope)
+                modules[module] = scope
             else:
                 scope = scope.new_child()
         elif token[0] == "}" and parents:
-            if scope is modules[-1]:
-                modules.pop()
-            scope = parents.pop()
+            scope, module = parents.pop()
         elif token["fn"]:
             scope[token["fn"]] = ""
         elif token["call"]:
             calls.append((token, scope))
-    # Resolve parents first, including use items declared after the child module.
-    for _, dest, origin, parts, alias in sorted(imports, key=lambda item: item[0]):
-        if parts == ["*"]:
-            for name in origin:
-                dest.maps[0].setdefault(name, rust_target(origin, name))
-        else:
-            dest[alias] = "::".join([rust_target(origin, parts[0]), *parts[1:]])
+    # A forward chain can resolve one use per pass. Cycles cannot require more passes.
+    for _ in range(len(imports)):
+        changed = False
+        for dest, full, alias in imports:
+            if alias == "*":
+                source = modules.get(rust_target(dest, modules, full.removesuffix("::*")))
+                if source is not None:
+                    for name, value in source.items():
+                        if value and name not in dest.maps[0]:
+                            dest[name] = value
+                            changed = True
+            elif not dest[alias] and (target := rust_target(dest, modules, full)):
+                dest[alias] = target
+                changed = True
+        if not changed:
+            break
     for call, bindings in calls:
         name = call["call"]
         if call["sleep"]:
-            if name != "thread" and rust_target(bindings, name) == "std::thread":
+            if name != "thread" and bindings.get(name) == "std::thread":
                 yield call
-        elif rust_target(bindings, name) == "std::thread::sleep":
+        elif bindings.get(name) == "std::thread::sleep":
             yield call
 
 
