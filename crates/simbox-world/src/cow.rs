@@ -128,7 +128,12 @@ impl std::error::Error for DurabilityUnconfirmed {
 }
 
 /// A directory was installed and its rollback could not be confirmed.
-/// Check the destination before retrying. It may contain a partial tree.
+/// `destination` is the requested label, even if rollback moved the directory.
+/// For a coordinated fork, retry [`crate::multi::MultiWorld::fork`] with a
+/// fresh deadline. Under the writer lock it reclaims inode-claimed scratch
+/// before publishing. If retraction itself failed, the label may still exist.
+/// Recovery never removes published labels. Do not delete one by name.
+/// For other tree clones, inspect the destination for a partial tree.
 #[derive(Debug)]
 pub struct RollbackUnconfirmed {
     pub destination: OsString,
@@ -237,7 +242,6 @@ pub(crate) fn subdir(dir: &File, name: &OsStr) -> io::Result<File> {
 // during copy or recovery. This keeps every descendant on the root's mount.
 pub(crate) fn tree_subdir(parent: &File, name: &OsStr) -> io::Result<File> {
     let child = subdir(parent, name)?;
-    #[cfg(target_os = "linux")]
     same_mount(parent, &child)?;
     Ok(child)
 }
@@ -327,9 +331,16 @@ pub(crate) fn check_entry_mount(parent: &File, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
-    if mount_id(parent, OsStr::new(""))? != mount_id(child, OsStr::new(""))? {
+    #[cfg(target_os = "linux")]
+    let same = mount_id(parent, OsStr::new(""))? == mount_id(child, OsStr::new(""))?;
+    #[cfg(not(target_os = "linux"))]
+    let same = fs::fstat(parent)?.st_dev == fs::fstat(child)?.st_dev;
+    // Compare Darwin's full filesystem IDs on the pinned descriptors. Never
+    // fall back to the device number alone if either query fails.
+    #[cfg(target_os = "macos")]
+    let same = same && fs::fstatfs(parent)?.f_fsid == fs::fstatfs(child)?.f_fsid;
+    if !same {
         return Err(invalid("refusing to cross a mount boundary"));
     }
     Ok(())
@@ -433,7 +444,6 @@ fn cleanup_child(
         result => result?,
     };
     check_identity(&child, &before)?;
-    #[cfg(target_os = "linux")]
     same_mount(parent, &child)?;
     child.set_permissions(Permissions::from_mode(0o700))?;
     Ok(child)
@@ -463,7 +473,6 @@ fn remove_contents(root: &File, check_deadline: CheckDeadline<'_>) -> io::Result
         if meta.dev() != device || meta.ino() != inode {
             return Err(invalid("cleanup parent replaced"));
         }
-        #[cfg(target_os = "linux")]
         same_mount(&dir, &parent)?;
         ensure_owned(&parent, &name, &dir)?;
         fs::unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
@@ -480,7 +489,11 @@ pub(crate) struct Stage {
 
 enum Publication<'a> {
     Snapshot,
-    Tree(CheckDeadline<'a>),
+    Tree,
+    CoordinatedFork {
+        claim: OsString,
+        check_deadline: CheckDeadline<'a>,
+    },
 }
 
 impl Stage {
@@ -520,11 +533,27 @@ impl Stage {
         Ok(())
     }
 
-    fn rollback(&mut self, error: io::Error, check_deadline: CheckDeadline<'_>) -> io::Result<()> {
-        match self.cleanup_checked(check_deadline) {
+    fn rollback(
+        &mut self,
+        error: io::Error,
+        claim: Option<&OsStr>,
+        check_deadline: CheckDeadline<'_>,
+    ) -> io::Result<()> {
+        let destination = self.name.clone();
+        // Retract a coordinated fork under the writer lock even if the
+        // publication sync exhausted the deadline. Never start deleting at
+        // the public label or overwrite a replacement at either name.
+        let retract = match claim {
+            Some(name) => self.rename(name).and_then(|()| {
+                check_deadline()?;
+                self.parent.sync_all()
+            }),
+            None => Ok(()),
+        };
+        match retract.and_then(|()| self.cleanup_checked(check_deadline)) {
             Ok(()) => Err(error),
             Err(rollback) => Err(io::Error::other(RollbackUnconfirmed {
-                destination: self.name.clone(),
+                destination,
                 sync: error,
                 rollback,
             })),
@@ -555,7 +584,7 @@ impl Stage {
             if deferred {
                 return Err(unconfirmed(e).into());
             }
-            return self.rollback(e, NO_DEADLINE).map_err(E::from);
+            return self.rollback(e, None, NO_DEADLINE).map_err(E::from);
         }
         Ok(())
     }
@@ -584,9 +613,13 @@ impl Stage {
             // retract it, even if syncing the seal or parent failed.
             Err(e) => match publication {
                 Publication::Snapshot => Err(unconfirmed(e).into()),
-                Publication::Tree(check_deadline) => {
-                    self.rollback(e, check_deadline).map_err(E::from)
-                }
+                Publication::Tree => self.rollback(e, None, NO_DEADLINE).map_err(E::from),
+                Publication::CoordinatedFork {
+                    claim,
+                    check_deadline,
+                } => self
+                    .rollback(e, Some(&claim), check_deadline)
+                    .map_err(E::from),
             },
         }
     }
@@ -618,21 +651,21 @@ impl Stage {
         name: &OsStr,
         verify: impl Fn(&File) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.publish_tree_checked(name, verify, NO_DEADLINE)
+        self.install(name, Publication::Tree, File::sync_all, verify)
     }
 
-    pub(crate) fn publish_tree_checked<E: From<io::Error>>(
+    pub(crate) fn publish_coordinated_fork(
         &mut self,
         name: &OsStr,
-        verify: impl Fn(&File) -> Result<(), E>,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+        verify: impl Fn(&File) -> io::Result<()>,
         check_deadline: CheckDeadline<'_>,
-    ) -> Result<(), E> {
-        self.install(
-            name,
-            Publication::Tree(check_deadline),
-            File::sync_all,
-            verify,
-        )
+    ) -> io::Result<()> {
+        let publication = Publication::CoordinatedFork {
+            claim: self.name.clone(),
+            check_deadline,
+        };
+        self.install(name, publication, sync_parent, verify)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
@@ -660,11 +693,9 @@ impl Stage {
     }
 
     fn remove_owned(&self, check_deadline: CheckDeadline<'_>) -> io::Result<()> {
+        same_mount(&self.parent, &self.dir)?;
         #[cfg(target_os = "linux")]
-        {
-            same_mount(&self.parent, &self.dir)?;
-            check_entry_mount(&self.parent, &self.name)?;
-        }
+        check_entry_mount(&self.parent, &self.name)?;
         remove_contents(&self.dir, check_deadline)?;
         check_deadline()?;
         ensure_owned(&self.parent, &self.name, &self.dir)?;
@@ -952,6 +983,30 @@ fn clone_children(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn tree_subdir_rejects_a_different_filesystem() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = File::open(tmp.path())?;
+        std::fs::create_dir(tmp.path().join("child"))?;
+        let child = tree_subdir(&parent, "child".as_ref())?;
+        ensure_owned(&parent, "child".as_ref(), &child)?;
+
+        // procfs on Linux and devfs on Darwin are real unprivileged boundaries.
+        let root = File::open("/")?;
+        #[cfg(target_os = "linux")]
+        let name = OsStr::new("proc");
+        #[cfg(target_os = "macos")]
+        let name = OsStr::new("dev");
+        let mounted = subdir(&root, name)?;
+        assert_ne!(root.metadata()?.dev(), mounted.metadata()?.dev());
+        assert_eq!(
+            tree_subdir(&root, name).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn unshared_files_restore_access_only_to_the_workers_pinned_directory() -> io::Result<()> {
@@ -1086,7 +1141,7 @@ mod tests {
         let error = stage
             .install(
                 name,
-                Publication::Tree(NO_DEADLINE),
+                Publication::Tree,
                 |_| {
                     assert!(tmp.path().join(name).exists());
                     Err(io::ErrorKind::StorageFull.into())
@@ -1099,46 +1154,6 @@ mod tests {
     }
 
     #[test]
-    fn coordinated_rollback_stops_when_deadline_expires_mid_directory() -> io::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let parent = directory(tmp.path(), false)?;
-        let mut stage = Stage::coordinated(&parent)?;
-        let client = mkdir(&stage.dir, "client".as_ref())?;
-        for entry in ["a", "b", "c"] {
-            create_file(&client, entry.as_ref())?;
-        }
-        // Expire after exactly one unlink, independent of host speed or entry order.
-        let check_deadline = || {
-            if names(&client)?.len() < 3 {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(())
-        };
-        let name = OsStr::new("work");
-        let error = stage
-            .install(
-                name,
-                Publication::Tree(&check_deadline),
-                |_| Err(io::ErrorKind::StorageFull.into()),
-                |_| Ok::<_, io::Error>(()),
-            )
-            .unwrap_err();
-        let failure = error
-            .get_ref()
-            .unwrap()
-            .downcast_ref::<RollbackUnconfirmed>()
-            .unwrap();
-        assert_eq!(failure.destination, name);
-        assert_eq!(failure.sync.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(failure.rollback.kind(), io::ErrorKind::TimedOut);
-        drop(stage);
-        let fork = tree_subdir(&parent, name)?;
-        ensure_owned(&fork, "client".as_ref(), &client)?;
-        assert_eq!(names(&client)?.len(), 2);
-        Ok(())
-    }
-
-    #[test]
     fn failed_rollback_reports_the_label_and_preserves_its_replacement() {
         let tmp = tempfile::tempdir().unwrap();
         let parent = directory(tmp.path(), false).unwrap();
@@ -1147,7 +1162,7 @@ mod tests {
         let error = stage
             .install(
                 name,
-                Publication::Tree(NO_DEADLINE),
+                Publication::Tree,
                 |dir| {
                     fs::renameat(dir, name, dir, "moved")?;
                     mkdir(dir, name)?;

@@ -530,8 +530,9 @@ impl MultiWorld {
         recover(&self.forks, deadline)?;
         let mut stage = cow::Stage::coordinated(&self.forks)?;
         let result = populate(&stage.dir).and_then(|()| {
-            stage.publish_tree_checked(
+            stage.publish_coordinated_fork(
                 label.as_str().as_ref(),
+                File::sync_all,
                 |_| {
                     self.check_store()?;
                     check_time(deadline)
@@ -540,7 +541,8 @@ impl MultiWorld {
             )
         });
         if let Err(error) = result {
-            // A timed-out copy leaves its inode claim for the next writer.
+            // A timed-out copy or retracted publication leaves its inode
+            // claim for the next writer.
             if error.kind() != io::ErrorKind::TimedOut && Instant::now() < deadline {
                 let _ = recover(&self.forks, deadline);
             }
@@ -785,7 +787,6 @@ fn open_source(dir: &File, name: &OsStr, protected: &OpenFiles) -> io::Result<Fi
     #[cfg(target_os = "linux")]
     cow::check_entry_mount(dir, name)?;
     let file = cow::open_source(dir, name, protected)?;
-    #[cfg(target_os = "linux")]
     cow::same_mount(dir, &file)?;
     Ok(file)
 }
@@ -916,6 +917,9 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
         } else {
             cow::checked_subdir(parent, &name, &before)?
         };
+        // A fork rollback may have expired immediately after renaming
+        // back to scratch. Persist that rename before removing any payload.
+        parent.sync_all()?;
         let mut pending = vec![(PathBuf::new(), false)];
         while let Some((path, visited)) = pending.pop() {
             check_time(deadline)?;
@@ -1052,6 +1056,91 @@ mod tests {
             budget.check_store_mounts(&world)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_fork_rollback_reclaims_only_the_failed_publication() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap())?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let roots = ["client", "backend"].map(|id| (id, tmp.path().join(id)));
+        for (_, root) in &roots {
+            std::fs::create_dir(root)?;
+        }
+        let participants = roots.each_ref().map(|(id, root)| Participant {
+            id: id.parse().unwrap(),
+            root,
+            driver: Some(&Cooperative),
+        });
+        let request = Request {
+            expected: MonotonicGen::new(0),
+            operation: "capture".parse().unwrap(),
+            epoch_ms: 0,
+            seed: 1,
+        };
+        let Cut::ConsistentCut(parent) = world.snapshot(request, &participants, deadline)? else {
+            return Err(io::Error::other("expected a consistent cut"));
+        };
+        let generation = parent.manifest.generation;
+        let live = world.fork(generation, &parent, "live".parse().unwrap(), deadline)?;
+        std::fs::write(live.path().join("client/keep"), b"live")?;
+
+        // Expire during the sync or after exactly one unlink, independent
+        // of host speed and directory iteration order.
+        for remaining in [3, 2] {
+            let writer = world.writer(deadline)?;
+            let name = OsStr::new("work");
+            let mut stage = cow::Stage::coordinated(&world.forks)?;
+            let client = cow::mkdir(&stage.dir, "client".as_ref())?;
+            for entry in ["a", "b", "c"] {
+                cow::create_file(&client, entry.as_ref())?;
+            }
+            let error = stage
+                .publish_coordinated_fork(
+                    name,
+                    |parent| {
+                        assert!(cow::tree_subdir(parent, name).is_ok());
+                        Err(io::ErrorKind::StorageFull.into())
+                    },
+                    |_| Ok(()),
+                    &|| {
+                        if cow::names(&client)?.len() <= remaining {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            let failure = error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<cow::RollbackUnconfirmed>()
+                .unwrap();
+            assert_eq!(failure.destination, name);
+            assert_eq!(failure.sync.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(failure.rollback.kind(), io::ErrorKind::TimedOut);
+            drop(stage);
+            drop(writer);
+            assert_eq!(cow::names(&client)?.len(), remaining);
+            assert_eq!(
+                cow::subdir(&world.forks, name).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+
+            let retry = world.fork(generation, &parent, "work".parse().unwrap(), deadline)?;
+            assert_eq!(cow::names(&world.forks)?, ["live", "work"]);
+            assert_eq!(std::fs::read_dir(retry.path().join("client"))?.count(), 0);
+            cow::ensure_owned(&world.forks, "live".as_ref(), &live.stage.dir)?;
+            assert_eq!(std::fs::read(live.path().join("client/keep"))?, b"live");
+            retry.cleanup()?;
+        }
+        live.cleanup()?;
+
+        // Let the temporary directory remove the sealed fixture.
+        let cut = cow::tree_subdir(&world.cuts, cut_name(generation, parent.digest).as_ref())?;
+        cow::set_mode(&cut, 0o700)?;
+        cow::set_mode(&cow::tree_subdir(&cut, "data".as_ref())?, 0o700)?;
+        tmp.close()
     }
 
     #[test]
