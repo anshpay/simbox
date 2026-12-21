@@ -163,37 +163,73 @@ def python_calls(
 
     nested = []
 
-    def visit(node: ast.AST) -> Iterator[tuple[ast.Call, str]]:
+    def visit(node: ast.AST, bindings: dict[str, str] = aliases) -> Iterator[tuple[ast.Call, str]]:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            nested.append(node)
+            nested.append((node, bindings))
             for child in ast.iter_child_nodes(node):
                 if not isinstance(child, ast.stmt) and child is not node.body:
-                    yield from visit(child)
+                    yield from visit(child, bindings)
             if not isinstance(node, ast.Lambda):
-                aliases[node.name] = ""
+                bindings[node.name] = ""
             return
-        if isinstance(node, ast.Import):
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            local = bindings.copy()
+            for generator in node.generators:
+                yield from visit(generator.iter, local)
+                yield from visit(generator.target, local)
+                for condition in generator.ifs:
+                    yield from visit(condition, local)
+            if isinstance(node, ast.DictComp):
+                yield from visit(node.key, local)
+                yield from visit(node.value, local)
+            else:
+                yield from visit(node.elt, local)
+            return
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            if node.value is not None:
+                yield from visit(node.value, bindings)
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    yield from visit(target, bindings)
+                if isinstance(node, ast.NamedExpr):
+                    aliases[node.target.id] = ""
+            if isinstance(node, ast.AnnAssign):
+                yield from visit(node.annotation, bindings)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            yield from visit(node.iter, bindings)
+            yield from visit(node.target, bindings)
+            for statement in node.body + node.orelse:
+                yield from visit(statement, bindings)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bindings[node.id] = ""
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            bindings[node.name] = ""
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bindings[node.rest] = ""
+        elif isinstance(node, ast.Import):
             for name in node.names:
                 root = name.name.split(".")[0]
-                aliases[name.asname or root] = name.name if name.asname else root
+                bindings[name.asname or root] = name.name if name.asname else root
         elif isinstance(node, ast.ImportFrom):
             for name in node.names:
-                aliases[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
+                bindings[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                 module = func.value.id
-                yield node, f"{aliases.get(module, module)}.{func.attr}"
+                yield node, f"{bindings.get(module, module)}.{func.attr}"
             elif isinstance(func, ast.Name):
-                yield node, aliases.get(func.id, "")
+                yield node, bindings.get(func.id, "")
         for child in ast.iter_child_nodes(node):
-            yield from visit(child)
+            yield from visit(child, bindings)
 
     for statement in [scope.body] if isinstance(scope, ast.Lambda) else scope.body:
         yield from visit(statement)
     # Methods close over the class's parent. Deferred bodies see even late imports.
-    for child in nested:
-        yield from python_calls(child, enclosing if isinstance(scope, ast.ClassDef) else aliases)
+    for child, bindings in nested:
+        yield from python_calls(child, enclosing if isinstance(scope, ast.ClassDef) else bindings)
 
 
 def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
@@ -266,7 +302,8 @@ def rust_test_file(path: Path, seen: set[Path] | None = None) -> bool:
     if directory.name == "src":
         parents = [directory / "lib.rs", directory / "main.rs"]
     vis = r"(?:pub(?:\s*\([^)]*\))?\s+)?"
-    test_decl = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*{vis}mod\s+{re.escape(module)}\s*;"
+    attrs = r"(?:#\s*\[[^\]]*\]\s*)*"
+    test_decl = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*{attrs}{vis}mod\s+{re.escape(module)}\s*;"
     plain_decl = rf"\b{vis}mod\s+{re.escape(module)}\s*;"
     for parent in parents:
         file = ROOT / parent
@@ -333,6 +370,7 @@ def rust_use_paths(prefix: str, expr: str) -> Iterator[tuple[str, str]]:
         return
     if match := re.fullmatch(r"((?:\w+\s*::\s*)*\w+)(?:\s+as\s+(\w+))?", expr):
         full = f"{prefix}{''.join(match[1].split())}"
+        full = full.removesuffix("::self")
         leaf = full.rsplit("::", 1)[-1]
         yield full, match[2] or leaf
 
@@ -343,30 +381,33 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
         return
 
     # Rust use items apply throughout their block, but not in child modules.
-    scope: ChainMap[str, bool] = ChainMap()
+    scope: ChainMap[str, str] = ChainMap()
     parents = []
     calls = []
     for token in re.finditer(
-        r"\buse\s+(?:::)?(?P<path>(?:\w+\s*::\s*)+)(?P<items>[^;]+);"
+        r"\buse\s+(?:::)?(?P<items>[^;]+);"
         r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
-        r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*\(",
+        r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
     ):
         if items := token["items"]:
-            path = "".join(token["path"].split())
-            for full, alias in rust_use_paths(path, items):
-                scope[alias] = full == "std::thread::sleep"
+            for full, alias in rust_use_paths("", items):
+                scope[alias] = full
         elif token["module"] or token[0] == "{":
             parents.append(scope)
             scope = ChainMap() if token["module"] else scope.new_child()
         elif token[0] == "}" and parents:
             scope = parents.pop()
         elif token["fn"]:
-            scope[token["fn"]] = False
+            scope[token["fn"]] = ""
         elif token["call"]:
             calls.append((token, scope))
     for call, bindings in calls:
-        if bindings.get(call["call"]):
+        name = call["call"]
+        if call["sleep"]:
+            if name != "thread" and bindings.get(name) == "std::thread":
+                yield call
+        elif bindings.get(name) == "std::thread::sleep":
             yield call
 
 
