@@ -55,6 +55,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
     let mut input = regular(path)?.take(MAX_FILE + 1);
     let mut block = [0; 32 * 1024];
     loop {
+        crate::runner::check_cancelled()?;
         let n = input.read(&mut block)?;
         if n == 0 {
             break;
@@ -163,6 +164,7 @@ impl World {
             return Err(invalid("world exceeds 128 levels"));
         }
         for child in fs::read_dir(self.root.join(relative))? {
+            crate::runner::check_cancelled()?;
             let child = child?;
             let rel = relative.join(child.file_name());
             let name = rel
@@ -203,6 +205,7 @@ impl World {
         let mut hash = Sha256::new();
         hash.update(b"simbox-world-v1\0");
         for (name, entry) in &self.entries {
+            crate::runner::check_cancelled()?;
             hash.update((name.len() as u64).to_be_bytes());
             hash.update(name.as_bytes());
             match entry {
@@ -229,6 +232,7 @@ impl World {
         }
         check_space(dest, bytes)?;
         for (name, entry) in &self.entries {
+            crate::runner::check_cancelled()?;
             let out = dest.join(name);
             match entry {
                 Entry::Dir => fs::create_dir(out)?,
@@ -250,8 +254,20 @@ pub(crate) fn check_space(dest: &Path, bytes: u64) -> Result<()> {
 pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<()> {
     let mut input = regular(from)?;
     let mut output = File::create_new(to)?;
-    if io::copy(&mut input.by_ref().take(MAX_FILE + 1), &mut output)? > MAX_FILE {
-        return Err(invalid("file grew beyond 1 GiB during copy"));
+    // Retain kernel-assisted copies while bounding the interval between
+    // cancellation checks, including copies of SQLite WAL snapshots.
+    let mut remaining = MAX_FILE + 1;
+    loop {
+        crate::runner::check_cancelled()?;
+        let chunk = remaining.min(4 * 1024 * 1024);
+        let copied = io::copy(&mut input.by_ref().take(chunk), &mut output)?;
+        remaining -= copied;
+        if remaining == 0 {
+            return Err(invalid("file grew beyond 1 GiB during copy"));
+        }
+        if copied < chunk {
+            break;
+        }
     }
     output.set_permissions(fs::Permissions::from_mode(
         input.metadata()?.permissions().mode() & 0o777,

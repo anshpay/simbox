@@ -10,10 +10,25 @@ pub(crate) fn supported(name: &str) -> bool {
     )
 }
 
-// Display includes a source excerpt, which may be unrelated private data.
+// Both Display and message() can contain input (including unknown keys,
+// enum variants and unexpected values). Only publish fixed categories.
 pub(crate) fn toml_error(text: &str, err: &toml::de::Error) -> String {
+    let message = err.message();
+    let category = if message.starts_with("unknown field") {
+        "unknown field"
+    } else if message.starts_with("missing field") {
+        "missing field"
+    } else if message.starts_with("unknown variant") {
+        "unknown variant"
+    } else if message.starts_with("invalid type") {
+        "invalid type"
+    } else if message.starts_with("duplicate") {
+        "duplicate key"
+    } else {
+        "invalid syntax or value"
+    };
     let Some(prefix) = err.span().and_then(|span| text.get(..span.start)) else {
-        return err.message().to_owned();
+        return format!("TOML parse error: {category}");
     };
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let column = prefix
@@ -22,10 +37,7 @@ pub(crate) fn toml_error(text: &str, err: &toml::de::Error) -> String {
         .chars()
         .count()
         + 1;
-    format!(
-        "TOML parse error at line {line}, column {column}: {}",
-        err.message()
-    )
+    format!("TOML parse error at line {line}, column {column}: {category}")
 }
 
 pub(crate) fn load(path: &Path) -> Result<Value> {

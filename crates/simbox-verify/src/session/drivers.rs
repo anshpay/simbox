@@ -99,6 +99,15 @@ fn finish(
 }
 
 fn remaining(deadline: Instant) -> DriverResult<Duration> {
+    // A probe may translate a failed optional command into a degraded
+    // capability. Never turn that into a fresh lease or a new mutation
+    // after cancellation. Existing grants still go through finish().
+    if simbox_world::cancellation::is_cancelled() {
+        return Err(DriverError::new(
+            DriverErrorCode::CommandFailed,
+            "request cancelled before dispatch",
+        ));
+    }
     deadline
         .checked_duration_since(Instant::now())
         .filter(|t| !t.is_zero())
@@ -161,6 +170,7 @@ impl Drivers {
         let deadline = Instant::now() + BUDGET;
         let registry = self.registry.only(identity.backend());
         let (driver, report) = registry.route_device(policy, deadline)?;
+        remaining(deadline)?;
         let home = self.home.ok_or_else(|| {
             DriverError::new(
                 DriverErrorCode::InvalidInput,
@@ -173,6 +183,7 @@ impl Drivers {
         let preflight = || {
             // Match the complete live binding, including the current Android transport.
             let inventory = driver.list_devices(deadline)?;
+            remaining(deadline)?;
             let stable = identity.lease_identity();
             let mut matches = inventory
                 .iter()

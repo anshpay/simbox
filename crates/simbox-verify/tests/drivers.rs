@@ -158,6 +158,23 @@ fn missing_tools_and_failed_hardware_are_distinct() {
 }
 
 #[test]
+fn cancelled_admission_never_takes_a_lease_or_stops_the_device() {
+    let host = Arc::new(Host::new());
+    let id = host.identity();
+    let stop = || {
+        host.session()
+            .run(id.clone(), &PolicyConfig::default(), Operation::Teardown)
+    };
+    let error =
+        simbox_verify::with_cancellation(Arc::new(AtomicBool::new(true)), stop).unwrap_err();
+    assert!(!error.requires_reconciliation());
+    assert!(!host.root.path().join("driver-leases").exists());
+    assert!(!host.stopped.load(Ordering::SeqCst));
+    stop().unwrap();
+    assert!(host.stopped.load(Ordering::SeqCst));
+}
+
+#[test]
 fn capture_restore_and_explicit_stop_reopen_the_same_lease() {
     let host = Arc::new(Host::new());
     let root = host.root.path();

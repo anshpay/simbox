@@ -1,7 +1,8 @@
+mod common;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufReader, Write},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -14,6 +15,10 @@ fn server(root: &Path) -> io::Result<Child> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_simbox"))
         .arg("mcp")
         .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", root)
+        .env("LC_ALL", "C")
         .env("SIMBOX_HOME", root.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -27,6 +32,11 @@ fn server(root: &Path) -> io::Result<Child> {
         input,
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )?;
+    let stdout = child
+        .stdout
+        .as_mut()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    assert_eq!(common::reply(&mut BufReader::new(stdout))?["id"], 0);
     Ok(child)
 }
 
@@ -37,13 +47,12 @@ fn call(id: impl Into<Value>, name: &str, args: Value) -> Value {
 fn responses(child: Child) -> io::Result<Vec<Value>> {
     let output = child.wait_with_output()?;
     assert!(output.status.success());
-    let mut rows = output
+    let rows = output
         .stdout
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
         .map(serde_json::from_slice::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(rows.remove(0)["id"], 0);
     Ok(rows)
 }
 
@@ -56,6 +65,8 @@ fn oversize_blanks_and_invalid_shrink_do_not_desynchronize_stdio() -> TestResult
         input.write_all(&[b'x'; 8192])?;
     }
     input.write_all(b"\n\n \t\r\n\xff\n")?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut rows = vec![common::reply(&mut output)?, common::reply(&mut output)?];
     for (id, cmd, retries) in [
         (1, json!([]), 1),
         (2, json!(["true"]), 0),
@@ -71,9 +82,12 @@ fn oversize_blanks_and_invalid_shrink_do_not_desynchronize_stdio() -> TestResult
                 json!({"trace":"missing","cmd":cmd,"retries":retries})
             )
         )?;
+        rows.push(common::reply(&mut output)?);
     }
     write!(input, r#"{{"jsonrpc":"2.0","method":"ping","id":5}}"#)?;
-    let rows = responses(child)?;
+    drop(child.stdin.take());
+    rows.push(common::reply(&mut output)?);
+    assert!(child.wait()?.success());
     assert_eq!(rows.len(), 7);
     assert_eq!(rows[0]["error"]["code"], -32600);
     assert_eq!(rows[1]["error"]["code"], -32700);
@@ -139,13 +153,10 @@ fn parent_components_are_refused_before_io_or_device_admission() -> TestResult {
         ("driver_teardown", json!({"identity":identity})),
         ("driver_reconcile", json!({"identity":identity})),
     ]);
-    let count = calls.len();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
     for (i, (name, args)) in calls.into_iter().enumerate() {
         writeln!(input, "{}", call(i + 1, name, args))?;
-    }
-    let rows = responses(child)?;
-    assert_eq!(rows.len(), count);
-    for row in rows {
+        let row = common::reply(&mut output)?;
         assert_eq!(row["result"]["isError"], true, "{row}");
         assert!(
             row["result"]["structuredContent"]["error"]
@@ -155,6 +166,8 @@ fn parent_components_are_refused_before_io_or_device_admission() -> TestResult {
             "{row}"
         );
     }
+    drop(child.stdin.take());
+    assert!(child.wait()?.success());
     assert!(!root.path().join("state").exists());
     Ok(())
 }
@@ -294,7 +307,89 @@ fn identity_schemas_match_serde_for_all_four_operations() -> TestResult {
 }
 
 #[test]
-fn cancellation_interrupts_active_children_and_preserves_ping() -> TestResult {
+fn serde_diagnostics_never_publish_keys_or_values() -> TestResult {
+    let root = tempfile::tempdir()?;
+    for (source, category) in [
+        ("PRIVATE_CANARY = 1", "unknown field"),
+        ("version = 'PRIVATE_CANARY'", "invalid type"),
+    ] {
+        let spec = root.path().join("bad");
+        fs::write(&spec, format!("# header\n{source}\n"))?;
+        let digest = simbox_verify::file_sha256(&spec)?;
+        let mut child = server(root.path())?;
+        for (id, name, args) in [
+            (
+                1,
+                "simbox_verify",
+                json!({"spec":"bad","spec_sha256":digest,"world":"world"}),
+            ),
+            (
+                2,
+                "simbox_bisect",
+                json!({"spec":"bad","spec_sha256":digest,"history":"history"}),
+            ),
+        ] {
+            writeln!(child.stdin.as_mut().unwrap(), "{}", call(id, name, args))?;
+        }
+        let rows = responses(child)?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(!row.to_string().contains("PRIVATE_CANARY"), "{row}");
+            let message = row["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap();
+            assert!(
+                message.contains("line 2, column") && message.contains(category),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) -> io::Result<()> {
+    let start = Instant::now();
+    while !ready() {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "condition not reached",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn cancel(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+}
+
+fn assert_ping(mut child: Child) -> TestResult {
+    writeln!(
+        child.stdin.as_mut().ok_or("missing stdin")?,
+        r#"{{"jsonrpc":"2.0","method":"ping","id":9}}"#
+    )?;
+    assert_eq!(
+        responses(child)?,
+        vec![json!({"jsonrpc":"2.0","id":9,"result":{}})]
+    );
+    Ok(())
+}
+
+fn running(pid: u32) -> io::Result<bool> {
+    // The orphaned descendant may be a zombie until init collects it.
+    let output = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()?;
+    assert!(output.status.success() || output.status.code() == Some(1));
+    let state = String::from_utf8_lossy(&output.stdout);
+    Ok(!state.trim().is_empty() && !state.trim().starts_with('Z'))
+}
+
+#[test]
+fn cancellation_reaps_the_group_even_with_a_saturated_queue() -> TestResult {
     for (id, name) in [(json!("job"), "simbox_equiv"), (json!(42), "simbox_shrink")] {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("world"))?;
@@ -303,34 +398,149 @@ fn cancellation_interrupts_active_children_and_preserves_ping() -> TestResult {
         let cmd = json!([
             "/bin/sh",
             "-c",
-            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 10"#,
+            r#"/bin/sleep 10 & echo "$$ $!" > "$1.tmp" && /bin/mv "$1.tmp" "$1"; wait"#,
             "sh",
             ready
         ]);
         let args = if name == "simbox_equiv" {
-            json!({"from":"world","old":cmd,"new":["true"]})
+            json!({"from":"world","old":cmd,"new":["/usr/bin/true"]})
         } else {
             json!({"trace":"trace","cmd":cmd})
         };
         let mut child = server(root.path())?;
         let input = child.stdin.as_mut().unwrap();
         writeln!(input, "{}", call(id.clone(), name, args))?;
-        let start = Instant::now();
-        while !ready.exists() && start.elapsed() < Duration::from_secs(5) {
-            thread::sleep(Duration::from_millis(10));
+        wait_until(|| ready.exists())?;
+        let pids = fs::read_to_string(ready)?
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
+        assert!(running(pids[0])? && running(pids[1])?);
+
+        // The first four requests fill the queue. Neither excess request
+        // may block the notification or execute after capacity returns.
+        for request in 10..16 {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","id":request,"method":"ping"})
+            )?;
         }
-        let pid: u32 = fs::read_to_string(ready)?.trim().parse()?;
-        assert!(pid > 0);
-        let cancel =
-            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
         let start = Instant::now();
-        writeln!(input, "{cancel}")?;
-        writeln!(input, r#"{{"jsonrpc":"2.0","method":"ping","id":9}}"#)?;
-        let rows = responses(child)?;
+        writeln!(input, "{}", cancel(&id))?;
+        let mut output = BufReader::new(child.stdout.as_mut().unwrap());
+        for expected in [14, 15, 10, 11, 12, 13] {
+            let row = common::reply(&mut output)?;
+            assert_eq!(row["id"], expected, "{row}");
+            if expected >= 14 {
+                assert_eq!(row["error"]["code"], -32000);
+            } else {
+                assert_eq!(row["result"], json!({}));
+            }
+        }
+        assert_ping(child)?;
         assert!(start.elapsed() < Duration::from_secs(4));
-        assert_eq!(rows, vec![json!({"jsonrpc":"2.0","id":9,"result":{}})]);
-        #[cfg(target_os = "linux")]
-        assert!(!Path::new("/proc").join(pid.to_string()).exists());
+        wait_until(|| {
+            pids.iter()
+                .copied()
+                .all(|pid| running(pid).is_ok_and(|alive| !alive))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn driver_cancellation_stops_an_active_probe_and_prevents_more_spawns() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    for (tool, script) in [
+        (
+            "adb",
+            "echo $$ > ready.tmp && /bin/mv ready.tmp ready && exec /bin/sleep 10",
+        ),
+        ("emulator", ": > unexpected"),
+    ] {
+        let path = root.path().join(tool);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        "{}",
+        call(1, "driver_devices", json!({"backend":"android"}))
+    )?;
+    let ready = root.path().join("ready");
+    wait_until(|| ready.exists())?;
+    let pid = fs::read_to_string(ready)?.trim().parse()?;
+    assert!(running(pid)?);
+    let start = Instant::now();
+    writeln!(input, "{}", cancel(&json!(1)))?;
+    assert_ping(child)?;
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!running(pid)?);
+    assert!(!root.path().join("unexpected").exists());
+    Ok(())
+}
+
+#[test]
+fn cancellation_interrupts_sqlite_during_verify_and_bisect() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let world = root.path().join("world");
+    fs::create_dir(&world)?;
+    let db = rusqlite::Connection::open(world.join("snapshot.db"))?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE evidence(i INTEGER);")?;
+    drop(db);
+    let spec = root.path().join("slow.simspec");
+    fs::write(
+        &spec,
+        r#"version = 1
+[[invariants]]
+kind = "sqlite_query_assert"
+path = "snapshot.db"
+query = "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT max(x) FROM n"
+expected = 1000000000
+"#,
+    )?;
+    let digest = simbox_verify::file_sha256(&spec)?;
+    let pin = simbox_verify::world_sha256(&world)?;
+    fs::write(
+        root.path().join("history"),
+        json!({
+            "checkpoint":"world","checkpoint_sha256":pin,"spec_sha256":digest,
+            "revisions":[{"revision":"first","artifact_sha256":pin,"world":"world"},
+                         {"revision":"last","artifact_sha256":pin,"world":"world"}]
+        })
+        .to_string(),
+    )?;
+    for (name, args) in [
+        (
+            "simbox_verify",
+            json!({"spec":"slow.simspec","spec_sha256":digest,"world":"world"}),
+        ),
+        (
+            "simbox_bisect",
+            json!({"spec":"slow.simspec","spec_sha256":digest,"history":"history"}),
+        ),
+    ] {
+        let mut child = server(root.path())?;
+        let input = child.stdin.as_mut().unwrap();
+        writeln!(input, "{}", call(1, name, args))?;
+        // SQLite creates this file only after opening the private WAL copy.
+        let scratch = root.path().join("state/verify");
+        wait_until(|| {
+            fs::read_dir(&scratch).is_ok_and(|mut dirs| {
+                dirs.any(|d| d.is_ok_and(|d| d.path().join("main.db-shm").exists()))
+            })
+        })?;
+        let start = Instant::now();
+        writeln!(input, "{}", cancel(&json!(1)))?;
+        assert_ping(child)?;
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(fs::read_dir(&scratch)?.count(), 0);
     }
     Ok(())
 }

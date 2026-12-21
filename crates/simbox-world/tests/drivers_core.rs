@@ -1086,6 +1086,36 @@ fn concurrent_binary_pipes_are_bounded_and_oversize_input_never_spawns() {
 }
 
 #[test]
+fn cancelled_tool_requires_reconciliation_only_after_dispatch() {
+    use simbox_world::cancellation::with_cancellation;
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("started");
+    let spec = script(tmp.path(), r#": > "$HOME/started"; exec /bin/sleep 10"#);
+    let flag = Arc::new(AtomicBool::new(true));
+    let run = || with_cancellation(flag.clone(), || DefaultToolRunner.run(&spec)).unwrap_err();
+    assert!(!run().requires_reconciliation());
+    assert!(!marker.exists());
+
+    flag.store(false, Ordering::Relaxed);
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let end = deadline();
+            while !marker.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(marker.exists());
+            flag.store(true, Ordering::Relaxed);
+        });
+        run()
+    });
+    assert_eq!(error.code, DriverErrorCode::UnconfirmedEffect);
+    assert!(error.requires_reconciliation());
+    // The next request (including recovery) has an independent scope.
+    assert!(!simbox_world::cancellation::is_cancelled());
+}
+
+#[test]
 fn timeout_kills_pipe_holding_descendant_even_after_leader_exit() {
     use std::{
         io::{ErrorKind, Read},

@@ -75,7 +75,9 @@ fn open(path: &Path) -> Result<Database> {
     let start = Instant::now();
     conn.progress_handler(
         10000,
-        Some(move || start.elapsed() > Duration::from_secs(30)),
+        Some(move || {
+            simbox_world::cancellation::is_cancelled() || start.elapsed() > Duration::from_secs(30)
+        }),
     )?;
     Ok(Database {
         conn,

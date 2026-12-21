@@ -151,6 +151,7 @@ fn check(inv: &Invariant, world: &World, before: Option<&World>) -> Result<Optio
         Invariant::WorldConverged { participants, .. } => {
             let expected = config::load(&file)?;
             for p in participants {
+                crate::runner::check_cancelled()?;
                 if !world.entries.contains_key(p) {
                     return Ok(Some(Difference::new("missing_file", p)));
                 }
@@ -177,6 +178,7 @@ pub(crate) fn evaluate(
     let mut first_difference = None;
     let mut failure_id = None;
     for (index, inv) in spec.invariants.iter().enumerate() {
+        crate::runner::check_cancelled()?;
         first_difference = check(inv, world, before)?;
         if let Some(witness) = &first_difference {
             // Two distinct SQL predicates can have identical scalar witnesses.

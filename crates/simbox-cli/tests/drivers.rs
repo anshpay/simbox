@@ -1,9 +1,10 @@
 #![cfg(test)]
 
+mod common;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
@@ -47,16 +48,22 @@ fn rpc_command(mut command: Command, calls: &[(&str, Value)]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut rows = Vec::new();
     for msg in [
         json!({"jsonrpc":"2.0","id":0,"method":"initialize"}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
     ] {
         writeln!(input, "{msg}").unwrap();
+        if msg.get("id").is_some() {
+            rows.push(common::reply(&mut output).unwrap());
+        }
     }
     for (i, (name, args)) in calls.iter().enumerate() {
         let msg = json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":name,"arguments":args}});
         writeln!(input, "{msg}").unwrap();
+        rows.push(common::reply(&mut output).unwrap());
     }
     writeln!(
         input,
@@ -65,16 +72,13 @@ fn rpc_command(mut command: Command, calls: &[(&str, Value)]) -> Vec<Value> {
     )
     .unwrap();
     drop(input);
+    rows.push(common::reply(&mut output).unwrap());
+    assert!(std::io::BufRead::fill_buf(&mut output).unwrap().is_empty());
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{output:?}"
     );
-    let rows: Vec<Value> = std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
     assert_eq!(rows.len(), calls.len() + 3);
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row["id"], i);

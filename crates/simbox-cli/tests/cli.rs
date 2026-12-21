@@ -1,6 +1,7 @@
+mod common;
 use serde_json::Value;
 use std::{
-    io::Write,
+    io::{BufReader, Write},
     process::{Command, Stdio},
 };
 
@@ -143,6 +144,8 @@ fn mcp_checks_session_ids_stale_clocks_and_locality_before_effects()
     let mut input = child.stdin.take().ok_or("missing stdin")?;
     let arm = |id: Value, upstream: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"fault_arm","arguments":{"upstream":upstream}}});
     let advance = |id: i32, ms: i64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"clock_advance","arguments":{"expected_ms":ms,"millis":10}}});
+    let mut output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    let mut responses = Vec::new();
     for message in [
         arm(json!(1), "127.0.0.1:1234"),
         json!({"jsonrpc":"2.0","method":"initialize","id":2,"params":{"protocolVersion":"2025-11-25"}}),
@@ -162,14 +165,13 @@ fn mcp_checks_session_ids_stale_clocks_and_locality_before_effects()
         json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"fault_events","arguments":{"cursor":-1}}}),
     ] {
         writeln!(input, "{message}")?;
+        if message.get("id").is_some() {
+            responses.push(common::reply(&mut output)?);
+        }
     }
     drop(input);
-    let output = child.wait_with_output()?;
-    assert!(output.status.success());
-    let responses = std::str::from_utf8(&output.stdout)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    assert!(child.wait()?.success());
+    assert!(std::io::BufRead::fill_buf(&mut output)?.is_empty());
     assert_eq!(responses.len(), 15);
     for i in [0, 2, 3] {
         assert_eq!(responses[i]["error"]["code"], -32600);

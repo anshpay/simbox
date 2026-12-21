@@ -6,17 +6,12 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
     env,
     fs::File,
     io::{self, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -24,25 +19,8 @@ use std::{
 const MAX_OUTPUT: usize = 64 * 1024;
 const LIMIT: Duration = Duration::from_secs(30);
 
-thread_local! {
-    static CANCELLATION: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-}
-
-/// Scope cancellation to the current synchronous request, including all
-/// replay probes. Other sessions and standalone commands remain independent.
-pub fn with_cancellation<T>(flag: Arc<AtomicBool>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CANCELLATION.replace(self.0.take());
-        }
-    }
-    let _restore = Restore(CANCELLATION.replace(Some(flag)));
-    run()
-}
-
-fn check_cancelled() -> Result<()> {
-    if CANCELLATION.with_borrow(|flag| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))) {
+pub(crate) fn check_cancelled() -> Result<()> {
+    if simbox_world::cancellation::is_cancelled() {
         return Err(Error::Command("request cancelled".into()));
     }
     Ok(())

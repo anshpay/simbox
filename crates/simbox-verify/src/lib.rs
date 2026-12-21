@@ -14,7 +14,7 @@ mod sqlite;
 mod world;
 
 pub use json::parse_json;
-pub use runner::with_cancellation;
+pub use simbox_world::cancellation::with_cancellation;
 pub use world::{file_sha256, read_json, world_sha256};
 
 #[derive(Debug, thiserror::Error)]

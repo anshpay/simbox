@@ -1412,6 +1412,12 @@ mod process {
                     "deadline expired before spawn",
                 ));
             }
+            if crate::cancellation::is_cancelled() {
+                return Err(DriverError::new(
+                    DriverErrorCode::CommandFailed,
+                    "request cancelled before spawn",
+                ));
+            }
             let start = Instant::now();
             let child = Command::new(&spec.program)
                 .args(&spec.args)
@@ -1459,6 +1465,17 @@ mod process {
             };
             let mut stdin_broken = false;
             loop {
+                if crate::cancellation::is_cancelled() {
+                    // Drop reaps the local group. A device might already have
+                    // acted, so retain the same recovery fence as a timeout.
+                    return Err(DriverError {
+                        ownership_unconfirmed: true,
+                        ..DriverError::new(
+                            DriverErrorCode::UnconfirmedEffect,
+                            "request cancelled after spawn",
+                        )
+                    });
+                }
                 if start.elapsed() >= spec.timeout {
                     return Err(DriverError {
                         ownership_unconfirmed: true,

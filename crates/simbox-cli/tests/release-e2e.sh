@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import select
 import sqlite3
 import subprocess
 import sys
@@ -482,12 +483,21 @@ requests = [
     dict(request("tools/call", name="world_snap", arguments={"world":str(start),"epoch_ms":17}), id=8),
     dict(request("tools/call", name="world_fork", arguments={"digest":snap["digest"],"label":"agent-fork"}), id=9),
 ]
-wire = "".join(json.dumps(r)+"\n" for r in requests)
 # Explicit discovery must remain usable without SDKs or access to the host inventory.
 offline = {"HOME":str(root), "SIMBOX_HOME":os.environ["SIMBOX_HOME"],
            "PATH":str(root / "no-tools"), "LC_ALL":"C", "SIMBOX_FORCE_COPY":"1"}
-rpc = subprocess.run([binary,"mcp"],input=wire,text=True,capture_output=True,check=True,timeout=60,env=offline)
-answers = [json.loads(s) for s in rpc.stdout.splitlines()]
+answers = []
+with subprocess.Popen([binary,"mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=offline) as proc:
+    try:
+        for message in requests:
+            print(json.dumps(message), file=proc.stdin, flush=True)
+            if "id" in message:
+                assert select.select([proc.stdout], [], [], 60)[0], message["id"]
+                answers.append(json.loads(proc.stdout.readline()))
+        assert proc.communicate(timeout=60)[0] == "" and proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 assert [r["id"] for r in answers] == [0,1,"d",3,4,5,6,7,8,9], answers
 assert answers[0]["result"]["protocolVersion"] == "2025-06-18"
 assert len(answers[1]["result"]["tools"]) >= 6

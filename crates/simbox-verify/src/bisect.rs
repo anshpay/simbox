@@ -84,6 +84,7 @@ pub fn search(
     };
     let (mut good, mut bad) = (0, revisions.len() - 1);
     let mut test = |index: usize| {
+        crate::runner::check_cancelled()?;
         result.probes += 1;
         probe(&revisions[index])
     };
@@ -124,6 +125,7 @@ pub fn bisect(history_path: &Path, spec: &PinnedSpec) -> Result<Boundary> {
     check_pin("spec", &history.spec_sha256, spec.sha256())?;
     crate::check_path(&history.checkpoint)?;
     for world in history.revisions.iter().filter_map(|r| r.world.as_deref()) {
+        crate::runner::check_cancelled()?;
         crate::check_path(world)?;
     }
     let base = history_path.parent().unwrap_or(Path::new("."));

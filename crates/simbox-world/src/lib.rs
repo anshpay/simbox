@@ -5,6 +5,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod cancellation;
 mod cassette;
 pub mod clock;
 pub mod cow;

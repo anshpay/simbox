@@ -8,6 +8,7 @@ import io
 import json
 import os
 import plistlib
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -341,19 +342,33 @@ class ExpenseContract(unittest.TestCase):
         ]
         original = contents(self.fixed)
         # A malformed frame between calls must not consume the following request.
-        lines = [json.dumps(message) for message in messages]
-        lines.insert(-2, '{"jsonrpc":')
-        result = subprocess.run(
+        lines = [(json.dumps(message), "id" in message) for message in messages]
+        lines.insert(-2, ('{"jsonrpc":', True))
+        replies = []
+        with subprocess.Popen(
             [BINARY, "mcp"],
             cwd=self.root,
             env=self.env,
-            timeout=15,
-            check=True,
-            input=("\n".join(lines) + "\n").encode(),
-            capture_output=True,
-        )
-        replies = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertNotIn(b"panicked", result.stderr)
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                if proc.stdin is None or proc.stdout is None:
+                    self.fail("missing MCP pipes")
+                for line, expect_reply in lines:
+                    proc.stdin.write((line + "\n").encode())
+                    proc.stdin.flush()
+                    if expect_reply:
+                        self.assertTrue(select.select([proc.stdout], [], [], 15)[0])
+                        replies.append(json.loads(proc.stdout.readline()))
+                extra, stderr = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(extra, b"")
+                self.assertNotIn(b"panicked", stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
         self.assertEqual(contents(self.fixed), original)
         self.assertEqual([r["id"] for r in replies], [0, 1, 2, 3, 4, 5, None, 6, 7])
         self.assertEqual(replies[5]["error"]["code"], -32602)
