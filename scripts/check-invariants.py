@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tokenize
 from collections import ChainMap, Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,24 +163,38 @@ def python_calls(
 
     nested = []
 
+    type Bindings = dict[str, set[str]]
+    type Walk = Generator[tuple[ast.Call, set[str]], None, bool]
+
+    def merge(states: list[Bindings]) -> Bindings:
+        return {
+            name: set().union(*(state.get(name, {name}) for state in states))
+            for name in set().union(*states)
+        }
+
+    def block(path: Iterable[ast.AST], bindings: Bindings) -> Walk:
+        for step in path:
+            if (yield from visit(step, bindings)):
+                return True
+        return False
+
     def branches(
-        paths: Sequence[Sequence[ast.AST]], bindings: dict[str, set[str]]
-    ) -> Iterator[tuple[ast.Call, set[str]]]:
-        # Restore in place so deferred function bodies see the merged bindings.
+        paths: Sequence[Sequence[ast.AST]], bindings: Bindings, success: Bindings | None = None
+    ) -> Walk:
         before = bindings.copy()
-        outcomes = []
+        outcomes = [] if success is None else [success]
         for path in paths:
-            for step in path:
-                yield from visit(step, bindings)
-            outcomes.append(bindings.copy())
             bindings.clear()
             bindings.update(before)
-        for name in set().union(*outcomes):
-            bindings[name] = set().union(*(state.get(name, {name}) for state in outcomes))
+            if not (yield from block(path, bindings)):
+                outcomes.append(bindings.copy())
+        # Restore in place so deferred function bodies see the merged bindings.
+        if outcomes:
+            bindings.clear()
+            bindings.update(merge(outcomes))
+        return not outcomes
 
-    def visit(
-        node: ast.AST, bindings: dict[str, set[str]] = aliases
-    ) -> Iterator[tuple[ast.Call, set[str]]]:
+    def visit(node: ast.AST, bindings: Bindings) -> Walk:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             nested.append((node, bindings))
             for child in ast.iter_child_nodes(node):
@@ -188,7 +202,7 @@ def python_calls(
                     yield from visit(child, bindings)
             if not isinstance(node, ast.Lambda):
                 bindings[node.name] = set()
-            return
+            return False
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             local = bindings.copy()
             for generator in node.generators:
@@ -201,7 +215,7 @@ def python_calls(
                 yield from visit(node.value, local)
             else:
                 yield from visit(node.elt, local)
-            return
+            return False
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
                 yield from visit(node.value, bindings)
@@ -212,32 +226,38 @@ def python_calls(
                     aliases[node.target.id] = set()
             if isinstance(node, ast.AnnAssign):
                 yield from visit(node.annotation, bindings)
-            return
+            return False
         if isinstance(node, ast.If):
             yield from visit(node.test, bindings)
-            yield from branches([node.body, node.orelse], bindings)
-            return
+            return (yield from branches([node.body, node.orelse], bindings))
         if isinstance(node, (ast.Try, ast.TryStar)):
-            yield from branches(
-                [[*node.body, *node.orelse], *([h] for h in node.handlers)], bindings
-            )
-            for statement in node.finalbody:
-                yield from visit(statement, bindings)
-            return
+            before = bindings.copy()
+            stopped = yield from block(node.body, bindings)
+            handlers = merge([before, bindings])
+            if not stopped:
+                stopped = yield from block(node.orelse, bindings)
+            success = None if stopped else bindings.copy()
+            bindings.clear()
+            bindings.update(handlers)
+            stopped = yield from branches([[h] for h in node.handlers], bindings, success)
+            final_stopped = yield from block(node.finalbody, bindings)
+            return stopped or final_stopped
         if isinstance(node, ast.Match):
             yield from visit(node.subject, bindings)
             paths: list[list[ast.AST]] = [[case] for case in node.cases]
             last = node.cases[-1]
             if last.guard or not isinstance(last.pattern, ast.MatchAs) or last.pattern.pattern:
                 paths.append([])
-            yield from branches(paths, bindings)
-            return
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            yield from visit(node.iter, bindings)
-            yield from visit(node.target, bindings)
-            for statement in node.body + node.orelse:
-                yield from visit(statement, bindings)
-            return
+            return (yield from branches(paths, bindings))
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(node, ast.While):
+                yield from visit(node.test, bindings)
+            else:
+                yield from visit(node.iter, bindings)
+                yield from visit(node.target, bindings)
+            yield from block(node.body, bindings)
+            yield from block(node.orelse, bindings)
+            return False
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             bindings[node.id] = set()
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
@@ -260,11 +280,13 @@ def python_calls(
                 yield node, {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
             elif isinstance(func, ast.Name):
                 yield node, bindings.get(func.id, set())
+        if isinstance(node, (ast.ExceptHandler, ast.match_case, ast.With, ast.AsyncWith)):
+            return (yield from block(ast.iter_child_nodes(node), bindings))
         for child in ast.iter_child_nodes(node):
             yield from visit(child, bindings)
+        return isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
 
-    for statement in [scope.body] if isinstance(scope, ast.Lambda) else scope.body:
-        yield from visit(statement)
+    yield from block([scope.body] if isinstance(scope, ast.Lambda) else scope.body, aliases)
     # Methods close over the class's parent. Deferred bodies see even late imports.
     for child, bindings in nested:
         yield from python_calls(child, enclosing if isinstance(scope, ast.ClassDef) else bindings)
@@ -384,9 +406,9 @@ def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
             yield opens[-1], closing_offset(code, opens[-1], "{}")
 
 
-def rust_use_paths(prefix: str, expr: str) -> Iterator[tuple[str, str]]:
+def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str, str]]:
     expr = expr.strip()
-    if not expr:
+    if not expr or level >= 128:
         return
     if expr.startswith("{") and expr.endswith("}"):
         depth = 0
@@ -398,14 +420,14 @@ def rust_use_paths(prefix: str, expr: str) -> Iterator[tuple[str, str]]:
             elif ch == "}":
                 depth -= 1
             elif ch == "," and depth == 0:
-                yield from rust_use_paths(prefix, expr[start:idx])
+                yield from rust_use_paths(prefix, expr[start:idx], level + 1)
                 start = idx + 1
-        yield from rust_use_paths(prefix, expr[start:-1])
+        yield from rust_use_paths(prefix, expr[start:-1], level + 1)
         return
     brace = expr.find("{")
-    if brace != -1:
+    if brace > 0:
         head = "".join(expr[:brace].split())
-        yield from rust_use_paths(f"{prefix}{head}", expr[brace:])
+        yield from rust_use_paths(f"{prefix}{head}", expr[brace:], level + 1)
         return
     if match := re.fullmatch(r"((?:\w+\s*::\s*)*\w+)(?:\s+as\s+(\w+))?", expr):
         full = f"{prefix}{''.join(match[1].split())}"
@@ -424,7 +446,7 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     parents = []
     calls = []
     for token in re.finditer(
-        r"\buse\b\s*(?:::)?(?P<items>[^;]+);"
+        r"\buse\s++(?!<)(?:::)?(?P<items>[^;]+);"
         r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
