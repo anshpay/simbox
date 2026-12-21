@@ -446,6 +446,21 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+// A launcher can redirect stderr into the same full pipe that stopped MCP.
+// Attempt the final diagnostic once, without waiting for the client to read.
+fn mcp_error(message: &str) -> ExitCode {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    let stderr = io::stderr();
+    if let Ok(flags) = fcntl_getfl(&stderr)
+        && fcntl_setfl(&stderr, flags | OFlags::NONBLOCK).is_ok()
+    {
+        let _ = rustix::io::write(&stderr, format!("error: {message}\n").as_bytes());
+        let _ = fcntl_setfl(&stderr, flags);
+    }
+    ExitCode::from(2)
+}
+
 /// The native argument grammar, available without executing a command.
 pub fn command() -> clap::Command {
     Cli::command()
@@ -496,6 +511,7 @@ pub fn run(name: &'static str) -> ExitCode {
             }
             ExitCode::from(u8::from(!report.ok))
         }
+        Err(e) if mcp => mcp_error(&e.to_string()),
         Err(Error::Driver(e)) => {
             let (status, payload) = driver::failure(&e);
             if cli.json {
@@ -515,6 +531,6 @@ pub fn run(name: &'static str) -> ExitCode {
             }
             ExitCode::from(status)
         }
-        Err(e) => error(cli.json && !mcp, "verification", &e.to_string()),
+        Err(e) => error(cli.json, "verification", &e.to_string()),
     }
 }

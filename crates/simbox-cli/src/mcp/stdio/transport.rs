@@ -73,9 +73,11 @@ impl Read for Stream<Stdin> {
 impl Stream<Stdout> {
     // Detect a disconnected peer even during a long command with no output.
     pub(super) fn check(&self) -> io::Result<()> {
+        // Darwin needs a write filter to report a disconnected reader.
+        // A full pipe is still connected, so only terminal flags are errors.
         if self.pipe
             && self
-                .wait(PollFlags::empty(), Timespec::default())?
+                .wait(PollFlags::OUT, Timespec::default())?
                 .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
         {
             return Err(io::ErrorKind::BrokenPipe.into());

@@ -12,8 +12,22 @@ use std::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn server(root: &Path) -> io::Result<Child> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_simbox"))
-        .arg("mcp")
+    server_with_stderr(root, false)
+}
+
+fn server_with_stderr(root: &Path, merge: bool) -> io::Result<Child> {
+    let binary = env!("CARGO_BIN_EXE_simbox");
+    let mut command = if merge {
+        // Reproduce an MCP launcher redirecting stderr to its stdout pipe.
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", r#"exec "$1" mcp 2>&1"#, "sh", binary]);
+        shell
+    } else {
+        let mut command = Command::new(binary);
+        command.arg("mcp");
+        command
+    };
+    let mut child = command
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
@@ -388,7 +402,10 @@ fn running(pid: u32) -> io::Result<bool> {
     Ok(!state.trim().is_empty() && !state.trim().starts_with('Z'))
 }
 
-fn running_shrink(root: &Path) -> Result<(Child, u32), Box<dyn std::error::Error>> {
+fn running_shrink(
+    root: &Path,
+    merge_stderr: bool,
+) -> Result<(Child, u32), Box<dyn std::error::Error>> {
     fs::write(root.join("trace"), "[1]")?;
     let ready = root.join("ready");
     let cmd = json!([
@@ -398,7 +415,7 @@ fn running_shrink(root: &Path) -> Result<(Child, u32), Box<dyn std::error::Error
         "sh",
         ready
     ]);
-    let mut child = server(root)?;
+    let mut child = server_with_stderr(root, merge_stderr)?;
     let input = child.stdin.as_mut().ok_or("missing stdin")?;
     writeln!(
         input,
@@ -479,22 +496,25 @@ fn assert_shutdown(mut child: Child, pid: u32, root: &Path) -> TestResult {
 
 #[test]
 fn exhausted_reply_queue_exits_with_stdout_unread() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let (mut child, pid) = running_shrink(root.path())?;
-    fill_queue(&mut child, root.path())?;
-    block_writer(&mut child)?;
-    // Four overload replies fill the writer queue. The fifth aborts.
-    for id in 6..11 {
-        writeln!(child.stdin.as_mut().ok_or("missing stdin")?, "{}", ping(id))?;
+    for merge_stderr in [false, true] {
+        let root = tempfile::tempdir()?;
+        let (mut child, pid) = running_shrink(root.path(), merge_stderr)?;
+        fill_queue(&mut child, root.path())?;
+        block_writer(&mut child)?;
+        // Four overload replies fill the writer queue. The fifth aborts.
+        for id in 6..11 {
+            writeln!(child.stdin.as_mut().ok_or("missing stdin")?, "{}", ping(id))?;
+        }
+        assert_shutdown(child, pid, root.path())?;
     }
-    assert_shutdown(child, pid, root.path())
+    Ok(())
 }
 
 #[test]
 fn broken_stdout_cancels_active_work_without_dispatching_queued_mutation() -> TestResult {
     for blocked in [true, false] {
         let root = tempfile::tempdir()?;
-        let (mut child, pid) = running_shrink(root.path())?;
+        let (mut child, pid) = running_shrink(root.path(), false)?;
         fill_queue(&mut child, root.path())?;
         if blocked {
             block_writer(&mut child)?;
@@ -502,6 +522,19 @@ fn broken_stdout_cancels_active_work_without_dispatching_queued_mutation() -> Te
         drop(child.stdout.take());
         assert_shutdown(child, pid, root.path())?;
     }
+    Ok(())
+}
+
+#[test]
+fn disconnect_before_first_tool_call_exits_with_stdin_open() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    drop(child.stdout.take());
+    let stopped = wait_until(|| matches!(child.try_wait(), Ok(Some(_))));
+    drop(child.stdin.take());
+    let status = child.wait()?;
+    stopped?;
+    assert_eq!(status.code(), Some(2));
     Ok(())
 }
 
@@ -521,7 +554,7 @@ fn disconnected_idle_writer_wakes_reader_and_executor() -> TestResult {
 
 #[test]
 fn shared_stdio_socket_restores_original_flags_after_input_eof() -> TestResult {
-    use rustix::fs::fcntl_getfl;
+    use rustix::fs::{OFlags, fcntl_getfl};
     use std::{
         net::Shutdown,
         os::{fd::OwnedFd, unix::net::UnixStream},
@@ -553,7 +586,11 @@ fn shared_stdio_socket_restores_original_flags_after_input_eof() -> TestResult {
     assert_eq!(common::reply(&mut output)?["id"], 0);
     assert_eq!(common::reply(&mut output)?["id"], 1);
     assert!(child.wait()?.success());
-    assert_eq!(fcntl_getfl(&socket)?, initial);
+    // Darwin also records FWASWRITTEN on a socket after a successful write.
+    assert_eq!(
+        fcntl_getfl(&socket)? & OFlags::NONBLOCK,
+        initial & OFlags::NONBLOCK
+    );
     Ok(())
 }
 
@@ -580,7 +617,7 @@ fn blocked_reply_times_out_without_queue_exhaustion() -> TestResult {
 #[test]
 fn overload_never_echoes_invalid_ids_or_envelopes() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (mut child, _) = running_shrink(root.path())?;
+    let (mut child, _) = running_shrink(root.path(), false)?;
     fill_queue(&mut child, root.path())?;
     let input = child.stdin.as_mut().ok_or("missing stdin")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
@@ -622,7 +659,7 @@ fn overload_never_echoes_invalid_ids_or_envelopes() -> TestResult {
 #[test]
 fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (mut child, pid) = running_shrink(root.path())?;
+    let (mut child, pid) = running_shrink(root.path(), false)?;
     let input = child.stdin.as_mut().ok_or("missing stdin")?;
     for id in 2..6 {
         writeln!(

@@ -261,13 +261,36 @@ pub fn serve() -> io::Result<()> {
     // in reverse order only after both scoped threads have finished.
     let mut input = BufReader::new(Stream::new(io::stdin(), shutdown.clone())?);
     let output = Stream::new(io::stdout(), shutdown.clone())?;
+    // Monitor stdout from startup, including while the client holds stdin
+    // open before the first tool call or sends an incomplete frame.
+    thread::scope(|scope| {
+        let (replies, outgoing) = sync_channel(4);
+        let writer = thread::Builder::new().spawn_scoped(scope, || {
+            write_replies(&output, outgoing, &shutdown).inspect_err(|_| shutdown.abort())
+        })?;
+        let result =
+            session(&mut input, &output, &replies, &shutdown).inspect_err(|_| shutdown.abort());
+        drop(replies);
+        let write = writer
+            .join()
+            .map_err(|_| io::Error::other("MCP output thread failed"))?;
+        result.and(write)
+    })
+}
+
+fn session(
+    input: &mut (impl BufRead + Send),
+    output: &Stream<io::Stdout>,
+    replies: &SyncSender<Reply>,
+    shutdown: &Shutdown,
+) -> io::Result<()> {
     let mut client = Client::default();
     let mut pending = Pending::default();
     let mut line = Vec::with_capacity(MAX_LINE as usize + 2);
     // Handshake and discovery of tool schemas cannot launch commands. Do
     // not charge them against admission when clients pipeline their startup.
     let first = loop {
-        let Some(message) = pending.next(&mut input, &mut line)? else {
+        let Some(message) = pending.next(input, &mut line)? else {
             return Ok(());
         };
         if client.ready
@@ -275,21 +298,17 @@ pub fn serve() -> io::Result<()> {
         {
             break message;
         }
-        if let Some(reply) = handle(&mut client, message, &shutdown) {
-            output.reply(&reply)?;
+        if let Some(reply) = handle(&mut client, message, shutdown) {
+            deliver(replies, reply, shutdown)?;
         }
     };
 
     // Transfer the first request's flag with the reader before executing it.
     let (tx, rx) = sync_channel(4);
-    let (replies, outgoing) = sync_channel(4);
     thread::scope(|scope| {
-        let writer = thread::Builder::new().spawn_scoped(scope, || {
-            write_replies(&output, outgoing, &shutdown).inspect_err(|_| shutdown.abort())
-        })?;
         let admission = replies.clone();
         let reader = thread::Builder::new().spawn_scoped(scope, || {
-            read_requests(tx, admission, &shutdown, pending, &mut input, line)
+            read_requests(tx, admission, shutdown, pending, input, line)
                 .inspect_err(|_| shutdown.abort())
         })?;
         let execute = || {
@@ -298,21 +317,17 @@ pub fn serve() -> io::Result<()> {
                     break;
                 }
                 output.check()?;
-                if let Some(reply) = handle(&mut client, message, &shutdown) {
-                    deliver(&replies, reply, &shutdown)?;
+                if let Some(reply) = handle(&mut client, message, shutdown) {
+                    deliver(replies, reply, shutdown)?;
                 }
             }
             Ok(())
         };
         let result = execute().inspect_err(|_| shutdown.abort());
-        drop(replies);
         let read = reader
             .join()
             .map_err(|_| io::Error::other("MCP input thread failed"))?;
-        let write = writer
-            .join()
-            .map_err(|_| io::Error::other("MCP output thread failed"))?;
-        read.and(write).and(result)
+        read.and(result)
     })
 }
 
