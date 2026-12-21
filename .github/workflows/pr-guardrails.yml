@@ -1,0 +1,42 @@
+name: PR guardrails
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+permissions: { contents: read, pull-requests: read }
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 scripts/check-invariants.py
+      - run: git diff --check "$BASE_SHA" HEAD
+      - name: Summarize size and check PR headings
+        run: |
+          git diff --numstat "$BASE_SHA" HEAD -- ':!*.lock' ':!*lock.json' ':!*lock.yaml' ':!*.snap' ':!**/__snapshots__/**' |
+            awk '{ total += $1 + $2 } END { print "Effective changed LOC (added + deleted, excluding lockfiles and snapshots):", total + 0, "(advisory)" }'
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+          if pr["user"]["login"] in {"dependabot[bot]", "github-actions[bot]"}:
+              raise SystemExit(0)
+
+          headings = {line.strip() for line in (pr["body"] or "").splitlines()}
+          if "## Verification" in headings:
+              headings.add("## Proof")
+          required = {"## Problem", "## Change", "## Proof", "## Not shown / Unverified"}
+          missing = required - headings
+          if missing:
+              raise SystemExit("Missing PR headings: " + ", ".join(sorted(missing)))
+          PY

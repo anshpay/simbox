@@ -13,9 +13,10 @@ When a user asks for one-click deploy, cloud setup or help hosting the Simbox co
 - **Keep the MIT license and trademark boundary intact:** `LICENSE`, `NOTICE.md`, `TRADEMARK.md`, `license = "MIT"`, and `license-files = ["LICENSE", "NOTICE.md", "TRADEMARK.md"]` in `pyproject.toml` are binding. Never commit Apple binaries, IPSWs, `Xcode.xip`, SDKs, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz`, credentials, or tokens.
 
 ## Stack & Code Quality
+- Run `python3 scripts/check-invariants.py` for repository rules and `scripts/check-local.sh` for local Python and guest checks.
 - **Mandatory pre-read:** Before writing or modifying any code, read [COMMON_ISSUES.md](COMMON_ISSUES.md) and [ARCHITECTURE.md](ARCHITECTURE.md), and ensure none of those past review/CodeRabbit findings or DAG boundaries are violated.
 - **Python 3.12+** (`src/simbox/` package layout, `pyproject.toml`, stdlib-first with zero runtime third-party dependencies).
-- **Strict typing:** Full type annotations, `from __future__ import annotations`, dataclasses/TypedDicts/Enums, `py.typed`, and clean `mypy src/simbox`.
+- **Strict typing:** Full type annotations, `from __future__ import annotations`, dataclasses/TypedDicts/Enums, `src/simbox/py.typed`, and clean `mypy src/simbox`.
 - **Testing & Linting:** Every PR MUST pass `ruff check .`, `ruff format --check .`, `mypy src/simbox`, `shellcheck src/simbox/guest/*.sh`, `for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done`, and `pytest -v`.
 - **Cloud compatibility:** Every PR must pass `cloud-compatibility`. Preserve restricted, CPU-only startup for both images. Exercise optional accelerators with and without their prerequisites, and keep the Python fallback working without special privileges, paid cloud accounts or Apple downloads.
 - **Modular DAG discipline:** Keep shared low-level infrastructure in `src/simbox/core/`, avoid cross-module `_private` imports and circular imports, and preserve PEP 562 lazy loading in `simbox.cli`.
@@ -34,4 +35,4 @@ Read the [v2 architecture](docs/v2/ARCHITECTURE.md), [milestone gates](docs/v2/R
 - Commit `Cargo.lock`. Run `cargo fmt --all --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` on Linux and macOS. Keep Turmoil deterministic, record failing seeds and retain passing controls. All Python, guest and cloud checks still apply.
 - Change Quint specs alongside protocols. Run model typechecks, tests and seeded invariant checks as in [v2 CI](.github/workflows/v2-ci.yml). For kernel changes run `cargo kani -p simbox-kernel --lib` and document bounds. Nightly repeats proof checks. Do not describe simulation or bounded evidence as a general proof.
 - Keep Tier 0 unprivileged and free of device, VM and container requirements. Test optional accelerators and fallbacks separately. Never silently route a native operation to a weaker backend.
-- Send small PRs to `main`. Require an independent reviewer from another lane on the CI-green SHA before merge. Review resource limits, panic paths, symlinks, timeouts and end-to-end failures. Keep one milestone in flight. Ship the complete 0.2.0 workflow before starting 0.3.0 drivers.
+- Send small PRs to `main`. Require an independent reviewer from another lane on the CI-green SHA before merge. Review resource limits, panic paths, symlinks, timeouts and end-to-end failures. Finish one small, verifiable milestone before starting the next.
