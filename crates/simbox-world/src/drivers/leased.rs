@@ -110,6 +110,24 @@ impl LeaseCoordinator<FileJournal> {
             ));
         }
         dir.sync_all()?;
+        // FileJournal maps both lock failure and uncertain journal I/O to
+        // Uncertain. On Unix, take the same flock on the same open file
+        // description first, without an unlock gap before journal replay.
+        if binding.backend == BackendKind::Android {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(DriverError {
+                        hint: Some("Retry when the current operation finishes.".into()),
+                        ..DriverError::new(
+                            DriverErrorCode::LeaseBusy,
+                            "Android device lease is busy",
+                        )
+                    });
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
         let journal =
             FileJournal::lock(file, MAX_SIMSTATE_JSON_BYTES).map_err(|e| map_lease_err(&e))?;
         let table = LeaseFencingTable::open(slot, journal).map_err(|e| map_lease_err(&e))?;

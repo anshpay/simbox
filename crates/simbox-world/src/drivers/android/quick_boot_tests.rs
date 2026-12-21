@@ -218,3 +218,29 @@ fn quick_boot_never_pins_without_acknowledged_stop_and_resumes_after_expiry() {
         assert_eq!(error.requires_reconciliation(), uncertain);
     }
 }
+
+#[test]
+fn snapshot_parent_is_one_optional_safe_tag() {
+    for bytes in [b"".as_slice(), b"\x6a\x00"] {
+        assert!(snapshot_images(bytes).unwrap().parent.is_none());
+    }
+    assert_eq!(
+        snapshot_images(b"\x6a\x03qb1")
+            .unwrap()
+            .parent
+            .unwrap()
+            .as_str(),
+        "qb1"
+    );
+    for bytes in [
+        b"\x6a\x03../".as_slice(),
+        b"\x6a\x03a/b",
+        b"\x6a\x011",
+        b"\x6a\x02x",
+        b"\x6a\x01\xff",
+        b"\x6a\x00\x6a\x01a",
+        b"\x6a\x01a\x6a\x01b",
+    ] {
+        assert!(snapshot_images(bytes).is_none());
+    }
+}

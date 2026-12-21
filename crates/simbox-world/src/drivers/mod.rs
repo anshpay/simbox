@@ -49,6 +49,7 @@ pub enum DriverErrorCode {
     DeviceNotFound,
     IdentityMismatch,
     IdentityAmbiguous,
+    LeaseBusy,
     LeaseFenced,
     UnconfirmedEffect,
     QuiescenceFailed,
@@ -1140,6 +1141,18 @@ impl<J: Journal> LeaseCoordinator<J> {
         selector: &DeviceSelector,
         deadline: Instant,
     ) -> DriverResult<()> {
+        // An Android teardown or confirmed one-shot operation may already
+        // have completed. Never fabricate a recovery transition or probe a
+        // replacement device for a clean slot.
+        if self.binding.backend == BackendKind::Android {
+            self.verify_binding(driver, selector)?;
+            if matches!(
+                self.snapshot()?.state,
+                SlotState::Idle | SlotState::Released(_)
+            ) {
+                return Ok(());
+            }
+        }
         let evidence = self.lease_evidence(driver, selector, deadline)?;
         let mut guard = self.lock_table()?;
         guard.reconcile(&evidence).map_err(|e| map_lease_err(&e))
