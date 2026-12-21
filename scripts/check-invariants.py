@@ -151,6 +151,51 @@ SUPPRESSION = re.compile(
 )
 
 
+type Bindings = dict[str, set[str]]
+type Exit = tuple[ast.Return | ast.Raise | ast.Break | ast.Continue, Bindings]
+type Walk = Generator[tuple[ast.Call, set[str]], None, bool]
+
+
+def merge(states: list[Bindings]) -> Bindings:
+    return {
+        name: set().union(*(state.get(name, {name}) for state in states))
+        for name in set().union(*states)
+    }
+
+
+def join_paths(bindings: Bindings, outcomes: list[Bindings]) -> bool:
+    # Restore in place so deferred function bodies see the merged bindings.
+    if outcomes:
+        merged = merge(outcomes)
+        bindings.clear()
+        bindings.update(merged)
+    return not outcomes
+
+
+def loop_exits(exits: list[Exit], start: int, normal: list[Bindings]) -> list[Bindings]:
+    after = []
+    pending = exits[start:]
+    del exits[start:]
+    for end, state in pending:
+        if isinstance(end, ast.Break):
+            after.append(state)
+        elif isinstance(end, ast.Continue):
+            normal.append(state)
+        else:
+            exits.append((end, state))
+    return after
+
+
+def bind_import(node: ast.Import | ast.ImportFrom, bindings: Bindings) -> None:
+    if isinstance(node, ast.Import):
+        for name in node.names:
+            root = name.name.split(".")[0]
+            bindings[name.asname or root] = {name.name if name.asname else root}
+    else:
+        for name in node.names:
+            bindings[name.asname or name.name] = {f"{'.' * node.level}{node.module}.{name.name}"}
+
+
 def python_calls(
     scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     enclosing: dict[str, set[str]],
@@ -163,14 +208,7 @@ def python_calls(
 
     nested = []
 
-    type Bindings = dict[str, set[str]]
-    type Walk = Generator[tuple[ast.Call, set[str]], None, bool]
-
-    def merge(states: list[Bindings]) -> Bindings:
-        return {
-            name: set().union(*(state.get(name, {name}) for state in states))
-            for name in set().union(*states)
-        }
+    exits: list[Exit] = []
 
     def block(path: Iterable[ast.AST], bindings: Bindings) -> Walk:
         for step in path:
@@ -188,11 +226,7 @@ def python_calls(
             bindings.update(before)
             if not (yield from block(path, bindings)):
                 outcomes.append(bindings.copy())
-        # Restore in place so deferred function bodies see the merged bindings.
-        if outcomes:
-            bindings.clear()
-            bindings.update(merge(outcomes))
-        return not outcomes
+        return join_paths(bindings, outcomes)
 
     def visit(node: ast.AST, bindings: Bindings) -> Walk:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -231,17 +265,34 @@ def python_calls(
             yield from visit(node.test, bindings)
             return (yield from branches([node.body, node.orelse], bindings))
         if isinstance(node, (ast.Try, ast.TryStar)):
+            start = len(exits)
             before = bindings.copy()
             stopped = yield from block(node.body, bindings)
-            handlers = merge([before, bindings])
+            raised = [state for end, state in exits[start:] if isinstance(end, ast.Raise)]
+            handlers = merge([before, *raised] if stopped else [before, bindings, *raised])
             if not stopped:
                 stopped = yield from block(node.orelse, bindings)
             success = None if stopped else bindings.copy()
             bindings.clear()
             bindings.update(handlers)
             stopped = yield from branches([[h] for h in node.handlers], bindings, success)
-            final_stopped = yield from block(node.finalbody, bindings)
-            return stopped or final_stopped
+            if not node.finalbody:
+                return stopped
+            pending = exits[start:]
+            del exits[start:]
+            states = [state for _, state in pending]
+            if not stopped:
+                states.append(bindings)
+            # Inspect finally once, then apply its changes to each pending exit separately.
+            incoming = merge(states)
+            final = incoming.copy()
+            if (yield from block(node.finalbody, final)):
+                return True
+            changes = {k: v for k, v in final.items() if v != incoming.get(k)}
+            for state in states:
+                state.update(changes)
+            exits.extend(pending)
+            return stopped
         if isinstance(node, ast.Match):
             yield from visit(node.subject, bindings)
             paths: list[list[ast.AST]] = [[case] for case in node.cases]
@@ -250,29 +301,26 @@ def python_calls(
                 paths.append([])
             return (yield from branches(paths, bindings))
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            if isinstance(node, ast.While):
-                yield from visit(node.test, bindings)
-            else:
-                yield from visit(node.iter, bindings)
+            yield from visit(node.test if isinstance(node, ast.While) else node.iter, bindings)
+            normal = [bindings.copy()]
+            if not isinstance(node, ast.While):
                 yield from visit(node.target, bindings)
-            yield from block(node.body, bindings)
-            yield from block(node.orelse, bindings)
-            return False
+            start = len(exits)
+            if not (yield from block(node.body, bindings)):
+                normal.append(bindings.copy())
+            after = loop_exits(exits, start, normal)
+            join_paths(bindings, normal)
+            if not (yield from block(node.orelse, bindings)):
+                after.append(bindings)
+            return join_paths(bindings, after)
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             bindings[node.id] = set()
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
             bindings[node.name] = set()
         elif isinstance(node, ast.MatchMapping) and node.rest:
             bindings[node.rest] = set()
-        elif isinstance(node, ast.Import):
-            for name in node.names:
-                root = name.name.split(".")[0]
-                bindings[name.asname or root] = {name.name if name.asname else root}
-        elif isinstance(node, ast.ImportFrom):
-            for name in node.names:
-                bindings[name.asname or name.name] = {
-                    f"{'.' * node.level}{node.module}.{name.name}"
-                }
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bind_import(node, bindings)
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -280,11 +328,22 @@ def python_calls(
                 yield node, {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
             elif isinstance(func, ast.Name):
                 yield node, bindings.get(func.id, set())
-        if isinstance(node, (ast.ExceptHandler, ast.match_case, ast.With, ast.AsyncWith)):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            start = len(exits)
+            stopped = yield from block(ast.iter_child_nodes(node), bindings)
+            # __exit__ may suppress a raise, or let it propagate to an outer handler.
+            raised = [state for end, state in exits[start:] if isinstance(end, ast.Raise)]
+            if not stopped:
+                raised.append(bindings)
+            return join_paths(bindings, raised)
+        if isinstance(node, (ast.ExceptHandler, ast.match_case)):
             return (yield from block(ast.iter_child_nodes(node), bindings))
         for child in ast.iter_child_nodes(node):
             yield from visit(child, bindings)
-        return isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+        if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            exits.append((node, bindings.copy()))
+            return True
+        return False
 
     yield from block([scope.body] if isinstance(scope, ast.Lambda) else scope.body, aliases)
     # Methods close over the class's parent. Deferred bodies see even late imports.
@@ -446,7 +505,7 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     parents = []
     calls = []
     for token in re.finditer(
-        r"\buse\s++(?!<)(?:::)?(?P<items>[^;]+);"
+        r"\buse(?=\s|::|\{)\s*+(?!<)(?:::)?(?P<items>[^;]+);"
         r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
