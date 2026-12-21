@@ -233,17 +233,10 @@ def call_targets(func: ast.expr, bindings: Bindings) -> set[str]:
     return set()
 
 
-def suppresses(expr: ast.expr, bindings: Bindings) -> bool:
-    if not isinstance(expr, ast.Call):
-        return False
-    if isinstance(expr.func, ast.Attribute) and expr.func.attr in {
-        "assertRaises",
-        "assertRaisesRegex",
-    }:
-        return True
-    return bool(
-        call_targets(expr.func, bindings)
-        & {"suppress", "contextlib.suppress", "pytest.raises", "assertRaises", "assertRaisesRegex"}
+def may_suppress(expr: ast.expr, bindings: Bindings) -> bool:
+    return not (
+        isinstance(expr, ast.Call)
+        and call_targets(expr.func, bindings) == {"contextlib.nullcontext"}
     )
 
 
@@ -261,6 +254,7 @@ def python_calls(
 
     exits: list[Exit] = []
     protected: list[list[Bindings]] = []
+    suppressible: list[list[Bindings]] = []
 
     def block(path: Iterable[ast.AST], bindings: Bindings) -> Walk:
         for step in path:
@@ -287,6 +281,21 @@ def python_calls(
         return join_paths(bindings, outcomes)
 
     def visit(node: ast.AST, bindings: Bindings) -> Walk:
+        # Evaluation can fail before a return or assignment takes effect.
+        if suppressible and isinstance(
+            node,
+            (
+                ast.Call,
+                ast.Attribute,
+                ast.Subscript,
+                ast.BinOp,
+                ast.UnaryOp,
+                ast.Compare,
+                ast.Await,
+            ),
+        ):
+            for snapshots in suppressible:
+                snapshots.append(bindings.copy())
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             nested.append((node, bindings))
             for child in ast.iter_child_nodes(node):
@@ -367,12 +376,19 @@ def python_calls(
         elif isinstance(node, ast.Call) and (callees := call_targets(node.func, bindings)):
             yield node, callees
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            if not any(suppresses(item.context_expr, bindings) for item in node.items):
-                return (yield from block(ast.iter_child_nodes(node), bindings))
-            # __exit__ can suppress even a failure while evaluating a return value.
-            protected.append([bindings.copy()])
-            yield from block(ast.iter_child_nodes(node), bindings)
-            return join_paths(bindings, protected.pop())
+            can_suppress = False
+            for item in node.items:
+                can_suppress |= may_suppress(item.context_expr, bindings)
+                yield from visit(item, bindings)
+            if not can_suppress:
+                return (yield from block(node.body, bindings))
+            start = len(exits)
+            suppressible.append([])
+            stopped = yield from block(node.body, bindings)
+            outcomes = [] if stopped else [bindings]
+            outcomes.extend(suppressible.pop())
+            outcomes.extend(state for end, state in exits[start:] if isinstance(end, ast.Raise))
+            return join_paths(bindings, outcomes)
         if isinstance(node, (ast.ExceptHandler, ast.match_case)):
             return (yield from block(ast.iter_child_nodes(node), bindings))
         for child in ast.iter_child_nodes(node):
@@ -537,6 +553,18 @@ def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str
         yield full, match[2] or leaf
 
 
+def rust_target(scope: ChainMap[str, str], name: str) -> str:
+    target = scope.get(name, "")
+    seen = {name}
+    while target:
+        root, sep, rest = target.partition("::")
+        if root == "std" or root in seen or root not in scope:
+            break
+        seen.add(root)
+        target = scope[root] + sep + rest
+    return target
+
+
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
     if "sleep" not in code or "std" not in code:
@@ -584,16 +612,16 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     # Resolve parents first, including use items declared after the child module.
     for _, dest, origin, parts, alias in sorted(imports, key=lambda item: item[0]):
         if parts == ["*"]:
-            for name, target in origin.items():
-                dest.maps[0].setdefault(name, target)
+            for name in origin:
+                dest.maps[0].setdefault(name, rust_target(origin, name))
         else:
-            dest[alias] = "::".join([origin.get(parts[0], ""), *parts[1:]])
+            dest[alias] = "::".join([rust_target(origin, parts[0]), *parts[1:]])
     for call, bindings in calls:
         name = call["call"]
         if call["sleep"]:
-            if name != "thread" and bindings.get(name) == "std::thread":
+            if name != "thread" and rust_target(bindings, name) == "std::thread":
                 yield call
-        elif bindings.get(name) == "std::thread::sleep":
+        elif rust_target(bindings, name) == "std::thread::sleep":
             yield call
 
 
