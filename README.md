@@ -13,14 +13,16 @@
 
 ## Give your agent this prompt to set up Simbox
 
+The install commands below target v0.4.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
 ```text
-Set up Simbox v0.3.0 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.4.0 on my machine so you can use it to test and verify my code:
 
 1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.3.0` (run `uv tool update-shell`
+2. Install Simbox with `uv tool install simbox==0.4.0` (run `uv tool update-shell`
    if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
    macOS (Apple Silicon or Intel), this installs both the Python CLI and the
    native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
@@ -55,11 +57,11 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
-Simbox 0.3.0 adds six Tier 1 tools to the native MCP server.
+Simbox 0.3.0 introduced six Tier 1 tools to the native MCP server.
 Use `driver_route` to check eligibility and `driver_devices` to get an exact identity.
 `driver_capture`, `driver_restore` and `driver_teardown` act on that device.
 `driver_reconcile` checks recovery after an interruption.
-Android passed live lifecycle and state checks. Live sign-off is pending for
+Android passed live lifecycle and state checks on v0.3.0. Live sign-off is pending for
 `linux-x86sim` and `mac-native`. See [driver limits](docs/PARITY.md).
 
 **Register MCP manually**
@@ -126,15 +128,23 @@ Simbox combines two things in one tool:
 >
 > Apple restricts Xcode and SDK use to Apple hardware running macOS and prohibits running macOS on non-Apple hosts. These limits apply even to local testing. Violations can put your app and your team's Apple Developer Program membership at risk, including app rejection or removal, certificate revocation and membership termination. [Read the risks and Apple terms](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks).
 
+## New in v0.4.0
+
+The `simbox-world` Rust library can snapshot 2–32 cooperating participants together
+and replay a diskless x86 PC under QEMU TCG. Replay compares sampled registers
+and QMP events at recorded instruction counts. These APIs add no CLI commands
+or MCP tools. See the [snapshot and replay limits](docs/PARITY.md#coordinated-snapshots-and-qemu-replay)
+and the [bounded kernel checks](docs/v2/PROOFS.md). Verus and Anneal remain unexecuted.
+
 ## Install
 
-Install Simbox `0.3.0` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
+Install Simbox `0.4.0` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash
-uv tool install simbox==0.3.0
+uv tool install simbox==0.4.0
 ```
 
-- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.3.0` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.4.0` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
 - **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash
@@ -151,7 +161,7 @@ uv tool install simbox==0.3.0
 uv tool install .
 ```
 
-If you installed `0.3.0` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.3.0` to switch to the platform wheel with native commands included.
+If you installed `0.4.0` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.4.0` to switch to the platform wheel with native commands included.
 
 ## Why AI agents love Simbox
 

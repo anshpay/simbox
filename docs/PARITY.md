@@ -2,7 +2,7 @@
 
 Simbox ties together local verification, Linux simulators, macOS VMs, team Macs, Android emulators, and physical devices under one CLI and `simbox.toml`.
 
-Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.3.0`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
+Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.4.0`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
 
 > **Apple licensing reminder**
 >
@@ -10,12 +10,63 @@ Every backend has different technical limits — and different Apple licensing r
 
 ---
 
+## Coordinated snapshots and QEMU replay
+
+These v0.4.0 features are Rust APIs in `simbox-world`. The CLI and MCP tool set is unchanged.
+The results below come from x86-64 Linux on 2026-12-21 at
+[`3d0e2811647df719f3c71ab044ceb27d79780b85`](https://github.com/anshpay/simbox/commit/3d0e2811647df719f3c71ab044ceb27d79780b85),
+before the version bump. They cover the additional Linux checks only. The
+[proof record](v2/PROOFS.md) lists the bounds and unexecuted deductive checks.
+
+### Coordinated snapshots
+
+[`MultiWorld::snapshot`](../crates/simbox-world/src/multi.rs) publishes one generation
+for 2–32 local participants. Each driver must pause every writer and prevent new opens
+throughout capture, even if a participant dies. A missing pause driver yields
+`Cut::InconsistentLimitation` naming the participant. Drain in-flight messages and
+external services before pausing if they matter to the snapshot. Deadlines are
+cooperative between filesystem operations and cannot interrupt a blocked system call.
+After a lost reply, inspect the intended generation and compare the operation ID before retrying.
+
+All 14 integration tests, eight related unit tests and one rollback control passed.
+Killing the backend after staging the client preserved the previous generation and
+source bytes. After restart, all three participants published together. Tests checked
+SQLite WAL balances, parent isolation, independent fork writes and coordinator crashes
+on both sides of the commit.
+
+### QEMU record and replay
+
+[`qemu_rr::Controller`](../crates/simbox-world/src/qemu_rr.rs) uses `icount` and `rr`
+on a **diskless x86 PC with TCG only**. KVM, networking and passthrough are unsupported.
+Only replay trusted local bundles. A match covers sampled CPU registers and QMP events
+at the recorded instruction counts. Missing observations are inconclusive. Unsampled memory
+and device state remain unverified, and external effects remain uncontrolled.
+
+QEMU 11.1.90 (development build) ran the [tiny guest test](../crates/simbox-world/tests/qemu_rr.rs)
+with reflink and forced copy. In each mode, two clean replays matched before an injected
+register digest mismatch was detected at the second checkpoint. The default
+suite passed 28 integration and nine unit tests.
+
+A separate run changed only the second expected register digest to the firmware
+digest. The original ledger matched. A fresh process loaded the saved
+`Outcome::Diverged` and passed its `replay` plan to `Controller::replay` with
+the same bundle. It reproduced the mismatch at zero-based step 1, instruction
+13,702,141. A new recording can stop at different instruction counts.
+
+To repeat the live test, set `SIMBOX_QEMU` to the absolute path of a trusted
+`qemu-system-x86_64` with a sibling `qemu-img`. The test generates its own 64 KiB ROM.
+
+```bash
+cargo test --locked -p simbox-world --test qemu_rr -- --ignored --exact live_tiny_guest --nocapture
+SIMBOX_FORCE_COPY=1 cargo test --locked -p simbox-world --test qemu_rr -- --ignored --exact live_tiny_guest --nocapture
+```
+
 ## Tier 0 (Native Rust World Engine)
 
 **Live-verified on v0.3.0** · [Tier 0 control](#tier-0-control) · 8/8
 
 `EvidenceTier::DeterministicSim` describes the local snapshot evaluation. The oracle keeps
-its own `snapshot` or `local_command` label. In 0.3.0, `verify --world` adds a separate
+its own `snapshot` or `local_command` label. In 0.3.0, `verify --world` gained a separate
 `kernel_receipt` and `kernel_pin`. A digest verifies integrity against an independently
 trusted pin. It cannot establish hardware provenance. `EvidenceTier::FormalProof` applies
 only to the documented bounded checks.
@@ -24,7 +75,7 @@ Introduced in `0.2.0`, Simbox's Rust verification engine (`snap`, `fork`, `chaos
 
 | Distribution | Supported hosts | What's included |
 | --- | --- | --- |
-| **Platform wheel** (`uv tool install simbox==0.3.0`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
+| **Platform wheel** (`uv tool install simbox==0.4.0`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
 | **Standalone binary** (GitHub Releases) | Linux x86-64 (glibc 2.39+), macOS Apple Silicon & Intel | Native verification + MCP without Python |
 | **Universal wheel / local checkout** (`uv tool install .`) | Any Python 3.12+ host (including Linux ARM64, musl, Ubuntu 22.04, Debian 12) | Python mobile & fabric commands only |
 | **CPU & GPU container images** (GHCR) | Linux amd64 & arm64 | Python console & CLI (`simbox`) + native verification (`simbox-v2`) |
@@ -88,7 +139,7 @@ In `0.2.2`, Simbox ships the runnable [offline-expense demo](../examples/offline
 
 ## Tier 1 (v0.3.0 Mobile World Drivers)
 
-Simbox 0.3.0 exposes `simbox driver` and six mobile MCP tools. Use `driver probe`
+Simbox 0.3.0 introduced `simbox driver` and six mobile MCP tools. Use `driver probe`
 or `simbox_discover` to request host probes. Tier 0 commands and MCP startup need no SDK,
 KVM, elevated privileges or mobile device. Set `SIMBOX_FORCE_COPY=1` to disable cloning
 and inspect `copy_stats` and `copy_strategy` for actual transfers.

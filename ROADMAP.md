@@ -1,6 +1,8 @@
 # Roadmap — Simbox: Open Execution Fabric for Mobile & Apple Compute
 
-> **Native release status** — [The v2 roadmap](docs/v2/ROADMAP.md) defines the Nightly and Production gates. Version 0.3.0 includes mobile world drivers. [Live verification](docs/PARITY.md) covers Tier 0 and Android lifecycle and state. Linux x86sim and Mac sign-off remain pending. The sections below track the Python execution fabric.
+> **Native release status** — v0.4.0 adds coordinated snapshots and QEMU TCG record/replay to the Rust library. [Linux checks](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) covered crash recovery and a replayable mismatch on a diskless x86 PC. All nine bounded Kani harnesses passed. [Deductive verification](docs/v2/PROOFS.md) remains open because neither Verus nor Anneal ran. The [v2 roadmap](docs/v2/ROADMAP.md) lists the remaining Nightly and Production requirements.
+>
+> [Mobile evidence](docs/PARITY.md#tier-1-v030-mobile-world-drivers) remains at v0.3.0 for Tier 0 and Android lifecycle and state. Live sign-off is pending for `linux-x86sim` and `mac-native`. The sections below track the Python execution fabric.
 
 `simbox` is evolving from a single-machine Linux orchestrator into a **clean-room, MIT-licensed execution fabric and control plane** that unifies Linux zero-VM simulators ([`x86Sim`](https://github.com/x86sim/x86sim)), instant-wake Linux macOS VMs ([`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU), team-owned Macs (`mac-native`, `mac-tart-vm`, `physical-ios`), and Android hosts behind one declarative spec (`simbox.toml`) and policy/provenance router.
 

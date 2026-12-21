@@ -122,7 +122,7 @@ Interleave actions and faults in a single JSON array. Each replay gets a fresh s
 
 A history is a JSON object with `checkpoint` (directory), `checkpoint_sha256`, `spec_sha256` and an ordered `revisions` array. Each entry has `revision`, `artifact_sha256` and optional `world` (output directory). Use `world_sha256` from verification as the artifact digest. Relative paths resolve beside the history. Bisect assumes a monotone good-to-bad transition and rechecks both boundary probes. An unavailable intermediate world, represented by an omitted field, can yield `Range`. Inconsistent endpoints yield `Inconclusive`. Only adjacent, reproduced boundaries yield `Exact`. Digest mismatches are errors.
 
-## Mobile drivers in the 0.3.0 checkout
+## Mobile drivers
 
 Use `simbox-v2 driver probe --json` or MCP `simbox_discover` to check prerequisites.
 `driver route` checks a step without executing it. `driver devices` returns the complete

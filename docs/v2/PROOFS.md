@@ -9,14 +9,22 @@ effects.
 
 ## Scope
 
-The four existing Quint protocols are the reference state machines
+Four Quint models define the kernel reference state machines.
 
 - `specs/lease_fencing.qnt`
 - `specs/policy_provenance.qnt`
 - `specs/world_fork.qnt`
 - `specs/fault_proxy.qnt`
 
-The artifacts split into two executable kernel refinement modules wired into
+The fifth model, [`specs/coordinated_cut.qnt`](../../specs/coordinated_cut.qnt),
+covers two writers competing for one generation with two participants in
+`simbox-world`. Its five directed tests cover refusal, participant death,
+competing writers, an interrupted seal and a lost reply. It assumes atomic
+health checks and recovery verification, and effective pauses that fence all
+writers until release. A rename commits the complete generation. No Kani or
+Verus refinement connects this model to filesystem publication.
+
+The kernel artifacts include two executable refinement modules wired into
 `simbox-kernel`, two abstract-only model checks where no matching
 `simbox-kernel` production implementation exists yet, and four unexecuted
 Verus source modules:
@@ -68,9 +76,10 @@ authenticates filesystem bytes.
 
 ## Reproduction
 
-The verification base is post-v0.3.0 `main` at
-`ab49ecba69958ce1260e7a5b6d5866363b35afcd`. The digests below identify the
-proof sources checked against that base.
+The 2026-12-21 run on x86-64 Linux verified commit
+[`3d0e2811647df719f3c71ab044ceb27d79780b85`](https://github.com/anshpay/simbox/commit/3d0e2811647df719f3c71ab044ceb27d79780b85)
+before release alignment. All 16 kernel unit tests, nine stateful tests and
+one doctest passed. The digests below identify the proof sources at that commit.
 
 Run the Rust refinement tests and full workspace checks from the repository root:
 
@@ -113,21 +122,12 @@ CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib
 CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib --harness lease::refinement::kani_lease_refinement
 ```
 
-The full local run and CI covered all nine harnesses at
-`3ce614e6089f5b0f5ed4229261b588b4b6f77f85`. The
-[rebased `protocols` job](https://github.com/anshpay/simbox/actions/runs/50680099380/job/156383467344)
-ran `cargo kani -p simbox-kernel --lib` with Kani 0.68.0. Both runs reported
-`Complete - 9 successfully verified harnesses, 0 failures, 9 total.`
-The [pre-rebase job](https://github.com/anshpay/simbox/actions/runs/50597224150/job/156123886703)
-for `bb05f8a7e4c1867418856115341dc8fec3a4736e` also passed nine harnesses,
-before the lease harness gained independent scan revisions and stopped restores.
-
-After the lease harness gained independent observation kinds, the focused
-local run verified **one harness with zero failures**. The earlier CI runs
-did not exercise mismatched affirmative observations. The table uses the
-focused result for the lease refinement row and the full local run for the
-other eight rows. Kani warned about `caller_location` and foreign functions
-during compilation. These constructs were unreachable in the checked paths.
+The full run verified **9/9 harnesses with zero failures**. All rows below
+come from that run, including the lease harness with stopped restores,
+independent scan revisions and independent observation kinds. The last
+command above is optional for isolating that harness. Kani warned about
+unstable features, `caller_location` and a foreign function. The unsupported
+constructs were unreachable on the checked paths.
 
 | Harness | Category | Bounds / domain | Local checks |
 | --- | --- | --- | --- |
@@ -143,8 +143,11 @@ during compilation. These constructs were unreachable in the checked paths.
 
 ### Other verifiers
 
-The [Verus modules](../../specs/verus/README.md) remain unexecuted. With
-a pinned Verus release and matching `vstd`, check each module individually.
+Verus and Anneal were unavailable and **neither ran**. The four
+[Verus files](../../specs/verus/README.md) under `specs/verus/*.rs` contain
+12 proof functions. They state model obligations without calling production
+Rust. All 12 remain unexecuted. There is no Anneal result. With a pinned
+Verus release and matching `vstd`, check each module individually.
 
 ```bash
 for file in specs/verus/*.rs; do
@@ -152,10 +155,20 @@ for file in specs/verus/*.rs; do
 done
 ```
 
-Verus and Anneal were unavailable on the verification host, so no Verus or
-Anneal verification result is claimed here. Quint 0.35.0 ran via `npx` and all
-four `.qnt` models passed `quint typecheck`, `quint test --backend=typescript`,
-and seeded `quint run --invariant=inv --backend=typescript --seed=20261220 --max-samples=1000 --max-steps=30`.
+Quint 0.35.0 typechecked all five models. All 16 directed tests passed
+(11 kernel and five coordinated cut). Each seeded simulation searched up
+to 1,000 samples of up to 30 steps and found no invariant violation.
+
+```bash
+set -e
+for model in specs/*.qnt; do
+  quint typecheck "$model"
+  quint test "$model" --backend=typescript
+  quint run "$model" --invariant=inv --backend=typescript --seed=20261220 \
+    --max-samples=1000 --max-steps=30 --verbosity=1
+done
+```
+
 Repository CI (`.github/workflows/v2-ci.yml`) pins Quint 0.35.0 (typecheck,
 directed tests, and seeded simulations) and Kani 0.68.0 (`cargo kani -p
 simbox-kernel --lib`). The [protocol guide](../../specs/README.md) documents optional
@@ -166,10 +179,10 @@ and this host had Java 17.
 
 | Component | Recorded value | Role |
 | --- | --- | --- |
-| Rust compiler | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | Workspace unit tests and clippy |
-| Cargo | `cargo 1.99.1 (5f94df478 2026-08-27)` | Workspace gates (`CARGO_BUILD_JOBS=2`) |
-| Kani | `0.68.0` (CBMC `6.11.0`) | Full run 9/9 at `3ce614e`, then focused lease rerun 1/1 |
-| Quint | `0.35.0` via `npx` (Node `v24.22.0`, npm `11.19.1`) | Typechecks, directed tests and seeded runs passed for all four models |
+| Rust compiler | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` | Kernel tests |
+| Cargo | `cargo 1.99.1 (5f94df478 2026-08-27)` | Kernel tests (`CARGO_BUILD_JOBS=2`) |
+| Kani | `0.68.0` (CBMC `6.11.0`) | Full run 9/9 at `3d0e2811647d`, including lease refinement |
+| Quint | `0.35.0` (Node `v24.22.0`, npm `11.19.1`) | Typechecks, directed tests and seeded runs passed for all five models |
 | Apalache | Not run (host has Java `17.0.21.1`; requires Java 21) | Optional local check only; not pinned or run in CI |
 | Verus | Unavailable | Source obligations under `specs/verus/` are present and unexecuted |
 | Anneal | Unavailable | No Anneal result is claimed |
@@ -250,6 +263,10 @@ unbounded theorem, and it makes no claims about liveness, arbitrary filesystem
 crash consistency, or uncontrolled external devices.
 
 ## Replayable divergence
+
+For the saved QEMU register mismatch and the live test that injects a
+divergence, see [QEMU record and replay](../PARITY.md#qemu-record-and-replay).
+The kernel mutation controls below come from the earlier refinement work.
 
 In four separate local mutations, one operation at a time accepted either
 affirmative observation at the current revision. The test below caught all

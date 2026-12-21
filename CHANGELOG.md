@@ -5,6 +5,21 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Added
+
+- `simbox-world` can snapshot 2–32 cooperating participants as one generation, recover interrupted publication and fork isolated copies (#203).
+- QEMU `icount`/`rr` supports deterministic time travel between recorded instruction checkpoints. The controller returns a replay plan with the first observed divergence (#204).
+- Added kernel deductive proof specifications, expanded lease refinement to 395 transitions and documented the [proof scope and assumptions](docs/v2/PROOFS.md) (#205).
+
+### Verification and limits
+
+- On x86-64 Linux at `3d0e2811647df719f3c71ab044ceb27d79780b85` before the version bump, 14 coordinated snapshot integration tests, eight unit tests and a rollback control passed. Each participant must fence all writers and new opens. Deadlines are cooperative between filesystem operations. Undrained messages and external services remain outside the snapshot.
+- QEMU 11.1.90 (development build) passed live replay with reflink and forced copy. A fresh process reproduced an injected register mismatch from disk. Replay supports only a diskless x86 PC under TCG, with no network or passthrough. External effects remain uncontrolled. Comparison covers sampled registers and QMP events only. See [reproduction and limits](docs/PARITY.md#qemu-record-and-replay).
+- Rust and Cargo 1.99.1 ran the kernel tests. Kani 0.68.0 with CBMC 6.11.0 verified 9/9 bounded harnesses. Quint 0.35.0 passed 16 directed tests and seeded simulations across five models. **Neither Verus nor Anneal ran.** Deductive verification and the remaining [release gates](docs/v2/ROADMAP.md) stay open.
+- [Tier 0 and Android lifecycle and state evidence](docs/PARITY.md#tier-0-control) remains pinned to v0.3.0. Live sign-off is still pending for `linux-x86sim` and `mac-native`.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
@@ -191,6 +206,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.4.0]: https://github.com/anshpay/simbox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/anshpay/simbox/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/anshpay/simbox/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/anshpay/simbox/compare/v0.2.0...v0.2.1
