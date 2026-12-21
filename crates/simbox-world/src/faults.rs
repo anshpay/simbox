@@ -376,7 +376,7 @@ impl FaultControl {
                 replay: false,
             },
         );
-        if !upstream {
+        if !upstream || !response.status().is_success() {
             return false;
         }
         for i in 0..s.rules.len() {
@@ -408,6 +408,29 @@ fn valid_prefix(prefix: &str) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn only_successful_upstream_responses_consume_commit_drops() {
+        let control = FaultControl::new(1, VirtualClock::new(0), Mode::Http);
+        control
+            .arm(Fault::DropAfterCommit {
+                method: "POST".into(),
+                path_prefix: "/".into(),
+                count: 1,
+            })
+            .unwrap();
+        let request = Request::post("/").body(Bytes::new()).unwrap();
+        for (id, status) in [302, 404, 503, 201, 204].into_iter().enumerate() {
+            let response = Response::builder()
+                .status(status)
+                .body(Bytes::new())
+                .unwrap();
+            assert_eq!(
+                control.received(id as u64, &request, &response, true),
+                status == 201
+            );
+        }
+    }
 
     fn schedule(seed: u64) -> (Vec<u8>, String) {
         let clock = VirtualClock::new(10);

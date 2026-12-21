@@ -27,7 +27,7 @@ simbox-v2 chaos --upstream 127.0.0.1:9000 --path-prefix /refunds \
 
 Use the `digest` returned by `snap` for `$DIGEST` and the returned fork `path` as the input directory for `equiv`. A snapshot digest covers more than the verification byte digest. Keep their roles separate.
 
-The chaos client runs in the current directory. Have it send HTTP/1.1 requests to the loopback `host:port` in `SIMBOX_PROXY`. The proxy sets `X-Simbox-Virtual-Time-Ms`, consumes a complete upstream response, records its status and closes the connection before forwarding it. This applies to the first matching POST by default. Change `--method` and `--count` to select other mutations. Success requires a zero client exit and the requested number of observed drops. Confirm actual database commits separately with a backend query. HTTPS interception and automatic rerouting are unsupported.
+The chaos client runs in the current directory. Have it send HTTP/1.1 requests to the loopback `host:port` in `SIMBOX_PROXY`. The proxy sets `X-Simbox-Virtual-Time-Ms`, consumes a complete upstream response, records its status and closes the connection before forwarding it. By default, the proxy drops the first 2xx response to a matching POST. Other statuses pass through without consuming the drop count. Change `--method` and `--count` to select other mutations. Success requires a zero client exit and the requested number of observed drops. Confirm actual database commits separately with a backend query. HTTPS interception and automatic rerouting are unsupported.
 
 Disable `Expect: 100-continue` on the client. The proxy closes requests with `Expect` before contacting the backend. For offline replay, use JSON, URL-encoded forms or plain text. The proxy forwards opaque bodies live but refuses to match them during replay, leaving the next recorded exchange available.
 
@@ -54,7 +54,7 @@ The differ accepts up to 16,384 triggers and views with 16 MiB of combined defin
 
 JSON, TOML, XML preferences and XML or binary plists compare by typed fields. Ordered arrays retain their order. Other files compare by SHA-256. Symlinks and special files are rejected.
 
-JSON inputs reject duplicate keys, including equivalent Unicode escapes. Each document is limited to 250,000 opening brackets, opening braces and commas outside strings in total.
+JSON and TOML comparisons use exact decimal values, so `42`, `42.00` and `4.2e1` compare equal. The same rule applies to numeric values in HTTP bodies. JSON inputs reject duplicate keys, including equivalent Unicode escapes. Each document is limited to 250,000 opening brackets, opening braces and commas outside strings in total.
 
 For HTTP, use `http.json`, `wire.jsonl`, `transcript.ndjson` or a prefixed name like `api.http.jsonl`. JSON holds an array. JSONL and NDJSON hold one record per line.
 
@@ -62,7 +62,7 @@ For HTTP, use `http.json`, `wire.jsonl`, `transcript.ndjson` or a prefixed name 
 {"method":"POST","path":"/refunds","status":201,"body":{"op_id":"r42","amount":10},"idempotency_key":"r42","committed":true}
 ```
 
-Read-only verbs are ignored. Mutations retain order. Set `committed` explicitly to distinguish an acknowledged retry from a second commit or a lost response. Otherwise 2xx counts as committed. Operation identity uses method, path and the idempotency key, falling back to `body.op_id` or the semantic body.
+Read-only verbs are ignored. Mutations retain order. The optional `acknowledged` boolean participates in transcript comparisons independently of `committed`. Set `committed` explicitly to distinguish an acknowledged retry from a second commit or a lost response. Otherwise 2xx counts as committed. Operation identity uses method, path and the idempotency key, falling back to `body.op_id` or the semantic body.
 
 ## Pin assertions
 
@@ -149,6 +149,6 @@ Each MCP connection can hold one recording proxy. Call `fault_arm` with `upstrea
 
 Inspect `structuredContent` for semantic outcomes and `isError` for execution errors.
 
-Limits include 1 MiB per MCP request, 16 MiB per structured file or SQLite value, 1 GiB per file, 4 GiB and 250,000 entries per world, 30 seconds per command, 64 KiB replay stdout and 1,024 trace events. The shrinker allows 1–10 trials per probe, with a 10,000-probe budget and a five-minute cutoff for starting new trials.
+Limits include 1 MiB per MCP request, 16 MiB per structured file or SQLite value, 1 GiB per file, 4 GiB and 250,000 entries per world, 30 seconds per command, 64 KiB replay stdout and 1,024 trace events. An empty trace can be shrunk again if it still reproduces a stable failure. The shrinker allows 1–10 trials per probe, with a 10,000-probe budget and a five-minute cutoff for starting new trials.
 
 Run `tests/release-e2e.sh /absolute/path/to/simbox` from this crate to exercise migration, snapshot isolation, a real proxy-driven HTTP retry after a lost acknowledgement, offline replay, shrink, verification, bisect and MCP against an installed binary. This test needs Python 3 with the standard SQLite module. Mixed wheels use `--no-default-features --features python-compat` to preserve legacy commands through the wheel's virtual environment.

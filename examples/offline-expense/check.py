@@ -171,6 +171,10 @@ class ExpenseContract(unittest.TestCase):
         (self.other / "client.json").write_bytes(
             b'{"acknowledged":["travel-42"],"total_cents":1299.0}'
         )
+        self.assertTrue(self.verify(self.other)["passed"])
+        (self.other / "client.json").write_bytes(
+            b'{"acknowledged":["travel-42"],"total_cents":"1299"}'
+        )
         d = self.verify(self.other, 1)["first_difference"]
         self.assertEqual(d["pointer"], "/total_cents")
         (self.other / "client.json").write_bytes((self.fixed / "client.json").read_bytes())
@@ -195,11 +199,10 @@ class ExpenseContract(unittest.TestCase):
                         ],
                         "http_changed",
                     )
-        # Generic HTTP diff observes server mutations. The pinned JSON rule
-        # also requires the client's acknowledgement evidence.
         rows[0]["acknowledged"] = True
         wire.write_text(json.dumps(rows), encoding="utf-8")
-        self.assertTrue(self.cli("diff", self.fixed, self.other)["equivalent"])
+        change = self.cli("diff", self.fixed, self.other, status=1)["first_difference"]
+        self.assertEqual((change["kind"], change["pointer"]), ("http_changed", "/0/acknowledged"))
         self.assertEqual(
             self.verify(self.other, 1)["first_difference"]["kind"], "json_field_equals"
         )

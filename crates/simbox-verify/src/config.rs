@@ -44,11 +44,15 @@ pub(crate) fn load(path: &Path) -> Result<Value> {
     let bytes = read(path)?;
     let text = || std::str::from_utf8(&bytes).map_err(|_| invalid("invalid UTF-8"));
     match path.extension().and_then(|s| s.to_str()) {
-        Some("json") => crate::parse_json(&bytes),
+        Some("json") => {
+            let mut value = crate::parse_json(&bytes)?;
+            crate::json::normalize(&mut value)?;
+            Ok(value)
+        }
         Some("toml") => {
             let text = text()?;
-            let v: toml::Value = toml::from_str(text).map_err(|e| invalid(toml_error(text, &e)))?;
-            toml_value(v)
+            let v = toml::de::DeTable::parse(text).map_err(|e| invalid(toml_error(text, &e)))?;
+            toml_value(&toml::de::DeValue::Table(v.into_inner()), true)
         }
         Some("plist") => plist_value(
             plist::Value::from_reader(Cursor::new(&bytes)).map_err(|e| invalid(e.to_string()))?,
@@ -83,18 +87,35 @@ fn dictionary_key(key: String) -> String {
     }
 }
 
-fn toml_value(value: toml::Value) -> Result<Value> {
-    use toml::Value as T;
+// Read decimal tokens before deserialization can round them through f64.
+pub(crate) fn toml_value(value: &toml::de::DeValue<'_>, typed: bool) -> Result<Value> {
+    use toml::de::DeValue as T;
     Ok(match value {
-        T::Array(a) => Value::Array(a.into_iter().map(toml_value).collect::<Result<_>>()?),
-        T::Table(t) => Value::Object(
-            t.into_iter()
-                .map(|(k, v)| Ok((dictionary_key(k), toml_value(v)?)))
+        T::Array(a) => Value::Array(
+            a.iter()
+                .map(|v| toml_value(v.get_ref(), typed))
                 .collect::<Result<_>>()?,
         ),
-        T::Float(f) => real(f)?,
+        T::Table(t) => Value::Object(
+            t.iter()
+                .map(|(k, v)| {
+                    let key = k.get_ref().to_string();
+                    Ok((
+                        if typed { dictionary_key(key) } else { key },
+                        toml_value(v.get_ref(), typed)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        ),
+        T::Float(f) => crate::json::decimal(f.as_str())?,
+        T::Integer(i) if i.radix() == 10 => crate::json::decimal(i.as_str())?,
+        T::Integer(i) => Value::from(
+            i64::from_str_radix(i.as_str(), i.radix())
+                .map_err(|_| invalid("integer out of range"))?,
+        ),
         T::Datetime(v) => json!({"$datetime":v.to_string()}),
-        v => serde_json::to_value(v)?,
+        T::Boolean(b) => Value::Bool(*b),
+        T::String(s) => Value::String(s.to_string()),
     })
 }
 

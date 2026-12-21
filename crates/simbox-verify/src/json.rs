@@ -41,6 +41,47 @@ pub fn parse_json(input: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
+// Only normalize semantic inputs. Replay traces and protocol fields retain their wire types.
+pub(crate) fn normalize(value: &mut Value) -> Result<()> {
+    match value {
+        Value::Number(n) => *value = decimal(n.as_str())?,
+        Value::Array(a) => a.iter_mut().try_for_each(normalize)?,
+        Value::Object(o) => o.values_mut().try_for_each(normalize)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Convert validated JSON/TOML digits to a unique coefficient and exponent.
+/// Keep ordinary integers readable and never expand an unbounded exponent.
+pub(crate) fn decimal(raw: &str) -> Result<Value> {
+    let sign = if raw.starts_with('-') { "-" } else { "" };
+    let raw = raw.trim_start_matches(['+', '-']);
+    let (mantissa, power) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Ok(Value::from(0));
+    }
+    let coefficient = significant.trim_end_matches('0');
+    let shift = (significant.len() - coefficient.len()) as i128 - fraction.len() as i128;
+    let exponent = power
+        .parse::<i128>()
+        .ok()
+        .and_then(|p| p.checked_add(shift))
+        .ok_or_else(|| invalid("decimal exponent out of range"))?;
+    let repr = if (0..=18).contains(&exponent) {
+        format!("{sign}{coefficient}{}", "0".repeat(exponent as usize))
+    } else {
+        format!("{sign}{coefficient}e{exponent}")
+    };
+    Ok(Value::Number(
+        repr.parse()
+            .map_err(|_| invalid("invalid or non-finite number"))?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

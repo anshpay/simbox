@@ -19,11 +19,13 @@ fn ddmin_preserves_signature_and_checks_empty() -> simbox_verify::Result<()> {
     assert_eq!(r.trace, vec![json!(7), json!(21)]);
     assert!(r.other_failures > 0 && r.passes > 0 && r.failures > 0);
     assert_eq!(r.passes + r.other_failures + r.failures, 3 * r.probes);
-    assert!(
-        ddmin(vec![json!(1)], 1, |_| Ok(Some("always".into())))?
-            .trace
-            .is_empty()
-    );
+    let empty = ddmin(vec![json!(1)], 1, |_| Ok(Some("always".into())))?;
+    assert!(empty.trace.is_empty());
+    let again = ddmin(empty.trace, 2, |_| Ok(Some("always".into())))?;
+    assert!(again.trace.is_empty());
+    assert_eq!(again.original_steps, 0);
+    assert_eq!(again.failures, 2 * again.probes);
+    assert!(ddmin(vec![], 1, |_| Ok(None)).is_err());
     let mut toggle = false;
     assert!(
         ddmin(vec![json!(1)], 2, |_| {

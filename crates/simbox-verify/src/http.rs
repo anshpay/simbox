@@ -28,6 +28,8 @@ struct Mutation {
     idempotency_key: Option<String>,
     #[serde(default)]
     committed: Option<bool>,
+    #[serde(default)]
+    acknowledged: Option<bool>,
 }
 
 fn mutations(path: &Path) -> Result<Vec<Mutation>> {
@@ -57,6 +59,7 @@ fn mutations(path: &Path) -> Result<Vec<Mutation>> {
                 Err(e) => return Err(e),
             }
         }
+        crate::json::normalize(&mut record.body)?;
     }
     records.retain(|r| !matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE"));
     Ok(records)

@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+use toml::de::DeValue;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub(crate) enum Op {
@@ -123,16 +124,47 @@ impl PinnedSpec {
         let sha256 = hex::encode(Sha256::digest(&bytes));
         check_pin("spec", &expected, &sha256)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid spec encoding"))?;
-        let spec: Spec = toml::from_str(text).map_err(|e| {
+        let parse_error = |e| {
             invalid(format!(
                 "invalid simspec: {}",
                 crate::config::toml_error(text, &e)
             ))
-        })?;
+        };
+        let mut document = toml::de::DeTable::parse(text).map_err(parse_error)?;
+        // Preserve exact expectations before Serde's tagged enum buffers numbers
+        // as machine integers or f64. Keep the field present for schema validation.
+        let mut expectations = std::collections::BTreeMap::new();
+        if let Some(DeValue::Array(rules)) = document
+            .get_mut()
+            .get_mut("invariants")
+            .map(|v| v.get_mut())
+        {
+            for (index, rule) in rules.iter_mut().enumerate() {
+                if let DeValue::Table(fields) = rule.get_mut()
+                    && fields.get("kind").and_then(|v| v.get_ref().as_str())
+                        == Some("json_field_equals")
+                    && fields
+                        .get("path")
+                        .and_then(|v| v.get_ref().as_str())
+                        .is_some_and(|path| path.ends_with(".json") || path.ends_with(".toml"))
+                    && let Some(raw) = fields.get_mut("expected")
+                {
+                    expectations.insert(index, crate::config::toml_value(raw.get_ref(), false)?);
+                    *raw.get_mut() = DeValue::Boolean(false);
+                }
+            }
+        }
+        let mut spec =
+            Spec::deserialize(toml::Deserializer::from(document)).map_err(parse_error)?;
         if spec.version != 1 || !(1..=256).contains(&spec.invariants.len()) {
             return Err(invalid("expected version = 1 and 1..256 [[invariants]]"));
         }
-        for invariant in &spec.invariants {
+        for (index, invariant) in spec.invariants.iter_mut().enumerate() {
+            if let Invariant::JsonFieldEquals { expected, .. } = invariant
+                && let Some(exact) = expectations.remove(&index)
+            {
+                *expected = exact;
+            }
             match invariant {
                 Invariant::SqliteQueryAssert { expected, .. }
                 | Invariant::JsonFieldEquals { expected, .. }

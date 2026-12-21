@@ -26,9 +26,9 @@ pub fn ddmin(
     retries: u32,
     mut replay: impl FnMut(&[Value]) -> Result<Option<String>>,
 ) -> Result<Reduction> {
-    if !(1..=1024).contains(&trace.len()) || !(1..=10).contains(&retries) {
+    if trace.len() > 1024 || !(1..=10).contains(&retries) {
         return Err(invalid(
-            "expected 1..1024 trace steps and 1..10 trials per probe",
+            "expected 0..1024 trace steps and 1..10 trials per probe",
         ));
     }
     let original_steps = trace.len();

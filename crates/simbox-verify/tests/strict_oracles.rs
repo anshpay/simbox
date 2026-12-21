@@ -247,3 +247,93 @@ fn sqlite_blob_and_infinite_values_remain_distinct_in_snapshots() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn exact_decimal_semantics_across_documents_and_pinned_expectations() -> Test {
+    let (a, b, tmp) = (tempdir()?, tempdir()?, tempdir()?);
+    for (left, right, equal) in [
+        ("1.00", "1e0", true),
+        ("42.00", "42", true),
+        ("-0.0", "0", true),
+        ("100", "1e2", true),
+        ("1e-999", "10e-1000", true),
+        ("1e999", "10e998", true),
+        (
+            "123456789012345678901234567890.00",
+            "123456789012345678901234567890",
+            true,
+        ),
+        ("9007199254740993", "9007199254740992", false),
+        ("0.12345678901234567891", "0.12345678901234567892", false),
+        ("9007199254740993.0", "9007199254740993", true),
+    ] {
+        for ext in ["json", "toml"] {
+            let name = format!("v.{ext}");
+            for (dir, n) in [(&a, left), (&b, right)] {
+                let doc = if ext == "json" {
+                    format!(r#"{{"v":[{n}]}}"#)
+                } else {
+                    format!("v=[{n}]")
+                };
+                fs::write(dir.path().join(&name), doc)?;
+            }
+            assert_eq!(
+                diff(a.path(), b.path())?.equivalent,
+                equal,
+                "{left} {right} {ext}"
+            );
+            let spec = pin(
+                &tmp.path().join("case.simspec"),
+                &format!(
+                    "kind='json_field_equals'\npath='{name}'\npointer='/v'\nexpected=[{right}]"
+                ),
+            )?;
+            assert_eq!(
+                verify(&spec, a.path(), None)?.passed,
+                equal,
+                "{left} {right} {ext}"
+            );
+            for dir in [&a, &b] {
+                fs::remove_file(dir.path().join(&name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn http_fallback_identity_uses_exact_nested_numbers_and_diff_tracks_ack() -> Test {
+    let (a, b, tmp) = (tempdir()?, tempdir()?, tempdir()?);
+    let spec = pin(
+        &tmp.path().join("case.simspec"),
+        "kind='http_at_most_once'\nmethod='POST'\npath='wire.http.json'",
+    )?;
+    let post = |n: &str, ack: bool| {
+        format!(
+            r#"{{"method":"POST","path":"/","status":201,"acknowledged":{ack},"body":{{"items":[{n}]}}}}"#
+        )
+    };
+    for (left, right, duplicate) in [
+        ("42.0", "42.00", true),
+        ("1e2", "100", true),
+        ("-0.0", "0", true),
+        ("9007199254740993.1", "9007199254740993.2", false),
+    ] {
+        fs::write(
+            a.path().join("wire.http.json"),
+            format!("[{},{}]", post(left, true), post(right, false)),
+        )?;
+        assert_eq!(verify(&spec, a.path(), None)?.passed, !duplicate);
+    }
+    for (dir, ack) in [(&a, true), (&b, false)] {
+        fs::write(
+            dir.path().join("wire.http.json"),
+            format!("[{}]", post("42", ack)),
+        )?;
+    }
+    let change = diff(a.path(), b.path())?
+        .first_difference
+        .ok_or("missed ack")?;
+    assert_eq!(change.pointer.as_deref(), Some("/0/acknowledged"));
+    Ok(())
+}
