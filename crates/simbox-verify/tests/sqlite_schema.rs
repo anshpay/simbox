@@ -330,23 +330,41 @@ fn fallback_with_and_match_are_names_in_operand_positions() -> Test {
             "CREATE TABLE t([with] INT, [match] INT, CHECK({check}))"
         ))
     };
-    for (bare, quoted) in [("with > 0", "[with] > 0"), ("NOT match", "NOT [match]")] {
+    for (bare, quoted) in [
+        ("with > 0", "[with] > 0"),
+        ("with MATCH 'x'", "[with] MATCH 'x'"),
+        ("with MATCH ('x')", "[with] MATCH ('x')"),
+        (
+            "CAST(with MATCH ('x') AS MATERIALIZED(2))",
+            "CAST([with] MATCH ('x') AS MATERIALIZED(2))",
+        ),
+        ("with NOT MATCH 'x'", "[with] NOT MATCH 'x'"),
+        ("with LIKE 'x'", "[with] LIKE 'x'"),
+        ("with IN (1,2)", "[with] IN (1,2)"),
+        ("with BETWEEN 1 AND 2", "[with] BETWEEN 1 AND 2"),
+        ("NOT match", "NOT [match]"),
+    ] {
         assert!(
             diff(make(bare)?.path(), make(quoted)?.path())?.equivalent,
             "{bare}"
         );
     }
-    let controls = |keyword: &str, op: &str| {
+    let controls = |keyword: &str, op: &str, column: &str| {
         database(&format!(
-            "CREATE VIEW v AS SELECT * FROM ({keyword} t(x) AS (VALUES ('a')) SELECT x FROM t);
-             CREATE TABLE items(x);
-             CREATE TRIGGER tr AFTER INSERT ON items WHEN NEW.x NOT {op} 'b' BEGIN SELECT 1; END;"
+            "CREATE VIEW v AS {keyword} cte AS (SELECT 1 AS x) SELECT x FROM cte;
+             CREATE VIEW nested AS SELECT * FROM (
+               {keyword} match(x) AS NOT MATERIALIZED (VALUES ('a')) SELECT x FROM match
+             );
+             CREATE VIEW r AS {keyword} RECURSIVE t(x) AS (VALUES (1)) SELECT x FROM t;
+             CREATE TABLE items(x, [with]);
+             CREATE TRIGGER tr AFTER INSERT ON items WHEN NEW.x NOT {op} 'b'
+             BEGIN SELECT coalesce({column} {op} ('x'), 0) FROM items; END;"
         ))
     };
     assert!(
         diff(
-            controls("WITH", "MATCH")?.path(),
-            controls("with", "match")?.path()
+            controls("WITH", "MATCH", "with")?.path(),
+            controls("with", "match", "[with]")?.path()
         )?
         .equivalent
     );
@@ -354,22 +372,52 @@ fn fallback_with_and_match_are_names_in_operand_positions() -> Test {
 }
 
 #[test]
+fn unbounded_accepts_implicit_column_aliases_outside_frames() -> Test {
+    for expr in [
+        "{} preceding",
+        "{} following",
+        "x BETWEEN 0 AND {} following",
+    ] {
+        let make = |name: &str| {
+            database(&format!(
+                "CREATE TABLE t(x, [unbounded]); CREATE VIEW v AS SELECT {} FROM t",
+                expr.replace("{}", name)
+            ))
+        };
+        let a = make("unbounded")?;
+        let b = make("[unbounded]")?;
+        assert!(diff(a.path(), b.path())?.equivalent, "{expr}");
+        assert!(execute(&a, &b)?.equivalent, "{expr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn frame_keyword_is_distinct_from_a_column_named_unbounded() -> Test {
-    let make = |bound: &str| {
-        database(&format!(
-            "CREATE TABLE t(x, [unbounded]);
-         CREATE VIEW v AS SELECT sum(x) OVER (
-           ORDER BY x ROWS BETWEEN {bound} PRECEDING AND CURRENT ROW
-         ) AS total FROM t"
-        ))
-    };
-    let keyword = make("unbounded")?;
-    let quoted = make("[unbounded]")?;
-    assert!(diff(keyword.path(), make("UNBOUNDED")?.path())?.equivalent);
-    let d = diff(keyword.path(), quoted.path())?
-        .first_difference
-        .ok_or("lost frame bound")?;
-    assert_eq!(d.kind, "view_changed");
+    for frame in [
+        "ROWS unbounded PRECEDING",
+        "ROWS BETWEEN unbounded PRECEDING AND CURRENT ROW",
+        "RANGE BETWEEN unbounded PRECEDING AND UNBOUNDED FOLLOWING",
+        "GROUPS BETWEEN CURRENT ROW AND unbounded FOLLOWING",
+    ] {
+        let make = |bound: &str| {
+            database(&format!(
+                "CREATE TABLE t(x, [unbounded]);
+                 CREATE VIEW v AS SELECT sum(x) OVER (ORDER BY x {}) AS total FROM t",
+                frame.replace("unbounded", bound)
+            ))
+        };
+        let keyword = make("unbounded")?;
+        let quoted = make("[unbounded]")?;
+        assert!(
+            diff(keyword.path(), make("UNBOUNDED")?.path())?.equivalent,
+            "{frame}"
+        );
+        let d = diff(keyword.path(), quoted.path())?
+            .first_difference
+            .ok_or("lost frame bound")?;
+        assert_eq!(d.kind, "view_changed", "{frame}");
+    }
     Ok(())
 }
 

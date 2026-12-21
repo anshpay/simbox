@@ -31,31 +31,64 @@ impl<'a> Tokens<'a> {
         Ok(token.map(|(_, kind)| (kind, &self.sql[start..end])))
     }
 
+    fn next_kind(&mut self) -> Result<TokenType> {
+        Ok(self.next()?.map_or(TK_EOF, |(kind, _)| kind))
+    }
+
     fn peek(&mut self) -> Result<TokenType> {
         self.scanner.mark();
-        let kind = self.next()?.map_or(TK_EOF, |(kind, _)| kind);
+        let kind = self.next_kind()?;
         self.scanner.reset_to_mark();
         Ok(kind)
     }
 
-    fn role(&mut self, previous: (TokenType, TokenType), kind: TokenType) -> Result<TokenType> {
+    // A fallback keyword like MATCH can start either a CTE name or an
+    // operator after a column named "with". Look through the optional flat
+    // column list to AS, without descending into expressions or the CTE body.
+    fn starts_cte(&mut self) -> Result<bool> {
+        self.scanner.mark();
+        if self.next_kind()? == TK_RECURSIVE {
+            self.next_kind()?;
+        }
+        let mut token = self.next_kind()?;
+        if token == TK_LP {
+            loop {
+                match self.next_kind()? {
+                    TK_RP => {
+                        token = self.next_kind()?;
+                        break;
+                    }
+                    TK_LP | TK_EOF => break,
+                    _ => {}
+                }
+            }
+        }
+        self.scanner.reset_to_mark();
+        Ok(token == TK_AS)
+    }
+
+    fn role(
+        &mut self,
+        previous: (TokenType, TokenType),
+        kind: TokenType,
+        frame_between: bool,
+    ) -> Result<TokenType> {
         Ok(match kind {
             TK_CAST | TK_RAISE if self.peek()? == TK_LP => kind,
             TK_CAST | TK_RAISE => TK_ID,
-            TK_UNBOUNDED if matches!(self.peek()?, TK_PRECEDING | TK_FOLLOWING) => kind,
-            // WITH starts a CTE only when followed by its name or RECURSIVE.
-            TK_WITH if matches!(previous.1, TK_LP | TK_AS) => {
-                let next = self.peek()?;
-                if matches!(
-                    next,
-                    TK_ID | TK_STRING | TK_RECURSIVE | TK_JOIN_KW | TK_INDEXED
-                ) || fallback_identifier((TK_EOF, TK_VIEW), next)
-                {
-                    kind
-                } else {
-                    TK_ID
-                }
+            // Outside a frame, PRECEDING and FOLLOWING can be implicit aliases.
+            TK_UNBOUNDED
+                if (matches!(previous.1, TK_ROWS | TK_RANGE | TK_GROUPS)
+                    || (frame_between && matches!(previous.1, TK_BETWEEN | TK_AND)))
+                    && matches!(self.peek()?, TK_PRECEDING | TK_FOLLOWING) =>
+            {
+                kind
             }
+            TK_UNBOUNDED => TK_ID,
+            // CAST(with MATCH ('x') AS type) has a similar prefix, but CAST
+            // always takes an expression directly after its opening parenthesis.
+            TK_WITH if previous == (TK_CAST, TK_LP) => TK_ID,
+            TK_WITH if matches!(previous.1, TK_LP | TK_AS) && self.starts_cte()? => kind,
             // In "x NOT MATCH y" NOT follows a value. In "NOT match"
             // it begins a new expression and match is the operand.
             TK_MATCH
@@ -86,17 +119,27 @@ impl<'a> Tokens<'a> {
         let mut digest = Sha256::new();
         let mut depth = 0usize;
         let mut previous = (TK_EOF, TK_EOF);
+        // A bound expression can contain a subquery with its own frame.
+        let mut frame_depths = Vec::new();
         while let Some((kind, text)) = self.next()? {
-            if check {
-                match kind {
-                    TK_LP => depth += 1,
-                    TK_RP if depth == 1 => return Ok(hex::encode(digest.finalize())),
-                    TK_RP if depth > 1 => depth -= 1,
-                    _ if depth == 0 => return Err(invalid("expected SQLite CHECK expression")),
-                    _ => {}
+            match kind {
+                TK_LP => depth += 1,
+                TK_RP if check && depth == 1 => return Ok(hex::encode(digest.finalize())),
+                TK_RP if depth > 0 => {
+                    if frame_depths.last() == Some(&depth) {
+                        frame_depths.pop();
+                    }
+                    depth -= 1;
                 }
+                _ if check && depth == 0 => {
+                    return Err(invalid("expected SQLite CHECK expression"));
+                }
+                TK_BETWEEN if matches!(previous.1, TK_ROWS | TK_RANGE | TK_GROUPS) => {
+                    frame_depths.push(depth);
+                }
+                _ => {}
             }
-            let kind = self.role(previous, kind)?;
+            let kind = self.role(previous, kind, frame_depths.last() == Some(&depth))?;
             previous = (previous.1, kind);
             let canonical = match kind {
                 TK_STRING => text.to_owned(),
@@ -282,12 +325,12 @@ mod tests {
             fingerprint("cast(a as TEXT)")?
         );
         assert_eq!(
-            fingerprint("unbounded following")?,
-            fingerprint("UNBOUNDED FOLLOWING")?
+            fingerprint("OVER (ROWS BETWEEN CURRENT ROW AND unbounded following)")?,
+            fingerprint("OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")?
         );
         assert_ne!(
-            fingerprint("AND unbounded following")?,
-            fingerprint("AND [unbounded] following")?
+            fingerprint("OVER (ROWS BETWEEN CURRENT ROW AND unbounded following)")?,
+            fingerprint("OVER (ROWS BETWEEN CURRENT ROW AND [unbounded] following)")?
         );
         assert_ne!(fingerprint("TRUE")?, fingerprint("[TRUE]")?);
         Ok(())
