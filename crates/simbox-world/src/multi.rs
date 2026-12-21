@@ -15,7 +15,8 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{File, TryLockError},
+    ffi::OsStr,
+    fs::{File, Metadata, TryLockError},
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -70,6 +71,15 @@ impl Drop for Locked {
 
 #[derive(Debug)]
 struct WriterLock(File);
+
+impl WriterLock {
+    fn acquire(root: &File) -> io::Result<Self> {
+        // A fresh open file description also excludes threads sharing this handle.
+        let lock = cow::subdir(root, ".".as_ref())?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(Self(lock))
+    }
+}
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
@@ -139,6 +149,7 @@ pub enum Cut {
 }
 
 pub struct Fork {
+    world_root: File,
     path: PathBuf,
     stage: cow::Stage,
     pub parent: Sha256Digest,
@@ -150,8 +161,10 @@ impl Fork {
         &self.path
     }
 
-    pub fn cleanup(mut self) -> io::Result<()> {
-        self.stage.cleanup()
+    /// Retry on WouldBlock if another writer is inspecting or changing the store.
+    pub fn cleanup(&self) -> io::Result<()> {
+        let _writer = WriterLock::acquire(&self.world_root)?;
+        self.stage.cleanup_published()
     }
 }
 
@@ -229,10 +242,7 @@ impl MultiWorld {
     fn writer(&self, deadline: Instant) -> io::Result<WriterLock> {
         check_time(deadline)?;
         self.check_store()?;
-        // A fresh open file description also excludes threads sharing this handle.
-        let lock = cow::subdir(&self.root, ".".as_ref())?;
-        lock.try_lock().map_err(io::Error::from)?;
-        Ok(WriterLock(lock))
+        WriterLock::acquire(&self.root)
     }
 
     // Refuse gaps, aliases and duplicate generations. A stage is never a cut.
@@ -487,26 +497,50 @@ impl MultiWorld {
         {
             return Err(invalid("wrong fork parent"));
         }
-        recover(&self.forks, deadline)?;
-        let mut stage = cow::Stage::claimed(&self.forks)?;
-        let verified = self.read(
-            parent.manifest.generation,
-            deadline,
-            Some(&stage.dir),
-            Some(&writer),
-        )?;
-        if verified != *parent {
-            return Err(invalid("wrong fork parent"));
-        }
-        stage.publish_checked(label.as_str().as_ref(), |_| {
-            self.check_store()?;
-            check_time(deadline)
+        let world_root = self.root.try_clone()?;
+        let stage = self.stage_fork(&writer, &label, deadline, |dir| {
+            let verified = self.read(
+                parent.manifest.generation,
+                deadline,
+                Some(dir),
+                Some(&writer),
+            )?;
+            if verified != *parent {
+                return Err(invalid("wrong fork parent"));
+            }
+            Ok(())
         })?;
         Ok(Fork {
+            world_root,
             path: self.path.join("forks").join(label.as_str()),
             stage,
-            parent: verified.digest,
+            parent: parent.digest,
         })
+    }
+
+    fn stage_fork(
+        &self,
+        _writer: &WriterLock,
+        label: &SafeSegment,
+        deadline: Instant,
+        populate: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<cow::Stage> {
+        recover(&self.forks, deadline)?;
+        let mut stage = cow::Stage::coordinated(&self.forks)?;
+        let result = populate(&stage.dir).and_then(|()| {
+            stage.publish_checked(label.as_str().as_ref(), |_| {
+                self.check_store()?;
+                check_time(deadline)
+            })
+        });
+        if let Err(error) = result {
+            // A timed-out copy leaves its inode claim for the next writer.
+            if error.kind() != io::ErrorKind::TimedOut && Instant::now() < deadline {
+                let _ = recover(&self.forks, deadline);
+            }
+            return Err(error);
+        }
+        Ok(stage)
     }
 
     fn header(
@@ -515,7 +549,7 @@ impl MultiWorld {
         generation: MonotonicGen,
         digest: Sha256Digest,
     ) -> io::Result<(Manifest, File)> {
-        let file = cow::regular(dir, "manifest.json".as_ref())?;
+        let file = open_source(dir, "manifest.json".as_ref(), &OpenFiles::default())?;
         let data = cow::subdir(dir, "data".as_ref())?;
         if cow::names(dir)?.len() != 2
             || mode(&data)? != 0o500
@@ -585,7 +619,7 @@ struct Budget {
     bytes: u64,
     paths: usize,
     entries: usize,
-    directories: HashSet<(u64, u64)>,
+    identities: HashSet<(u64, u64)>,
 }
 
 impl Budget {
@@ -595,14 +629,14 @@ impl Budget {
             bytes: WORLD_LIMIT,
             paths: MANIFEST_LIMIT as usize,
             entries: cow::MAX_ENTRIES,
-            directories: HashSet::new(),
+            identities: HashSet::new(),
         }
     }
 
     fn sources(world: &MultiWorld, deadline: Instant) -> io::Result<Self> {
         let mut budget = Self::new(deadline);
         for dir in [&world.root, &world.cuts, &world.forks] {
-            budget.visit(dir)?;
+            budget.visit(&dir.metadata()?)?;
         }
         Ok(budget)
     }
@@ -634,15 +668,30 @@ impl Budget {
                 check_time(self.deadline)?;
                 let dir = cow::descend(&tree, &path)?;
                 let meta = dir.metadata()?;
-                if self.directories.contains(&(meta.dev(), meta.ino())) {
+                if self.identities.contains(&(meta.dev(), meta.ino())) {
                     return Err(invalid("aliased store directory"));
                 }
+                let mount = cow::mount_id(&dir, "".as_ref())?;
                 for name in cow::names(&dir)? {
                     check_time(self.deadline)?;
                     remaining = remaining
                         .checked_sub(1)
                         .ok_or_else(|| invalid("store alias scan limit"))?;
-                    if cow::kind(&dir, &name)? == FileType::Directory {
+                    // Do not open and close a stored file here. It may carry
+                    // a same-process SQLite record lock.
+                    let stat = fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    let kind = FileType::from_raw_mode(stat.st_mode);
+                    if kind == FileType::RegularFile {
+                        if self
+                            .identities
+                            .contains(&(stat.st_dev as u64, stat.st_ino as u64))
+                        {
+                            return Err(invalid("aliased store file"));
+                        }
+                        if cow::mount_id(&dir, &name)? != mount {
+                            return Err(invalid("mounted store file"));
+                        }
+                    } else if kind == FileType::Directory {
                         let child = path.join(name);
                         paths = paths
                             .checked_sub(child.as_os_str().len())
@@ -659,13 +708,10 @@ impl Budget {
     }
 
     // One identity set spans all participants in this pass. Bind mounts can
-    // present an already visited child as a lexically unrelated root.
-    fn visit(&mut self, dir: &File) -> io::Result<()> {
-        let meta = dir.metadata()?;
-        if !self.directories.insert((meta.dev(), meta.ino())) {
-            return Err(invalid(
-                "directory aliases another participant or the store",
-            ));
+    // present an already visited inode under another name with nlink == 1.
+    fn visit(&mut self, meta: &Metadata) -> io::Result<()> {
+        if !self.identities.insert((meta.dev(), meta.ino())) {
+            return Err(invalid("entry aliases another participant or the store"));
         }
         Ok(())
     }
@@ -679,7 +725,7 @@ impl Budget {
         while let Some(path) = pending.pop() {
             check_time(self.deadline)?;
             let dir = cow::descend(root, &path)?;
-            self.visit(&dir)?;
+            self.visit(&dir.metadata()?)?;
             for name in cow::names(&dir)? {
                 check_time(self.deadline)?;
                 let path = path.join(&name);
@@ -698,11 +744,12 @@ impl Budget {
                         (cow::subdir(&dir, &name)?, 0, None, 0o500)
                     }
                     FileType::RegularFile => {
-                        let file = cow::open_source(&dir, &name, protected)?;
+                        let file = open_source(&dir, &name, protected)?;
                         let meta = file.metadata()?;
                         if meta.nlink() != 1 {
                             return Err(invalid("participant hard link"));
                         }
+                        self.visit(&meta)?;
                         self.bytes = self
                             .bytes
                             .checked_sub(meta.len())
@@ -725,6 +772,16 @@ impl Budget {
         }
         Ok(Tree(entries))
     }
+}
+
+// Check the pinned file on both the inventory and copy passes.
+fn open_source(dir: &File, name: &OsStr, protected: &OpenFiles) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    cow::check_entry_mount(dir, name)?;
+    let file = cow::open_source(dir, name, protected)?;
+    #[cfg(target_os = "linux")]
+    cow::same_mount(dir, &file)?;
+    Ok(file)
 }
 
 // Bound reads by the preflight length even if a writer ignores its pause.
@@ -793,7 +850,7 @@ impl Tree {
                 .file_name()
                 .ok_or_else(|| invalid("missing entry name"))?;
             if let Some(expected) = entry.sha256 {
-                let src = cow::open_source(&cow::parent(root, &entry.path)?, name, protected)?;
+                let src = open_source(&cow::parent(root, &entry.path)?, name, protected)?;
                 if src.metadata()?.len() != entry.size {
                     return Err(invalid("participant size changed"));
                 }
@@ -820,23 +877,6 @@ impl Tree {
     }
 }
 
-// A bind mount can expose live participant data on the same device. Recovery
-// runs before the source walk, so it must fence its own destructive traversal.
-#[cfg(target_os = "linux")]
-fn mount_id(dir: &File, name: &std::ffi::OsStr) -> io::Result<u64> {
-    let flag = fs::StatxFlags::MNT_ID;
-    let info = fs::statx(
-        dir,
-        name,
-        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-        flag,
-    )?;
-    if info.stx_mask & flag.bits() == 0 {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    Ok(info.stx_mnt_id)
-}
-
 // Abandonment can leave a stage behind. Reap only the reserved scratch namespace
 // under the exclusive world lock. No published label may begin with a dot.
 fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
@@ -860,9 +900,9 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
             return Err(invalid("invalid scratch directory"));
         }
         #[cfg(target_os = "linux")]
-        let mount = mount_id(parent, "".as_ref())?;
+        let mount = cow::mount_id(parent, "".as_ref())?;
         #[cfg(target_os = "linux")]
-        if mount_id(parent, &name)? != mount {
+        if cow::mount_id(parent, &name)? != mount {
             return Err(invalid("mounted scratch directory"));
         }
         let scratch = if Mode::from_raw_mode(before.st_mode) == Mode::WUSR {
@@ -878,7 +918,7 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
                 return Err(invalid("scratch directory changed filesystem"));
             }
             #[cfg(target_os = "linux")]
-            if mount_id(&dir, "".as_ref())? != mount {
+            if cow::mount_id(&dir, "".as_ref())? != mount {
                 return Err(invalid("mounted scratch directory"));
             }
             if visited {
@@ -967,6 +1007,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn single_link_file_cannot_reappear_in_another_participant() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = File::open(tmp.path())?;
+        let a = cow::mkdir(&base, "a".as_ref())?;
+        let b = cow::mkdir(&base, "b".as_ref())?;
+        cow::create_file(&a, "first".as_ref())?;
+        let mut budget = Budget::new(Instant::now() + std::time::Duration::from_secs(10));
+        let protected = OpenFiles::default();
+        budget.scan(&a, &protected, false)?;
+        // Replay a file bind mount's identity without mount privileges.
+        fs::renameat(&a, "first", &b, "second")?;
+        assert_eq!(cow::regular(&b, "second".as_ref())?.metadata()?.nlink(), 1);
+        assert!(budget.scan(&b, &protected, false).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn store_walk_rejects_single_link_file_aliases() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap())?;
+        let source = cow::mkdir(&File::open(tmp.path())?, "client".as_ref())?;
+        cow::create_file(&source, "db".as_ref())?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut budget = Budget::sources(&world, deadline)?;
+        budget.scan(&source, &OpenFiles::default(), false)?;
+        for root in [&world.forks, &world.cuts] {
+            let tree = cow::mkdir(root, "work".as_ref())?;
+            let child = cow::mkdir(&tree, "nested".as_ref())?;
+            fs::renameat(&source, "db", &child, "alias")?;
+            assert_eq!(
+                budget.check_store_mounts(&world).unwrap_err().to_string(),
+                "aliased store file"
+            );
+            fs::renameat(&child, "alias", &source, "db")?;
+            budget.check_store_mounts(&world)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn populated_fork_timeout_defers_cleanup_to_the_next_writer() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap())?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let label = "work".parse().unwrap();
+        let writer = world.writer(deadline)?;
+        let until = Instant::now() + std::time::Duration::from_millis(50);
+        let result = world.stage_fork(&writer, &label, until, |dir| {
+            let child = cow::mkdir(dir, "client".as_ref())?;
+            cow::create_file(&child, "db".as_ref())?.write_all(b"partial")?;
+            // Expire the real publication deadline after the final write.
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            Ok(())
+        });
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        drop(writer);
+        let names = cow::names(&world.forks)?;
+        assert_eq!(names.len(), 1);
+        let scratch = cow::subdir(&world.forks, &names[0])?;
+        let inode = scratch.metadata()?.ino();
+        assert!(matches!(names[0].to_str().and_then(cow::StageName::parse),
+            Some(cow::StageName::Claimed(id)) if id == inode));
+        let client = cow::subdir(&scratch, "client".as_ref())?;
+        assert_eq!(cow::regular(&client, "db".as_ref())?.metadata()?.len(), 7);
+
+        let next = world.writer(deadline)?;
+        let mut published = world.stage_fork(&next, &label, deadline, |_| Ok(()))?;
+        assert_eq!(cow::names(&world.forks)?, [OsStr::new("work")]);
+        published.cleanup()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn equal_root_mounts_reject_nested_fork_alias() {
@@ -987,9 +1100,9 @@ mod tests {
         // the nested child to reproduce the repeated inode without a mount
         // namespace or CAP_SYS_ADMIN. A disjoint source must still pass.
         let source = cow::subdir(&child, ".".as_ref()).unwrap();
-        let mount = mount_id(&source, "".as_ref()).unwrap();
+        let mount = cow::mount_id(&source, "".as_ref()).unwrap();
         for dir in [&other, &world.root, &world.cuts, &world.forks] {
-            assert_eq!(mount_id(dir, "".as_ref()).unwrap(), mount);
+            assert_eq!(cow::mount_id(dir, "".as_ref()).unwrap(), mount);
         }
         budget.check_store_mounts(&world).unwrap();
         budget.scan(&source, &OpenFiles::default(), false).unwrap();

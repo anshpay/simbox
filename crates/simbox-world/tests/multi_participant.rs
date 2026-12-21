@@ -180,6 +180,11 @@ fn worker() {
         return;
     };
     let base = PathBuf::from(std::env::var_os("SIMBOX_TEST_MULTI_BASE").unwrap());
+    #[cfg(target_os = "linux")]
+    if mode == "mounts" {
+        check_bind_mounts(&base);
+        process::exit(0);
+    }
     if mode == "backend" {
         // Keep the participant database and its uncheckpointed WAL open,
         // without changing any bytes on restart or on a forced exit.
@@ -689,4 +694,148 @@ fn tampering_and_stale_forks_never_publish_partial_workspaces() {
             .count(),
         0
     );
+}
+
+#[test]
+fn cleanup_takes_the_world_writer_lock_and_can_be_retried() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let cut = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let fork = store
+        .fork(Gen::new(1), &cut, "work".parse().unwrap(), deadline())
+        .unwrap();
+    let mut members = enrolled(&paths);
+    let attempted = Cell::new(false);
+    let probe = Probe(|| {
+        assert_eq!(
+            fork.cleanup().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(fork.path().join("client/state/token").is_file());
+        attempted.set(true);
+        Ok(())
+    });
+    members[0].driver = Some(&probe);
+    let _next = committed(
+        world(base)
+            .snapshot(request(1), &members, deadline())
+            .unwrap(),
+    );
+    assert!(attempted.get());
+    fork.cleanup().unwrap();
+    assert!(!fork.path().exists());
+    fork.cleanup().unwrap();
+    fs::create_dir(fork.path()).unwrap();
+    assert!(fork.cleanup().is_err());
+    assert!(fork.path().is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn same_device_bind_mounts_cannot_cross_fork_or_participant_boundaries() {
+    // Run in a private namespace. The parent owns fixture teardown, after
+    // all mounts have vanished, even if the child fails an assertion.
+    let namespace = || {
+        let mut cmd = Command::new("unshare");
+        cmd.args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        ]);
+        cmd
+    };
+    if !namespace().arg("true").status().is_ok_and(|s| s.success()) {
+        eprintln!("user mount namespaces unavailable");
+        return;
+    }
+    let tmp = common::Fixture::new();
+    let mut worker = Worker(
+        namespace()
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "worker", "--nocapture"])
+            .env("SIMBOX_TEST_MULTI_WORKER", "mounts")
+            .env("SIMBOX_TEST_MULTI_BASE", tmp.path())
+            .env("LC_ALL", "C")
+            .spawn()
+            .unwrap(),
+    );
+    assert!(worker.wait().success());
+}
+
+#[cfg(target_os = "linux")]
+fn check_bind_mounts(base: &Path) {
+    let paths = setup(base);
+    let store = world(base);
+    let cut = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let fork = store
+        .fork(Gen::new(1), &cut, "work".parse().unwrap(), deadline())
+        .unwrap();
+    let bind = |source: &Path, target: &Path| {
+        let mut cmd = Command::new("mount");
+        assert!(
+            cmd.arg("--bind")
+                .arg(source)
+                .arg(target)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let unmount = |target: &Path| {
+        assert!(
+            Command::new("umount")
+                .arg(target)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let source = paths[0].join("state/token");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let keep = outside.join("keep");
+    fs::write(&keep, "untouched").unwrap();
+    let participant_file = paths[1].join("state/token");
+    let fork_file = fork.path().join("client/state/token");
+    for (from, target) in [
+        (&source, &participant_file),
+        (&source, &fork_file),
+        (&keep, &participant_file),
+        (&keep, &fork_file),
+    ] {
+        bind(from, target);
+        assert_eq!(target.metadata().unwrap().nlink(), 1);
+        let error = store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        unmount(target);
+    }
+
+    let target = fork.path().join("client/state/empty");
+    bind(&outside, &target);
+    for mode in [0o500, 0o000] {
+        fs::set_permissions(&outside, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            fork.cleanup().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(outside.metadata().unwrap().mode() & 0o777, mode);
+    }
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read(keep).unwrap(), b"untouched");
+    unmount(&target);
+    fork.cleanup().unwrap();
 }

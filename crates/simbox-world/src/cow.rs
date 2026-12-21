@@ -306,6 +306,39 @@ pub(crate) fn ensure_owned(parent: &File, name: &OsStr, file: &File) -> io::Resu
     Ok(())
 }
 
+// A bind mount can expose live participant data on the same device. Check
+// the pinned descriptor as well as any name used to reach it.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_id(dir: &File, name: &OsStr) -> io::Result<u64> {
+    let flag = fs::StatxFlags::MNT_ID;
+    let info = fs::statx(
+        dir,
+        name,
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        flag,
+    )?;
+    if info.stx_mask & flag.bits() == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(info.stx_mnt_id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_entry_mount(parent: &File, name: &OsStr) -> io::Result<()> {
+    if mount_id(parent, name)? != mount_id(parent, OsStr::new(""))? {
+        return Err(invalid("refusing to cross a mount boundary"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
+    if mount_id(parent, OsStr::new(""))? != mount_id(child, OsStr::new(""))? {
+        return Err(invalid("refusing to cross a mount boundary"));
+    }
+    Ok(())
+}
+
 // A writable fork can outgrow the capture limits. Stream files in small batches,
 // rescanning after mutations since directory offsets can change on deletion.
 fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
@@ -351,6 +384,7 @@ pub(crate) fn restore_access(
         use std::os::fd::AsRawFd;
         let pinned = search(parent, name)?;
         check_identity(&pinned, before)?;
+        same_mount(parent, &pinned)?;
         let fds = crate::open_files::proc_fds()?;
         fs::chmodat(&fds, pinned.as_raw_fd().to_string(), mode, AtFlags::empty())?;
     }
@@ -389,6 +423,8 @@ fn cleanup_child(
             "refusing to clean a replaced directory or another filesystem",
         ));
     }
+    #[cfg(target_os = "linux")]
+    check_entry_mount(parent, name)?;
     let child = match subdir(parent, name) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             restore_access(parent, name, &before, Mode::RWXU)?
@@ -396,6 +432,8 @@ fn cleanup_child(
         result => result?,
     };
     check_identity(&child, &before)?;
+    #[cfg(target_os = "linux")]
+    same_mount(parent, &child)?;
     child.set_permissions(Permissions::from_mode(0o700))?;
     Ok(child)
 }
@@ -422,6 +460,8 @@ fn remove_contents(root: &File) -> io::Result<()> {
         if meta.dev() != device || meta.ino() != inode {
             return Err(invalid("cleanup parent replaced"));
         }
+        #[cfg(target_os = "linux")]
+        same_mount(&dir, &parent)?;
         ensure_owned(&parent, &name, &dir)?;
         fs::unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
         dir = parent;
@@ -456,8 +496,8 @@ impl Stage {
         })
     }
 
-    // Coordinated cuts reclaim abandoned scratch under the writer fence,
-    // after releasing pauses. Drop must never walk the tree in that path.
+    // Coordinated cuts and forks reclaim scratch under the writer fence
+    // and deadline. Drop must never walk either tree.
     pub(crate) fn coordinated(parent: &File) -> io::Result<Self> {
         let mut stage = Self::claimed(parent)?;
         stage.remove = false;
@@ -574,11 +614,32 @@ impl Stage {
 
     pub fn cleanup(&mut self) -> io::Result<()> {
         ensure_owned(&self.parent, &self.name, &self.dir)?;
+        self.remove_owned()?;
+        self.remove = false;
+        self.parent.sync_all()
+    }
+
+    pub(crate) fn cleanup_published(&self) -> io::Result<()> {
+        // Only absence of the original label is idempotent. Never swallow
+        // NotFound from a traversal interrupted by another mutation.
+        match ensure_owned(&self.parent, &self.name, &self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(()) => self.remove_owned()?,
+        }
+        self.parent.sync_all()
+    }
+
+    fn remove_owned(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            same_mount(&self.parent, &self.dir)?;
+            check_entry_mount(&self.parent, &self.name)?;
+        }
         remove_contents(&self.dir)?;
         ensure_owned(&self.parent, &self.name, &self.dir)?;
         fs::unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR)?;
-        self.remove = false;
-        self.parent.sync_all()
+        Ok(())
     }
 }
 
