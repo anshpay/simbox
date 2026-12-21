@@ -19,7 +19,7 @@ use simbox_world::{WorldStore, drivers::*};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::{
         Arc, Barrier, Mutex,
@@ -1022,9 +1022,10 @@ fn no_sysctl_on_linux_and_no_trust_in_absent_or_truncated_output() {
 }
 
 fn script(root: &Path, body: &str) -> CommandSpec {
-    let program = root.join("tool with space");
-    fs::write(&program, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    // A concurrent spawn can inherit the writer until exec. Read the script
+    // through sh so executing a still-open file cannot fail with ETXTBSY.
+    let script = root.join("tool with space");
+    fs::write(&script, body).unwrap();
     let mut env_overrides = BTreeMap::new();
     for name in [
         "HOME",
@@ -1039,8 +1040,8 @@ fn script(root: &Path, body: &str) -> CommandSpec {
     }
     env_overrides.insert("LC_ALL".into(), "POSIX".into());
     CommandSpec {
-        program,
-        args: vec![],
+        program: "/bin/sh".into(),
+        args: vec!["-eu".into(), script.to_str().unwrap().into()],
         env_overrides,
         stdin: None,
         max_stdin_bytes: 0,

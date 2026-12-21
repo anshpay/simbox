@@ -78,6 +78,14 @@ impl FileJournal {
     }
 }
 
+impl Drop for FileJournal {
+    fn drop(&mut self) {
+        // A concurrent spawn can retain the open file description until exec,
+        // so closing our descriptor alone may leave the journal locked.
+        let _ = self.file.unlock();
+    }
+}
+
 impl Journal for FileJournal {
     fn load(&self) -> Result<Vec<Transition>, LeaseError> {
         let _guard = self.read_lock.lock().map_err(|_| LeaseError::Uncertain)?;

@@ -328,6 +328,8 @@ fn file_replay_preserves_evidence_and_refuses_torn_tail() {
             65536,
         )
     };
+    // Model a concurrent spawn retaining the same open file description until exec.
+    let inherited = create.try_clone().unwrap();
     let mut table =
         LeaseFencingTable::open(slot.clone(), FileJournal::lock(create, 65536).unwrap()).unwrap();
     assert!(open().is_err());
@@ -337,6 +339,7 @@ fn file_replay_preserves_evidence_and_refuses_torn_tail() {
     drop(table);
 
     let mut table = LeaseFencingTable::open(slot.clone(), open().unwrap()).unwrap();
+    drop(inherited);
     let before = table.snapshot().unwrap().clone();
     assert_eq!(before.state, SlotState::Recovering(owner.clone()));
     assert!(
