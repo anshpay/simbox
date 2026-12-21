@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tokenize
 from collections import ChainMap, Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,24 +153,41 @@ SUPPRESSION = re.compile(
 
 def python_calls(
     scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
-    enclosing: dict[str, str],
-) -> Iterator[tuple[ast.Call, str]]:
+    enclosing: dict[str, set[str]],
+) -> Iterator[tuple[ast.Call, set[str]]]:
     aliases = enclosing.copy()
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         for arg in ast.iter_child_nodes(scope.args):
             if isinstance(arg, ast.arg):
-                aliases[arg.arg] = ""
+                aliases[arg.arg] = set()
 
     nested = []
 
-    def visit(node: ast.AST, bindings: dict[str, str] = aliases) -> Iterator[tuple[ast.Call, str]]:
+    def branches(
+        paths: Sequence[Sequence[ast.AST]], bindings: dict[str, set[str]]
+    ) -> Iterator[tuple[ast.Call, set[str]]]:
+        # Restore in place so deferred function bodies see the merged bindings.
+        before = bindings.copy()
+        outcomes = []
+        for path in paths:
+            for step in path:
+                yield from visit(step, bindings)
+            outcomes.append(bindings.copy())
+            bindings.clear()
+            bindings.update(before)
+        for name in set().union(*outcomes):
+            bindings[name] = set().union(*(state.get(name, {name}) for state in outcomes))
+
+    def visit(
+        node: ast.AST, bindings: dict[str, set[str]] = aliases
+    ) -> Iterator[tuple[ast.Call, set[str]]]:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             nested.append((node, bindings))
             for child in ast.iter_child_nodes(node):
                 if not isinstance(child, ast.stmt) and child is not node.body:
                     yield from visit(child, bindings)
             if not isinstance(node, ast.Lambda):
-                bindings[node.name] = ""
+                bindings[node.name] = set()
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             local = bindings.copy()
@@ -192,9 +209,28 @@ def python_calls(
                 for target in targets:
                     yield from visit(target, bindings)
                 if isinstance(node, ast.NamedExpr):
-                    aliases[node.target.id] = ""
+                    aliases[node.target.id] = set()
             if isinstance(node, ast.AnnAssign):
                 yield from visit(node.annotation, bindings)
+            return
+        if isinstance(node, ast.If):
+            yield from visit(node.test, bindings)
+            yield from branches([node.body, node.orelse], bindings)
+            return
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            yield from branches(
+                [[*node.body, *node.orelse], *([h] for h in node.handlers)], bindings
+            )
+            for statement in node.finalbody:
+                yield from visit(statement, bindings)
+            return
+        if isinstance(node, ast.Match):
+            yield from visit(node.subject, bindings)
+            paths: list[list[ast.AST]] = [[case] for case in node.cases]
+            last = node.cases[-1]
+            if last.guard or not isinstance(last.pattern, ast.MatchAs) or last.pattern.pattern:
+                paths.append([])
+            yield from branches(paths, bindings)
             return
         if isinstance(node, (ast.For, ast.AsyncFor)):
             yield from visit(node.iter, bindings)
@@ -203,25 +239,27 @@ def python_calls(
                 yield from visit(statement, bindings)
             return
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bindings[node.id] = ""
+            bindings[node.id] = set()
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-            bindings[node.name] = ""
+            bindings[node.name] = set()
         elif isinstance(node, ast.MatchMapping) and node.rest:
-            bindings[node.rest] = ""
+            bindings[node.rest] = set()
         elif isinstance(node, ast.Import):
             for name in node.names:
                 root = name.name.split(".")[0]
-                bindings[name.asname or root] = name.name if name.asname else root
+                bindings[name.asname or root] = {name.name if name.asname else root}
         elif isinstance(node, ast.ImportFrom):
             for name in node.names:
-                bindings[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
+                bindings[name.asname or name.name] = {
+                    f"{'.' * node.level}{node.module}.{name.name}"
+                }
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                 module = func.value.id
-                yield node, f"{bindings.get(module, module)}.{func.attr}"
+                yield node, {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
             elif isinstance(func, ast.Name):
-                yield node, bindings.get(func.id, "")
+                yield node, bindings.get(func.id, set())
         for child in ast.iter_child_nodes(node):
             yield from visit(child, bindings)
 
@@ -244,23 +282,24 @@ def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
 
     lines = source.split("\n")
     tree = ast.parse(source, filename=str(path))
-    for call, target in python_calls(tree, {}):
-        if target not in {"time.sleep", "os.system"} and not target.startswith("subprocess."):
+    for call, targets in python_calls(tree, {}):
+        subprocess_call = any(t.startswith("subprocess.") for t in targets)
+        if not targets.intersection({"time.sleep", "os.system"}) and not subprocess_call:
             continue
         statement = (
             lines[call.lineno - 1].strip() if call.lineno == call.end_lineno else ast.unparse(call)
         )
-        if target == "time.sleep" and "tests" in path.parts:
+        if "time.sleep" in targets and "tests" in path.parts:
             yield call.lineno, "sleep", statement
-        if target == "os.system":
+        if "os.system" in targets:
             yield call.lineno, "os.system", statement
-        if not target.startswith("subprocess."):
+        if not subprocess_call:
             continue
         kwargs = {kw.arg: kw.value for kw in call.keywords}
         shell = kwargs.get("shell")
         if isinstance(shell, ast.Constant) and shell.value is True:
             yield call.lineno, "shell=True", statement
-        if target in {
+        if targets & {
             "subprocess.call",
             "subprocess.run",
             "subprocess.check_call",
@@ -377,7 +416,7 @@ def rust_use_paths(prefix: str, expr: str) -> Iterator[tuple[str, str]]:
 
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
-    if not re.search(r"\buse\s+(?:::)?std\s*::", code) or "sleep" not in code:
+    if "sleep" not in code or "std" not in code:
         return
 
     # Rust use items apply throughout their block, but not in child modules.
@@ -385,7 +424,7 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     parents = []
     calls = []
     for token in re.finditer(
-        r"\buse\s+(?:::)?(?P<items>[^;]+);"
+        r"\buse\b\s*(?:::)?(?P<items>[^;]+);"
         r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
