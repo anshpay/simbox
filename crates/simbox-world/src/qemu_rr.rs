@@ -495,10 +495,12 @@ struct Qmp {
     reader: BufReader<Channel>,
     id: u64,
     events: Vec<Value>,
+    truncated: bool,
 }
 
 impl Qmp {
     fn frame(&mut self) -> Result<Value> {
+        self.truncated = false;
         let mut line = Vec::new();
         self.reader
             .by_ref()
@@ -508,6 +510,9 @@ impl Qmp {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         if !line.ends_with(b"\n") {
+            if line.len() < MAX_FRAME {
+                self.truncated = true;
+            }
             return Err(Error::Protocol);
         }
         serde_json::from_slice(&line).map_err(|_| Error::Protocol)
@@ -1538,6 +1543,7 @@ impl Controller {
             reader: BufReader::new(channel),
             id: 0,
             events: vec![],
+            truncated: false,
         };
         let is_disconnect = |error: &Error| {
             matches!(
@@ -1551,8 +1557,8 @@ impl Controller {
                 )
             )
         };
-        let map_disconnect = |error: Error| -> Error {
-            if is_disconnect(&error)
+        let map_disconnect = |error: Error, truncated: bool| -> Error {
+            if (is_disconnect(&error) || (truncated && matches!(error, Error::Protocol)))
                 && let Some(failed) = process.reap_failure(deadline)
             {
                 failed
@@ -1568,7 +1574,7 @@ impl Controller {
             Ok(())
         })();
         if let Err(error) = handshake {
-            return Err(map_disconnect(error));
+            return Err(map_disconnect(error, qmp.truncated));
         }
         let mode = if replay.is_some() {
             Mode::Replay
@@ -1595,11 +1601,11 @@ impl Controller {
             Ok(())
         })();
         if let Err(error) = session {
-            return Err(map_disconnect(error));
+            return Err(map_disconnect(error, qmp.truncated));
         }
         let shutdown = match qmp.call("quit", json!({})) {
             Ok(_) => process.wait(deadline),
-            Err(error) => Err(map_disconnect(error)),
+            Err(error) => Err(map_disconnect(error, qmp.truncated)),
         };
         if let Err(error) = shutdown {
             if let Some(plan) = replay

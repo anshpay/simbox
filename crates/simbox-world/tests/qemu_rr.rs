@@ -1027,6 +1027,37 @@ fn eof_before_greeting_and_on_quit_surface_process_failure() {
     assert!(!tmp.path().join("run-eof-greeting").exists());
     assert_no_stage(tmp.path());
 
+    // Non-zero exit with truncated QMP greeting surfaces ProcessFailed.
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"echo '{"QMP":{"version":{}}}'"#,
+            r#"printf '{"QMP":'; exit 43"#,
+        ),
+    );
+    let mut fresh_trunc = config();
+    fresh_trunc.bundle = "run-trunc-greeting".into();
+    assert!(matches!(
+        vm.record(&fresh_trunc),
+        Err(Error::ProcessFailed(Some(43)))
+    ));
+    assert!(!tmp.path().join("run-trunc-greeting").exists());
+    assert_no_stage(tmp.path());
+
+    // Non-zero exit with truncated QMP frame on quit surfaces ProcessFailed.
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"echo "{\"return\":{},\"id\":$id}"; exit"#,
+            r#"printf '{"return":'; exit 24"#,
+        ),
+    );
+    assert!(matches!(
+        vm.replay(&plan),
+        Err(Error::ProcessFailed(Some(24)))
+    ));
+    assert_no_stage(tmp.path());
+
     // Non-zero exit with clean EOF on quit (no divergence).
     let quit_eof = MONITOR.replace(r#"echo "{\"return\":{},\"id\":$id}"; exit"#, "exit 23");
     script(&tool, &quit_eof);

@@ -290,8 +290,17 @@ pub(crate) fn set_mode(file: &File, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    names_checked(dir, NO_DEADLINE)
+}
+
+pub(crate) fn names_checked(
+    dir: &File,
+    check_deadline: CheckDeadline<'_>,
+) -> io::Result<Vec<OsString>> {
+    check_deadline()?;
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(dir)? {
+        check_deadline()?;
         let entry = entry?;
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {

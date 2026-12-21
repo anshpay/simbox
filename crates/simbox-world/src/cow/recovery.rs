@@ -1,7 +1,7 @@
 //! Only the dedicated store reserves these names. Standalone clones in
 //! arbitrary user directories never authorize a recovery sweep.
 use super::{
-    CheckDeadline, NO_DEADLINE, Stage, cleanup_child, ensure_owned, names, publish, subdir,
+    CheckDeadline, NO_DEADLINE, Stage, cleanup_child, ensure_owned, names_checked, publish, subdir,
 };
 use std::{ffi::OsStr, fs::File, io, os::unix::fs::MetadataExt};
 
@@ -62,7 +62,7 @@ fn reap(parent: &File, check_deadline: CheckDeadline<'_>) -> io::Result<usize> {
     check_deadline()?;
     let device = parent.metadata()?.dev();
     let mut removed = 0;
-    for name in names(parent)? {
+    for name in names_checked(parent, check_deadline)? {
         check_deadline()?;
         let Some(claim) = name.to_str().and_then(StageName::parse) else {
             continue;
@@ -137,7 +137,7 @@ fn empty_reservations_and_inaccessible_stages_are_recoverable() -> io::Result<()
     // until exec. End this simulated writer explicitly before recovery.
     guard.unlock()?;
     assert_eq!(store.recover_staging()?, 2);
-    assert!(names(&parent)?.is_empty());
+    assert!(super::names(&parent)?.is_empty());
     Ok(())
 }
 
@@ -156,10 +156,11 @@ fn recover_dir_checked_preserves_claim_on_timeout_and_resumes() -> io::Result<()
     drop(stage);
     guard.unlock()?;
 
-    let calls = Cell::new(0usize);
+    // Timeout during directory enumeration must preserve the claim.
+    let enum_calls = Cell::new(0usize);
     let err = recover_dir_checked(&parent, &|| {
-        let n = calls.get();
-        calls.set(n + 1);
+        let n = enum_calls.get();
+        enum_calls.set(n + 1);
         if n >= 3 {
             Err(io::ErrorKind::TimedOut.into())
         } else {
@@ -168,8 +169,23 @@ fn recover_dir_checked_preserves_claim_on_timeout_and_resumes() -> io::Result<()
     })
     .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(names(&parent)?, [stage_name]);
+    assert_eq!(super::names(&parent)?, std::slice::from_ref(&stage_name));
+
+    // Timeout mid-cleanup after enumeration must also preserve the claim.
+    let cleanup_calls = Cell::new(0usize);
+    let err = recover_dir_checked(&parent, &|| {
+        let n = cleanup_calls.get();
+        cleanup_calls.set(n + 1);
+        if n >= 10 {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(super::names(&parent)?, [stage_name]);
     assert_eq!(recover_dir_checked(&parent, NO_DEADLINE)?, 1);
-    assert!(names(&parent)?.is_empty());
+    assert!(super::names(&parent)?.is_empty());
     Ok(())
 }

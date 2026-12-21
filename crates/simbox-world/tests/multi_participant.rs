@@ -886,14 +886,18 @@ fn check_bind_mounts(base: &Path) {
     fs::create_dir(&alias).unwrap();
     bind(&base.join("home"), &alias);
     let aliased_fork = alias.join("expenses/forks/work/client");
+    struct PauseRecorder<'a>(&'a Cell<bool>);
+    impl Driver for PauseRecorder<'_> {
+        fn pause(&self, _: &File, _: Instant) -> io::Result<Option<Box<dyn Pause + '_>>> {
+            self.0.set(true);
+            Ok(None)
+        }
+    }
     let paused = Cell::new(false);
-    let probe = Probe(|| {
-        paused.set(true);
-        Ok(())
-    });
+    let recorder = PauseRecorder(&paused);
     let mut aliased = enrolled(&paths);
     aliased[0].root = &aliased_fork;
-    aliased[1].driver = Some(&probe);
+    aliased[1].driver = Some(&recorder);
     let error = store
         .snapshot(request(2), &aliased, deadline())
         .unwrap_err();
