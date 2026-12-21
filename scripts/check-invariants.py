@@ -273,6 +273,33 @@ def walk_with(
     return join_paths(bindings, snapshots)
 
 
+def comprehension_steps(
+    node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+) -> Iterator[ast.expr]:
+    for generator in node.generators:
+        yield generator.iter
+        yield generator.target
+        yield from generator.ifs
+    if isinstance(node, ast.DictComp):
+        yield node.key
+        yield node.value
+    else:
+        yield node.elt
+
+
+def propagate_exceptions(
+    finalbody: list[ast.stmt],
+    exceptional: list[Bindings],
+    managers: list[list[Bindings]],
+    block: Callable[[Iterable[ast.AST], Bindings], Walk],
+) -> Iterator[tuple[ast.Call, set[str]]]:
+    if exceptional:
+        raised = merge(exceptional)
+        if not (yield from block(finalbody, raised)):
+            for manager in managers:
+                manager.append(raised)
+
+
 def python_calls(
     scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     enclosing: dict[str, set[str]],
@@ -347,35 +374,37 @@ def python_calls(
                 bindings[node.name] = set()
             return False
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            local = bindings.copy()
-            for generator in node.generators:
-                yield from visit(generator.iter, local)
-                yield from visit(generator.target, local)
-                for condition in generator.ifs:
-                    yield from visit(condition, local)
-            if isinstance(node, ast.DictComp):
-                yield from visit(node.key, local)
-                yield from visit(node.value, local)
-            else:
-                yield from visit(node.elt, local)
-            return False
+            # Walruses only clear targets. Joining with zero iterations preserves outer aliases.
+            return (yield from block(comprehension_steps(node), bindings.copy()))
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
                 yield from visit(node.value, bindings)
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     yield from visit(target, bindings)
-                if isinstance(node, ast.NamedExpr):
-                    aliases[node.target.id] = set()
             if isinstance(node, ast.AnnAssign):
                 yield from visit(node.annotation, bindings)
             return False
+        if isinstance(node, ast.BoolOp):
+            outcomes = []
+            for value in node.values:
+                yield from visit(value, bindings)
+                outcomes.append(bindings.copy())
+            return join_paths(bindings, outcomes)
+        if isinstance(node, ast.IfExp):
+            yield from visit(node.test, bindings)
+            return (yield from branches([[node.body], [node.orelse]], bindings))
         if isinstance(node, ast.If):
             yield from visit(node.test, bindings)
             return (yield from branches([node.body, node.orelse], bindings))
         if isinstance(node, (ast.Try, ast.TryStar)):
             start = len(exits)
             snapshots = [bindings.copy()]
+            # An enclosing manager sees exceptions only after this finally runs.
+            outer = suppressible.copy() if node.finalbody else []
+            exceptional: list[Bindings] = []
+            if outer:
+                suppressible[:] = [exceptional]
             protected.append(snapshots)
             stopped = yield from block(node.body, bindings)
             handlers = merge(snapshots)
@@ -390,10 +419,15 @@ def python_calls(
                 return stopped
             pending = exits[start:]
             del exits[start:]
-            # Exceptional paths also reach finally, but cannot resume after the try.
-            incoming = merge([*snapshots, *(state for _, state in pending), bindings])
-            if (stopped or incoming != bindings) and (yield from block(node.finalbody, incoming)):
-                return True
+            if outer:
+                suppressible[:] = outer
+                yield from propagate_exceptions(node.finalbody, exceptional, outer, block)
+            else:
+                incoming = merge([*snapshots, *(state for _, state in pending), bindings])
+                if (stopped or incoming != bindings) and (
+                    yield from block(node.finalbody, incoming)
+                ):
+                    return True
             for end, state in pending:
                 if not (yield from block(node.finalbody, state)):
                     exits.append((end, state))
@@ -583,53 +617,61 @@ def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str
         yield full, match[2] or leaf
 
 
+RUST_SLEEP_MODULES = ("std::thread", "tokio::time", "async_std::task")
+
+
+def rust_path(module: str, path: str) -> str:
+    if path.startswith("self::"):
+        return f"{module}::{path.removeprefix('self::')}"
+    if not path.startswith("super::"):
+        return path
+    while path.startswith("super::"):
+        module = module.rpartition("::")[0]
+        path = path.removeprefix("super::")
+    return f"{module}::{path}"
+
+
 def rust_target(
     scope: ChainMap[str, str], modules: dict[str, ChainMap[str, str]], path: str
 ) -> str:
     root, *parts = path.split("::")
-    target = root if root in {"std", "crate"} else scope.get(root, "")
+    target = scope.get(root, root if root in modules else "")
     for part in parts:
-        if target in modules:
-            target = modules[target].get(part, "")
-        elif target in {"std", "std::thread"}:
-            target = f"{target}::{part}"
-        else:
+        if target not in modules:
             return ""
+        target = modules[target].get(part, "")
     return target
 
 
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
-    if "sleep" not in code or "std" not in code:
+    if "sleep" not in code:
         return
 
     # Rust use items apply throughout their block, but not in child modules.
     scope: ChainMap[str, str] = ChainMap()
     module = "crate"
     modules = {module: scope}
+    sleeps = set()
+    for library in RUST_SLEEP_MODULES:
+        root, name = library.split("::")
+        modules[root] = ChainMap({name: library})
+        modules[library] = ChainMap({"sleep": f"{library}::sleep"})
+        sleeps.add(f"{library}::sleep")
     parents = []
     imports = []
     calls = []
     for token in re.finditer(
         r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
         r"|\bmod\s+(?P<module>\w+)\s*\{|[{}]|\bfn\s+(?P<fn>\w+)"
-        r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
+        r"|\.\s*\w+\s*\(|\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*\(",
         code,
     ):
         if items := token["items"]:
             for full, alias in rust_use_paths("", items):
-                if full.startswith(("self::", "super::")):
-                    base = module
-                    full = full.removeprefix("self::")
-                    while full.startswith("super::"):
-                        base = base.rpartition("::")[0]
-                        full = full.removeprefix("super::")
-                    if not base:
-                        continue
-                    full = f"{base}::{full}"
                 if alias != "*":
                     scope[alias] = ""
-                imports.append((scope, full, alias))
+                imports.append((scope, rust_path(module, full), alias))
         elif token["module"] or token[0] == "{":
             parents.append((scope, module))
             if child := token["module"]:
@@ -644,7 +686,9 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
         elif token["fn"]:
             scope[token["fn"]] = ""
         elif token["call"]:
-            calls.append((token, scope))
+            path = "".join(token["call"].split())
+            if path != "thread::sleep" and not path.endswith("::thread::sleep"):
+                calls.append((token, scope, rust_path(module, path)))
     # A forward chain can resolve one use per pass. Cycles cannot require more passes.
     for _ in range(len(imports)):
         changed = False
@@ -661,12 +705,8 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
                 changed = True
         if not changed:
             break
-    for call, bindings in calls:
-        name = call["call"]
-        if call["sleep"]:
-            if name != "thread" and bindings.get(name) == "std::thread":
-                yield call
-        elif bindings.get(name) == "std::thread::sleep":
+    for call, bindings, path in calls:
+        if rust_target(bindings, modules, path) in sleeps:
             yield call
 
 
