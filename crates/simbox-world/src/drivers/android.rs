@@ -2605,6 +2605,22 @@ impl AndroidDriver {
             self.publish_quick_boot(store, req, dev, pin)
         });
         result.map_err(|mut error| {
+            // WorldStore has already installed the manifest. A peer can
+            // have accepted its pin before the directory sync failed.
+            if let Some(sync_error) = error
+                .source
+                .as_deref()
+                .and_then(|e| e.downcast_ref::<io::Error>())
+                .and_then(io::Error::get_ref)
+                .and_then(|e| e.downcast_ref::<cow::DurabilityUnconfirmed>())
+            {
+                error.code = DriverErrorCode::UnconfirmedEffect;
+                error.ownership_unconfirmed = true;
+                error.message = format!(
+                    "Quick Boot checkpoint '{tag}' preserved for reconciliation: {sync_error}"
+                );
+                return error;
+            }
             // A refusal can still leave a partial save. A replaced or
             // missing reservation never authorizes a name-based delete.
             let cleanup = check_owner().and_then(|()| {

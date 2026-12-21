@@ -228,6 +228,8 @@ pub struct WorldStore {
     forks: File,
     cache: Mutex<Arc<Cache>>,
     transfer: cow::Transfer,
+    #[cfg(test)]
+    pub(crate) before_snapshot_sync: fn(&Path, &str) -> io::Result<()>,
 }
 
 fn sealed_mode(entry: &Entry) -> u32 {
@@ -270,6 +272,8 @@ impl WorldStore {
             root,
             cache: Mutex::default(),
             transfer: cow::clone_into,
+            #[cfg(test)]
+            before_snapshot_sync: |_, _| Ok(()),
         };
         dir.sync_all()?;
         store.check_storage()?;
@@ -422,6 +426,11 @@ impl WorldStore {
         image.recheck_source()?;
         cow::set_mode(&stage.dir, 0o500)?;
         self.check_storage()?;
+        #[cfg(test)]
+        let sync_parent = |dir: &File| {
+            (self.before_snapshot_sync)(&self.root, &digest)?;
+            sync_parent(dir)
+        };
         match stage.publish_snapshot(name.as_ref(), sync_parent) {
             Ok(()) => {
                 *self
