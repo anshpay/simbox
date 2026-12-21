@@ -265,8 +265,9 @@ def rust_test_file(path: Path, seen: set[Path] | None = None) -> bool:
     parents = [directory / "mod.rs", directory.parent / f"{directory.name}.rs"]
     if directory.name == "src":
         parents = [directory / "lib.rs", directory / "main.rs"]
-    test_decl = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*mod\s+{re.escape(module)}\s*;"
-    plain_decl = rf"\bmod\s+{re.escape(module)}\s*;"
+    vis = r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+    test_decl = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*{vis}mod\s+{re.escape(module)}\s*;"
+    plain_decl = rf"\b{vis}mod\s+{re.escape(module)}\s*;"
     for parent in parents:
         file = ROOT / parent
         if not file.is_file() or file.is_symlink():
@@ -274,7 +275,9 @@ def rust_test_file(path: Path, seen: set[Path] | None = None) -> bool:
         parent_code = RUST_LITERAL.sub(" ", file.read_text(encoding="utf-8"))
         if re.search(test_decl, parent_code):
             return True
-        if re.search(plain_decl, parent_code) and rust_test_file(parent, visited):
+        if re.search(plain_decl, parent_code) and (
+            rust_file_cfg_test(parent_code) or rust_test_file(parent, visited)
+        ):
             return True
     return False
 
@@ -305,9 +308,38 @@ def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
             yield opens[-1], closing_offset(code, opens[-1], "{}")
 
 
+def rust_use_paths(prefix: str, expr: str) -> Iterator[tuple[str, str]]:
+    expr = expr.strip()
+    if not expr:
+        return
+    if expr.startswith("{") and expr.endswith("}"):
+        depth = 0
+        start = 1
+        for idx in range(1, len(expr) - 1):
+            ch = expr[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                yield from rust_use_paths(prefix, expr[start:idx])
+                start = idx + 1
+        yield from rust_use_paths(prefix, expr[start:-1])
+        return
+    brace = expr.find("{")
+    if brace != -1:
+        head = "".join(expr[:brace].split())
+        yield from rust_use_paths(f"{prefix}{head}", expr[brace:])
+        return
+    if match := re.fullmatch(r"((?:\w+\s*::\s*)*\w+)(?:\s+as\s+(\w+))?", expr):
+        full = f"{prefix}{''.join(match[1].split())}"
+        leaf = full.rsplit("::", 1)[-1]
+        yield full, match[2] or leaf
+
+
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
-    if not re.search(r"\buse\s+(?:::)?std\s*::\s*thread\s*::", code):
+    if not re.search(r"\buse\s+(?:::)?std\s*::", code) or "sleep" not in code:
         return
 
     # Rust use items apply throughout their block, but not in child modules.
@@ -322,9 +354,8 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     ):
         if items := token["items"]:
             path = "".join(token["path"].split())
-            for item in items.strip().strip("{}").split(","):
-                if match := re.fullmatch(r"(\w+)(?:\s+as\s+(\w+))?", item.strip()):
-                    scope[match[2] or match[1]] = path == "std::thread::" and match[1] == "sleep"
+            for full, alias in rust_use_paths(path, items):
+                scope[alias] = full == "std::thread::sleep"
         elif token["module"] or token[0] == "{":
             parents.append(scope)
             scope = ChainMap() if token["module"] else scope.new_child()
