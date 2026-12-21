@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tokenize
 from collections import ChainMap, Counter
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -186,6 +186,34 @@ def loop_exits(exits: list[Exit], start: int, normal: list[Bindings]) -> list[Bi
     return after
 
 
+def walk_loop(
+    node: ast.For | ast.AsyncFor | ast.While,
+    bindings: Bindings,
+    exits: list[Exit],
+    block: Callable[[Iterable[ast.AST], Bindings], Walk],
+) -> Walk:
+    if not isinstance(node, ast.While):
+        yield from block([node.iter], bindings)
+    after = []
+    for _ in range(2):
+        header = bindings.copy()
+        if isinstance(node, ast.While):
+            yield from block([node.test], bindings)
+        normal = [bindings.copy()]
+        if not isinstance(node, ast.While):
+            yield from block([node.target], bindings)
+        start = len(exits)
+        if not (yield from block(node.body, bindings)):
+            normal.append(bindings.copy())
+        after.extend(loop_exits(exits, start, normal))
+        join_paths(bindings, normal)
+        if bindings == header:
+            break
+    if not (yield from block(node.orelse, bindings)):
+        after.append(bindings)
+    return join_paths(bindings, after)
+
+
 def bind_import(node: ast.Import | ast.ImportFrom, bindings: Bindings) -> None:
     if isinstance(node, ast.Import):
         for name in node.names:
@@ -209,10 +237,17 @@ def python_calls(
     nested = []
 
     exits: list[Exit] = []
+    protected: list[list[Bindings]] = []
 
     def block(path: Iterable[ast.AST], bindings: Bindings) -> Walk:
         for step in path:
-            if (yield from visit(step, bindings)):
+            stopped = yield from visit(step, bindings)
+            if protected and isinstance(step, ast.stmt):
+                # The next statement can raise before it changes any bindings.
+                state = bindings.copy()
+                for snapshots in protected:
+                    snapshots.append(state)
+            if stopped:
                 return True
         return False
 
@@ -266,16 +301,17 @@ def python_calls(
             return (yield from branches([node.body, node.orelse], bindings))
         if isinstance(node, (ast.Try, ast.TryStar)):
             start = len(exits)
-            before = bindings.copy()
+            snapshots = [bindings.copy()]
+            protected.append(snapshots)
             stopped = yield from block(node.body, bindings)
-            raised = [state for end, state in exits[start:] if isinstance(end, ast.Raise)]
-            handlers = merge([before, *raised] if stopped else [before, bindings, *raised])
+            handlers = merge(snapshots)
             if not stopped:
                 stopped = yield from block(node.orelse, bindings)
             success = None if stopped else bindings.copy()
             bindings.clear()
             bindings.update(handlers)
             stopped = yield from branches([[h] for h in node.handlers], bindings, success)
+            protected.pop()
             if not node.finalbody:
                 return stopped
             pending = exits[start:]
@@ -284,7 +320,7 @@ def python_calls(
             if not stopped:
                 states.append(bindings)
             # Inspect finally once, then apply its changes to each pending exit separately.
-            incoming = merge(states)
+            incoming = merge([*snapshots, *states])
             final = incoming.copy()
             if (yield from block(node.finalbody, final)):
                 return True
@@ -301,18 +337,7 @@ def python_calls(
                 paths.append([])
             return (yield from branches(paths, bindings))
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            yield from visit(node.test if isinstance(node, ast.While) else node.iter, bindings)
-            normal = [bindings.copy()]
-            if not isinstance(node, ast.While):
-                yield from visit(node.target, bindings)
-            start = len(exits)
-            if not (yield from block(node.body, bindings)):
-                normal.append(bindings.copy())
-            after = loop_exits(exits, start, normal)
-            join_paths(bindings, normal)
-            if not (yield from block(node.orelse, bindings)):
-                after.append(bindings)
-            return join_paths(bindings, after)
+            return (yield from walk_loop(node, bindings, exits, block))
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             bindings[node.id] = set()
         elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
@@ -329,13 +354,10 @@ def python_calls(
             elif isinstance(func, ast.Name):
                 yield node, bindings.get(func.id, set())
         if isinstance(node, (ast.With, ast.AsyncWith)):
-            start = len(exits)
-            stopped = yield from block(ast.iter_child_nodes(node), bindings)
-            # __exit__ may suppress a raise, or let it propagate to an outer handler.
-            raised = [state for end, state in exits[start:] if isinstance(end, ast.Raise)]
-            if not stopped:
-                raised.append(bindings)
-            return join_paths(bindings, raised)
+            # __exit__ can suppress even a failure while evaluating a return value.
+            protected.append([bindings.copy()])
+            yield from block(ast.iter_child_nodes(node), bindings)
+            return join_paths(bindings, protected.pop())
         if isinstance(node, (ast.ExceptHandler, ast.match_case)):
             return (yield from block(ast.iter_child_nodes(node), bindings))
         for child in ast.iter_child_nodes(node):
@@ -363,7 +385,10 @@ def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
 
     lines = source.split("\n")
     tree = ast.parse(source, filename=str(path))
+    calls: dict[ast.Call, set[str]] = {}
     for call, targets in python_calls(tree, {}):
+        calls.setdefault(call, set()).update(targets)
+    for call, targets in calls.items():
         subprocess_call = any(t.startswith("subprocess.") for t in targets)
         if not targets.intersection({"time.sleep", "os.system"}) and not subprocess_call:
             continue
@@ -467,6 +492,8 @@ def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
 
 def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str, str]]:
     expr = expr.strip()
+    if not prefix:
+        expr = expr.removeprefix("::").lstrip()
     if not expr or level >= 128:
         return
     if expr.startswith("{") and expr.endswith("}"):
@@ -505,7 +532,7 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     parents = []
     calls = []
     for token in re.finditer(
-        r"\buse(?=\s|::|\{)\s*+(?!<)(?:::)?(?P<items>[^;]+);"
+        r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
         r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*(?P<sleep>::\s*sleep\s*)?\(",
         code,
