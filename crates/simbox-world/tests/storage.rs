@@ -392,16 +392,19 @@ fn snap_and_tree_clone_reject_hard_links_with_path() {
     fs::create_dir_all(app.join("nested")).unwrap();
 
     // Intra-world hardlink.
-    fs::write(app.join("a"), b"old").unwrap();
-    fs::hard_link(app.join("a"), app.join("nested/b")).unwrap();
+    fs::write(app.join("alpha_link.txt"), b"old").unwrap();
+    fs::hard_link(app.join("alpha_link.txt"), app.join("nested/beta_link.txt")).unwrap();
     let err = store.snap_dir(&app, 0).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     let msg = err.to_string();
-    assert!(msg.contains("hard link"), "{msg}");
-    assert!(msg.contains("a") || msg.contains("nested/b"), "{msg}");
+    assert!(
+        msg == "hard link in world: alpha_link.txt"
+            || msg == "hard link in world: nested/beta_link.txt",
+        "{msg}"
+    );
     assert!(clone_tree_cow(&app, tmp.path().join("tree")).is_err());
     assert!(names(&root.join("snapshots")).is_empty());
-    fs::remove_file(app.join("nested/b")).unwrap();
+    fs::remove_file(app.join("nested/beta_link.txt")).unwrap();
 
     // External hardlink pointing outside the world root.
     let outside = tmp.path().join("secret.txt");
@@ -410,8 +413,7 @@ fn snap_and_tree_clone_reject_hard_links_with_path() {
     let err = store.snap_dir(&app, 0).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     let msg = err.to_string();
-    assert!(msg.contains("hard link"), "{msg}");
-    assert!(msg.contains("nested/hard_canary.txt"), "{msg}");
+    assert_eq!(msg, "hard link in world: nested/hard_canary.txt");
     assert!(names(&root.join("snapshots")).is_empty());
 }
 

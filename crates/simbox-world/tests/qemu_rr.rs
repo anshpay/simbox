@@ -863,7 +863,10 @@ fn oversized_log_write_fails_before_recording_finishes() {
     "#,
         ),
     );
-    assert!(matches!(vm.record(&config()), Err(Error::Protocol)));
+    assert!(matches!(
+        vm.record(&config()),
+        Err(Error::ProcessFailed(Some(1)))
+    ));
     assert!(tool.with_extension("limited").exists());
     assert!(!tool.with_extension("oversized").exists());
     assert!(!tmp.path().join("run-1").exists());
@@ -1002,6 +1005,49 @@ fn replay_schema_rejects_unknown_fields() {
         .unwrap()
         .insert("extra".into(), serde_json::json!("x"));
     assert!(serde_json::from_value::<simbox_world::qemu_rr::Divergence>(div_val).is_err());
+}
+
+#[test]
+fn eof_before_greeting_and_on_quit_surface_process_failure() {
+    let (tmp, vm) = fixture();
+    let plan = vm.record(&config()).unwrap();
+    let tool = tmp.path().join("qemu-system-x86_64");
+
+    // Non-zero exit with clean EOF before the QMP greeting.
+    script(
+        &tool,
+        &MONITOR.replace(r#"echo '{"QMP":{"version":{}}}'"#, "exit 42"),
+    );
+    let mut fresh = config();
+    fresh.bundle = "run-eof-greeting".into();
+    assert!(matches!(
+        vm.record(&fresh),
+        Err(Error::ProcessFailed(Some(42)))
+    ));
+    assert!(!tmp.path().join("run-eof-greeting").exists());
+    assert_no_stage(tmp.path());
+
+    // Non-zero exit with clean EOF on quit (no divergence).
+    let quit_eof = MONITOR.replace(r#"echo "{\"return\":{},\"id\":$id}"; exit"#, "exit 23");
+    script(&tool, &quit_eof);
+    assert!(matches!(
+        vm.replay(&plan),
+        Err(Error::ProcessFailed(Some(23)))
+    ));
+    assert_no_stage(tmp.path());
+
+    // Non-zero exit with clean EOF on quit after a divergence preserves the divergence.
+    script(&tool, &quit_eof.replace("EIP=123", "EIP=456"));
+    let Error::DivergedDuringShutdown {
+        divergence,
+        shutdown,
+    } = vm.replay(&plan).unwrap_err()
+    else {
+        panic!("missing divergence");
+    };
+    assert_eq!(divergence.step, 0);
+    assert!(matches!(*shutdown, Error::ProcessFailed(Some(23))));
+    assert_no_stage(tmp.path());
 }
 
 #[test]

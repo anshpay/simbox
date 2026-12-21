@@ -353,18 +353,30 @@ impl MultiWorld {
         if !(2..=MAX_PARTICIPANTS).contains(&participants.len()) {
             return Err(invalid("expected 2 to 32 participants"));
         }
-        let mut sources: BTreeMap<SafeSegment, (&Path, File)> = BTreeMap::new();
+        let mut sources: BTreeMap<SafeSegment, (PathBuf, File)> = BTreeMap::new();
+        let mut root_ids: HashSet<(u64, u64)> = HashSet::new();
+        for dir in [&self.root, &self.cuts, &self.forks] {
+            let meta = dir.metadata()?;
+            root_ids.insert((meta.dev(), meta.ino()));
+        }
         for p in participants {
             check_time(deadline)?;
             let root = cow::directory(p.root, false)?;
+            let meta = root.metadata()?;
+            if !root_ids.insert((meta.dev(), meta.ino())) {
+                return Err(invalid("source and destination overlap"));
+            }
             cow::reject_overlap(p.root, &self.path)?;
             for (path, _) in sources.values() {
                 cow::reject_overlap(p.root, path)?;
             }
-            if sources.insert(p.id.clone(), (p.root, root)).is_some() {
+            let canonical = p.root.canonicalize()?;
+            if sources.insert(p.id.clone(), (canonical, root)).is_some() {
                 return Err(invalid("duplicate participant"));
             }
         }
+        #[cfg(target_os = "linux")]
+        self.check_participant_mounts(&sources)?;
         // Never spend participant pause time reclaiming an earlier attempt.
         recover(&self.cuts, deadline)?;
         let mut pauses = Vec::new();
@@ -393,11 +405,23 @@ impl MultiWorld {
         result
     }
 
+    #[cfg(target_os = "linux")]
+    fn check_participant_mounts(
+        &self,
+        sources: &BTreeMap<SafeSegment, (PathBuf, File)>,
+    ) -> io::Result<()> {
+        let participants: Vec<(&File, &Path)> = sources
+            .values()
+            .map(|(path, file)| (file, path.as_path()))
+            .collect();
+        cow::check_disjoint_mounts(&self.root, &self.path, &participants)
+    }
+
     fn capture(
         &self,
         request: Request,
         generation: MonotonicGen,
-        sources: &BTreeMap<SafeSegment, (&Path, File)>,
+        sources: &BTreeMap<SafeSegment, (PathBuf, File)>,
         pauses: &[(&SafeSegment, Box<dyn Pause + '_>)],
         deadline: Instant,
     ) -> io::Result<Cut> {
@@ -421,7 +445,10 @@ impl MultiWorld {
             manifest.participants.insert(id.clone(), tree.digest()?);
         }
         #[cfg(target_os = "linux")]
-        budget.check_store_mounts(self)?;
+        {
+            self.check_participant_mounts(sources)?;
+            budget.check_store_mounts(self)?;
+        }
         cow::set_mode(&data, 0o500)?;
         let bytes = serde_json::to_vec(&manifest)?;
         if bytes.len() as u64 > CUT_BYTES {
@@ -445,7 +472,10 @@ impl MultiWorld {
             }
         }
         #[cfg(target_os = "linux")]
-        budget.check_store_mounts(self)?;
+        {
+            self.check_participant_mounts(sources)?;
+            budget.check_store_mounts(self)?;
+        }
         // A directory sync can outlast the pause. Check again after it and
         // before each rename, including the write-only retry on macOS.
         stage.publish_snapshot_checked(

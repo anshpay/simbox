@@ -880,6 +880,27 @@ fn check_bind_mounts(base: &Path) {
     );
     assert_eq!(next.manifest.generation, Gen::new(2));
 
+    // Binding an ancestor of the store and enrolling a live fork through that
+    // alias must be rejected before pausing participants.
+    let alias = base.join("alias");
+    fs::create_dir(&alias).unwrap();
+    bind(&base.join("home"), &alias);
+    let aliased_fork = alias.join("expenses/forks/work/client");
+    let paused = Cell::new(false);
+    let probe = Probe(|| {
+        paused.set(true);
+        Ok(())
+    });
+    let mut aliased = enrolled(&paths);
+    aliased[0].root = &aliased_fork;
+    aliased[1].driver = Some(&probe);
+    let error = store
+        .snapshot(request(2), &aliased, deadline())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!paused.get());
+    unmount(&alias);
+
     bind(&outside, &target);
     for mode in [0o500, 0o000] {
         fs::set_permissions(&outside, fs::Permissions::from_mode(mode)).unwrap();
@@ -919,11 +940,26 @@ fn live_fork_churn_perms_and_depth_do_not_break_snapshots() {
     let locked = fork.path().join("client/locked");
     fs::create_dir(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let mut deep = fork.path().join("backend");
+    let mut cur = rustix::fs::open(
+        fork.path().join("backend"),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
     for i in 0..260 {
-        deep = deep.join(format!("d{i}"));
-        fs::create_dir(&deep).unwrap();
+        let name = format!("d{i}");
+        rustix::fs::mkdirat(&cur, &name, rustix::fs::Mode::RWXU).unwrap();
+        cur = rustix::fs::openat(
+            &cur,
+            &name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
     }
+    drop(cur);
     let _gen2 = committed(
         store
             .snapshot(request(1), &enrolled(&paths), deadline())
@@ -931,7 +967,6 @@ fn live_fork_churn_perms_and_depth_do_not_break_snapshots() {
     );
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir(&locked).unwrap();
-    fs::remove_dir_all(fork.path().join("backend/d0")).unwrap();
 
     // Concurrent file/directory churn inside the live fork.
     let churn_dir = fork.path().join("client/churn");

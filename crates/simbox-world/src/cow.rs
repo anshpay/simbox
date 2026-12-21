@@ -22,9 +22,9 @@ use crate::{invalid, open_files::OpenFiles};
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
-pub(crate) use mount::{check_no_submounts, mount_id};
+pub(crate) use mount::{check_disjoint_mounts, check_no_submounts, mount_id};
 mod recovery;
-pub(crate) use recovery::{StageName, recover, recover_dir};
+pub(crate) use recovery::{StageName, recover, recover_dir_checked};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -346,8 +346,8 @@ pub(crate) fn same_mount(parent: &File, child: &File) -> io::Result<()> {
     Ok(())
 }
 
-type CheckDeadline<'a> = &'a dyn Fn() -> io::Result<()>;
-const NO_DEADLINE: CheckDeadline<'static> = &|| Ok(());
+pub(crate) type CheckDeadline<'a> = &'a dyn Fn() -> io::Result<()>;
+pub(crate) const NO_DEADLINE: CheckDeadline<'static> = &|| Ok(());
 
 // A writable fork can outgrow the capture limits. Stream files in small batches,
 // rescanning after mutations since directory offsets can change on deletion.

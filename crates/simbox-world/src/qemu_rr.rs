@@ -355,6 +355,9 @@ impl Process {
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         let grace = Deadline(deadline.0.min(Instant::now() + Duration::from_millis(250)));
         loop {
+            if grace.remaining().is_err() {
+                return None;
+            }
             match process::waitid(WaitId::Pid(id), options) {
                 Ok(Some(status)) => {
                     return match status.exit_status() {
@@ -501,6 +504,9 @@ impl Qmp {
             .by_ref()
             .take(MAX_FRAME as u64)
             .read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
         if !line.ends_with(b"\n") {
             return Err(Error::Protocol);
         }
@@ -983,13 +989,14 @@ impl Drop for StageGuard {
     }
 }
 
-fn stage(home: &File) -> Result<(StageGuard, Stage)> {
+fn stage(home: &File, deadline: Deadline) -> Result<(StageGuard, Stage)> {
     private_directory(home)?;
-    match cow::recover_dir(home) {
+    match cow::recover_dir_checked(home, &|| deadline.check()) {
         Ok(_) => (),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
         Err(e) => return Err(e.into()),
     }
+    deadline.remaining()?;
     let space = rustix::fs::fstatvfs(home).map_err(io::Error::from)?;
     // Check headroom for both the snapshot and the log, plus boot and ledger.
     if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_ARTIFACT + MAX_BOOT + (1 << 20) {
@@ -1325,7 +1332,14 @@ impl Controller {
     /// Returns `Error::Io(WouldBlock)` if another controller holds an active stage.
     pub fn recover_staging(&self) -> Result<usize> {
         private_directory(&self.home)?;
-        cow::recover_dir(&self.home).map_err(Error::Io)
+        let deadline = self.deadline();
+        cow::recover_dir_checked(&self.home, &|| deadline.check()).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                Error::Timeout
+            } else {
+                Error::Io(e)
+            }
+        })
     }
 
     /// Advertised flags only. Successful startup also requires a live
@@ -1393,7 +1407,7 @@ impl Controller {
             .map_err(|_| Error::InvalidImage)?;
         let source_state = ArtifactState::capture(&source)?;
         check_image(&source)?;
-        let (_guard, mut stage) = stage(&self.home)?;
+        let (_guard, mut stage) = stage(&self.home, deadline)?;
         let dir = &stage.dir;
         let (boot, boot_method, _) =
             clone_artifact(&source, dir, BOOT, MAX_BOOT, self.copy_mode, || {
@@ -1466,7 +1480,7 @@ impl Controller {
             return Err(Error::InputChanged);
         }
         let bundle = cow::subdir(&self.home, segment(&config.bundle)?)?;
-        let (_guard, stage) = stage(&self.home)?;
+        let (_guard, stage) = stage(&self.home, deadline)?;
         let mut artifacts = Vec::with_capacity(3);
         for (name, digest, max) in [
             (BOOT, config.firmware, MAX_BOOT),
@@ -1537,6 +1551,15 @@ impl Controller {
                 )
             )
         };
+        let map_disconnect = |error: Error| -> Error {
+            if is_disconnect(&error)
+                && let Some(failed) = process.reap_failure(deadline)
+            {
+                failed
+            } else {
+                error
+            }
+        };
         let handshake = (|| -> Result<()> {
             if !qmp.frame()?["QMP"].is_object() {
                 return Err(Error::Protocol);
@@ -1545,12 +1568,7 @@ impl Controller {
             Ok(())
         })();
         if let Err(error) = handshake {
-            if is_disconnect(&error)
-                && let Some(failed) = process.reap_failure(deadline)
-            {
-                return Err(failed);
-            }
-            return Err(error);
+            return Err(map_disconnect(error));
         }
         let mode = if replay.is_some() {
             Mode::Replay
@@ -1577,16 +1595,12 @@ impl Controller {
             Ok(())
         })();
         if let Err(error) = session {
-            if (is_disconnect(&error) || matches!(error, Error::Protocol))
-                && let Some(failed) = process.reap_failure(deadline)
-            {
-                return Err(failed);
-            }
-            return Err(error);
+            return Err(map_disconnect(error));
         }
-        let shutdown = qmp
-            .call("quit", json!({}))
-            .and_then(|_| process.wait(deadline));
+        let shutdown = match qmp.call("quit", json!({})) {
+            Ok(_) => process.wait(deadline),
+            Err(error) => Err(map_disconnect(error)),
+        };
         if let Err(error) = shutdown {
             if let Some(plan) = replay
                 && let Outcome::Diverged(divergence) = plan.compare(&result)?

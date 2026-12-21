@@ -1,6 +1,8 @@
 //! Only the dedicated store reserves these names. Standalone clones in
 //! arbitrary user directories never authorize a recovery sweep.
-use super::{Stage, cleanup_child, ensure_owned, names, publish, subdir};
+use super::{
+    CheckDeadline, NO_DEADLINE, Stage, cleanup_child, ensure_owned, names, publish, subdir,
+};
 use std::{ffi::OsStr, fs::File, io, os::unix::fs::MetadataExt};
 
 const NEW: &str = ".simbox-new-v1-";
@@ -56,10 +58,12 @@ impl StageName {
     }
 }
 
-fn reap(parent: &File) -> io::Result<usize> {
+fn reap(parent: &File, check_deadline: CheckDeadline<'_>) -> io::Result<usize> {
+    check_deadline()?;
     let device = parent.metadata()?.dev();
     let mut removed = 0;
     for name in names(parent)? {
+        check_deadline()?;
         let Some(claim) = name.to_str().and_then(StageName::parse) else {
             continue;
         };
@@ -76,19 +80,24 @@ fn reap(parent: &File) -> io::Result<usize> {
             name,
             remove: false,
         };
-        stage.cleanup()?;
+        stage.cleanup_checked(check_deadline)?;
         removed += 1;
     }
+    check_deadline()?;
     parent.sync_all()?;
     Ok(removed)
 }
 
-pub(crate) fn recover_dir(dir: &File) -> io::Result<usize> {
+pub(crate) fn recover_dir_checked(
+    dir: &File,
+    check_deadline: CheckDeadline<'_>,
+) -> io::Result<usize> {
+    check_deadline()?;
     let lock = subdir(dir, OsStr::new("."))?;
     lock.try_lock()?;
-    let removed = reap(&lock)?;
+    let result = reap(&lock, check_deadline);
     let _ = lock.unlock();
-    Ok(removed)
+    result
 }
 
 pub(crate) fn recover(snapshots: &File, forks: &File) -> io::Result<usize> {
@@ -98,7 +107,7 @@ pub(crate) fn recover(snapshots: &File, forks: &File) -> io::Result<usize> {
     let forks = subdir(forks, OsStr::new("."))?;
     snapshots.try_lock()?;
     forks.try_lock()?;
-    Ok(reap(&snapshots)? + reap(&forks)?)
+    Ok(reap(&snapshots, NO_DEADLINE)? + reap(&forks, NO_DEADLINE)?)
 }
 
 #[test]
@@ -113,7 +122,7 @@ fn empty_reservations_and_inaccessible_stages_are_recoverable() -> io::Result<()
     fs::write(empty.join("keep"), b"unclaimed")?;
     let parent = File::open(&forks)?;
     assert_eq!(
-        reap(&parent).unwrap_err().kind(),
+        reap(&parent, NO_DEADLINE).unwrap_err().kind(),
         io::ErrorKind::DirectoryNotEmpty
     );
     fs::remove_file(empty.join("keep"))?;
@@ -128,6 +137,39 @@ fn empty_reservations_and_inaccessible_stages_are_recoverable() -> io::Result<()
     // until exec. End this simulated writer explicitly before recovery.
     guard.unlock()?;
     assert_eq!(store.recover_staging()?, 2);
+    assert!(names(&parent)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn recover_dir_checked_preserves_claim_on_timeout_and_resumes() -> io::Result<()> {
+    use std::cell::Cell;
+
+    let tmp = tempfile::tempdir()?;
+    let parent = File::open(tmp.path())?;
+    let (guard, mut stage) = Stage::for_store(&parent)?;
+    for name in ["a", "b", "c"] {
+        super::create_file(&stage.dir, name.as_ref())?;
+    }
+    let stage_name = stage.name.clone();
+    stage.remove = false;
+    drop(stage);
+    guard.unlock()?;
+
+    let calls = Cell::new(0usize);
+    let err = recover_dir_checked(&parent, &|| {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n >= 3 {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(names(&parent)?, [stage_name]);
+    assert_eq!(recover_dir_checked(&parent, NO_DEADLINE)?, 1);
     assert!(names(&parent)?.is_empty());
     Ok(())
 }
