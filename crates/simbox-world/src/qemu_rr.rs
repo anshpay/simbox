@@ -952,13 +952,30 @@ fn artifact_size(file: &File, max: u64) -> Result<u64> {
 // and changed EVENT_END without bumping REPLAY_VERSION.
 fn replay_format(qemu_version: &str) -> Option<(u32, u8)> {
     let release = qemu_version.strip_prefix("QEMU emulator version ")?;
-    let mut parts = release.split(['.', ' ']);
-    match (parts.next()?, parts.next()?) {
+    let mut parts = release.splitn(3, '.');
+    let branch = (parts.next()?, parts.next()?);
+    let tail = parts.next()?;
+    let micro = tail
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    // Upstream uses .50 and later for development of the next release.
+    // Packagers may also identify a prerelease in the version suffix.
+    if micro >= 50
+        || tail
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| matches!(word, "rc" | "pre" | "prerelease" | "dev" | "alpha" | "beta"))
+    {
+        return None;
+    }
+    match branch {
         ("5", "2") | ("6", "0" | "1" | "2") | ("7", "0") => Some((0x00e0_200a, 0x20)),
         ("7", "1") => Some((0x00e0_200c, 0x26)),
         ("7", "2") | ("8" | "9" | "10", "0" | "1" | "2") => Some((0x00e0_200c, 0x27)),
         ("11", "0") => Some((0x00e0_200d, 0x27)),
-        ("11", "1") => Some((0x00e0_200e, 0x27)),
+        ("11", "1" | "2") => Some((0x00e0_200e, 0x27)),
         _ => None,
     }
 }
@@ -1601,6 +1618,41 @@ mod tests {
             reader.snapshots(1024, 32769, layout, false),
             Err(Error::InvalidImage)
         ));
+    }
+
+    #[test]
+    fn replay_log_distinguishes_stable_and_prerelease_formats() {
+        let file = tempfile::tempfile().unwrap();
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        file.write_all_at(&[0x27], 12).unwrap();
+        for (release, accepts_old, accepts_new) in [
+            ("11.0.49", true, false),
+            ("11.0.50", true, true),
+            ("11.0.90", true, true), // 11.1.0-rc0
+            ("11.1.0-rc0", true, true),
+            ("11.1.0 (v11.1.0-rc1)", true, true),
+            ("11.1.0 (prerelease)", true, true),
+            ("11.1.3 (distribution build)", false, true),
+            ("11.2.0", false, true),
+        ] {
+            let qemu = format!("QEMU emulator version {release}");
+            for (version, accepted) in [
+                (0x00e0_200du32, accepts_old),
+                (0x00e0_200e, accepts_new),
+                (0x00e0_200f, false),
+            ] {
+                file.write_all_at(&version.to_be_bytes(), 0).unwrap();
+                let result = check_replay_log(&file, &qemu, deadline);
+                if accepted {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::InvalidImage)),
+                        "{qemu} {version:#x}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
