@@ -7,9 +7,10 @@
 use std::{
     collections::BTreeMap,
     env,
+    fmt::Write as _,
     fs::{File, Metadata},
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -93,6 +94,25 @@ impl From<&Metadata> for Stamp {
 // store. Bound memory by caching the most recently opened tree.
 type Cache = BTreeMap<PathBuf, (Stamp, Sha256Digest)>;
 
+fn escaped_path(path: &Path) -> String {
+    let mut out = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '\\' {
+                out.push_str("\\\\");
+            } else if ch.is_ascii_graphic() || ch == ' ' {
+                out.push(ch);
+            } else {
+                out.extend(ch.escape_default());
+            }
+        }
+        for &byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
 fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(Vec<Entry>, Cache)> {
     let mut path_budget = MANIFEST_LIMIT as usize;
     let mut remaining = WORLD_LIMIT;
@@ -106,12 +126,19 @@ fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(V
             path_budget = path_budget
                 .checked_sub(path.as_os_str().len())
                 .ok_or_else(|| invalid("world paths too large"))?;
-            if path.components().count() > 256
-                || entries.len() >= cow::MAX_ENTRIES
-                || path.to_str().is_none()
-            {
-                return Err(invalid(
-                    "invalid UTF-8 path or world exceeds depth or entry limit",
+            if entries.len() >= cow::MAX_ENTRIES {
+                return Err(invalid("world exceeds entry limit"));
+            }
+            if path.components().count() > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("world exceeds depth limit: {}", escaped_path(&path)),
+                ));
+            }
+            if path.to_str().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid UTF-8 path in world: {}", escaped_path(&path)),
                 ));
             }
             let entry = match cow::kind(&dir, &name)? {
@@ -128,6 +155,18 @@ fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(V
                 FileType::RegularFile => {
                     let file = cow::open_source(&dir, &name, protected)?;
                     let meta = file.metadata()?;
+                    if meta.nlink() > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("hard link in world: {}", escaped_path(&path)),
+                        ));
+                    }
+                    if meta.nlink() == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("file changed during capture: {}", escaped_path(&path)),
+                        ));
+                    }
                     remaining = remaining
                         .checked_sub(meta.len())
                         .ok_or_else(|| invalid("world exceeds 64 GiB"))?;
@@ -147,7 +186,12 @@ fn inventory(root: &File, cache: &Cache, protected: &OpenFiles) -> io::Result<(V
                         sha256: Some(hash),
                     }
                 }
-                _ => return Err(invalid("symlink or special file in world")),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("symlink or special file in world: {}", escaped_path(&path)),
+                    ));
+                }
             };
             entries.push(entry);
         }

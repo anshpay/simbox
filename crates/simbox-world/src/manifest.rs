@@ -45,7 +45,13 @@ pub struct Manifest {
 }
 
 fn member(name: &str) -> io::Result<SafeRelPath> {
-    SafeRelPath::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    SafeRelPath::new(name).map_err(|e| {
+        let display = name.strip_prefix("data/").unwrap_or(name);
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{e}: {}", display.escape_default()),
+        )
+    })
 }
 
 pub(crate) struct EncodedManifest {

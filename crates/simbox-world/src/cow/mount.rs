@@ -2,7 +2,11 @@
 //! and procfs fdinfo report the Linux mount ID for a pinned descriptor.
 use super::{AtFlags, File, Mode, OFlags, OsStr, READ, Read, check_identity, fs, invalid, io};
 use rustix::io::Errno;
-use std::os::fd::AsRawFd;
+use std::{
+    ffi::OsString,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
+    path::{Path, PathBuf},
+};
 
 pub(crate) fn mount_id(dir: &File, name: &OsStr) -> io::Result<u64> {
     let flag = fs::StatxFlags::MNT_ID;
@@ -76,6 +80,119 @@ fn parse_mount_id(text: &str) -> io::Result<u64> {
     value
         .parse()
         .map_err(|_| invalid("invalid descriptor mount ID"))
+}
+
+const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
+
+fn unescape_mountinfo(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let (Some(a), Some(b), Some(c)) = (
+                bytes[i + 1].checked_sub(b'0').filter(|&d| d < 8),
+                bytes[i + 2].checked_sub(b'0').filter(|&d| d < 8),
+                bytes[i + 3].checked_sub(b'0').filter(|&d| d < 8),
+            )
+        {
+            out.push((a << 6) | (b << 3) | c);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+fn parse_mountinfo_line(line: &str) -> io::Result<(u64, &str, PathBuf, PathBuf)> {
+    let mut fields = line.split(' ');
+    let mnt_id = fields
+        .next()
+        .ok_or_else(|| invalid("malformed mountinfo line"))?
+        .parse::<u64>()
+        .map_err(|_| invalid("invalid mountinfo mount ID"))?;
+    let _parent_id = fields
+        .next()
+        .ok_or_else(|| invalid("malformed mountinfo line"))?;
+    let maj_min = fields
+        .next()
+        .ok_or_else(|| invalid("malformed mountinfo line"))?;
+    let root = fields
+        .next()
+        .ok_or_else(|| invalid("malformed mountinfo line"))?;
+    let mount_point = fields
+        .next()
+        .ok_or_else(|| invalid("malformed mountinfo line"))?;
+    Ok((
+        mnt_id,
+        maj_min,
+        unescape_mountinfo(root),
+        unescape_mountinfo(mount_point),
+    ))
+}
+
+fn check_mountinfo_text(text: &str, base_mnt_id: u64, dir_path: &Path) -> io::Result<()> {
+    let mut entries = Vec::new();
+    let mut base_source: Option<(&str, PathBuf)> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (mnt_id, maj_min, root, mount_point) = parse_mountinfo_line(line)?;
+        if mnt_id == base_mnt_id {
+            if let Ok(rel) = dir_path.strip_prefix(&mount_point) {
+                let fs_root = if rel.as_os_str().is_empty() {
+                    root
+                } else {
+                    root.join(rel)
+                };
+                base_source = Some((maj_min, fs_root));
+            }
+            continue;
+        }
+        entries.push((maj_min, root, mount_point));
+    }
+    for (maj_min, root, mount_point) in entries {
+        if mount_point.starts_with(dir_path) {
+            return Err(invalid("mounted store entry"));
+        }
+        if let Some((base_dev, ref dir_fs_root)) = base_source
+            && maj_min == base_dev
+            && root.starts_with(dir_fs_root)
+        {
+            return Err(invalid("mounted store entry"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject any bind mount located inside `dir_path` (or bind-mounting a subtree
+/// of `dir_path` elsewhere) without walking live mutable directory contents.
+pub(crate) fn check_no_submounts(dir: &File, dir_path: &Path) -> io::Result<()> {
+    let base_mnt_id = mount_id(dir, OsStr::new(""))?;
+    let file = match fs::open("/proc/thread-self/mountinfo", READ, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT | Errno::ACCESS | Errno::PERM) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Linux mountinfo unavailable",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if fs::fstatfs(&file)?.f_type != fs::PROC_SUPER_MAGIC {
+        return Err(invalid("expected procfs for mountinfo"));
+    }
+    let mut text = String::new();
+    file.take(MAX_MOUNTINFO_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_MOUNTINFO_BYTES {
+        return Err(invalid("oversized mountinfo"));
+    }
+    check_mountinfo_text(&text, base_mnt_id, dir_path)
 }
 
 #[cfg(test)]
@@ -205,6 +322,41 @@ mod tests {
         ] {
             assert!(parse_mount_id(text).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mountinfo_detects_submounts_and_exported_bind_mounts() -> io::Result<()> {
+        let clean = "10 1 0:30 /@home /home rw - btrfs /dev/root rw\n\
+                     11 10 0:30 /@home/other /home/user/forks2 rw - btrfs /dev/root rw\n";
+        check_mountinfo_text(clean, 10, Path::new("/home/user/forks"))?;
+
+        let inside = "10 1 0:30 /@home /home rw - btrfs /dev/root rw\n\
+                      12 10 0:30 /@home/out /home/user/forks/work/a\\040b rw - btrfs /dev/root rw\n";
+        assert_eq!(
+            check_mountinfo_text(inside, 10, Path::new("/home/user/forks"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let exported = "10 1 0:30 /@home /home rw - btrfs /dev/root rw\n\
+                        13 10 0:30 /@home/user/forks/work/f /home/user/p1/f rw - btrfs /dev/root rw\n";
+        assert_eq!(
+            check_mountinfo_text(exported, 10, Path::new("/home/user/forks"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let at_root = "20 1 0:31 / /mnt/forks rw - tmpfs tmpfs rw\n\
+                       21 20 0:31 /work/f /tmp/p1/f rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            check_mountinfo_text(at_root, 20, Path::new("/mnt/forks"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         Ok(())
     }
 }

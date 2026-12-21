@@ -382,3 +382,66 @@ fn kernel_rejects_noncanonical_paths_labels_and_digests_before_publication() {
     assert!(store.snap_fork(&fork, 1).is_err());
     assert_eq!(names(&root.join("snapshots")).len(), 1);
 }
+
+#[test]
+fn snap_and_tree_clone_reject_hard_links_with_path() {
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(app.join("nested")).unwrap();
+
+    // Intra-world hardlink.
+    fs::write(app.join("a"), b"old").unwrap();
+    fs::hard_link(app.join("a"), app.join("nested/b")).unwrap();
+    let err = store.snap_dir(&app, 0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(msg.contains("hard link"), "{msg}");
+    assert!(msg.contains("a") || msg.contains("nested/b"), "{msg}");
+    assert!(clone_tree_cow(&app, tmp.path().join("tree")).is_err());
+    assert!(names(&root.join("snapshots")).is_empty());
+    fs::remove_file(app.join("nested/b")).unwrap();
+
+    // External hardlink pointing outside the world root.
+    let outside = tmp.path().join("secret.txt");
+    fs::write(&outside, b"canary").unwrap();
+    fs::hard_link(&outside, app.join("nested/hard_canary.txt")).unwrap();
+    let err = store.snap_dir(&app, 0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(msg.contains("hard link"), "{msg}");
+    assert!(msg.contains("nested/hard_canary.txt"), "{msg}");
+    assert!(names(&root.join("snapshots")).is_empty());
+}
+
+#[test]
+fn snap_errors_include_escaped_relative_paths() {
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let store = WorldStore::open(&root).unwrap();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+
+    for (bad_name, expected) in [("a b", "a b"), ("a\nb", "a\\nb"), ("\u{00e9}", "\\u{e9}")] {
+        let path = app.join(bad_name);
+        fs::write(&path, b"x").unwrap();
+        let err = store.snap_dir(&app, 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(expected),
+            "expected {expected:?} in: {err}"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+
+    let bin_dir = app.join("node_modules/.bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(app.join("node_modules/local.js"), b"export const x = 1;").unwrap();
+    symlink("../local.js", bin_dir.join("demo")).unwrap();
+    let err = store.snap_dir(&app, 0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(msg.contains("symlink"), "{msg}");
+    assert!(msg.contains("node_modules/.bin/demo"), "{msg}");
+}

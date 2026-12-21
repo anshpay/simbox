@@ -894,3 +894,114 @@ fn check_bind_mounts(base: &Path) {
     unmount(&target);
     fork.cleanup().unwrap();
 }
+
+#[test]
+fn live_fork_churn_perms_and_depth_do_not_break_snapshots() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let cut = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let fork = store
+        .fork(Gen::new(1), &cut, "live".parse().unwrap(), deadline())
+        .unwrap();
+
+    // Unreadable directory and >258-deep directory inside a live fork.
+    let locked = fork.path().join("client/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut deep = fork.path().join("backend");
+    for i in 0..260 {
+        deep = deep.join(format!("d{i}"));
+        fs::create_dir(&deep).unwrap();
+    }
+    let _gen2 = committed(
+        store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&locked).unwrap();
+    fs::remove_dir_all(fork.path().join("backend/d0")).unwrap();
+
+    // Concurrent file/directory churn inside the live fork.
+    let churn_dir = fork.path().join("client/churn");
+    fs::create_dir(&churn_dir).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let mut i = 0usize;
+        while !stop_worker.load(Ordering::Relaxed) {
+            let d = churn_dir.join(format!("d-{}", i % 16));
+            let _ = fs::create_dir(&d);
+            let f = d.join("tmp");
+            let _ = fs::write(&f, b"x");
+            let _ = fs::remove_file(&f);
+            let _ = fs::remove_dir(&d);
+            i += 1;
+        }
+    });
+    for generation in 2..12u64 {
+        let _ = committed(
+            store
+                .snapshot(request(generation), &enrolled(&paths), deadline())
+                .unwrap(),
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    fork.cleanup().unwrap();
+}
+
+#[test]
+fn duplicate_operation_id_across_generations_is_rejected() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let first = Request {
+        expected: Gen::new(0),
+        operation: "op-unique".parse().unwrap(),
+        epoch_ms: 12345,
+        seed: SEED,
+    };
+    let _ = committed(
+        store
+            .snapshot(first, &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    let dup = Request {
+        expected: Gen::new(1),
+        operation: "op-unique".parse().unwrap(),
+        epoch_ms: 12346,
+        seed: SEED,
+    };
+    let err = store
+        .snapshot(dup, &enrolled(&paths), deadline())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("duplicate operation"), "{err}");
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::new(1));
+
+    let fresh = Request {
+        expected: Gen::new(1),
+        operation: "op-next".parse().unwrap(),
+        epoch_ms: 12347,
+        seed: SEED,
+    };
+    let s2 = committed(
+        store
+            .snapshot(fresh, &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert_eq!(s2.manifest.generation, Gen::new(2));
+}

@@ -969,6 +969,139 @@ fn stalled_qmp_shutdown_times_out_and_reaps_the_process_group() {
     assert_writers_exited(reader, b"LH");
 }
 
+#[test]
+fn replay_schema_rejects_unknown_fields() {
+    let (_tmp, vm) = fixture();
+    let plan = vm.record(&config()).unwrap();
+    let mut val = serde_json::to_value(&plan).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .insert("unexpected".into(), serde_json::json!(1));
+    assert!(serde_json::from_value::<ReplayConfig>(val).is_err());
+
+    let mut cap = serde_json::to_value(&plan.capabilities).unwrap();
+    cap.as_object_mut()
+        .unwrap()
+        .insert("extra".into(), serde_json::json!(true));
+    assert!(serde_json::from_value::<simbox_world::qemu_rr::Capabilities>(cap).is_err());
+
+    let mut cp = serde_json::to_value(&plan.checkpoints[0]).unwrap();
+    cp.as_object_mut()
+        .unwrap()
+        .insert("extra".into(), serde_json::json!(0));
+    assert!(serde_json::from_value::<Checkpoint>(cp).is_err());
+
+    let div = simbox_world::qemu_rr::Divergence {
+        step: 0,
+        replay: plan.clone(),
+        observed: plan.checkpoints[0].clone(),
+    };
+    let mut div_val = serde_json::to_value(&div).unwrap();
+    div_val
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), serde_json::json!("x"));
+    assert!(serde_json::from_value::<simbox_world::qemu_rr::Divergence>(div_val).is_err());
+}
+
+#[test]
+fn replay_surfaces_process_failure_when_qemu_aborts_mid_session() {
+    let (tmp, vm) = fixture();
+    let plan = vm.record(&config()).unwrap();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"*'"execute":"replay-seek"'*)"#,
+            r#"*'"execute":"replay-seek"'*) exit 134 ;; _unused)"#,
+        ),
+    );
+    assert!(matches!(
+        vm.replay(&plan),
+        Err(Error::ProcessFailed(Some(134)))
+    ));
+    assert_no_stage(tmp.path());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sigkill_kills_qemu_child_and_next_operation_reaps_stage() {
+    if std::env::var_os("SIMBOX_QEMU_KILL_WORKER").as_deref() == Some("1".as_ref()) {
+        let home = PathBuf::from(std::env::var_os("SIMBOX_QEMU_KILL_HOME").unwrap());
+        let tool = PathBuf::from(std::env::var_os("SIMBOX_QEMU_KILL_TOOL").unwrap());
+        let vm = Controller::new(&home, &tool, Duration::from_secs(30)).unwrap();
+        let _ = vm.record(&config());
+        return;
+    }
+    let (tmp, vm) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let tool = home.join("qemu-system-x86_64");
+    let reader = cleanup_witness(&tool);
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"echo '{"QMP":{"version":{}}}'"#,
+            r#"trap '' TERM; exec 3>"$0.ready"; printf Q >&3; exec sleep 30"#,
+        ),
+    );
+    let mut worker = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sigkill_kills_qemu_child_and_next_operation_reaps_stage",
+        ])
+        .env("SIMBOX_QEMU_KILL_WORKER", "1")
+        .env("SIMBOX_QEMU_KILL_HOME", &home)
+        .env("SIMBOX_QEMU_KILL_TOOL", &tool)
+        .spawn()
+        .unwrap();
+    let mut ready = [0u8; 1];
+    let mut reader = reader;
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match reader.read(&mut ready) {
+            Ok(1) => break,
+            Ok(0) if Instant::now() < until => {
+                assert!(worker.try_wait().unwrap().is_none(), "worker exited early");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => panic!("expected readiness byte: {other:?}"),
+        }
+    }
+    assert_eq!(&ready, b"Q");
+    // Live worker holds the shared stage lock, so recovery must refuse with WouldBlock.
+    assert!(matches!(
+        vm.recover_staging(),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock
+    ));
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    // PR_SET_PDEATHSIG must terminate the child immediately after parent SIGKILL.
+    let mut eof = [0u8; 1];
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        match reader.read(&mut eof) {
+            Ok(0) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => panic!("child survived parent SIGKILL: {other:?}"),
+        }
+    }
+    // Abandoned claimed stage is present and automatically reaped by next operation.
+    assert!(fs::read_dir(&home).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".simbox-stage-v1-")
+    }));
+    script(&tool, MONITOR);
+    vm.record(&config()).unwrap();
+    assert_no_stage(&home);
+}
+
 /// Set SIMBOX_QEMU to a real, absolute qemu-system-x86_64 with sibling qemu-img.
 #[test]
 #[ignore = "requires a local x86 QEMU TCG/rr installation"]

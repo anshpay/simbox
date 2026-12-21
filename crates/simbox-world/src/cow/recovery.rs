@@ -83,6 +83,14 @@ fn reap(parent: &File) -> io::Result<usize> {
     Ok(removed)
 }
 
+pub(crate) fn recover_dir(dir: &File) -> io::Result<usize> {
+    let lock = subdir(dir, OsStr::new("."))?;
+    lock.try_lock()?;
+    let removed = reap(&lock)?;
+    let _ = lock.unlock();
+    Ok(removed)
+}
+
 pub(crate) fn recover(snapshots: &File, forks: &File) -> io::Result<usize> {
     // Acquire both before mutating either. Competing publishers and
     // recoveries get WouldBlock instead of waiting for unbounded I/O.

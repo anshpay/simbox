@@ -22,9 +22,9 @@ use crate::{invalid, open_files::OpenFiles};
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
-pub(crate) use mount::mount_id;
+pub(crate) use mount::{check_no_submounts, mount_id};
 mod recovery;
-pub(crate) use recovery::{StageName, recover};
+pub(crate) use recovery::{StageName, recover, recover_dir};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -970,8 +970,12 @@ fn clone_children(
             }
             FileType::RegularFile => {
                 let file = open_source(src, &name, protected)?;
+                let meta = file.metadata()?;
+                if meta.nlink() > 1 {
+                    return Err(invalid("hard link in tree"));
+                }
                 let (child, _) = clone_into(&file, out, &name, mode)?;
-                set_mode(&child, file.metadata()?.mode())?;
+                set_mode(&child, meta.mode())?;
             }
             _ => return Err(invalid("symlink or special file in tree")),
         }

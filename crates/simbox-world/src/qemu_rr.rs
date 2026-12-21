@@ -108,6 +108,7 @@ pub enum Limit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capabilities {
     pub version: String,
     pub accelerator: Accelerator,
@@ -126,6 +127,7 @@ pub struct RecordConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayConfig {
     pub bundle: String,
     pub capabilities: Capabilities,
@@ -139,6 +141,7 @@ pub struct ReplayConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Checkpoint {
     pub icount: u64,
     pub instruction_ns: u64,
@@ -167,6 +170,7 @@ impl Checkpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Divergence {
     /// Zero-based index of the first differing observation.
     pub step: usize,
@@ -346,6 +350,29 @@ impl Deadline {
 struct Process(Child);
 
 impl Process {
+    fn reap_failure(&self, deadline: Deadline) -> Option<Error> {
+        let id = Pid::from_child(&self.0);
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let grace = Deadline(deadline.0.min(Instant::now() + Duration::from_millis(250)));
+        loop {
+            match process::waitid(WaitId::Pid(id), options) {
+                Ok(Some(status)) => {
+                    return match status.exit_status() {
+                        Some(0) => None,
+                        code => Some(Error::ProcessFailed(code)),
+                    };
+                }
+                Ok(None) => {
+                    if grace.pause().is_err() {
+                        return None;
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn wait(self, deadline: Deadline) -> Result<()> {
         // Leave the leader waitable until Drop has signalled the group. Reaping
         // it first could allow its PID to be reused by an unrelated group.
@@ -590,13 +617,32 @@ fn staged(binary: &Path, dir: &File) -> Result<Command> {
         maximum: cap,
     };
     let mut cmd = command(binary);
-    // SAFETY: Only fchdir and setrlimit run between fork and exec. Both are
-    // direct OS calls on Linux and Darwin. The captured CLOEXEC descriptor
-    // is owned by the command, above stdio, and no allocation or lock is used.
+    #[cfg(target_os = "linux")]
+    let parent_pid = process::getpid().as_raw_nonzero().get();
+    // SAFETY: Only fchdir, setrlimit, and (on Linux) prctl/getppid/_exit run
+    // between fork and exec. All are direct async-signal-safe OS calls. The
+    // captured CLOEXEC descriptor is owned by the command, above stdio, and
+    // no allocation or lock is used.
     unsafe {
         cmd.pre_exec(move || {
             process::fchdir(&cwd)?;
             process::setrlimit(Resource::Fsize, limit)?;
+            #[cfg(target_os = "linux")]
+            {
+                if nix::libc::prctl(
+                    nix::libc::PR_SET_PDEATHSIG,
+                    nix::libc::SIGKILL as nix::libc::c_ulong,
+                    0 as nix::libc::c_ulong,
+                    0 as nix::libc::c_ulong,
+                    0 as nix::libc::c_ulong,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if nix::libc::getppid() != parent_pid {
+                    nix::libc::_exit(128 + nix::libc::SIGKILL);
+                }
+            }
             Ok(())
         });
     }
@@ -929,14 +975,28 @@ impl<'a> QcowReader<'a> {
     }
 }
 
-fn stage(home: &File) -> Result<Stage> {
+struct StageGuard(File);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn stage(home: &File) -> Result<(StageGuard, Stage)> {
     private_directory(home)?;
+    match cow::recover_dir(home) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+        Err(e) => return Err(e.into()),
+    }
     let space = rustix::fs::fstatvfs(home).map_err(io::Error::from)?;
     // Check headroom for both the snapshot and the log, plus boot and ledger.
     if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_ARTIFACT + MAX_BOOT + (1 << 20) {
         return Err(io::Error::from(io::ErrorKind::StorageFull).into());
     }
-    Ok(Stage::new(home)?)
+    let (guard, stage) = Stage::for_store(home)?;
+    Ok((StageGuard(guard), stage))
 }
 
 fn artifact_size(file: &File, max: u64) -> Result<u64> {
@@ -1261,6 +1321,13 @@ impl Controller {
         Deadline(Instant::now() + self.timeout)
     }
 
+    /// Remove abandoned, unpublished staging directories in `home`.
+    /// Returns `Error::Io(WouldBlock)` if another controller holds an active stage.
+    pub fn recover_staging(&self) -> Result<usize> {
+        private_directory(&self.home)?;
+        cow::recover_dir(&self.home).map_err(Error::Io)
+    }
+
     /// Advertised flags only. Successful startup also requires a live
     /// query-replay response naming the requested mode and log.
     pub fn probe(&self) -> Result<Capabilities> {
@@ -1326,7 +1393,7 @@ impl Controller {
             .map_err(|_| Error::InvalidImage)?;
         let source_state = ArtifactState::capture(&source)?;
         check_image(&source)?;
-        let mut stage = stage(&self.home)?;
+        let (_guard, mut stage) = stage(&self.home)?;
         let dir = &stage.dir;
         let (boot, boot_method, _) =
             clone_artifact(&source, dir, BOOT, MAX_BOOT, self.copy_mode, || {
@@ -1399,7 +1466,7 @@ impl Controller {
             return Err(Error::InputChanged);
         }
         let bundle = cow::subdir(&self.home, segment(&config.bundle)?)?;
-        let stage = stage(&self.home)?;
+        let (_guard, stage) = stage(&self.home)?;
         let mut artifacts = Vec::with_capacity(3);
         for (name, digest, max) in [
             (BOOT, config.firmware, MAX_BOOT),
@@ -1458,30 +1525,64 @@ impl Controller {
             id: 0,
             events: vec![],
         };
-        if !qmp.frame()?["QMP"].is_object() {
-            return Err(Error::Protocol);
+        let is_disconnect = |error: &Error| {
+            matches!(
+                error,
+                Error::Io(e) if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::WriteZero
+                )
+            )
+        };
+        let handshake = (|| -> Result<()> {
+            if !qmp.frame()?["QMP"].is_object() {
+                return Err(Error::Protocol);
+            }
+            qmp.call("qmp_capabilities", json!({}))?;
+            Ok(())
+        })();
+        if let Err(error) = handshake {
+            if is_disconnect(&error)
+                && let Some(failed) = process.reap_failure(deadline)
+            {
+                return Err(failed);
+            }
+            return Err(error);
         }
-        qmp.call("qmp_capabilities", json!({}))?;
         let mode = if replay.is_some() {
             Mode::Replay
         } else {
             Mode::Record
         };
-        if qmp.running()? || qmp.count(mode)? != 0 {
-            return Err(Error::MissingObservation);
-        }
         let mut result = Vec::with_capacity(steps);
-        let mut last = 0;
-        for step in 0..steps {
-            let expected = replay.and_then(|plan| plan.checkpoints.get(step));
-            let target = expected.map_or(last, |c| c.icount);
-            let actual = qmp.observe(mode, shift, target)?;
-            last = actual.icount;
-            let mismatch = expected.is_some_and(|c| c != &actual);
-            result.push(actual);
-            if mismatch {
-                break;
+        let session = (|| -> Result<()> {
+            if qmp.running()? || qmp.count(mode)? != 0 {
+                return Err(Error::MissingObservation);
             }
+            let mut last = 0;
+            for step in 0..steps {
+                let expected = replay.and_then(|plan| plan.checkpoints.get(step));
+                let target = expected.map_or(last, |c| c.icount);
+                let actual = qmp.observe(mode, shift, target)?;
+                last = actual.icount;
+                let mismatch = expected.is_some_and(|c| c != &actual);
+                result.push(actual);
+                if mismatch {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = session {
+            if (is_disconnect(&error) || matches!(error, Error::Protocol))
+                && let Some(failed) = process.reap_failure(deadline)
+            {
+                return Err(failed);
+            }
+            return Err(error);
         }
         let shutdown = qmp
             .call("quit", json!({}))

@@ -333,9 +333,19 @@ impl MultiWorld {
         deadline: Instant,
     ) -> io::Result<Cut> {
         let writer = self.writer(deadline)?;
-        let current = self.current(deadline, Some(&writer))?;
+        let history = self.history(deadline)?;
+        let current = MonotonicGen::new(history.len() as u64);
         if current != request.expected || current.get() >= MAX_GENERATIONS as u64 {
             return Err(invalid("stale or exhausted generation"));
+        }
+        for (index, &digest) in history.iter().enumerate() {
+            check_time(deadline)?;
+            let prior_gen = MonotonicGen::new(index as u64 + 1);
+            let dir = self.open_cut(prior_gen, digest, deadline, Some(&writer))?;
+            let (manifest, _) = self.header(&dir, prior_gen, digest)?;
+            if manifest.request.operation == request.operation {
+                return Err(invalid("duplicate operation id"));
+            }
         }
         let generation = current
             .next()
@@ -652,13 +662,16 @@ impl Budget {
     #[cfg(target_os = "linux")]
     fn check_store_mounts(&self, world: &MultiWorld) -> io::Result<()> {
         // A bind mount can sit below either store root even when both
-        // roots and every source share a mount ID. Check both trees.
+        // roots and every source share a mount ID. Walk immutable cuts
+        // directly, and inspect Linux mountinfo for live writable forks
+        // so concurrent churn, chmod 0o000 dirs, deep trees, or large
+        // entry counts inside independent forks never break snapshots.
         // Allow data/, manifest.json, the participant roots and a prefix
         // of "data/<128-byte id>/" on each source-relative path.
         let entries = cow::MAX_ENTRIES + MAX_PARTICIPANTS + 2;
         let paths = MANIFEST_LIMIT as usize + entries * (5 + 128 + 1);
         self.check_stored_trees(&world.cuts, entries, paths)?;
-        self.check_stored_trees(&world.forks, entries, paths)
+        cow::check_no_submounts(&world.forks, &world.path.join("forks"))
     }
 
     #[cfg(target_os = "linux")]
@@ -1044,17 +1057,15 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         let mut budget = Budget::sources(&world, deadline)?;
         budget.scan(&source, &OpenFiles::default(), false)?;
-        for root in [&world.forks, &world.cuts] {
-            let tree = cow::mkdir(root, "work".as_ref())?;
-            let child = cow::mkdir(&tree, "nested".as_ref())?;
-            fs::renameat(&source, "db", &child, "alias")?;
-            assert_eq!(
-                budget.check_store_mounts(&world).unwrap_err().to_string(),
-                "aliased store file"
-            );
-            fs::renameat(&child, "alias", &source, "db")?;
-            budget.check_store_mounts(&world)?;
-        }
+        let tree = cow::mkdir(&world.cuts, "work".as_ref())?;
+        let child = cow::mkdir(&tree, "nested".as_ref())?;
+        fs::renameat(&source, "db", &child, "alias")?;
+        assert_eq!(
+            budget.check_store_mounts(&world).unwrap_err().to_string(),
+            "aliased store file"
+        );
+        fs::renameat(&child, "alias", &source, "db")?;
+        budget.check_store_mounts(&world)?;
         Ok(())
     }
 
@@ -1177,20 +1188,20 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn equal_root_mounts_reject_nested_fork_alias() {
+    fn equal_root_mounts_reject_nested_cut_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let world = MultiWorld::open(tmp.path(), "expenses".parse().unwrap()).unwrap();
-        let fork = cow::mkdir(&world.forks, "work".as_ref()).unwrap();
-        let child = cow::mkdir(&fork, "client".as_ref()).unwrap();
+        let cut = cow::mkdir(&world.cuts, "work".as_ref()).unwrap();
+        let child = cow::mkdir(&cut, "client".as_ref()).unwrap();
         let other = cow::mkdir(&File::open(tmp.path()).unwrap(), "disjoint".as_ref()).unwrap();
         let mut budget =
             Budget::sources(&world, Instant::now() + std::time::Duration::from_secs(10)).unwrap();
-        let control = cow::mkdir(&world.forks, "control".as_ref()).unwrap();
+        let control = cow::mkdir(&world.cuts, "control".as_ref()).unwrap();
         cow::mkdir(&control, "ledger".as_ref()).unwrap();
         budget.scan(&other, &OpenFiles::default(), false).unwrap();
         // Two separate trees can each use the full entry and path budgets.
-        budget.check_stored_trees(&world.forks, 1, 6).unwrap();
-        assert!(budget.check_stored_trees(&world.forks, 1, 5).is_err());
+        budget.check_stored_trees(&world.cuts, 1, 6).unwrap();
+        assert!(budget.check_stored_trees(&world.cuts, 1, 5).is_err());
         // The source and store roots have the same known mount ID. Reopen
         // the nested child to reproduce the repeated inode without a mount
         // namespace or CAP_SYS_ADMIN. A disjoint source must still pass.
