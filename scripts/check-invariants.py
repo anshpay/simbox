@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tokenize
-from collections import Counter
+from collections import ChainMap, Counter
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -152,35 +152,48 @@ SUPPRESSION = re.compile(
 
 
 def python_calls(
-    node: ast.AST, aliases: dict[str, str], enclosing: dict[str, str]
+    scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+    enclosing: dict[str, str],
 ) -> Iterator[tuple[ast.Call, str]]:
-    if isinstance(node, ast.Import):
-        for name in node.names:
-            root = name.name.split(".")[0]
-            aliases[name.asname or root] = name.name if name.asname else root
-    elif isinstance(node, ast.ImportFrom):
-        for name in node.names:
-            aliases[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
-    elif isinstance(node, ast.Call):
-        func = node.func
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            module = func.value.id
-            yield node, f"{aliases.get(module, module)}.{func.attr}"
-        elif isinstance(func, ast.Name):
-            yield node, aliases.get(func.id, "")
+    aliases = enclosing.copy()
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        for arg in ast.iter_child_nodes(scope.args):
+            if isinstance(arg, ast.arg):
+                aliases[arg.arg] = ""
 
-    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-        # Class bindings are visible in the class body, but methods close over its parent.
-        local = enclosing.copy()
-        outer = enclosing if isinstance(node, ast.ClassDef) else local
+    nested = []
+
+    def visit(node: ast.AST) -> Iterator[tuple[ast.Call, str]]:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nested.append(node)
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, ast.stmt) and child is not node.body:
+                    yield from visit(child)
+            if not isinstance(node, ast.Lambda):
+                aliases[node.name] = ""
+            return
+        if isinstance(node, ast.Import):
+            for name in node.names:
+                root = name.name.split(".")[0]
+                aliases[name.asname or root] = name.name if name.asname else root
+        elif isinstance(node, ast.ImportFrom):
+            for name in node.names:
+                aliases[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                module = func.value.id
+                yield node, f"{aliases.get(module, module)}.{func.attr}"
+            elif isinstance(func, ast.Name):
+                yield node, aliases.get(func.id, "")
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.stmt):
-                yield from python_calls(child, local, outer)
-            else:
-                yield from python_calls(child, aliases, enclosing)
-    else:
-        for child in ast.iter_child_nodes(node):
-            yield from python_calls(child, aliases, enclosing)
+            yield from visit(child)
+
+    for statement in [scope.body] if isinstance(scope, ast.Lambda) else scope.body:
+        yield from visit(statement)
+    # Methods close over the class's parent. Deferred bodies see even late imports.
+    for child in nested:
+        yield from python_calls(child, enclosing if isinstance(scope, ast.ClassDef) else aliases)
 
 
 def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
@@ -195,8 +208,7 @@ def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
 
     lines = source.split("\n")
     tree = ast.parse(source, filename=str(path))
-    aliases: dict[str, str] = {}
-    for call, target in python_calls(tree, aliases, aliases):
+    for call, target in python_calls(tree, {}):
         if target not in {"time.sleep", "os.system"} and not target.startswith("subprocess."):
             continue
         statement = (
@@ -238,6 +250,9 @@ def closing_offset(code: str, start: int, delimiters: str) -> int:
     return len(code)
 
 
+TEST_CFG = r"cfg\s*\(\s*(?:test|(?:all|any)\s*\(\s*(?:[^\]]*,\s*)?test\s*(?:,[^\]]*)?\))\s*\)"
+
+
 def rust_test_file(path: Path) -> bool:
     if "tests" in path.parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
         return True
@@ -246,7 +261,7 @@ def rust_test_file(path: Path) -> bool:
     parents = [directory / "mod.rs", directory.parent / f"{directory.name}.rs"]
     if directory.name == "src":
         parents = [directory / "lib.rs", directory / "main.rs"]
-    declaration = rf"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+{re.escape(module)}\s*;"
+    declaration = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*mod\s+{re.escape(module)}\s*;"
     for parent in parents:
         file = ROOT / parent
         if not file.is_file() or file.is_symlink():
@@ -257,8 +272,42 @@ def rust_test_file(path: Path) -> bool:
 
 
 def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
-    for attr in re.finditer(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]\s*[^;{]*\{", code):
+    for attr in re.finditer(rf"#\s*\[\s*(?:{TEST_CFG}|test)\s*\]\s*[^;{{]*{{", code):
         yield attr.start(), closing_offset(code, attr.end() - 1, "{}")
+
+
+def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
+    yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
+    if not re.search(r"\buse\s+(?:::)?std\s*::\s*thread\s*::", code):
+        return
+
+    # Rust use items apply throughout their block, but not in child modules.
+    scope: ChainMap[str, bool] = ChainMap()
+    parents = []
+    calls = []
+    for token in re.finditer(
+        r"\buse\s+(?:::)?(?P<path>(?:\w+\s*::\s*)+)(?P<items>[^;]+);"
+        r"|(?P<module>\bmod\s+\w+\s*\{)|[{}]|\bfn\s+(?P<fn>\w+)"
+        r"|(?:\.|::)\s*\w+\s*\(|\b(?P<call>\w+)\s*\(",
+        code,
+    ):
+        if items := token["items"]:
+            path = "".join(token["path"].split())
+            for item in items.strip().strip("{}").split(","):
+                if match := re.fullmatch(r"(\w+)(?:\s+as\s+(\w+))?", item.strip()):
+                    scope[match[2] or match[1]] = path == "std::thread::" and match[1] == "sleep"
+        elif token["module"] or token[0] == "{":
+            parents.append(scope)
+            scope = ChainMap() if token["module"] else scope.new_child()
+        elif token[0] == "}" and parents:
+            scope = parents.pop()
+        elif token["fn"]:
+            scope[token["fn"]] = False
+        elif token["call"]:
+            calls.append((token, scope))
+    for call, bindings in calls:
+        if bindings.get(call["call"]):
+            yield call
 
 
 def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
@@ -273,10 +322,10 @@ def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
             continue
         if not any(re.match(r"(?://|/\*).*?[a-zA-Z]{2}", s) for s in (above, after)):
             yield line, "suppression", " ".join(attr[0].split())
-    sleeps = list(re.finditer(r"\bthread\s*::\s*sleep\s*\(", code))
+    sleeps = list(rust_sleeps(code))
     if not sleeps:
         return
-    tests = rust_test_file(path) or bool(re.search(r"#!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", code))
+    tests = rust_test_file(path) or bool(re.search(rf"#!\s*\[\s*{TEST_CFG}\s*\]", code))
     ranges = [] if tests else list(rust_test_ranges(code))
     for match in sleeps:
         if tests or any(start <= match.start() < end for start, end in ranges):
