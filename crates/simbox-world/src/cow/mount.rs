@@ -41,7 +41,9 @@ fn unavailable() -> io::Error {
 }
 
 fn fd_mount_id(file: &File) -> io::Result<u64> {
-    let path = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
+    // After unshare(CLONE_FILES), /proc/self can describe a different
+    // file in the thread-group leader's table. Never fall back to it.
+    let path = format!("/proc/thread-self/fdinfo/{}", file.as_raw_fd());
     let opened = fs::open(path, READ, Mode::empty());
     #[cfg(test)]
     let opened = if tests::NO_FDINFO.get() {
@@ -102,6 +104,33 @@ mod tests {
             }
             info
         })
+    }
+
+    #[test]
+    fn fdinfo_uses_the_calling_threads_unshared_descriptor_table() -> io::Result<()> {
+        use nix::sched::{CloneFlags, unshare};
+
+        let slot = File::open("/")?;
+        let proc = File::open("/proc")?;
+        let root_id = fd_mount_id(&slot)?;
+        let proc_id = fd_mount_id(&proc)?;
+        assert_ne!(root_id, proc_id);
+
+        let worker_id = std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> io::Result<u64> {
+                    unshare(CloneFlags::CLONE_FILES)?;
+                    // Only the worker's copy of this descriptor now points at procfs.
+                    nix::unistd::dup2(proc.as_raw_fd(), slot.as_raw_fd())?;
+                    STATX_ERROR.set(Some(Errno::NOSYS));
+                    mount_id(&slot, "".as_ref())
+                })
+                .join()
+                .map_err(|_| io::Error::other("fdinfo worker panicked"))
+        })??;
+        assert_eq!(worker_id, proc_id);
+        assert_eq!(fd_mount_id(&slot)?, root_id);
+        Ok(())
     }
 
     #[test]
