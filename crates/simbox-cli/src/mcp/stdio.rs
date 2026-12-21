@@ -1,15 +1,52 @@
 //! Keep session effects and writes serialized while still reading cancellations.
-use super::{Client, MAX_LINE, error};
+mod transport;
+use super::{Client, MAX_LINE, envelope, error};
 use serde_json::Value;
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, BufReader, Read},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     thread,
+    time::{Duration, Instant},
 };
+use transport::Stream;
+
+const TICK: Duration = Duration::from_millis(20);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Shutdown {
+    stopped: AtomicBool,
+    active: Mutex<Weak<AtomicBool>>,
+}
+
+impl Shutdown {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn abort(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(flag) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn begin(&self, flag: &Arc<AtomicBool>) -> bool {
+        // Publish the flag before testing shutdown. A concurrent failure
+        // either observes the active request or prevents its dispatch.
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(flag);
+        !self.stopped() && !flag.load(Ordering::Relaxed)
+    }
+}
 
 fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
     line.clear();
@@ -38,9 +75,12 @@ enum Message {
 struct Pending(Vec<(Value, Weak<AtomicBool>)>);
 
 impl Pending {
-    fn next(&mut self, line: &mut Vec<u8>) -> io::Result<Option<Message>> {
-        let mut input = io::stdin().lock();
-        while read_frame(&mut input, line)? != 0 {
+    fn next(
+        &mut self,
+        input: &mut impl BufRead,
+        line: &mut Vec<u8>,
+    ) -> io::Result<Option<Message>> {
+        while read_frame(input, line)? != 0 {
             if let Some(message) = self.decode(line) {
                 return Ok(Some(message));
             }
@@ -108,53 +148,102 @@ impl Pending {
     }
 }
 
-fn write_reply(reply: &Value) -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, reply)?;
-    output.write_all(b"\n")?;
-    output.flush()
+struct Reply {
+    value: Value,
+    written: Option<SyncSender<()>>,
+}
+
+fn write_replies(
+    output: &Stream<io::Stdout>,
+    rx: Receiver<Reply>,
+    shutdown: &Shutdown,
+) -> io::Result<()> {
+    while !shutdown.stopped() {
+        match rx.recv_timeout(TICK) {
+            Ok(reply) => {
+                output.reply(&reply.value)?;
+                if let Some(ack) = reply.written {
+                    let _ = ack.try_send(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => output.check()?,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(())
 }
 
 fn read_requests(
     tx: SyncSender<Message>,
-    replies: SyncSender<Value>,
-    aborted: Arc<AtomicBool>,
+    replies: SyncSender<Reply>,
+    shutdown: &Shutdown,
     mut pending: Pending,
+    input: &mut impl BufRead,
     mut line: Vec<u8>,
 ) -> io::Result<()> {
-    while let Some(message) = pending.next(&mut line)? {
-        let reply = match tx.try_send(message) {
+    while let Some(message) = pending.next(input, &mut line)? {
+        if shutdown.stopped() {
+            break;
+        }
+        let value = match tx.try_send(message) {
             Ok(()) => continue,
             Err(TrySendError::Disconnected(_)) => break,
             Err(TrySendError::Full(Message::Error(reply))) => reply,
-            Err(TrySendError::Full(Message::Request(req, _))) => {
-                // Never respond to a notification. Cancellation has already
-                // been dispatched by decode, independently of admission.
-                let Some(id) = req.get("id") else { continue };
-                error(id, -32000, "MCP request queue full")
-            }
+            Err(TrySendError::Full(Message::Request(req, _))) => match envelope(&req) {
+                Err(invalid) => invalid,
+                Ok(_) if req.get("id").is_none() => continue,
+                Ok(_) => error(&req["id"], -32000, "MCP request queue full"),
+            },
         };
-        // Even one long ID can fill the stdout pipe. Never wait for output
-        // here. If both queues fill, abort the session and its pending work
-        // instead of accumulating unbounded replies or losing cancellations.
-        if replies.try_send(reply).is_err() {
-            aborted.store(true, Ordering::Release);
-            for (_, flag) in &pending.0 {
-                if let Some(flag) = flag.upgrade() {
-                    flag.store(true, Ordering::Relaxed);
-                }
-            }
+        // A large ID can fill the stdout pipe. Never wait for output here.
+        if replies
+            .try_send(Reply {
+                value,
+                written: None,
+            })
+            .is_err()
+        {
             return Err(io::Error::other("MCP reply queue unavailable"));
         }
     }
     Ok(())
 }
 
-fn handle(client: &mut Client, message: Message) -> Option<Value> {
+// Only the executor waits for delivery. Do not dispatch another mutation
+// until the writer has confirmed the preceding reply in full.
+fn deliver(replies: &SyncSender<Reply>, value: Value, shutdown: &Shutdown) -> io::Result<()> {
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let (written, ack) = sync_channel(1);
+    let mut reply = Reply {
+        value,
+        written: Some(written),
+    };
+    while !shutdown.stopped() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match replies.try_send(reply) {
+            Ok(()) => {
+                return ack
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|err| match err {
+                        RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                        RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+                    });
+            }
+            Err(TrySendError::Disconnected(_)) => break,
+            Err(TrySendError::Full(unsent)) => reply = unsent,
+        }
+        thread::sleep(TICK);
+    }
+    Err(io::ErrorKind::ConnectionAborted.into())
+}
+
+fn handle(client: &mut Client, message: Message, shutdown: &Shutdown) -> Option<Value> {
     match message {
         Message::Error(reply) => Some(reply),
         Message::Request(req, cancelled) => {
-            if cancelled.load(Ordering::Relaxed) {
+            if !shutdown.begin(&cancelled) {
                 return None;
             }
             let reply = simbox_verify::with_cancellation(cancelled.clone(), || client.respond(req));
@@ -166,13 +255,19 @@ fn handle(client: &mut Client, message: Message) -> Option<Value> {
 }
 
 pub fn serve() -> io::Result<()> {
+    let shutdown = Arc::new(Shutdown::default());
+    // stdin and stdout can share a file description. Keep both guards here
+    // so input EOF cannot restore blocking mode under the writer. Drop them
+    // in reverse order only after both scoped threads have finished.
+    let mut input = BufReader::new(Stream::new(io::stdin(), shutdown.clone())?);
+    let output = Stream::new(io::stdout(), shutdown.clone())?;
     let mut client = Client::default();
     let mut pending = Pending::default();
     let mut line = Vec::with_capacity(MAX_LINE as usize + 2);
     // Handshake and discovery of tool schemas cannot launch commands. Do
     // not charge them against admission when clients pipeline their startup.
     let first = loop {
-        let Some(message) = pending.next(&mut line)? else {
+        let Some(message) = pending.next(&mut input, &mut line)? else {
             return Ok(());
         };
         if client.ready
@@ -180,48 +275,50 @@ pub fn serve() -> io::Result<()> {
         {
             break message;
         }
-        if let Some(reply) = handle(&mut client, message) {
-            write_reply(&reply)?;
+        if let Some(reply) = handle(&mut client, message, &shutdown) {
+            output.reply(&reply)?;
         }
     };
 
     // Transfer the first request's flag with the reader before executing it.
     let (tx, rx) = sync_channel(4);
-    let (replies, output) = sync_channel(4);
-    let writer = thread::Builder::new().spawn(move || {
-        for reply in output {
-            write_reply(&reply)?;
-        }
-        Ok::<_, io::Error>(())
-    })?;
-    let admission = replies.clone();
-    let aborted = Arc::new(AtomicBool::new(false));
-    let abort = aborted.clone();
-    let reader =
-        thread::Builder::new().spawn(move || read_requests(tx, admission, abort, pending, line))?;
-    for message in std::iter::once(first).chain(rx) {
-        if aborted.load(Ordering::Acquire) {
-            break;
-        }
-        if let Some(reply) = handle(&mut client, message)
-            && replies.send(reply).is_err()
-        {
-            break;
-        }
-    }
-    drop(replies);
-    writer
-        .join()
-        .map_err(|_| io::Error::other("MCP output thread failed"))??;
-    reader
-        .join()
-        .map_err(|_| io::Error::other("MCP input thread failed"))?
+    let (replies, outgoing) = sync_channel(4);
+    thread::scope(|scope| {
+        let writer = thread::Builder::new().spawn_scoped(scope, || {
+            write_replies(&output, outgoing, &shutdown).inspect_err(|_| shutdown.abort())
+        })?;
+        let admission = replies.clone();
+        let reader = thread::Builder::new().spawn_scoped(scope, || {
+            read_requests(tx, admission, &shutdown, pending, &mut input, line)
+                .inspect_err(|_| shutdown.abort())
+        })?;
+        let execute = || {
+            for message in std::iter::once(first).chain(rx) {
+                if shutdown.stopped() {
+                    break;
+                }
+                output.check()?;
+                if let Some(reply) = handle(&mut client, message, &shutdown) {
+                    deliver(&replies, reply, &shutdown)?;
+                }
+            }
+            Ok(())
+        };
+        let result = execute().inspect_err(|_| shutdown.abort());
+        drop(replies);
+        let read = reader
+            .join()
+            .map_err(|_| io::Error::other("MCP input thread failed"))?;
+        let write = writer
+            .join()
+            .map_err(|_| io::Error::other("MCP output thread failed"))?;
+        read.and(write).and(result)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufReader;
 
     #[test]
     fn frame_storage_is_bounded_through_newline_or_eof() -> io::Result<()> {

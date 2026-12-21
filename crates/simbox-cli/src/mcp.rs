@@ -172,6 +172,25 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+// Admission errors obey the same ID and notification rules as normal dispatch.
+fn envelope(req: &Value) -> Result<&str, Value> {
+    let invalid = || error(&Value::Null, -32600, "Invalid Request");
+    let method = req["method"].as_str().ok_or_else(invalid)?;
+    if req["jsonrpc"] != "2.0"
+        || req
+            .get("id")
+            .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Err(invalid());
+    }
+    if let Some(id) = req.get("id")
+        && req.get("params").is_some_and(|p| !p.is_object())
+    {
+        return Err(error(id, -32602, "Invalid params"));
+    }
+    Ok(method)
+}
+
 fn content(value: Value, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":is_error})
 }
@@ -345,24 +364,17 @@ impl Client {
     }
 
     fn respond(&mut self, req: Value) -> Option<Value> {
-        let Some(method) = req["method"].as_str() else {
-            return Some(error(&Value::Null, -32600, "Invalid Request"));
+        let method = match envelope(&req) {
+            Ok(method) => method,
+            Err(reply) => return Some(reply),
         };
         let id = &req["id"];
-        if req["jsonrpc"] != "2.0"
-            || (req.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
-        {
-            return Some(error(&Value::Null, -32600, "Invalid Request"));
-        }
         // Notifications never trigger commands, including malformed tools/call.
         if req.get("id").is_none() {
             if method == "notifications/initialized" && self.initialized {
                 self.ready = true;
             }
             return None;
-        }
-        if req.get("params").is_some_and(|p| !p.is_object()) {
-            return Some(error(id, -32602, "Invalid params"));
         }
         let params = &req["params"];
         let result = match method {

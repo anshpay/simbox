@@ -388,11 +388,9 @@ fn running(pid: u32) -> io::Result<bool> {
     Ok(!state.trim().is_empty() && !state.trim().starts_with('Z'))
 }
 
-#[test]
-fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult {
-    let root = tempfile::tempdir()?;
-    fs::write(root.path().join("trace"), "[1]")?;
-    let ready = root.path().join("ready");
+fn running_shrink(root: &Path) -> Result<(Child, u32), Box<dyn std::error::Error>> {
+    fs::write(root.join("trace"), "[1]")?;
+    let ready = root.join("ready");
     let cmd = json!([
         "/bin/sh",
         "-c",
@@ -400,8 +398,8 @@ fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult
         "sh",
         ready
     ]);
-    let mut child = server(root.path())?;
-    let input = child.stdin.as_mut().unwrap();
+    let mut child = server(root)?;
+    let input = child.stdin.as_mut().ok_or("missing stdin")?;
     writeln!(
         input,
         "{}",
@@ -410,6 +408,222 @@ fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult
     wait_until(|| ready.exists())?;
     let pid = fs::read_to_string(ready)?.trim().parse()?;
     assert!(running(pid)?);
+    Ok((child, pid))
+}
+
+fn ping(id: impl Into<Value>) -> Value {
+    json!({"jsonrpc":"2.0","method":"ping","id":id.into()})
+}
+
+fn fill_queue(child: &mut Child, root: &Path) -> TestResult {
+    let input = child.stdin.as_mut().ok_or("missing stdin")?;
+    // A queued mutation gives us observable evidence of any later dispatch.
+    let cmd = json!(["/usr/bin/touch", root.join("unexpected")]);
+    writeln!(
+        input,
+        "{}",
+        call(2, "simbox_shrink", json!({"trace":"trace", "cmd":cmd}))
+    )?;
+    for id in 3..6 {
+        writeln!(input, "{}", ping(id))?;
+    }
+    Ok(())
+}
+
+fn block_writer(child: &mut Child) -> TestResult {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    writeln!(
+        child.stdin.as_mut().ok_or("missing stdin")?,
+        "{}",
+        ping("x".repeat(512 * 1024))
+    )?;
+    // Wait for a partial frame without consuming any of it.
+    let mut fds = [PollFd::new(
+        child.stdout.as_ref().ok_or("missing stdout")?,
+        PollFlags::IN,
+    )];
+    assert_eq!(
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 3,
+                tv_nsec: 0
+            })
+        )?,
+        1
+    );
+    assert!(fds[0].revents().contains(PollFlags::IN));
+    Ok(())
+}
+
+fn assert_shutdown(mut child: Child, pid: u32, root: &Path) -> TestResult {
+    // Keep stdin open and do not drain stdout, even while waiting for exit.
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(3) {
+            drop(child.stdout.take());
+            drop(child.stdin.take());
+            let _ = child.wait();
+            return Err("MCP server did not shut down after output failure".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(2));
+    assert!(!running(pid)?);
+    assert!(!root.join("unexpected").exists());
+    Ok(())
+}
+
+#[test]
+fn exhausted_reply_queue_exits_with_stdout_unread() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (mut child, pid) = running_shrink(root.path())?;
+    fill_queue(&mut child, root.path())?;
+    block_writer(&mut child)?;
+    // Four overload replies fill the writer queue. The fifth aborts.
+    for id in 6..11 {
+        writeln!(child.stdin.as_mut().ok_or("missing stdin")?, "{}", ping(id))?;
+    }
+    assert_shutdown(child, pid, root.path())
+}
+
+#[test]
+fn broken_stdout_cancels_active_work_without_dispatching_queued_mutation() -> TestResult {
+    for blocked in [true, false] {
+        let root = tempfile::tempdir()?;
+        let (mut child, pid) = running_shrink(root.path())?;
+        fill_queue(&mut child, root.path())?;
+        if blocked {
+            block_writer(&mut child)?;
+        }
+        drop(child.stdout.take());
+        assert_shutdown(child, pid, root.path())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn disconnected_idle_writer_wakes_reader_and_executor() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    let request = call(1, "simbox_shrink", json!({"trace":"trace","cmd":[]}));
+    writeln!(child.stdin.as_mut().ok_or("missing stdin")?, "{request}")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    assert_eq!(common::reply(&mut output)?["id"], 1);
+    drop(output);
+    wait_until(|| matches!(child.try_wait(), Ok(Some(_))))?;
+    assert_eq!(child.wait()?.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn shared_stdio_socket_restores_original_flags_after_input_eof() -> TestResult {
+    use rustix::fs::fcntl_getfl;
+    use std::{
+        net::Shutdown,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    let root = tempfile::tempdir()?;
+    let (mut peer, socket) = UnixStream::pair()?;
+    let initial = fcntl_getfl(&socket)?;
+    peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_simbox"))
+        .arg("mcp")
+        .current_dir(root.path())
+        .env_clear()
+        .env("SIMBOX_HOME", root.path().join("state"))
+        .stdin(OwnedFd::from(socket.try_clone()?))
+        .stdout(OwnedFd::from(socket.try_clone()?))
+        .spawn()?;
+    writeln!(peer, r#"{{"jsonrpc":"2.0","method":"initialize","id":0}}"#)?;
+    writeln!(
+        peer,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )?;
+    writeln!(
+        peer,
+        "{}",
+        call(1, "simbox_shrink", json!({"trace":"trace","cmd":[]}))
+    )?;
+    peer.shutdown(Shutdown::Write)?;
+    let mut output = BufReader::new(peer);
+    assert_eq!(common::reply(&mut output)?["id"], 0);
+    assert_eq!(common::reply(&mut output)?["id"], 1);
+    assert!(child.wait()?.success());
+    assert_eq!(fcntl_getfl(&socket)?, initial);
+    Ok(())
+}
+
+#[test]
+fn blocked_reply_times_out_without_queue_exhaustion() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    // A single oversized reply during startup also has a finite deadline.
+    block_writer(&mut child)?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > Duration::from_secs(8) {
+            drop(child.stdout.take());
+            drop(child.stdin.take());
+            let _ = child.wait();
+            return Err("stdout write deadline was not enforced".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.wait()?.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn overload_never_echoes_invalid_ids_or_envelopes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (mut child, _) = running_shrink(root.path())?;
+    fill_queue(&mut child, root.path())?;
+    let input = child.stdin.as_mut().ok_or("missing stdin")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    for invalid in [
+        ping(json!({"key":"private"})),
+        ping(json!(["private"])),
+        ping(Value::Null),
+        ping(false),
+        ping(json!(1.5)),
+        json!({"jsonrpc":"1.0","method":"ping","id":"private"}),
+        json!({"jsonrpc":"2.0","id":"private"}),
+    ] {
+        writeln!(input, "{invalid}")?;
+        let reply = common::reply(&mut output)?;
+        assert_eq!(
+            reply,
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}})
+        );
+    }
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"ping","id":33,"params":false})
+    )?;
+    let reply = common::reply(&mut output)?;
+    assert_eq!(reply["id"], 33);
+    assert_eq!(reply["error"]["code"], -32602);
+    writeln!(input, "{}", cancel(&json!(2)))?;
+    writeln!(input, "{}", cancel(&json!(1)))?;
+    drop(child.stdin.take());
+    for id in 3..6 {
+        assert_eq!(common::reply(&mut output)?["id"], id);
+    }
+    assert!(child.wait()?.success());
+    assert!(!root.path().join("unexpected").exists());
+    Ok(())
+}
+
+#[test]
+fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (mut child, pid) = running_shrink(root.path())?;
+    let input = child.stdin.as_mut().ok_or("missing stdin")?;
     for id in 2..6 {
         writeln!(
             input,
