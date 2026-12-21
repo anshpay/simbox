@@ -37,8 +37,21 @@ fn nonfinite_values_never_become_null_expectations() -> Test {
 fn numeric_comparisons_are_exact_across_sqlite_storage_classes() -> Test {
     let w = tempdir()?;
     let meta = tempdir()?;
-    Connection::open(w.path().join("x.db"))?;
+    Connection::open(w.path().join("x.db"))?
+        .execute_batch("CREATE TABLE holdings(qty REAL); INSERT INTO holdings VALUES(42)")?;
     for (actual, op, expected, passed) in [
+        ("SUM(qty) FROM holdings", "==", "42", true),
+        ("SUM(qty) FROM holdings", "!=", "42", false),
+        ("SUM(qty) FROM holdings", "<=", "42", true),
+        ("SUM(qty) FROM holdings", ">=", "42", true),
+        ("42", "=", "42.0", true),
+        ("42", "!=", "42.5", true),
+        ("-0.0", "==", "0", true),
+        ("NULL", "==", "0", false),
+        ("NULL", "!=", "0.0", true),
+        ("CAST(42 AS TEXT)", "==", "42", false),
+        ("9007199254740993", "==", "9007199254740992.0", false),
+        ("9007199254740992.0", "!=", "9007199254740993", true),
         ("9007199254740993", "<=", "9007199254740992.0", false),
         ("9007199254740992.0", "<", "9007199254740993", true),
         ("-9007199254740993", ">=", "-9007199254740992.0", false),

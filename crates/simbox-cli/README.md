@@ -46,7 +46,11 @@ Each program gets an independent copy of the same starting directory as its work
 
 **Run only trusted commands and connect only trusted local MCP clients.** Scratch copies isolate files in the working directory. Commands retain the caller's host, network and environment access. No OS sandbox or virtual clock is implied. Use quiescent worlds outside the scratch directory at `$SIMBOX_HOME/verify` (default `~/.local/share/simbox/verify`). Results can include actual row and field values. Keep private data out of shared logs.
 
-The differ walks paths in lexical order. It compares SQLite tables, column definitions, key order, index metadata, foreign keys and rows by declared primary key or rowid. A NULL primary key fails closed. It reads committed WAL state in a private copy. It does not prove equivalence of arbitrary trigger, view or SQL expression definitions. JSON, TOML, XML preferences and XML or binary plists compare by typed fields. Ordered arrays retain their order. Other files compare by SHA-256. Symlinks and special files are rejected.
+The differ walks paths in lexical order. It compares SQLite tables, column order and definitions (including collation), key order, index metadata, foreign keys (including deferrability and initial timing) and rows by declared primary key or rowid. A NULL primary key fails closed. It reads committed WAL state in a private copy.
+
+For triggers, views and `CHECK` expressions, the differ fingerprints SQL tokens. It ignores comments, spacing between tokens, keyword case and ordinary identifier quoting. String literals retain their case and spacing. Other SQL rewrites can compare unequal even when they produce the same result. A database may contain up to 16,384 triggers and views combined, with at most 16 MiB of combined definitions.
+
+JSON, TOML, XML preferences and XML or binary plists compare by typed fields. Ordered arrays retain their order. Other files compare by SHA-256. Symlinks and special files are rejected.
 
 JSON inputs reject duplicate keys, including equivalent Unicode escapes. Each document is limited to 250,000 opening brackets, opening braces and commas outside strings in total.
 
@@ -107,7 +111,7 @@ backend = "backend.json"
 participants = ["phone.json", "tablet.json"]
 ```
 
-Preservation uses `--before` or the initial `--from` world. New rows, columns and preference keys are allowed. Set `ids_only = true` to allow edits to non-key fields. Queries must be single, read-only scalar statements. Numeric comparisons accept `==`, `!=`, `<`, `>`, `<=` and `>=`. Equality is the default. Verification stops at the first failed invariant.
+Preservation uses `--before` or the initial `--from` world. New rows, columns and preference keys are allowed. Set `ids_only = true` to allow edits to non-key fields. Queries must be single, read-only scalar statements. Numeric comparisons accept `==`, `!=`, `<`, `>`, `<=` and `>=`. Equality is the default. SQLite scalar assertions compare integers and reals by numeric value, so `42.0` equals `42`. Text and NULL stay distinct from numbers. Snapshot row comparisons retain storage classes. Verification stops at the first failed invariant.
 
 Snapshot receipts use the observed world digest for `candidate_sha256` and have no executed seeds. Command receipts bind argv, the executable and regular-file arguments, and list the actual seed. A world digest covers the ordered directory and file paths and raw file hashes. Semantically equivalent outputs can have different byte digests. Receipts identify inputs and outcomes without claiming a signature, full dependency closure or hardware attestation.
 

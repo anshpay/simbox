@@ -56,8 +56,10 @@ fn compare(op: Op, expected: &Value, actual: &Value) -> Result<bool> {
         },
     };
     Ok(match op {
-        Op::Eq => actual == expected,
-        Op::Ne => actual != expected,
+        Op::Eq | Op::Ne => {
+            let equal = order.map_or_else(|| actual == expected, Ordering::is_eq);
+            equal == matches!(op, Op::Eq)
+        }
         op => {
             let cmp =
                 order.ok_or_else(|| invalid("relational operators require numeric scalars"))?;

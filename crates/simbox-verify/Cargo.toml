@@ -19,6 +19,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = { version = "0.11", default-features = false }
+sqlite3-parser = "0.17"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
