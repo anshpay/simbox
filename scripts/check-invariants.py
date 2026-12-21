@@ -19,12 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # One fingerprint per legacy occurrence. Delete the reported stale ID when fixing it.
 LEGACY = """
-crates/simbox-cli/src/lib.rs suppression 6eb000d373
+crates/simbox-cli/src/lib.rs suppression c85e15acbf
 crates/simbox-cli/tests/mcp.rs sleep 62c481cd71 a538ddfda7 be28457b76
-crates/simbox-kernel/src/lib.rs suppression 4d9ab4f873
-crates/simbox-kernel/tests/stateful.rs suppression 3e5bf6a30f
-crates/simbox-world/src/drivers/android.rs suppression 2a5780fb24 25d0a1a73f
-crates/simbox-world/src/drivers/x86sim.rs suppression 940a47d136
+crates/simbox-kernel/src/lib.rs suppression fbfa486fa3
+crates/simbox-kernel/tests/stateful.rs suppression 15e08b4aef
+crates/simbox-verify/src/runner.rs sleep 7311f97a08
+crates/simbox-world/src/drivers/android.rs sleep f04b8e25e8
+crates/simbox-world/src/drivers/android.rs suppression acc8eedb6d acc8eedb6d
+crates/simbox-world/src/drivers/android/quick_boot_tests.rs sleep d9fb70093b
+crates/simbox-world/src/drivers/x86sim.rs suppression 4298db5f2a
+crates/simbox-world/src/multi.rs sleep 8db47006cd
+crates/simbox-world/src/world/gates.rs sleep df6ece1136 aaaa63e86f
 crates/simbox-world/tests/common/android_quick_boot.rs sleep 1692a5f49e
 crates/simbox-world/tests/driver_x86sim.rs sleep ca927b3443 35973efb68 b5a6c806a4 f9e2cce71e
 crates/simbox-world/tests/driver_x86sim.rs sleep ef200115a8 5f089e5aa8 2a6376495d a7a5b794d7
@@ -146,7 +151,39 @@ SUPPRESSION = re.compile(
 )
 
 
-def python_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
+def python_calls(
+    node: ast.AST, aliases: dict[str, str], enclosing: dict[str, str]
+) -> Iterator[tuple[ast.Call, str]]:
+    if isinstance(node, ast.Import):
+        for name in node.names:
+            root = name.name.split(".")[0]
+            aliases[name.asname or root] = name.name if name.asname else root
+    elif isinstance(node, ast.ImportFrom):
+        for name in node.names:
+            aliases[name.asname or name.name] = f"{'.' * node.level}{node.module}.{name.name}"
+    elif isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            module = func.value.id
+            yield node, f"{aliases.get(module, module)}.{func.attr}"
+        elif isinstance(func, ast.Name):
+            yield node, aliases.get(func.id, "")
+
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        # Class bindings are visible in the class body, but methods close over its parent.
+        local = enclosing.copy()
+        outer = enclosing if isinstance(node, ast.ClassDef) else local
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):
+                yield from python_calls(child, local, outer)
+            else:
+                yield from python_calls(child, aliases, enclosing)
+    else:
+        for child in ast.iter_child_nodes(node):
+            yield from python_calls(child, aliases, enclosing)
+
+
+def python_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type != tokenize.COMMENT:
             continue
@@ -154,52 +191,77 @@ def python_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
         for i, match in enumerate(matches):
             end = matches[i + 1].start() if i + 1 < len(matches) else len(token.string)
             if not re.search(r"[a-zA-Z]{2}", token.string[match.end() : end]):
-                yield token.start[0], "suppression"
+                yield token.start[0], "suppression", token.line.strip()
 
+    lines = source.split("\n")
     tree = ast.parse(source, filename=str(path))
-    aliases = {}
-    calls = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            calls.append(node)
-        elif isinstance(node, ast.Import):
-            for name in node.names:
-                aliases[name.asname or name.name] = name.name
-        elif isinstance(node, ast.ImportFrom) and node.module in {"time", "subprocess", "os"}:
-            for name in node.names:
-                aliases[name.asname or name.name] = f"{node.module}.{name.name}"
-
-    for call in calls:
-        func = call.func
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            module = func.value.id
-            target = f"{aliases.get(module, module)}.{func.attr}"
-        elif isinstance(func, ast.Name):
-            target = aliases.get(func.id, "")
-        else:
+    aliases: dict[str, str] = {}
+    for call, target in python_calls(tree, aliases, aliases):
+        if target not in {"time.sleep", "os.system"} and not target.startswith("subprocess."):
             continue
+        statement = (
+            lines[call.lineno - 1].strip() if call.lineno == call.end_lineno else ast.unparse(call)
+        )
         if target == "time.sleep" and "tests" in path.parts:
-            yield call.lineno, "sleep"
+            yield call.lineno, "sleep", statement
         if target == "os.system":
-            yield call.lineno, "os.system"
+            yield call.lineno, "os.system", statement
         if not target.startswith("subprocess."):
             continue
         kwargs = {kw.arg: kw.value for kw in call.keywords}
         shell = kwargs.get("shell")
         if isinstance(shell, ast.Constant) and shell.value is True:
-            yield call.lineno, "shell=True"
-        if target in {"subprocess.run", "subprocess.check_call", "subprocess.check_output"} and (
-            path.is_relative_to("src/simbox") or path.is_relative_to("simbox")
-        ):
+            yield call.lineno, "shell=True", statement
+        if target in {
+            "subprocess.call",
+            "subprocess.run",
+            "subprocess.check_call",
+            "subprocess.check_output",
+        } and (path.is_relative_to("src/simbox") or path.is_relative_to("simbox")):
             timeout = kwargs.get("timeout")
             if timeout is None or (isinstance(timeout, ast.Constant) and timeout.value is None):
-                yield call.lineno, "missing-timeout"
+                yield call.lineno, "missing-timeout", statement
 
 
-RUST_LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:[^"\\]|\\.)*"', re.S)
+RUST_LITERAL = re.compile(
+    r"//[^\n]*|/\*.*?\*/|'(?:[^'\\\n]|\\.)'|" r'\bb?r(#*)".*?"\1|"(?:[^"\\]|\\.)*"',
+    re.S,
+)
 
 
-def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
+def closing_offset(code: str, start: int, delimiters: str) -> int:
+    depth = 0
+    for token in re.compile(f"[{delimiters}]").finditer(code, start):
+        depth += 1 if token[0] == delimiters[0] else -1
+        if depth == 0:
+            return token.end()
+    return len(code)
+
+
+def rust_test_file(path: Path) -> bool:
+    if "tests" in path.parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+        return True
+    module = path.parent.name if path.name == "mod.rs" else path.stem
+    directory = path.parent.parent if path.name == "mod.rs" else path.parent
+    parents = [directory / "mod.rs", directory.parent / f"{directory.name}.rs"]
+    if directory.name == "src":
+        parents = [directory / "lib.rs", directory / "main.rs"]
+    declaration = rf"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*mod\s+{re.escape(module)}\s*;"
+    for parent in parents:
+        file = ROOT / parent
+        if not file.is_file() or file.is_symlink():
+            continue
+        if re.search(declaration, RUST_LITERAL.sub(" ", file.read_text(encoding="utf-8"))):
+            return True
+    return False
+
+
+def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
+    for attr in re.finditer(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]\s*[^;{]*\{", code):
+        yield attr.start(), closing_offset(code, attr.end() - 1, "{}")
+
+
+def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
     # Preserve offsets so we can inspect reasons in the original text.
     code = RUST_LITERAL.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
     lines = source.split("\n")
@@ -210,10 +272,18 @@ def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
         if re.search(r'\breason\s*=\s*"[^"]*\w', source[attr.start() : attr.end()]):
             continue
         if not any(re.match(r"(?://|/\*).*?[a-zA-Z]{2}", s) for s in (above, after)):
-            yield line, "suppression"
-    if "tests" in path.parts:
-        for match in re.finditer(r"\bthread\s*::\s*sleep\s*\(", code):
-            yield code.count("\n", 0, match.start()) + 1, "sleep"
+            yield line, "suppression", " ".join(attr[0].split())
+    sleeps = list(re.finditer(r"\bthread\s*::\s*sleep\s*\(", code))
+    if not sleeps:
+        return
+    tests = rust_test_file(path) or bool(re.search(r"#!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", code))
+    ranges = [] if tests else list(rust_test_ranges(code))
+    for match in sleeps:
+        if tests or any(start <= match.start() < end for start, end in ranges):
+            end = closing_offset(code, match.end() - 1, "()")
+            line = code.count("\n", 0, match.start()) + 1
+            call = source[match.start() : end]
+            yield line, "sleep", " ".join(call.split()) if "\n" in call else lines[line - 1].strip()
 
 
 def sources() -> Iterator[Path]:
@@ -237,7 +307,7 @@ def findings() -> Iterator[tuple[str, str, str, int]]:
         source = (ROOT / path).read_text(encoding="utf-8")
         check = python_issues if path.suffix == ".py" else rust_issues
         lines = source.split("\n")
-        for line, rule in check(path, source):
+        for line, rule, statement in check(path, source):
             context = next(
                 (
                     s.strip()
@@ -246,9 +316,11 @@ def findings() -> Iterator[tuple[str, str, str, int]]:
                 ),
                 "",
             )
-            key = f"{context}\n{lines[line - 1].strip()}"
-            if path.suffix == ".rs" and rule == "suppression" and line < len(lines):
-                key += lines[line]
+            key = (
+                statement
+                if path.suffix == ".rs" and rule == "suppression"
+                else f"{context}\n{statement}"
+            )
             fingerprint = hashlib.sha256(key.encode()).hexdigest()[:10]
             yield str(path), rule, fingerprint, line
 
