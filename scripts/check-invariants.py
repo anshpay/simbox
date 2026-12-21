@@ -224,6 +224,29 @@ def bind_import(node: ast.Import | ast.ImportFrom, bindings: Bindings) -> None:
             bindings[name.asname or name.name] = {f"{'.' * node.level}{node.module}.{name.name}"}
 
 
+def call_targets(func: ast.expr, bindings: Bindings) -> set[str]:
+    if isinstance(func, ast.Name):
+        return bindings.get(func.id, {func.id})
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        module = func.value.id
+        return {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
+    return set()
+
+
+def suppresses(expr: ast.expr, bindings: Bindings) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    if isinstance(expr.func, ast.Attribute) and expr.func.attr in {
+        "assertRaises",
+        "assertRaisesRegex",
+    }:
+        return True
+    return bool(
+        call_targets(expr.func, bindings)
+        & {"suppress", "contextlib.suppress", "pytest.raises", "assertRaises", "assertRaisesRegex"}
+    )
+
+
 def python_calls(
     scope: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
     enclosing: dict[str, set[str]],
@@ -316,19 +339,14 @@ def python_calls(
                 return stopped
             pending = exits[start:]
             del exits[start:]
-            states = [state for _, state in pending]
-            if not stopped:
-                states.append(bindings)
-            # Inspect finally once, then apply its changes to each pending exit separately.
-            incoming = merge([*snapshots, *states])
-            final = incoming.copy()
-            if (yield from block(node.finalbody, final)):
+            # Exceptional paths also reach finally, but cannot resume after the try.
+            incoming = merge([*snapshots, *(state for _, state in pending), bindings])
+            if (stopped or incoming != bindings) and (yield from block(node.finalbody, incoming)):
                 return True
-            changes = {k: v for k, v in final.items() if v != incoming.get(k)}
-            for state in states:
-                state.update(changes)
-            exits.extend(pending)
-            return stopped
+            for end, state in pending:
+                if not (yield from block(node.finalbody, state)):
+                    exits.append((end, state))
+            return stopped or (yield from block(node.finalbody, bindings))
         if isinstance(node, ast.Match):
             yield from visit(node.subject, bindings)
             paths: list[list[ast.AST]] = [[case] for case in node.cases]
@@ -346,14 +364,11 @@ def python_calls(
             bindings[node.rest] = set()
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             bind_import(node, bindings)
-        elif isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                module = func.value.id
-                yield node, {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
-            elif isinstance(func, ast.Name):
-                yield node, bindings.get(func.id, set())
+        elif isinstance(node, ast.Call) and (callees := call_targets(node.func, bindings)):
+            yield node, callees
         if isinstance(node, (ast.With, ast.AsyncWith)):
+            if not any(suppresses(item.context_expr, bindings) for item in node.items):
+                return (yield from block(ast.iter_child_nodes(node), bindings))
             # __exit__ can suppress even a failure while evaluating a return value.
             protected.append([bindings.copy()])
             yield from block(ast.iter_child_nodes(node), bindings)
@@ -515,7 +530,7 @@ def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str
         head = "".join(expr[:brace].split())
         yield from rust_use_paths(f"{prefix}{head}", expr[brace:], level + 1)
         return
-    if match := re.fullmatch(r"((?:\w+\s*::\s*)*\w+)(?:\s+as\s+(\w+))?", expr):
+    if match := re.fullmatch(r"((?:\w+\s*::\s*)*(?:\w+|\*))(?:\s+as\s+(\w+))?", expr):
         full = f"{prefix}{''.join(match[1].split())}"
         full = full.removesuffix("::self")
         leaf = full.rsplit("::", 1)[-1]
@@ -529,7 +544,9 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
 
     # Rust use items apply throughout their block, but not in child modules.
     scope: ChainMap[str, str] = ChainMap()
+    modules = [scope]
     parents = []
+    imports = []
     calls = []
     for token in re.finditer(
         r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
@@ -539,16 +556,38 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     ):
         if items := token["items"]:
             for full, alias in rust_use_paths("", items):
-                scope[alias] = full
+                if not full.startswith(("super::", "self::")):
+                    scope[alias] = full
+                    continue
+                parts = full.split("::")
+                depth = len(modules) - 1
+                while parts and parts[0] in {"self", "super"}:
+                    if parts.pop(0) == "super":
+                        depth -= 1
+                if parts and depth >= 0:
+                    imports.append((depth, scope, modules[depth], parts, alias))
         elif token["module"] or token[0] == "{":
             parents.append(scope)
-            scope = ChainMap() if token["module"] else scope.new_child()
+            if token["module"]:
+                scope = ChainMap()
+                modules.append(scope)
+            else:
+                scope = scope.new_child()
         elif token[0] == "}" and parents:
+            if scope is modules[-1]:
+                modules.pop()
             scope = parents.pop()
         elif token["fn"]:
             scope[token["fn"]] = ""
         elif token["call"]:
             calls.append((token, scope))
+    # Resolve parents first, including use items declared after the child module.
+    for _, dest, origin, parts, alias in sorted(imports, key=lambda item: item[0]):
+        if parts == ["*"]:
+            for name, target in origin.items():
+                dest.maps[0].setdefault(name, target)
+        else:
+            dest[alias] = "::".join([origin.get(parts[0], ""), *parts[1:]])
     for call, bindings in calls:
         name = call["call"]
         if call["sleep"]:
