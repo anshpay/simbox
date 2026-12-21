@@ -122,10 +122,13 @@ impl PinnedSpec {
         let bytes = read(path)?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
         check_pin("spec", &expected, &sha256)?;
-        let spec: Spec = toml::from_str(
-            std::str::from_utf8(&bytes).map_err(|_| invalid("invalid spec encoding"))?,
-        )
-        .map_err(|e| invalid(format!("invalid simspec: {e}")))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid spec encoding"))?;
+        let spec: Spec = toml::from_str(text).map_err(|e| {
+            invalid(format!(
+                "invalid simspec: {}",
+                crate::config::toml_error(text, &e)
+            ))
+        })?;
         if spec.version != 1 || !(1..=256).contains(&spec.invariants.len()) {
             return Err(invalid("expected version = 1 and 1..256 [[invariants]]"));
         }

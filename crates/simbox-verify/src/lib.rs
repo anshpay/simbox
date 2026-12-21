@@ -14,6 +14,7 @@ mod sqlite;
 mod world;
 
 pub use json::parse_json;
+pub use runner::with_cancellation;
 pub use world::{file_sha256, read_json, world_sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +38,17 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
+}
+
+/// Reject parent traversal before resolving a tool input or history entry.
+pub fn check_path(path: &std::path::Path) -> Result<()> {
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(invalid("use a path without parent components"));
+    }
+    Ok(())
 }
 
 pub mod session;

@@ -10,13 +10,32 @@ pub(crate) fn supported(name: &str) -> bool {
     )
 }
 
+// Display includes a source excerpt, which may be unrelated private data.
+pub(crate) fn toml_error(text: &str, err: &toml::de::Error) -> String {
+    let Some(prefix) = err.span().and_then(|span| text.get(..span.start)) else {
+        return err.message().to_owned();
+    };
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .chars()
+        .count()
+        + 1;
+    format!(
+        "TOML parse error at line {line}, column {column}: {}",
+        err.message()
+    )
+}
+
 pub(crate) fn load(path: &Path) -> Result<Value> {
     let bytes = read(path)?;
     let text = || std::str::from_utf8(&bytes).map_err(|_| invalid("invalid UTF-8"));
     match path.extension().and_then(|s| s.to_str()) {
         Some("json") => crate::parse_json(&bytes),
         Some("toml") => {
-            let v: toml::Value = toml::from_str(text()?).map_err(|e| invalid(e.to_string()))?;
+            let text = text()?;
+            let v: toml::Value = toml::from_str(text).map_err(|e| invalid(toml_error(text, &e)))?;
             toml_value(v)
         }
         Some("plist") => plist_value(

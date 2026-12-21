@@ -3,7 +3,10 @@ use super::{Action, Rule};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use simbox_verify::{Error, session::Session};
-use std::io::{self, BufRead, Read, Write};
+use std::{io, path::Path};
+
+mod stdio;
+pub use stdio::serve;
 
 const MAX_LINE: u64 = 1024 * 1024;
 const VERSION: &str = "2025-11-25";
@@ -16,8 +19,26 @@ fn tools() -> Value {
     let steps = json!({"type":"array","items":step});
     let policy = json!({"type":"object","additionalProperties":false,
         "properties":{"deny":steps,"require_apple_hardware_for":steps}});
-    let identity = json!({"type":"object","description":"Exact identity object from driver_devices, including transport_id on Android.",
-        "required":["kind"],"properties":{"kind":{"enum":["android","x86_sim","core_simulator"]}}});
+    let segment = json!({"type":"string","maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]*$","not":{"pattern":"[.][.]"}});
+    let uuid =
+        json!({"type":"string","pattern":"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"});
+    let identity = json!({
+        "type":"object","description":"Exact identity object from driver_devices. Preserve transport_id when available.",
+        "oneOf":[
+            {"type":"object","additionalProperties":false,
+                "required":["kind","avd_name","serial"],
+                "properties":{"kind":{"const":"android"},"avd_name":segment,
+                    "serial":{"type":"string","pattern":"^emulator-[0-9]+$"},
+                    "transport_id":{"type":["string","null"],"pattern":"^[0-9]+$"}}},
+            {"type":"object","additionalProperties":false,
+                "required":["kind","device_name","uuid","device_dir"],
+                "properties":{"kind":{"const":"x86_sim"},"device_name":segment,"uuid":uuid,
+                    "device_dir":{"type":"string","pattern":"^/","description":"Absolute device directory without parent components."}}},
+            {"type":"object","additionalProperties":false,
+                "required":["kind","device_name","udid"],
+                "properties":{"kind":{"const":"core_simulator"},"device_name":segment,"udid":uuid}}
+        ]
+    });
     let argv = json!({"type":"array","items":{"type":"string"},"minItems":1});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -179,6 +200,34 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| e.to_string())
 }
 
+// Validate every supplied path before opening even the first input. Keep
+// path refusals in the tool result, as for world_snap.
+fn validate_paths(args: &Value) -> simbox_verify::Result<()> {
+    for key in [
+        "world", "label", "world_a", "world_b", "before", "spec", "from", "trace", "history",
+    ] {
+        if let Some(path) = args[key].as_str() {
+            simbox_verify::check_path(Path::new(path))?;
+        }
+    }
+    if let Some(path) = args["identity"]["device_dir"].as_str() {
+        simbox_verify::check_path(Path::new(path))?;
+    }
+    // Equivalence hashes file arguments as well as the executable. Shrink
+    // resolves only the executable and passes the remaining argv literally.
+    for key in ["old", "new"] {
+        if let Some(argv) = args[key].as_array() {
+            for path in argv.iter().filter_map(Value::as_str) {
+                simbox_verify::check_path(Path::new(path))?;
+            }
+        }
+    }
+    if let Some(program) = args["cmd"][0].as_str() {
+        simbox_verify::check_path(Path::new(program))?;
+    }
+    Ok(())
+}
+
 impl Client {
     fn active(&mut self) -> simbox_verify::Result<&mut Session> {
         self.session
@@ -265,13 +314,23 @@ impl Client {
             | "driver_teardown" | "driver_reconcile" => {
                 let verb = name.trim_start_matches("driver_");
                 let command: super::driver::Driver = parse(json!({(verb):args}))?;
-                command.execute().map(|report| report.data)
+                validate_paths(&args)
+                    .and_then(|()| command.execute())
+                    .map(|report| report.data)
             }
             "world_snap" | "world_fork" | "simbox_verify" | "simbox_diff" | "simbox_equiv"
             | "simbox_shrink" | "simbox_bisect" => {
                 let verb = name.strip_prefix("simbox_").unwrap_or(name);
                 let action: Action = parse(json!({(verb):args}))?;
-                action.execute().map(|report| report.data)
+                if let Action::Shrink { cmd, retries, .. } = &action
+                    && (!(1..=10).contains(retries)
+                        || cmd.first().is_none_or(|s| s.trim().is_empty()))
+                {
+                    return Err("expected a non-empty command and retries in 1..=10".into());
+                }
+                validate_paths(&args)
+                    .and_then(|()| action.execute())
+                    .map(|report| report.data)
             }
             _ => return Err("unknown tool or invalid arguments".into()),
         };
@@ -331,41 +390,5 @@ impl Client {
             _ => return Some(error(id, -32601, "Method not found")),
         };
         Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
-    }
-}
-
-pub fn serve() -> io::Result<()> {
-    let mut client = Client::default();
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = input
-            .by_ref()
-            .take(MAX_LINE + 1)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        let reply = if n as u64 > MAX_LINE {
-            if !line.ends_with(b"\n") {
-                input.skip_until(b'\n')?;
-            }
-            Some(error(&Value::Null, -32600, "Request exceeds 1 MiB"))
-        } else {
-            match simbox_verify::parse_json(&line) {
-                Ok(req) => client.respond(req),
-                Err(simbox_verify::Error::Invalid(message)) => {
-                    Some(error(&Value::Null, -32600, &message))
-                }
-                Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-            }
-        };
-        if let Some(reply) = reply {
-            serde_json::to_writer(&mut output, &reply)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
     }
 }

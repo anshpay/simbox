@@ -1,0 +1,336 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn server(root: &Path) -> io::Result<Child> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_simbox"))
+        .arg("mcp")
+        .current_dir(root)
+        .env("SIMBOX_HOME", root.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let input = child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    writeln!(input, r#"{{"jsonrpc":"2.0","method":"initialize","id":0}}"#)?;
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )?;
+    Ok(child)
+}
+
+fn call(id: impl Into<Value>, name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"tools/call","id":id.into(),"params":{"name":name,"arguments":args}})
+}
+
+fn responses(child: Child) -> io::Result<Vec<Value>> {
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let mut rows = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.remove(0)["id"], 0);
+    Ok(rows)
+}
+
+#[test]
+fn oversize_blanks_and_invalid_shrink_do_not_desynchronize_stdio() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    for _ in 0..512 {
+        input.write_all(&[b'x'; 8192])?;
+    }
+    input.write_all(b"\n\n \t\r\n\xff\n")?;
+    for (id, cmd, retries) in [
+        (1, json!([]), 1),
+        (2, json!(["true"]), 0),
+        (3, json!(["true"]), 11),
+        (4, json!([" "]), 1),
+    ] {
+        writeln!(
+            input,
+            "{}",
+            call(
+                id,
+                "simbox_shrink",
+                json!({"trace":"missing","cmd":cmd,"retries":retries})
+            )
+        )?;
+    }
+    write!(input, r#"{{"jsonrpc":"2.0","method":"ping","id":5}}"#)?;
+    let rows = responses(child)?;
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0]["error"]["code"], -32600);
+    assert_eq!(rows[1]["error"]["code"], -32700);
+    for row in &rows[2..6] {
+        assert_eq!(row["error"]["code"], -32602, "{row}");
+    }
+    assert_eq!(rows[6]["id"], 5);
+    Ok(())
+}
+
+#[test]
+fn parent_components_are_refused_before_io_or_device_admission() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    let bad = "a/../b";
+    let mut calls = vec![
+        ("world_snap", json!({"world":bad})),
+        ("world_fork", json!({"label":bad,"digest":"0".repeat(64)})),
+        ("simbox_diff", json!({"world_a":bad,"world_b":"b"})),
+        ("simbox_diff", json!({"world_a":"a","world_b":bad})),
+        ("simbox_verify", json!({"spec":bad,"world":"w"})),
+        ("simbox_verify", json!({"spec":"s","world":bad})),
+        (
+            "simbox_verify",
+            json!({"spec":"s","world":"w","before":bad}),
+        ),
+        (
+            "simbox_equiv",
+            json!({"from":bad,"old":["true"],"new":["true"]}),
+        ),
+        (
+            "simbox_equiv",
+            json!({"from":"w","spec":bad,"old":["true"],"new":["true"]}),
+        ),
+        (
+            "simbox_equiv",
+            json!({"from":"w","old":[bad],"new":["true"]}),
+        ),
+        (
+            "simbox_equiv",
+            json!({"from":"w","old":["true"],"new":[bad]}),
+        ),
+        (
+            "simbox_equiv",
+            json!({"from":"w","old":["cat",bad],"new":["true"]}),
+        ),
+        ("simbox_shrink", json!({"trace":bad,"cmd":["true"]})),
+        ("simbox_shrink", json!({"trace":"trace","cmd":[bad]})),
+        ("simbox_bisect", json!({"history":bad,"spec":"s"})),
+        ("simbox_bisect", json!({"history":"h","spec":bad})),
+    ];
+    let identity = json!({"kind":"x86_sim","device_name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","device_dir":"/a/../b"});
+    calls.extend([
+        (
+            "driver_capture",
+            json!({"identity":identity,"bundle_id":"org.test"}),
+        ),
+        (
+            "driver_restore",
+            json!({"identity":identity,"bundle_id":"org.test","snapshot_digest":"0".repeat(64)}),
+        ),
+        ("driver_teardown", json!({"identity":identity})),
+        ("driver_reconcile", json!({"identity":identity})),
+    ]);
+    let count = calls.len();
+    for (i, (name, args)) in calls.into_iter().enumerate() {
+        writeln!(input, "{}", call(i + 1, name, args))?;
+    }
+    let rows = responses(child)?;
+    assert_eq!(rows.len(), count);
+    for row in rows {
+        assert_eq!(row["result"]["isError"], true, "{row}");
+        assert!(
+            row["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("parent components"),
+            "{row}"
+        );
+    }
+    assert!(!root.path().join("state").exists());
+    Ok(())
+}
+
+#[test]
+fn bisect_checks_embedded_paths_before_resolving_the_checkpoint() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let starter = simbox_verify::spec::init_spec(&root.path().join("test.simspec"))?;
+    let mut child = server(root.path())?;
+    for (id, checkpoint, world) in [(1, "../checkpoint", "world"), (2, "missing", "../world")] {
+        let history = format!("history-{id}.json");
+        fs::write(root.path().join(&history), json!({
+            "checkpoint":checkpoint,"checkpoint_sha256":"0".repeat(64),"spec_sha256":starter.spec_sha256,
+            "revisions":[{"revision":"one","artifact_sha256":"0".repeat(64),"world":world}]
+        }).to_string())?;
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "{}",
+            call(
+                id,
+                "simbox_bisect",
+                json!({"history":history,"spec":"test.simspec"})
+            )
+        )?;
+    }
+    let rows = responses(child)?;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row["result"]["structuredContent"]["error"],
+            "use a path without parent components"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_parse_errors_have_locations_without_source_lines() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let spec = root.path().join("bad");
+    fs::write(&spec, "# header\nPRIVATE_CANARY\n")?;
+    fs::write(
+        root.path().join("bad.sha256"),
+        simbox_verify::file_sha256(&spec)?,
+    )?;
+    for world in ["left", "right"] {
+        fs::create_dir(root.path().join(world))?;
+        fs::copy(&spec, root.path().join(world).join("config.toml"))?;
+    }
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    for (id, name, args) in [
+        (
+            4,
+            "simbox_diff",
+            json!({"world_a":"left","world_b":"right"}),
+        ),
+        (1, "simbox_verify", json!({"spec":"bad","world":"w"})),
+        (2, "simbox_bisect", json!({"spec":"bad","history":"h"})),
+        (
+            3,
+            "simbox_equiv",
+            json!({"spec":"bad","from":"w","old":["true"],"new":["true"]}),
+        ),
+    ] {
+        writeln!(input, "{}", call(id, name, args))?;
+    }
+    let rows = responses(child)?;
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert!(!row.to_string().contains("PRIVATE_CANARY"));
+        assert!(
+            row["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("line 2, column"),
+            "{row}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn identity_schemas_match_serde_for_all_four_operations() -> TestResult {
+    use simbox_verify::session::drivers::DeviceIdentity;
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    writeln!(
+        child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","method":"tools/list","id":1}}"#
+    )?;
+    let rows = responses(child)?;
+    let tools = rows[0]["result"]["tools"].as_array().unwrap();
+    for name in [
+        "driver_capture",
+        "driver_restore",
+        "driver_teardown",
+        "driver_reconcile",
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let variants = tool["inputSchema"]["properties"]["identity"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(variants.len(), 3);
+        for example in [
+            json!({"kind":"android","avd_name":"Pixel","serial":"emulator-5554","transport_id":"3"}),
+            json!({"kind":"x86_sim","device_name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","device_dir":"/devices/phone"}),
+            json!({"kind":"core_simulator","device_name":"Phone","udid":"11111111-2222-4333-8444-555555555555"}),
+        ] {
+            serde_json::from_value::<DeviceIdentity>(example.clone())?;
+            let variant = variants
+                .iter()
+                .find(|s| s["properties"]["kind"]["const"] == example["kind"])
+                .unwrap();
+            assert_eq!(variant["additionalProperties"], false);
+            let fields = example.as_object().unwrap();
+            assert_eq!(
+                variant["properties"].as_object().unwrap().len(),
+                fields.len()
+            );
+            for field in fields.keys() {
+                assert!(variant["properties"].get(field).is_some());
+                let mut partial = example.clone();
+                partial.as_object_mut().unwrap().remove(field);
+                assert_eq!(
+                    variant["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(field)),
+                    serde_json::from_value::<DeviceIdentity>(partial).is_err(),
+                    "{name} {field}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_interrupts_active_children_and_preserves_ping() -> TestResult {
+    for (id, name) in [(json!("job"), "simbox_equiv"), (json!(42), "simbox_shrink")] {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("world"))?;
+        fs::write(root.path().join("trace"), "[1]")?;
+        let ready = root.path().join("ready");
+        let cmd = json!([
+            "/bin/sh",
+            "-c",
+            r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 10"#,
+            "sh",
+            ready
+        ]);
+        let args = if name == "simbox_equiv" {
+            json!({"from":"world","old":cmd,"new":["true"]})
+        } else {
+            json!({"trace":"trace","cmd":cmd})
+        };
+        let mut child = server(root.path())?;
+        let input = child.stdin.as_mut().unwrap();
+        writeln!(input, "{}", call(id.clone(), name, args))?;
+        let start = Instant::now();
+        while !ready.exists() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid: u32 = fs::read_to_string(ready)?.trim().parse()?;
+        assert!(pid > 0);
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
+        let start = Instant::now();
+        writeln!(input, "{cancel}")?;
+        writeln!(input, r#"{{"jsonrpc":"2.0","method":"ping","id":9}}"#)?;
+        let rows = responses(child)?;
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(rows, vec![json!({"jsonrpc":"2.0","id":9,"result":{}})]);
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new("/proc").join(pid.to_string()).exists());
+    }
+    Ok(())
+}
