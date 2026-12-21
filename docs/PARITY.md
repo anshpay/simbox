@@ -2,7 +2,7 @@
 
 Simbox ties together local verification, Linux simulators, macOS VMs, team Macs, Android emulators, and physical devices under one CLI and `simbox.toml`.
 
-Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.4.0`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
+Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.4.1`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
 
 > **Apple licensing reminder**
 >
@@ -12,10 +12,15 @@ Every backend has different technical limits — and different Apple licensing r
 
 ## Coordinated snapshots and QEMU replay
 
-These v0.4.0 features are Rust APIs in `simbox-world`. The CLI and MCP tool set is unchanged.
+Coordinated snapshots and replay remain Rust APIs in `simbox-world`. In v0.4.1,
+independent writable forks can change during a snapshot. Participants still need
+to pause. On Linux, the replay child receives `SIGKILL` if its parent dies.
+
+### v0.4.0 Linux evidence
+
 The results below come from x86-64 Linux on 2026-12-21 at
 [`3d0e2811647df719f3c71ab044ceb27d79780b85`](https://github.com/anshpay/simbox/commit/3d0e2811647df719f3c71ab044ceb27d79780b85),
-before the version bump. They cover the additional Linux checks only. The
+before the v0.4.0 version bump. They cover the additional Linux checks only. The
 [proof record](v2/PROOFS.md) lists the bounds and unexecuted deductive checks.
 
 ### Coordinated snapshots
@@ -75,7 +80,7 @@ Introduced in `0.2.0`, Simbox's Rust verification engine (`snap`, `fork`, `chaos
 
 | Distribution | Supported hosts | What's included |
 | --- | --- | --- |
-| **Platform wheel** (`uv tool install simbox==0.4.0`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
+| **Platform wheel** (`uv tool install simbox==0.4.1`) | Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
 | **Standalone binary** (GitHub Releases) | Linux x86-64 (glibc 2.39+), macOS Apple Silicon & Intel | Native verification + MCP without Python |
 | **Universal wheel / local checkout** (`uv tool install .`) | Any Python 3.12+ host (including Linux ARM64, musl, Ubuntu 22.04, Debian 12) | Python mobile & fabric commands only |
 | **CPU & GPU container images** (GHCR) | Linux amd64 & arm64 | Python console & CLI (`simbox`) + native verification (`simbox-v2`) |
@@ -135,7 +140,7 @@ In `0.2.2`, Simbox ships the runnable [offline-expense demo](../examples/offline
 - Contract checks (`examples/offline-expense/check.py`) verify trace minimality, exit-2 errors on malformed inputs, and stale MCP clock rejection (`stale clock value`) with clean recovery.
 - `crates/simbox-cli/tests/release-e2e.sh` reproduces the entire example on fresh wheel installs outside the repo.
 
-**Scope.** This suite covers trusted local commands, paused directories, and a single lost-reply schedule (not concurrent writers, process crashes, or remote devices). Multi-participant worlds, Verus/Anneal proofs, and QEMU `icount`/`rr` time travel (`0.4.0`) are tracked on the [v2 roadmap](v2/ROADMAP.md).
+**Scope.** This suite covers trusted local commands, paused directories, and a single lost-reply schedule (not concurrent writers, process crashes, or remote devices). See the separate [snapshot and replay results](#coordinated-snapshots-and-qemu-replay). [Verus and Anneal](v2/PROOFS.md) remain unexecuted.
 
 ## Tier 1 (v0.3.0 Mobile World Drivers)
 
@@ -155,6 +160,11 @@ Restore requires a stopped x86sim device or a running Android or CoreSimulator d
 Teardown stops the device without deleting it.
 
 ### Android lifecycle and state
+
+In v0.4.1, the Rust driver supports capture after restore. Keep the parent
+checkpoints on the same emulator host. The driver checks the chain before
+restore and rejects chains longer than 16 checkpoints. The v0.3.0 results
+below cover the original lifecycle tests.
 
 Run `v0.3.0-18f912d1ff0e/android` passed 26/26 checks with 0 failures and 0 skips on
 the [same candidate](#tier-0-control). `EvidenceTier::LiveHardware` covers emulator

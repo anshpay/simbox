@@ -1,6 +1,6 @@
 # Roadmap — Simbox: Open Execution Fabric for Mobile & Apple Compute
 
-> **Native release status** — v0.4.0 adds coordinated snapshots and QEMU TCG record/replay to the Rust library. [Linux checks](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) covered crash recovery and a replayable mismatch on a diskless x86 PC. All nine bounded Kani harnesses passed. [Deductive verification](docs/v2/PROOFS.md) remains open because neither Verus nor Anneal ran. The [v2 roadmap](docs/v2/ROADMAP.md) lists the remaining Nightly and Production requirements.
+> **Native release status** — [v0.4.1](CHANGELOG.md#041---2026-12-21) hardens world storage, mobile checkpoints, verification and CLI dispatch. v0.4.0 introduced coordinated snapshots and QEMU TCG record/replay to the Rust library. [Linux checks](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) covered crash recovery and a replayable mismatch on a diskless x86 PC. All nine bounded Kani harnesses passed. [Deductive verification](docs/v2/PROOFS.md) remains open because neither Verus nor Anneal ran. The [v2 roadmap](docs/v2/ROADMAP.md) lists the remaining Nightly and Production requirements.
 >
 > [Mobile evidence](docs/PARITY.md#tier-1-v030-mobile-world-drivers) remains at v0.3.0 for Tier 0 and Android lifecycle and state. Live sign-off is pending for `linux-x86sim` and `mac-native`. The sections below track the Python execution fabric.
 

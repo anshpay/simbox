@@ -26,7 +26,7 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 
 | Guide | What you'll learn |
 | --- | --- |
-| [Command reference](commands.md) | Every native `v0.4.0` and Python `simbox` command and flag. |
+| [Command reference](commands.md) | Every native `v0.4.1` and Python `simbox` command and flag. |
 | [Configuration](configuration.md) | Defaults, environment variables, exit codes, and file locations. |
 | [Troubleshooting](troubleshooting.md) | Quick fixes for install, MCP, simulator, GPU, disk, and VM issues. |
 | [Backend capabilities](PARITY.md) | Honest side-by-side matrix of what every backend supports today. |

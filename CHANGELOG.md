@@ -5,6 +5,17 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-21
+
+### Fixed
+
+- **World storage and replay (#225).** Linux stops QEMU when its parent dies. Replay recovers abandoned staging directories, rejects unknown metadata fields and reports child failures after a disconnect. `MultiWorld` rejects reused operation IDs and tolerates changes, unreadable directories and deep trees in independent writable forks. `WorldStore` rejects hard-linked files and identifies invalid paths in capture errors.
+- **Android (#226).** Quick Boot can capture a new checkpoint after restore and validates its local parent chain. Failed saves clean up the reserved checkpoint. Diagnostics distinguish lease contention before mutation, an already clean slot and missing console credentials.
+- **MCP (#227).** The server bounds stdin frames, skips blank lines, rejects parent path components and keeps source lines out of TOML errors. Cancellation stops active child commands. Driver schemas specify identity fields by driver, and `simbox_shrink` checks the command and retry count before file access.
+- **SQLite (#228).** `diff` and `equiv` compare triggers, views, column order, collations, `CHECK` constraints and foreign-key deferral timing. Numeric assertions agree on equal integer and real values such as `42` and `42.0`.
+- **HTTP and traces (#229).** Equivalent decimal spellings compare equally in JSON and TOML and produce the same fallback HTTP operation identity. Transcript diffs detect acknowledgement changes. Only `2xx` responses consume the `drop_after_commit` budget. `shrink` accepts its own empty trace output.
+- **CLI (#230).** Mixed Python and Rust installs handle global logging flags, command help and missing `.simspec` or world arguments. Help documents exit codes, Bash, Zsh and Fish completions include native commands and the changelog links to the correct parity section. Driver routing preserves refusal reasons and probes no longer report success with zero ready drivers. `fork`, `diff`, `equiv --from` and `verify --world` accept store digests and sealed `.simworld` paths. Forks and comparison copies are writable. Unix file-size limits produce structured errors with `--json`, and `recover-staging` removes abandoned work.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
@@ -206,6 +217,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.4.1]: https://github.com/anshpay/simbox/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/anshpay/simbox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/anshpay/simbox/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/anshpay/simbox/compare/v0.2.1...v0.2.2
