@@ -1,0 +1,282 @@
+"""Check repository invariants in tracked and new, non-ignored sources."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tokenize
+from collections import Counter
+from collections.abc import Iterator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# One fingerprint per legacy occurrence. Delete the reported stale ID when fixing it.
+LEGACY = """
+crates/simbox-cli/src/lib.rs suppression 6eb000d373
+crates/simbox-cli/tests/mcp.rs sleep 62c481cd71 a538ddfda7 be28457b76
+crates/simbox-kernel/src/lib.rs suppression 4d9ab4f873
+crates/simbox-kernel/tests/stateful.rs suppression 3e5bf6a30f
+crates/simbox-world/src/drivers/android.rs suppression 2a5780fb24 25d0a1a73f
+crates/simbox-world/src/drivers/x86sim.rs suppression 940a47d136
+crates/simbox-world/tests/common/android_quick_boot.rs sleep 1692a5f49e
+crates/simbox-world/tests/driver_x86sim.rs sleep ca927b3443 35973efb68 b5a6c806a4 f9e2cce71e
+crates/simbox-world/tests/driver_x86sim.rs sleep ef200115a8 5f089e5aa8 2a6376495d a7a5b794d7
+crates/simbox-world/tests/drivers_core.rs sleep 8bddf5bf75 401620c440
+crates/simbox-world/tests/multi_participant.rs sleep a279f8fecd 935c41bce8 8a6e07ad8f 069c1fbd62
+crates/simbox-world/tests/qemu_rr.rs sleep 2161ae629b d513220f8c d513220f8c d513220f8c
+src/simbox/_png.py suppression da3e3584bc
+src/simbox/cli/iphone.py missing-timeout de681c3c3f
+src/simbox/config.py suppression ade8871bf2
+src/simbox/deploy/onboarding.py suppression 193d9cf143
+src/simbox/engine/source_build.py suppression a133d698ef
+src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
+src/simbox/fabric/sweep.py suppression 62a8591232
+src/simbox/fabric/verify.py suppression dbc606ae91
+src/simbox/logging_setup.py suppression 9f8b3c7708
+src/simbox/native/client.py missing-timeout 60693a6c70
+src/simbox/native/client.py suppression 1ac2e002d6
+src/simbox/native/models.py missing-timeout 22966b5a2a
+src/simbox/smoke.py suppression e8c7b5ff9f
+src/simbox/turbo/pool.py suppression 0774d94295
+tests/test_benchmark.py suppression 053934e145 a693fc2bdd d753c3f183
+tests/test_cli.py suppression 19051f575b
+tests/test_cli_hardening_track6.py suppression b4482a4653 d3ad14399d
+tests/test_core.py sleep cbc35c6cab
+tests/test_core.py suppression 888e1406ed 9f78e0b840 d2cbfc83f7 0aec295307
+tests/test_deploy.py sleep 1b42a74ec8 d449f596ba
+tests/test_deploy_mesh.py sleep b8d5bc8d28 834616e149
+tests/test_deploy_mesh.py suppression a9e75e37c0
+tests/test_deploy_mesh_server.py sleep 2f67ed2717
+tests/test_deploy_mesh_worker.py sleep 80c1fa8663
+tests/test_deploy_mesh_worker.py suppression 6433d9dcd1
+tests/test_doctor.py suppression a7b81a0289
+tests/test_engine_source_build.py suppression c1daa2c481 e63ddd636b 7647fa4e29 2a71f4547f 1bc966da69
+tests/test_engine_source_build.py suppression 59b24c3ada
+tests/test_fabric_cas_transfer.py suppression d0fcfb9258 a70d40e059 101d42e423 a004aea32b f8ae7a12b0
+tests/test_fabric_driver_android.py sleep 3ba808dc4d 644c85cf3e 9ba16f42e3
+tests/test_fabric_driver_android.py suppression d9a430297e db36635a81 d73d6ed23a 615b682bec
+tests/test_fabric_driver_android.py suppression cf574ff702 a126c1fb3e 6e049ec570 86abeceb7c
+tests/test_fabric_driver_contracts.py suppression 7d9a8c93f4 7d9a8c93f4 b2d76ddd19 8c5aec018f
+tests/test_fabric_driver_contracts.py suppression 86481125e5 86481125e5 8f9a3e791a 8f9a3e791a
+tests/test_fabric_driver_contracts.py suppression 8f9a3e791a 8f9a3e791a 8f9a3e791a
+tests/test_fabric_driver_physical_ios.py suppression 18d3a63ed6 6c1b053352 c22032e5a9
+tests/test_fabric_driver_tart.py sleep 7df44ad5a8 cbc132dad6 db2dd273ed
+tests/test_fabric_driver_tart.py suppression 42edabdb6a b91649497d 5d468b7c81 5024f66f02 47156b3444
+tests/test_fabric_driver_tart.py suppression 7dca02d8ef
+tests/test_fabric_drivers_linux.py suppression 7c171a7401 73b4fad92f cd013657a9 81180c9fb5
+tests/test_fabric_drivers_linux.py suppression 89b31c8f38 cdf7699369 689d2f32a6 fff5976558
+tests/test_fabric_drivers_linux.py suppression a2c5f463ee 82ada4611b 52bafa708a 52bafa708a
+tests/test_fabric_drivers_linux.py suppression b9056163b4 a1a6cf3df4 7655999dc7 baa934fc96
+tests/test_fabric_drivers_linux.py suppression b3af07edd6 048ea4783c 4abd1cd4b1 f7a59c1dc2
+tests/test_fabric_drivers_linux.py suppression 16c356bcfe 6cbc9dc6fe
+tests/test_fabric_hardening_track4.py suppression a079ee9c5a 0f881c59eb 8479a17b6f 25e12f7718
+tests/test_fabric_mesh_protocol.py suppression 5e8e63eb77 adf9975825 b6fbc84316 7cdd0a7815
+tests/test_fabric_models.py sleep 2b3e53fa4f
+tests/test_fabric_models.py suppression ece3a4fca5 893c0cb0db 5a26d9c4f6 a99184f35a 126d0debc7
+tests/test_fabric_models.py suppression f66095bfe0 f004a940b9
+tests/test_fabric_remote_mesh.py suppression 2ef42bdf14 268dc9ee28
+tests/test_fabric_router.py suppression da5fd80c73 bf5ffee47d ed08da271f bd82d5ee97
+tests/test_fabric_runner_and_verify.py sleep 950ffc9e6d
+tests/test_fabric_runner_and_verify.py suppression ec48632866 56524ef1aa
+tests/test_fabric_simstate.py suppression 6cca11a6b5 e508d9dba7 d2d8dc7781 e508d9dba7 6cca11a6b5
+tests/test_fabric_simstate.py suppression e508d9dba7
+tests/test_fabric_simtrace.py suppression ced7bb48de 4b1ccc6e6a 74a3d8de79 4b70f231a9 3c83fe2f78
+tests/test_fabric_sweep.py sleep 7948e9304d
+tests/test_fabric_sweep.py suppression 3fc881122b d33f08e776 95a7b3a5b6 136774950a 277b25892e
+tests/test_fabric_sweep.py suppression 573e20c293 a3203b039e c932612501 8c1fdd8ce7 72914ab206
+tests/test_fabric_sweep.py suppression a3203b039e a3203b039e e160d5d2f0 03d13322eb facdd4b208
+tests/test_fabric_sweep.py suppression a3203b039e 09d16e750b d0a06819bc a3203b039e dc5da4f7d7
+tests/test_fabric_sweep.py suppression b61e2eb1f8 eb49fda156 766e82842b b09108afad
+tests/test_fabric_topology.py suppression 63357c927d b7b2eff653 e2e760e15e 5606e5b784 111f9c673a
+tests/test_fabric_topology.py suppression 111f9c673a d8cfd176a6
+tests/test_fabric_visual_diff.py suppression 5f4dc8d3a3 5f4dc8d3a3 4ea34583be 628cead82e
+tests/test_fabric_warm_pool.py sleep 6bbc3abc7e 05dbfaa5fc f5a8130b3e f38c13b266
+tests/test_fabric_warm_pool.py suppression 8230eec8ae baa934fc96 65449e7aa4 baa934fc96 65449e7aa4
+tests/test_fabric_warm_pool.py suppression e22afb8104 e88cf9af19
+tests/test_guest_scripts.py sleep 064a2e3f55 064a2e3f55 90bfb052d8 c99e15d91e
+tests/test_iphone_bridge.py sleep dc75043dd4 21ec619cd4 83404bcfa3 cbf0b64ca2 fe9421dcd8 fe9421dcd8
+tests/test_iphone_bridge.py sleep fe9421dcd8 b045dd41cf
+tests/test_iphone_bridge.py suppression 05e9a301f9 21b6a19338 0538670feb cf56e16d28 9ce058d8bb
+tests/test_iphone_bridge.py suppression f3cfa94951 7e597e0d0c e13c643f55 b8cecf4755 9380f63008
+tests/test_iphone_bridge.py suppression 5dc8110e40 00bb2715be 96522218d7 3728d68bea aa5e0b2a21
+tests/test_iphone_bridge.py suppression 8078974138 775d835448 0ee5da9779 1924cf80c5 3d6f16f95b
+tests/test_iphone_bridge.py suppression fbd6ab3f8b ebeb6cc08a fc04d91247 4e7f0f1a46 1c88a7ca16
+tests/test_iphone_bridge.py suppression 7700d6e85d 7a02133977 1c0cbde42f bbcd3bcf5f cb2079c562
+tests/test_iphone_bridge.py suppression 36e5e40524 2bd8aa9ca0 f5d9ee9c0d 7e71c43142 86eff8ac2a
+tests/test_iphone_bridge.py suppression 794bc76d4c 772a3c6ac6
+tests/test_macos27.py suppression 70afeb6e7b 5e64455ab0 b3692e4aec
+tests/test_mesh_cas_and_remote_exec.py sleep 83cf3b2c89 704d61a692
+tests/test_mesh_cas_and_remote_exec.py suppression c4d1c49428 8ce3543109
+tests/test_mesh_delivery_recovery.py sleep 10c1326157 0213aa85df 543eb6d27f b5b4b3a180 8d88164ee5
+tests/test_mesh_delivery_recovery.py sleep eea4361e2e a4e4fdd461 d21c376e27 e327db26ba
+tests/test_mesh_delivery_recovery.py suppression 6bd86a9eed
+tests/test_optimize.py suppression da89616e20 7d04e26146 7abd78e1de 6b1683972b e93940a6dd e93940a6dd
+tests/test_paths.py suppression 7971e6ed23
+tests/test_physical_ios_pipeline.py suppression 5bb942ebff
+tests/test_profiles.py suppression 83743f7aa6
+tests/test_qmp.py sleep f32a7cf3f4 9d5f073967
+tests/test_qmp.py suppression 3468280763 32254cc0ba 89cc683180 32ce0d94d8 5a62817173
+tests/test_quickstart.py suppression 998d3b59a4 1584c2a45d 36ae8b7973 89c1ecd924
+tests/test_remote_worker.py suppression f3cdd3e85c 8772900cb3 a74688bad8 714c792b2a
+tests/test_smoke.py suppression 30fcfd02b4 efae795672 e08c482771 7fc71779f0
+tests/test_ssh.py sleep 3cff0403d5 9243f05dae 9243f05dae
+tests/test_ssh.py suppression b47a7b536a b9df724e89 d1556ea18a 7b38c59b8f 1f4a232cde 0d9f8903a4
+tests/test_ssh.py suppression 1b7df0608a 3b78e6b7be 1bfacde1c2 681e534014 681e534014 37da4bacde
+tests/test_turbo.py suppression bea58f3995 36be7fc2b2 baa934fc96 baa934fc96 65449e7aa4 63b6c7c4ca
+tests/test_turbo.py suppression 65449e7aa4 baa934fc96 2bc7b1568e baa934fc96 65449e7aa4 b0a10ad46c
+tests/test_turbo.py suppression 65449e7aa4 efed6945ee 514f5f7615 ed7ebf3a4e
+tests/test_vm.py suppression 66fcecda78 d35201c735 f33c2e1ad5
+tests/test_x86sim.py suppression d862bb4389 3e7ca27ebb 5abd5a3624 97be79c58f c461d72a6c 1c6229a43f
+tests/test_x86sim.py suppression 249ffa6f79 c6aca31b87 751dbeef99 7657fb1b0c d142b71113 b8d9ca6af8
+tests/test_x86sim.py suppression f2b73c5f53 956d9a0ee1 e9ffa7f580 d074c40c7a 607f08fef7 c3f4cfa857
+tests/test_x86sim.py suppression d2bb564a82 3ca8aab955 f745f9ba09 e517d9b1f1
+"""
+
+SUPPRESSION = re.compile(
+    r"#\s*(?:ruff:\s*|flake8:\s*)?noqa\b(?:\s*:\s*[A-Z]+\d+(?:[,\s]+[A-Z]+\d+)*)?"
+    r"|#\s*type:\s*ignore\b(?:\[[^\]]*\])?",
+    re.I,
+)
+
+
+def python_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        matches = list(SUPPRESSION.finditer(token.string))
+        for i, match in enumerate(matches):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(token.string)
+            if not re.search(r"[a-zA-Z]{2}", token.string[match.end() : end]):
+                yield token.start[0], "suppression"
+
+    tree = ast.parse(source, filename=str(path))
+    aliases = {}
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        elif isinstance(node, ast.Import):
+            for name in node.names:
+                aliases[name.asname or name.name] = name.name
+        elif isinstance(node, ast.ImportFrom) and node.module in {"time", "subprocess", "os"}:
+            for name in node.names:
+                aliases[name.asname or name.name] = f"{node.module}.{name.name}"
+
+    for call in calls:
+        func = call.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            module = func.value.id
+            target = f"{aliases.get(module, module)}.{func.attr}"
+        elif isinstance(func, ast.Name):
+            target = aliases.get(func.id, "")
+        else:
+            continue
+        if target == "time.sleep" and "tests" in path.parts:
+            yield call.lineno, "sleep"
+        if target == "os.system":
+            yield call.lineno, "os.system"
+        if not target.startswith("subprocess."):
+            continue
+        kwargs = {kw.arg: kw.value for kw in call.keywords}
+        shell = kwargs.get("shell")
+        if isinstance(shell, ast.Constant) and shell.value is True:
+            yield call.lineno, "shell=True"
+        if target in {"subprocess.run", "subprocess.check_call", "subprocess.check_output"} and (
+            path.is_relative_to("src/simbox") or path.is_relative_to("simbox")
+        ):
+            timeout = kwargs.get("timeout")
+            if timeout is None or (isinstance(timeout, ast.Constant) and timeout.value is None):
+                yield call.lineno, "missing-timeout"
+
+
+RUST_LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:[^"\\]|\\.)*"', re.S)
+
+
+def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str]]:
+    # Preserve offsets so we can inspect reasons in the original text.
+    code = RUST_LITERAL.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    lines = source.split("\n")
+    for attr in re.finditer(r"#\s*!?\s*\[\s*allow\s*\([^)]*\)\s*\]", code):
+        line = code.count("\n", 0, attr.start()) + 1
+        above = lines[line - 2].strip() if line > 1 else ""
+        after = source[attr.end() :].partition("\n")[0].strip()
+        if re.search(r'\breason\s*=\s*"[^"]*\w', source[attr.start() : attr.end()]):
+            continue
+        if not any(re.match(r"(?://|/\*).*?[a-zA-Z]{2}", s) for s in (above, after)):
+            yield line, "suppression"
+    if "tests" in path.parts:
+        for match in re.finditer(r"\bthread\s*::\s*sleep\s*\(", code):
+            yield code.count("\n", 0, match.start()) + 1, "sleep"
+
+
+def sources() -> Iterator[Path]:
+    git = shutil.which("git")
+    if not git:
+        sys.exit("git is required to enumerate sources")
+    paths = subprocess.check_output(
+        [git, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.py", "*.rs"],
+        cwd=ROOT,
+        timeout=30,
+    )
+    for name in paths.split(b"\0"):
+        if name:
+            path = Path(os.fsdecode(name))
+            if (ROOT / path).is_file() and not (ROOT / path).is_symlink():
+                yield path
+
+
+def findings() -> Iterator[tuple[str, str, str, int]]:
+    for path in sources():
+        source = (ROOT / path).read_text(encoding="utf-8")
+        check = python_issues if path.suffix == ".py" else rust_issues
+        lines = source.split("\n")
+        for line, rule in check(path, source):
+            context = next(
+                (
+                    s.strip()
+                    for s in reversed(lines[:line])
+                    if re.match(r"\s*(?:async )?(?:def|fn) ", s)
+                ),
+                "",
+            )
+            key = f"{context}\n{lines[line - 1].strip()}"
+            if path.suffix == ".rs" and rule == "suppression" and line < len(lines):
+                key += lines[line]
+            fingerprint = hashlib.sha256(key.encode()).hexdigest()[:10]
+            yield str(path), rule, fingerprint, line
+
+
+def main() -> int:
+    errors = []
+    for name in ("AGENTS.md", "COMMON_ISSUES.md"):
+        data = (ROOT / name).read_bytes()
+        lines = len(data.splitlines())
+        if lines > 150 or len(data) > 8192:
+            errors.append(f"{name}: {lines} lines, {len(data)} bytes (max 150 lines, 8192 bytes)")
+
+    allowed = Counter(
+        (path, rule, key)
+        for path, rule, *keys in (row.split() for row in LEGACY.strip().splitlines())
+        for key in keys
+    )
+    for path, rule, key, line in findings():
+        if allowed[path, rule, key]:
+            allowed[path, rule, key] -= 1
+        else:
+            errors.append(f"{path}:{line}: {rule}")
+    for path, rule, key in allowed.elements():
+        errors.append(f"{path}: remove stale {rule} exception {key}")
+    for error in errors:
+        sys.stderr.write(error + "\n")
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

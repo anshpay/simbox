@@ -1,146 +1,60 @@
-# Common Review Issues & Engineering Guardrails
+# Review boundaries
 
-This file records every recurring or notable finding caught by **Gemini 4 Neon (XHigh)** reviews and **CodeRabbit** across `simbox` PRs, organized by engineering topic. **Every agent implementing or modifying code in `simbox` MUST read this file before writing code and verify none of these patterns are reintroduced.**
+Use the [Python architecture](ARCHITECTURE.md) and [native architecture](docs/v2/ARCHITECTURE.md)
+to identify the owner of each guarantee. Review what happens when an effect succeeds but the
+caller loses its result.
 
----
+## Ownership and recovery
 
-## 1. Subprocess, CLI & Option-Injection Safety
-- **Always validate user- or config-supplied positional args before invoking `git`, `ssh`, `scp`, `reims-ctl`, etc.:**
-  - Reject leading `-`, NUL/whitespace/control characters, `..`, `//`, and shell metacharacters.
-  - Always pass `--` before positional operands (`git fetch --depth 1 origin -- <ref>`, `ssh ... -- user@host cmd`, `scp ... -- src dst`).
-- **Always check binary existence (`shutil.which("git")`, `shutil.which("bash")`, etc.)** before executing subprocesses so missing binaries produce structured `SimboxError` messages with hints rather than `FileNotFoundError`.
-- **Always force `LC_ALL=C` in subprocess `env`** whenever parsing human-readable tool output (`ldd`, `ldconfig`, `vulkaninfo`, `reims-ctl`, etc.), and always check `proc.returncode` before trusting stdout.
-- **Reject conflicting or empty CLI flags explicitly** with `SimboxError` (e.g., `"master" if args.ref is None else args.ref` instead of `args.ref or "master"` so `--ref ""` is caught, not silently defaulted).
-- **PEP 562 lazy CLI imports:** Use `TYPE_CHECKING` imports + module `__getattr__`/`__dir__` and a `_resolve_attr(name)` helper that checks `globals()` first so `import simbox.cli` never eagerly pulls heavy submodules or `http.client`/`urllib.request`/`ssl`/`tarfile`/`importlib.resources` while keeping `unittest.mock.patch("simbox.cli.*")` and `from simbox.cli import ...` 100% compatible.
-- **Bounded streaming `subprocess.Popen` discipline:** Initialize state before `Popen`, enter `try:` immediately after `Popen`, lock `poll`/`terminate`/`kill`/reap, escalate `SIGTERM` → `SIGKILL` after a brief grace window so a child ignoring `SIGTERM` can never deadlock a writer blocked on a full pipe, drain child stdout/stderr reader threads with non-blocking `selectors.DefaultSelector` reads bounded by `(deadline, stop_event)` closing the selector and pipe on the reader thread itself (never blocking on `pipe.read()`, so a lingering grandchild holding pipes open leaks zero threads and zero FDs on timeout), and stream large binary stdout (e.g., screenshots) directly to disk with an upfront `max_bytes` cap rather than buffering unbounded bytes in RAM.
+- Record each effect at the point of mutation. Cancellation and ordinary errors must consult
+  the same record. A running device or matching display name alone cannot authorize cleanup.
+- Bind retries to the original operation, payload, device identity and lease generation.
+  Recover committed results from durable records. Report uncertainty when evidence is incomplete.
+  Never replay a mutation after an ambiguous transport failure.
+- Hold the lifecycle lock across validation and mutation. After unlocked probes, recheck
+  identity and generation before publishing results. Fence recovery against live writers.
+- Establish a consistent snapshot across participants, including database journals and disk
+  backing chains. Account for bind mounts and writable aliases. A fork must isolate parent writes.
+- Distinguish missing observations from equal results. Preserve numeric precision, ordering and
+  failure identity through comparison, shrinking and replay. State which effects escaped control.
 
-## 2. Error Translation & `--json` Output Discipline
-- **Never let raw `OSError`, `PermissionError`, `UnicodeDecodeError`, or `http.client.HTTPException` escape CLI commands as raw Python tracebacks:**
-  - Translate expected filesystem, network, and parsing failures into structured `SimboxError` subclasses with actionable `hint` strings.
-  - Catch `http.client.HTTPException` alongside `urllib.error.URLError`, `TimeoutError`, `OSError`, `UnicodeDecodeError`, and `ValueError` in all HTTP/urllib call sites.
-  - Catch `UnicodeDecodeError` alongside `(OSError, tomllib.TOMLDecodeError, ValueError)` whenever parsing TOML files (`tomllib.load()` raises `UnicodeDecodeError` on non-UTF-8 bytes).
-  - Always include `"ok": False` in CLI `--json` error payloads alongside `"error"` and `"type"`.
+## Files and trust boundaries
 
-## 3. Archive Extraction & Remote Path Safety
-- **Never join remote strings (`tag_name`, `asset.name`, VM/snapshot names) directly into paths** without strict single-segment validation (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) and parent-directory containment verification.
-- **Hardened tar extraction (`tarfile`):**
-  - Reject backslashes (`\`) outright in both `member.name` and `member.linkname` (prevents POSIX depth-spoofing symlink escapes).
-  - Allow `.` / `./` only if `member.isdir()` and exclude it from extracted `safe_members`.
-  - Reject duplicate normalized paths / target paths and special nodes (devices, FIFOs).
-  - Always extract with `filter="data"` (never `filter="tar"`), enforce max member count & uncompressed byte caps, and run a post-extraction `os.walk(..., followlinks=False)` verifying every extracted symlink resolves inside `dest_root`.
+- Validate every redirect and archive link hop. An intermediate escape can reenter the root.
+  Budget expanded bytes, object counts and nesting as well as transfer size.
+- Anchor publication and recovery to the same opened directory. Check file identity after
+  opening. Consider dangling links, hard links, special files and concurrent replacements.
+- Stage beside the destination. Preserve permissions and the last good backup until the whole
+  transaction commits. Per-file renames allow readers to see a mixed set.
+- Record intent before a rename so an interruption after the syscall can be reconciled.
+  If restoration fails, keep the backup and report its path even if cleanup also fails.
+- Publish content-addressed blobs without replacement. Verify a competing writer's result
+  before treating a collision as success.
 
-## 4. Network & Download Hardening
-- **Validate URLs AND every HTTP 30x redirect target** with a custom `HTTPRedirectHandler` enforcing `https://` only, no userinfo (`user:pass@`), strict hostname allowlist, and a redirect hop cap (`<= 5`); close redirected `fp` on rejection.
-- **Bound every response read** by both `max_bytes` and a wall-clock `time.monotonic()` deadline, and always unlink incomplete destination files in `finally` (including on `KeyboardInterrupt`).
-- **Prefer stable releases over prereleases by default** (explicit `--prerelease` opt-in), sort defensively with `(published_at or "")`, and fetch `/releases/tags/<quoted_tag>` directly when a tag is pinned.
+## Processes and remote sessions
 
-## 5. Atomic Filesystem Operations, `dir_fd` Anchoring & Rollback Safety
-- **Use `os.path.lexists(path)` instead of `path.exists()`** whenever dangling symlinks matter (including before creating `.bak` backups — never overwrite an existing pristine `.bak` on subsequent upgrades).
-- **Preserve existing backups on rollback failure:** If restoring a backup fails during an activation/upgrade rollback, NEVER let the outer `finally` delete the backup (or its staging parent), AND always suppress `OSError` when cleaning up the broken target before renaming the backup back so the restore always runs; keep the backup intact and report its exact preserved path in the error message.
-- **Validate target configs BEFORE mutating live EFI/system directories:** Parse and validate `config.plist` and build `updated_bytes` before installing/swapping kexts in `EFI/OC/Kexts/`, and copy the original file's `stat.S_IMODE` onto `.bak` backups too.
-- **Never mutate target directories or live EFI kexts in-place:** Reject both `out_dir.is_relative_to(src_dir)` AND `src_dir.is_relative_to(out_dir)`, AND refuse to replace an existing non-empty `out_dir` unless verified as a prior `simbox` overlay (prevents wiping `~/Desktop` or unrelated folders). Stage everything into a sibling temp directory (`tempfile.mkdtemp(prefix=".simbox-stage-", dir=dest.parent)`), verify hashes inside staging, wrap BOTH the backup rename AND replacement rename inside the rollback `try/except`, delete backups ONLY after commit succeeds (including across multi-kext + `config.plist` transactions), and preserve/report backup paths if restore fails.
-- **Avoid FD leaks and double-closes with `os.fdopen`:** Open `try:` immediately after `os.open`, wrap `os.fdopen(fd, ...)` in its own `with` block setting `fd = -1` on the first line *before* opening any second file (never pair `os.fdopen(fd)` and `dst.open()` in a single `with` statement).
-- **Avoid downtime windows on atomic directory replacement:** Prefer Linux `renameat2(RENAME_EXCHANGE)` when replacing an existing directory, and `os.fsync()` parent directories after `os.replace` for crash durability.
-- **Preserve file permissions and disallow `NaN`/`Infinity` (`allow_nan=False`)** in atomic JSON/file writers (`stat.S_IMODE`).
-- **Clean up stale activation links and temporary patches:** Remove `engine/current` when switching to `--from-source`, and always restore patched upstream scripts (e.g., `scripts/install-ctl.sh`) in a `finally:` block so `reims-ctl update` never sees a dirty checkout.
-- **Never wrap `yield` inside a setup `try ... except OSError` block** in `@contextlib.contextmanager` (or body `OSError`s will be misreported as lock/setup failures).
-- **Use short independent staging basenames** (e.g., `.simbox-<hex>.tmp` in `dest.parent`, never appending suffixes to `dest.name`) to avoid >255-byte component failures.
-- **Multi-file atomic rollback & `dir_fd` anchoring:** In `screenshot()` / `screenshot_all()` (and any multi-file output API), capture/validate screenshots at a unique per-run temp path first (resolve `capture_dir` before `tempfile.mkstemp(...)`, compare paths with `os.path.samefile` rather than lexical `Path != Path` so symlinked `SIMBOX_HOME` never deletes valid files), open the destination directory via step-by-step `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` traversal from `/`, and keep all staging, PNG validation, backup, publication, rollback, and cleanup calls anchored to that `dir_fd`. Preserve existing regular files without moving the destination out of the way (open `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verify `S_ISREG`, hard-link/copy into a sibling backup) so a concurrent directory at the target causes `renameat()` (`os.replace`) to fail with `EISDIR`. Record pre-rename commit intent with `(st_dev, st_ino)` before each `os.replace()` so even `KeyboardInterrupt` right after kernel rename reconciles and rolls back cleanly. Note that sequential per-file `os.replace()` publication means concurrent readers may briefly observe an intermediate mixed set during commit.
+- Validate operands against the receiving tool's grammar. Options, SSH configuration tokens
+  and remote shell arguments have different quoting and expansion rules.
+- Share one monotonic deadline across retries, RPCs and stream drains. A grandchild can hold
+  pipes open after its parent exits. Arrange for cancellation to reap the owned process tree.
+- Keep machine-readable output separate from diagnostics. Translate expected host failures
+  at the owning boundary without obscuring the original cause during cleanup.
+- Pin SSH multiplexing to the host, credentials and trust store. Allow space for OpenSSH's
+  temporary socket suffix. Recheck socket identity under lock before removing a stale endpoint.
+- Retry only read-only probes on confirmed pre-session failures. Streamed input may already
+  have been consumed. Report leftover guest files independently of local cleanup.
 
-## 6. Numeric, Input, Image, ELF & Parser Edge Cases
-- **Reject `bool` wherever `int`/`float` is expected** (`isinstance(x, bool)` is `True` for `int` in Python!), catch `OverflowError` when calling `float(x)` / `math.isfinite(x)` on huge Python `int`s (e.g., `10**400`, `10**5000`) **without** formatting `{value!r}` in the `OverflowError` message (exceeds CPython's 4300-digit int-to-str limit!), and reject `math.isnan()` / `math.isinf()` / `<= 0` before integer casts, comparisons (`NaN > X` is `False`!), or division.
-- **Cap user-supplied loop/sample counts** (e.g., `--samples <= 100`) and unlink temp artifacts per iteration so disk never grows unbounded.
-- **Guard against missing system probes (`/proc/meminfo`, `shutil.disk_usage`, `vulkaninfo`):** Never pass fallback `0.0` values into validators that raise on `<= 0`; surface explicit `Severity.FAIL` checks instead.
-- **Stop section-based CLI parsers at the next section header** (`vulkaninfo --summary`), validate parsed entries have required fields, anchor version regexes with trailing boundary lookaheads so `7.2abc` never matches `7.2.0`, use `[0-9]` (or `re.ASCII`) instead of `\d` in strict version/numeric regexes so Unicode digits never pass OpenCore/Darwin kernel version validation, and never let broad regexes (like `\bdriver\s+` or case-insensitive `\bFATAL\b`) match command headers or routine info logs.
-- **Avoid overlapping regex quantifiers (ReDoS):** Never pair `\s+` next to `[^:\r\n]+` or `\s*` next to `[^:\r\n]*` on large log chunks — make character classes disjoint and add cheap substring pre-checks so worst-case 256 KiB space runs finish in <5ms.
-- **Catch all malformed-XML `plistlib.loads` exceptions:** Always catch `(plistlib.InvalidFileException, ValueError, TypeError, AttributeError, IndexError, LookupError, xml.parsers.expat.ExpatError)` — CPython raises `AttributeError`/`TypeError` on malformed `<date>`, `IndexError` on top-level `<key>`, and `LookupError` on unknown XML encodings!
-- **Filter `ldconfig -p` by native 64-bit ABI qualifier** (`x86-64` / `aarch64`), not only `/lib32/` paths (Fedora/RHEL place 32-bit libs in `/usr/lib/`), and include Debian/Ubuntu multiarch `/usr/lib/x86_64-linux-gnu/` paths when probing shared libs.
-- **Strict native 64-bit ELF shared library verification (`detect_host_jemalloc`):** Return `None` immediately on non-Linux hosts; filter `ldconfig -p` by native 64-bit ABI (`x86-64` / `aarch64`) under `LC_ALL=C` and restrict fallback paths to native-arch directories with `/usr/lib64` ahead of `/usr/lib` (never probing cross-arch multiarch dirs). Resolve via `path.resolve(strict=True)`, verify containment under trusted system library roots (`/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`), open with `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`, inspect via `os.fstat(fd)` (`stat.S_ISREG` and `(st_mode & 0o002) == 0`), and verify the 20-byte ELF header (`\x7fELF`, `ELFCLASS64`, `ELFDATA2LSB`, `ET_DYN`, native `e_machine`). When updating `[extra_env]` in `vm.toml`, reject lone surrogates, serialize strings with `json.dumps(..., ensure_ascii=False)`, acquire `vm_lifecycle_lock`, and preserve existing non-jemalloc `LD_PRELOAD` values.
-- **Validate PNG images strictly per RFC 2083:** Check valid `(color_type, bit_depth)` pairs, `IEND` length `== 0` AND `IEND` is the exact end of file (`crc_end == len(data)`), validate all 4 chunk-type bytes are ASCII letters before checking the ancillary bit, reject unknown critical chunks (uppercase first byte / bit 5 clear), permit multiple `IDAT` chunks while requiring them to be consecutive, track `seen_idat` separately and keep at most one zero-copy `first_idat` `memoryview` before coalescing multi-`IDAT` payloads into a single `bytearray` (never accumulating a `list[memoryview]` for tiny/empty `IDAT`s), require `PLTE` before `tRNS` when both exist and bound grayscale/RGB `tRNS` sample values by `(1 << bit_depth) - 1`, `S_ISREG` bounded read, `PLTE` palette decoding (`color_type == 3`, `<= 1 << bit_depth` entries), honor alpha (`color_type` 4/6) and `tRNS` so fully transparent pixels don't count as visible content, preserve full 16-bit values for 16-bit comparisons, compute exact `expected_raw_bytes` upfront (including all 7 Adam7 passes for `interlace == 1`), cap decompression at `min(max_bytes, expected_raw_bytes) + 1`, require `decomp.eof` and exact byte count, validate all scanline filter bytes (sharing the structural RFC 2083 validator with `IphoneBridge.screenshot()` while keeping the non-blank check separate), and unfilter all bit depths (`1/2/4/8/16`) instead of using raw-byte heuristics.
-- **Verify regex patches actually match:** When patching an upstream script (e.g., `QEMU_CONFIGURE=(...)`), capture the exact target block separately from surrounding comments, allow `(` boundary before flags (`(?<=[\s(])--enable-spice(?=\s|\)|$)`), and raise an error if the expected block is missing rather than silently returning no-op.
+## Platform differences
 
-## 7. Upstream `reims-vgpu`, QEMU, QMP & Host Performance Tuning
-- **Verify real upstream layouts against `steelbrain/reims-vgpu`:**
-  - `reims-vgpu-compile` lives beside QEMU (`qemu/bin/reims-vgpu-compile` or `$XDG_DATA_HOME/reims-ctl/qemu/current/bin/reims-vgpu-compile`) — never relocate it to `bin/`.
-  - Respect `$XDG_DATA_HOME`, `REIMS_CTL_DATA_DIR`, `REIMS_CTL_CONFIG_DIR`, and `vms.toml` (`reims-ctl list --json` returns exact `dir` and `state`), and prioritize managed/`reims-ctl` QEMU binaries ahead of stock distro `/usr/bin/qemu-*`.
-  - Prebuilt Ubuntu `reims-vgpu` archives link `libssl.so.4` (Ubuntu OpenSSL 4); Arch Linux's `spice` package also requires OpenSSL 4, so Arch native source builds should configure QEMU with `--disable-spice --enable-spice-protocol` when host OpenSSL is 3.x.
-- **Registry/TOML path & config nuances (`reims-ctl`):**
-  - Wrap `Path(raw_dir).expanduser()` per entry in `try ... except (RuntimeError, ValueError, OSError)` because `~nonexistent_user` raises `RuntimeError` in Python and must not crash `simbox doctor` or skip valid sibling entries.
-  - Distinguish absent `[q35].cpu_flags` (seed from upstream `reims-ctl`'s `DEFAULT_Q35_CPU_FLAGS` so baseline flags + trailing `check` are preserved) from explicit `cpu_flags = ""`.
-  - Never `.strip()` configured `disk` filenames when building `Path(raw_disk)` — validate non-empty/control-chars separately so filenames with leading/trailing spaces match `reims-ctl` verbatim.
-  - Check `network.get("enabled", True) is False` when resolving `ssh_port` from `vm.toml` (`reims-ctl` retains `ssh_port` when networking is disabled).
-  - Guard stopped-only `--defrag` and `start_vm` with a shared non-blocking advisory lock (`<vm_dir>/.simbox-vm.lock`, `O_CREAT | O_RDWR | O_NOFOLLOW`, `0o600`, `S_ISREG`, `LOCK_EX | LOCK_NB`).
-- **QMP socket discovery, single-client rule & deadline propagation:**
-  - `reims-ctl` uses `<vm_dir>/qmp.sock` only when `< 100` bytes; otherwise it places `<fnv1a64(realpath(vm_dir)):016x>.qmp` under `$XDG_RUNTIME_DIR/reims-ctl` (fallback `$TMPDIR/reims-ctl-<uid>`, `/tmp/reims-ctl-<uid>`).
-  - QEMU serves only **one** QMP client at a time — always use short-lived connect→execute→close sessions, assign `self._sock` immediately after creation, and close sockets on any framing/timeout error.
-  - Within any reused `QmpClient` session (e.g., `wake_vm` running `query_status` -> `resume` -> `query_status` -> `pin_vm_threads`), refresh `qmp.timeout = min(DEFAULT_QMP_TIMEOUT, rem)` before each RPC against the caller's wall-clock `deadline` with zero upward clamping (never `max(floor, rem)` or exceeding prior `qmp.timeout`), and verify `status.get("running") is True` after `qmp.resume()` before reporting `"resumed"` or pinning.
-  - **QEMU HID clicks:** Never combine button `down: True` and `down: False` in one `input-send-event` call (QEMU cancels them before sync) — always send press and release as two separate QMP commands.
-- **`reims-ctl create`, `finish-eacs` & `snapshot list`:**
-  - ARM64 VMs on x86-64 hosts require `--ipsw` and forbid `--disk`; `--disk-size` conflicts with `--disk`; `--extra-args` only exists on `reims-ctl set`, NOT `reims-ctl create`; `reims-restore finish-eacs` exits with **code 1** on recoverable retry (`"boot it once more"` / `"then finish again"` on stderr).
-  - `reims-ctl snapshot list` empty message is `<name> has no snapshots: ...`, external disk footer is `not in snapshots: ...`, and header is `name  taken  space` — parse timestamps (`YYYY-MM-DD HH:MM:SS`) from the right so multi-space snapshot names survive intact.
-- **Stale `qemu.pid`, log rotation, incremental polling & `KeyboardInterrupt` cleanup:**
-  - `reims-ctl` leaves `qemu.pid` on disk after QEMU exits and verifies liveness via `/proc/{pid}/cmdline` containing the VM's `pidfile` (never return `True` on `PermissionError` or missing `/proc/{pid}/stat`).
-  - Snapshot pre-start `(st_ino, st_size, first_line)` of `serial.log`/`qemu.log` before `start_vm` so stale logs never false-trigger, read both head (64 KiB) and tail (8 MiB) of `qemu.log` so startup GPU info isn't lost on long runs, retain incremental log-polling evidence separately from bounded tails so early markers never scroll off, and wrap VM monitoring loops in `try ... except BaseException:` to stop orphaned QEMU processes on `KeyboardInterrupt`.
-- **btrfs storage & Linux `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` ABI:**
-  - On btrfs, `st_blocks * 512` reports uncompressed logical allocated bytes (excluding sparse holes), so defrag free-space guards MUST size headroom from `allocated_size = st_blocks * 512` (not `st_size`) and `has_external_disk_snapshots()` MUST fail closed on symlinks or `PermissionError` under `snapshots/`.
-  - The ioctl request number is encoded with `_IOR('f', 1, long)` (`struct.calcsize("@l")` = 8 bytes on 64-bit Linux), yet the kernel reads/writes a native 32-bit `int` at buffer offset 0 — pass an 8-byte buffer and unpack/pack `struct.unpack_from("@i", buf, 0)` / `struct.pack_into("@i", buf, 0, ...)`.
-- **ARM64 `vmapple` TCG, QEMU source build & `io_uring` lessons:**
-  - Never disable networking (`network.enabled = false`) on `vmapple-arm64` VMs: removing `virtio-net-pci` shifts `reims-graphics-pci` from PCI slot `00:05.0` to `00:04.0`, which can hang macOS 27 boot at ~50%.
-  - Never compile QEMU TCG with `-O3 --enable-lto` on Zen 3: empirical benchmarks proved `-O3 --enable-lto` causes L1i bloat, regressing ARM64 TCG boot by +4.7% and QMP latency by +35%. Keep default `-O2` (no LTO); only inject `--disable-qom-cast-debug`, optional `--enable-linux-io-uring` (when `pkg-config --exists -- liburing` succeeds), and opt-in `'--extra-cflags=-march=native'` (plus Rust `RUSTFLAGS="-C target-cpu=native"`) via `--native`.
-  - Cap ARM64 TCG `vmapple` VMs at 4 vCPUs on x86-64 hosts (8 vCPUs under MTTCG stalls before `IOSurface 4` handoff and >2× slows boot; 4 vCPUs boots cleanly to macOS 27.2.1 Golden Gate with Metal 3).
-  - Raise ARM64 TCG TB cache to 2 GiB (`tb-size=2048` in `crates/reims-ctl/src/host.rs`) only on >=12 GiB hosts (verifiable via `simbox vm jit-stats <name>` / QMP `"info jit"`).
-  - Runtime `io_uring` usability vs build flag: never assume `--enable-linux-io-uring` implies `io_uring` works at launch (`kernel.io_uring_disabled=1|2` or seccomp); probe `SYS_io_uring_setup` with an 8-byte-aligned `[0u64; 15]` `io_uring_params` buffer (closing the fd immediately) and honor `REIMS_DISABLE_IO_URING=1` before appending `,aio=io_uring`.
-  - Native `arm64` (`macos27-arm64`) vs. fast KVM (`macos26-x64`) split: `hao-runtime` refuses `MAP_JIT` (`PLATFORM_IOSSIMULATOR` / `dyld_sim`), so native `macos27-arm64` (4 vCPUs, 2 GiB TB cache) or zero-VM `x86sim` is required for `iOS 27.1+` / `iPhone Duo`, while `macos26-x64` (KVM) is the 60fps daily-driver VM.
-
-## 8. macOS Guests, Bash 3.2 Compatibility, OpenCore, Xcode & `simctl` Automation
-- **OpenCore `NVRAM -> Add` requires `NVRAM -> Delete`:** Adding `boot-args` under `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82` will NOT overwrite pre-existing firmware NVRAM `boot-args` unless `"boot-args"` is also added to `NVRAM -> Delete -> 7C436110-AB2A-4BBB-A880-FE41995C9F82` (without removing other delete entries).
-- **Bash 3.2 & BSD userland rules (macOS ships `/bin/bash` 3.2.57):**
-  - Never use Bash 4+ features, and remember double-quoted `"${s//\\/\\\\}"` fails in Bash 3.2 — test scripts with `bash -O compat32 -n` and `shopt -s compat32 && source "$1"`.
-  - Real macOS `/bin/bash` 3.2.57 expands `"${arr[@]+"${arr[@]}"}"` to one empty string when `arr` is empty, so always guard loops over potentially empty arrays with `if [[ "${#arr[@]}" -gt 0 ]]; then for item in "${arr[@]}"; do ...`.
-  - Clear `CDPATH=` when capturing `SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P)"`.
-  - **macOS BSD `chmod` rejects `--` after the mode:** Always put `--` *before* the mode (`chmod -- 700 <path>`, `chmod -R -- u+w <path>`).
-  - **macOS `/usr/bin/python3` is an `xcselect` stub** that exits 1 without Xcode/CLT — ALWAYS probe `python3 -c 'import sys' >/dev/null 2>&1`, never `command -v python3`. Apple Xcode/CLT's `/usr/bin/python3` is **Python 3.9.6**, so inline guest Python MUST start with `from __future__ import annotations`.
-  - Redirect `</dev/null` on external commands inside guest scripts piped via `bash -s --` so child tools cannot steal script stdin, and install `HUP`/`INT`/`TERM` traps alongside `EXIT` in remote cleanup shells so abrupt disconnects still clean up guest temp files.
-  - Package all guest scripts as Python package data (`src/simbox/guest/*.sh` via `importlib.resources`) so wheel installs work outside a git checkout.
-- **macOS `sshd_config.d` staging & conditional headless `audiomxd` tuning:**
-  - Stage and back up `99-simbox.conf` inside `$sshd_conf_d` with dot-prefixed privileged `mktemp` (same filesystem for atomic `mv`, hidden from `*.conf` globs), set `SSHD_PRESERVE_BACKUP=1` immediately *before* installing via `mv -f` and clear it *only after* `sshd -t` succeeds (or rollback restores the backup), and check `rm -f` status when rolling back a newly created config.
-  - ONLY disable `system/com.apple.audiomxd` when `env LC_ALL=C system_profiler SPAudioDataType` (run via parent-tracked `run_with_timeout_capture`) exits `0` AND positively contains BOTH `Audio:` and `Devices:` headers with **zero** other non-blank lines (failing closed on localized output, any audio device, warnings, or probe failure).
-- **Guest-side `simctl` timeout watchdogs:**
-  - Wrap blocking guest `simctl` calls in a Bash 3.2-safe watchdog with pre-`TERM` descendant capture (`_sbx_collect_tree`) + post-order recursive tree kill (`_sbx_kill_tree` via `pgrep -P` with `pkill -P` fallback) so multi-level `xcrun -> simctl -> child` grandchildren never linger holding stdout/stderr FDs open; trap `TERM INT HUP` inside the watchdog (`</dev/null >/dev/null 2>&1`) to kill its `sleep 1` child immediately; fall back to `/tmp/.simbox-to.XXXXXX` when `$TMPDIR` is invalid and abort with exit `125` before launching the inner command if both fail; and in `debloat-macos.sh`, avoid `$(run_with_timeout ...)` subshells by using parent-tracked `run_with_timeout_capture`.
-- **Xcode 27.2 `DeviceHub.app`, `simctl` & `iPhone Duo` multi-display rules:**
-  - First iOS Simulator runtime boot builds the `dyld_sim` shared cache (~4.5 GB, ~2–4 min); avoid concurrent disk I/O contention until cache generation finishes before snapshotting.
-  - Never pass large `simctl --json` payloads through environment variables (`ARG_MAX` risk); run `xcrun simctl` directly inside Python and filter device types against the selected runtime's `supportedDeviceTypes`.
-  - Always wait on `xcrun simctl bootstatus <udid> -b` unconditionally (even when `simctl list devices` already reports `Booted`) so BackBoard/DataMigration/SpringBoard finish initializing before `open_url` or screenshotting, allow a post-launch settle window (`--settle`, default `2.0s`), and never override explicit `--app`/`--bundle-id` launches with a default `--url`.
-  - `xcrun simctl install` requires an unpacked `.app` bundle (not raw `.ipa`), and symlinked `.app` paths must be resolved or uploaded under a fixed safe basename (`app.app`).
-  - Xcode 27.2 ships `DeviceHub.app` alongside/replacing `Simulator.app` — probe `xcode-select -p`'s `../Applications/DeviceHub.app` ahead of hardcoded `/Applications/Xcode.app/Contents/Applications/DeviceHub.app` (falling back to `Simulator.app`), retry with `launchctl asuser` over SSH, and propagate non-zero exit status (`|| exit $?`) when both fail.
-  - Never use `xcrun simctl io <udid> screenshot -` (Xcode 27.2 writes to a literal `-` file instead of stdout); always capture to an atomic `/tmp/simbox-shot-<hex>.png` temp file with `trap rm` and stream via `cat`, and catch `(OSError, RuntimeError)` on `Path.expanduser().resolve()`.
-  - Parse `xcrun simctl io <udid> enumerate` by indentation depth (`Connected Screens:`, `(1) LCD:`, `Screen ID: 1`) using disjoint ReDoS-safe regexes with `:` pre-checks; support explicit `--display` selectors, automatic primary cover fallback on multi-display ambiguity errors, `dir_fd`-anchored `screenshot_all`, and `screenConfig --display=<id> power <on|off>` posture switching (`folded`/`unfolded`/`both`, turning ON before turning OFF).
-
-## 9. OpenSSH ControlMaster, SCP & Local State Hardening
-- **Validate paths for NUL/CR/LF BEFORE calling `Path.resolve()`** (otherwise `lstat()` raises raw `ValueError: embedded null character in path`).
-- **Validate SSH/SCP config paths AFTER `expanduser()`** (including default `SIMBOX_HOME/known_hosts`!) against control chars, `"`, `%`, and OpenSSH `${...}` env expansions; always double-quote SSH config path tokens (escaping `\`) so apostrophes (`O'Brien`) and spaces parse literally, while keeping direct `-i` argv unquoted.
-- **Bracket IPv6 hosts (`user@[::1]:/path`) in SCP arguments**, pass `-o IdentitiesOnly=yes` when `-i` is set, and pass `-F /dev/null` for automated SSH control so user `~/.ssh/config` `Host *` stanzas never interfere.
-- **Keep recursive `.app` bundle uploads inside the bundle:** Validate input suffix (`.app`) before resolving a top-level symlink, walk all entries with `followlinks=False` resolving symlinks **component-by-component** (rejecting immediately if *any* intermediate hop escapes the bundle root — catches escape-and-reenter chains AND symlink loops, since `Path.resolve(strict=False)` silently ignores cycles!), strip special bits (`& 0o777`), set `| 0o700` on tarred dirs + `chmod -R u+w` before `rm -rf` cleanup (so `0o555` dirs never strand temp files), open regular files with `O_NOFOLLOW | O_NONBLOCK`, and unlink partial tar archives on error.
-- **Isolate local and remote cleanup in separate `finally` blocks** and log warnings naming leftover guest paths on cleanup failure without masking primary results or errors.
-- **Wrap `known_hosts.parent.mkdir` in its own `OSError -> SshError` handler** and never clamp `wait_ready()` probe timeout above the remaining wait budget.
-- **Lock `state.json` read-modify-write mutations** with `fcntl.flock` and validate types (`bool` before `int()`, `isinstance(forwards, list)`, valid `ssh_user`) in `from_dict` / `load_state`.
-- **OpenSSH ControlMaster hardening:**
-  - Keep `ControlPath` strictly `< 86` bytes (`os.fsencode`) because OpenSSH `muxserver_listen()` binds `<ControlPath>.<16-random-chars>` (+17 bytes) before linking under Linux 108-byte / BSD 104-byte `sun_path`.
-  - Scope `ControlPath` filenames with a host tag (`l` for `127.0.0.1`, `h<sha256[:6]>` otherwise) and normalize credential/known-hosts paths with `expanded.absolute()` after `expanduser()` so both the `ControlPath` SHA-256 hash and SSH `-i`/`UserKnownHostsFile` args share pinned absolute paths across CWDs; pin the resolved+created `0o700` `ControlPath` once before building argv and pass it into recovery to avoid TOCTOU; check nearest existing ancestor writability (plus symlink resolution) in read-only path checks; coordinate `-O check` + unlink under a per-control-dir `fcntl.flock` lock (`.simbox-mux.lock`, `O_NOFOLLOW`, `0o600`) comparing `(st_dev, st_ino)` before and after `-O check` so a live replacement socket is never unlinked; and scan ALL eligible existing `0o700` candidate/fallback directories during `close_master` / `close_ssh_masters_for_port`.
-  - Never blindly replay non-idempotent commands on OpenSSH mux diagnostics: require explicit opt-in (`retry_on_stale_mux=True`) restricted strictly to idempotent read-only probes (`wait_ready`, `check_environment`, `list_devices`, `probe_environment_and_devices`, benchmark probes), narrow matching to pre-session local connect errors (`control socket connect`, `mux_client_hello_exchange` — never broad `mux_client`), and never auto-replay stdin-streaming commands.
-
-## 10. Test Isolation & Determinism
-- **Never let unit tests depend on real host state** (`HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `SIMBOX_HOME`, `REIMS_CTL_DATA_DIR`, `REIMS_CTL_CONFIG_DIR`, `/opt/reims-vgpu`, `$PATH`, `BASH_ENV`, `$TMPDIR` **and** cached `tempfile.tempdir`, `/sbin/ldconfig`, `/proc/*`, host `sudo`, `/etc/ssh`, or real network).
-- Isolate via `tests/conftest.py` (including `monkeypatch.setattr(tempfile, "tempdir", ...)`, `SIMBOX_SSHD_ETC_DIR`, and `SIMBOX_GUEST_STATE_DIR`), stub `sudo` in every test that executes guest scripts, stub BOTH `launchctl` and `xcrun` in every test that executes `debloat-macos.sh`, pass explicit `dir="/tmp"` for `AF_UNIX` socket temp dirs, use `shopt -s compat32 && source "$1"` (never `;` or string-interpolated paths), avoid assuming pytest's `tmp_path` has no spaces, synchronize signal-handling subprocess tests on atomic readiness files rather than optional `if pid_file.exists():` guards, replace flaky wall-clock performance assertions with deterministic fast-path call-count spies, and set `proc.stdin = None` before calling `proc.communicate()` in subprocess tests that close `proc.stdin` early (CPython 3.12+/3.14).
-
-## 11. Fabric, State Machines & Multi-Module Design Discipline
-- **Single per-attempt transition ledger (no multi-layer boolean flag soup):** Never scatter mutable boolean flags across 4+ layers (`qmp -> vm -> driver -> topology`) and copy them back line-by-line after calls return. Represent per-attempt side-effect ownership with ONE ledger/handle updated at the single authoritative side-effect boundary so normal errors and `KeyboardInterrupt` observe identical state without fragile propagation code.
-- **Immutable write-once CAS for content-addressed stores:** Content-addressed blobs are immutable by digest. Stage in a sibling temp path, verify hash/integrity, and publish with atomic no-clobber (`RENAME_NOREPLACE`); treat an `EEXIST` collision whose existing content verifies cleanly as already present instead of building complex in-place overwrite/displaced-rollback state machines.
-- **Verify real internal signatures and executable doc examples before review:** Never guess method signatures, return shapes, or CLI flags of existing `simbox` classes (`NativeClient`, `NativeTurboClient`, `VmManager`, `IphoneBridge`, `Relay`, etc.)—read their definitions directly before writing adapters, and validate every `README.md`/`docs/` TOML block and CLI snippet with automated contract tests (`tests/test_docs_contracts.py`).
-- **Right-size modules and keep slices cohesive:** Split new subsystems into focused, single-responsibility modules with explicit upfront interface contracts rather than multi-thousand-line monoliths so invariants remain transparent and review converges cleanly.
-- **Upfront failing contract examples & single owner per cross-module guarantee:** Before fanning out parallel implementation writers, express key behavioral contracts as failing examples and run an independent design challenge. Assign ONE owner to each cross-module guarantee (e.g., remote delivery/recovery across protocol -> driver -> broker -> worker -> server) instead of stitching together five separate agents' assumptions.
-- **Honest local inventory & backend-specific GPU probes:** `StepKind.BOOT` routing must reflect currently executable local inventory (installed QEMU architecture for KVM, downloaded runtimes and zero `boot_blockers` for `x86sim`) without assuming auto-provisioning; probe host Vulkan GPUs cleanly from Layer 1 (`simbox.core.host.probe_host_vulkan_gpu`) rather than hardcoding `gpu_available=False`, and verify every CLI hint emitted by drivers against `build_parser().parse_args()`.
-- **Operation identity & lease generation for remote mesh execution:** Every remote mutating dispatch MUST carry a stable logical `op_id` and monotonic worker `lease_generation` backed by durable broker/worker journals so lost-ack retries recover completed results without double-booting, conflicting payloads fail closed, stale leases are rejected, and restart/outage ambiguity returns an explicit `uncertain` outcome instead of blindly repeating mutations or stopping pre-existing devices.
-- **Stacked-PR CI triggers & real-infrastructure handoffs:** Keep `pull_request:` workflow triggers unfiltered by base branch (while keeping `push: branches: [main]` for image publishing) so stacked PRs always run full lint/test and `cloud-compatibility` checks. Every candidate handoff for real-infrastructure verification must name the PR, base branch, exact head SHA, risk scenarios, and review state.
-
-
+- Route from executable inventory and verified provenance. Probe runtime permissions as well
+  as build support. A configured accelerator or installed SDK alone does not establish readiness.
+- QEMU accepts one QMP client at a time. Keep sessions short and verify the resulting state.
+  A stale PID or a marker from an earlier boot can otherwise look like successful startup.
+- Preserve guest PCI topology when changing virtual devices. On vmapple, removing the network
+  adapter can move graphics to a different slot and stall boot.
+- Exercise guest scripts on macOS Bash 3.2 and BSD tools. Compatibility mode misses runtime
+  differences. Probe the interpreter by executing it because Apple ships selection stubs.
+- Protect script stdin when streaming over SSH. Simulator inventory can report Booted before
+  services are ready. Wait for boot completion before interaction and identify displays explicitly.
+- Isolate tests from real home directories, tool caches, credentials and privileged commands.
+  Synchronize on observable readiness and exercise interruption at the effect boundary.

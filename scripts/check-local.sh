@@ -515,6 +515,8 @@ fi
 
 # Run independent static checks in parallel with reliable exit-code propagation.
 static_pids=()
+run_bounded 60 "$PYTHON_BIN" scripts/check-invariants.py </dev/null &
+static_pids+=($!)
 run_bounded 60 ruff check . </dev/null &
 static_pids+=($!)
 run_bounded 60 ruff format --check . </dev/null &
