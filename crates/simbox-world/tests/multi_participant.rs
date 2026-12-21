@@ -361,6 +361,30 @@ fn abrupt_coordinator_exit_before_and_after_commit_replays_the_same_cut() {
 }
 
 #[test]
+fn recovery_refuses_a_replacement_at_an_abandoned_stage_name() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    assert_eq!(Worker::spawn(base, "before").wait().code(), Some(71));
+    let scratch = only_cut_entry(base);
+    let saved = base.join("saved");
+    fs::rename(&scratch, &saved).unwrap();
+    fs::create_dir(&scratch).unwrap();
+    let keep = scratch.join("keep");
+    fs::write(&keep, b"unrelated").unwrap();
+
+    let store = world(base);
+    let retry = || store.snapshot(request(0), &enrolled(&paths), deadline());
+    assert!(retry().is_err());
+    assert_eq!(fs::read(&keep).unwrap(), b"unrelated");
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::ZERO);
+    fs::remove_dir_all(&scratch).unwrap();
+    fs::rename(&saved, &scratch).unwrap();
+    let _cut = committed(retry().unwrap());
+    assert!(!scratch.exists());
+}
+
+#[test]
 fn interrupted_write_only_stage_is_reaped_before_pausing() {
     let tmp = common::Fixture::new();
     let base = tmp.path();

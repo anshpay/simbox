@@ -243,7 +243,7 @@ impl MultiWorld {
         for name in cow::names(&self.cuts)? {
             check_time(deadline)?;
             let name = name.to_str().ok_or_else(|| invalid("invalid cut name"))?;
-            if is_stage(name) {
+            if cow::StageName::parse(name).is_some() {
                 continue;
             }
             let (_, hash) = name
@@ -424,13 +424,20 @@ impl MultiWorld {
         }
         #[cfg(target_os = "linux")]
         budget.check_store_mounts(self)?;
-        for (_, pause) in pauses {
-            check_time(deadline)?;
-            pause.check(deadline)?;
-        }
-        self.check_store()?;
-        check_time(deadline)?;
-        stage.publish_snapshot(cut_name(generation, digest).as_ref(), File::sync_all)?;
+        // A directory sync can outlast the pause. Check again after it and
+        // before each rename, including the write-only retry on macOS.
+        stage.publish_snapshot_checked(
+            cut_name(generation, digest).as_ref(),
+            File::sync_all,
+            |_| {
+                for (_, pause) in pauses {
+                    check_time(deadline)?;
+                    pause.check(deadline)?;
+                }
+                self.check_store()?;
+                check_time(deadline)
+            },
+        )?;
         Ok(Cut::ConsistentCut(snapshot))
     }
 
@@ -481,7 +488,7 @@ impl MultiWorld {
             return Err(invalid("wrong fork parent"));
         }
         recover(&self.forks, deadline)?;
-        let mut stage = cow::Stage::new(&self.forks)?;
+        let mut stage = cow::Stage::claimed(&self.forks)?;
         let verified = self.read(
             parent.manifest.generation,
             deadline,
@@ -491,9 +498,10 @@ impl MultiWorld {
         if verified != *parent {
             return Err(invalid("wrong fork parent"));
         }
-        self.check_store()?;
-        check_time(deadline)?;
-        stage.publish(label.as_str().as_ref())?;
+        stage.publish_checked(label.as_str().as_ref(), |_| {
+            self.check_store()?;
+            check_time(deadline)
+        })?;
         Ok(Fork {
             path: self.path.join("forks").join(label.as_str()),
             stage,
@@ -812,9 +820,21 @@ impl Tree {
     }
 }
 
-fn is_stage(name: &str) -> bool {
-    name.strip_prefix(".simbox-")
-        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+// A bind mount can expose live participant data on the same device. Recovery
+// runs before the source walk, so it must fence its own destructive traversal.
+#[cfg(target_os = "linux")]
+fn mount_id(dir: &File, name: &std::ffi::OsStr) -> io::Result<u64> {
+    let flag = fs::StatxFlags::MNT_ID;
+    let info = fs::statx(
+        dir,
+        name,
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        flag,
+    )?;
+    if info.stx_mask & flag.bits() == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(info.stx_mnt_id)
 }
 
 // Abandonment can leave a stage behind. Reap only the reserved scratch namespace
@@ -824,14 +844,26 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
     let mut remaining = cow::MAX_ENTRIES + MAX_PARTICIPANTS + 4;
     for name in cow::names(parent)? {
         check_time(deadline)?;
-        if !name.to_str().is_some_and(is_stage) {
+        let Some(claim) = name.to_str().and_then(cow::StageName::parse) else {
             continue;
-        }
+        };
+        let cow::StageName::Claimed(inode) = claim else {
+            fs::unlinkat(parent, &name, AtFlags::REMOVEDIR)?;
+            parent.sync_all()?;
+            continue;
+        };
         let before = fs::statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         if before.st_dev as u64 != device
+            || before.st_ino as u64 != inode
             || FileType::from_raw_mode(before.st_mode) != FileType::Directory
         {
             return Err(invalid("invalid scratch directory"));
+        }
+        #[cfg(target_os = "linux")]
+        let mount = mount_id(parent, "".as_ref())?;
+        #[cfg(target_os = "linux")]
+        if mount_id(parent, &name)? != mount {
+            return Err(invalid("mounted scratch directory"));
         }
         let scratch = if Mode::from_raw_mode(before.st_mode) == Mode::WUSR {
             cow::restore_access(parent, &name, &before, Mode::RWXU)?
@@ -844,6 +876,10 @@ fn recover(parent: &File, deadline: Instant) -> io::Result<()> {
             let dir = cow::descend(&scratch, &path)?;
             if dir.metadata()?.dev() != device {
                 return Err(invalid("scratch directory changed filesystem"));
+            }
+            #[cfg(target_os = "linux")]
+            if mount_id(&dir, "".as_ref())? != mount {
+                return Err(invalid("mounted scratch directory"));
             }
             if visited {
                 if path.as_os_str().is_empty() {
@@ -951,15 +987,9 @@ mod tests {
         // the nested child to reproduce the repeated inode without a mount
         // namespace or CAP_SYS_ADMIN. A disjoint source must still pass.
         let source = cow::subdir(&child, ".".as_ref()).unwrap();
-        let mount_id = |dir: &File| {
-            let flag = fs::StatxFlags::MNT_ID;
-            let info = fs::statx(dir, "", AtFlags::EMPTY_PATH, flag).unwrap();
-            assert_ne!(info.stx_mask & flag.bits(), 0);
-            info.stx_mnt_id
-        };
-        let mount = mount_id(&source);
+        let mount = mount_id(&source, "".as_ref()).unwrap();
         for dir in [&other, &world.root, &world.cuts, &world.forks] {
-            assert_eq!(mount_id(dir), mount);
+            assert_eq!(mount_id(dir, "".as_ref()).unwrap(), mount);
         }
         budget.check_store_mounts(&world).unwrap();
         budget.scan(&source, &OpenFiles::default(), false).unwrap();

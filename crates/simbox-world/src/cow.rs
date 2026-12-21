@@ -20,7 +20,7 @@ use simbox_kernel::Sha256Digest;
 use crate::{invalid, open_files::OpenFiles};
 
 mod recovery;
-pub(crate) use recovery::recover;
+pub(crate) use recovery::{StageName, recover};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
 const READ: OFlags = OFlags::RDONLY
@@ -459,7 +459,7 @@ impl Stage {
     // Coordinated cuts reclaim abandoned scratch under the writer fence,
     // after releasing pauses. Drop must never walk the tree in that path.
     pub(crate) fn coordinated(parent: &File) -> io::Result<Self> {
-        let mut stage = Self::new(parent)?;
+        let mut stage = Self::claimed(parent)?;
         stage.remove = false;
         Ok(stage)
     }
@@ -547,7 +547,16 @@ impl Stage {
         name: &OsStr,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.install(name, Publication::Snapshot, sync_parent, |_| Ok(()))
+        self.publish_snapshot_checked(name, sync_parent, |_| Ok(()))
+    }
+
+    pub(crate) fn publish_snapshot_checked(
+        &mut self,
+        name: &OsStr,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+        verify: impl Fn(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.install(name, Publication::Snapshot, sync_parent, verify)
     }
 
     pub fn publish(&mut self, name: &OsStr) -> io::Result<()> {
@@ -874,6 +883,25 @@ mod tests {
             ensure_owned(&parent, name, &installed).unwrap();
             stage.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    fn write_only_retry_checks_the_fence_before_renaming() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = directory(tmp.path(), false)?;
+        let mut stage = Stage::coordinated(&parent)?;
+        set_mode(&stage.dir, 0o500)?;
+        let result = stage.rename_write_only::<io::Error>(
+            OsStr::new("generation"),
+            io::ErrorKind::PermissionDenied.into(),
+            |dir| {
+                assert_eq!(dir.metadata()?.mode() & 0o7777, 0o200);
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!tmp.path().join("generation").exists());
+        stage.cleanup()
     }
 
     #[test]

@@ -46,6 +46,7 @@ quint verify specs/fault_proxy.qnt --invariant=inv --max-steps=7
 | [Policy](policy_provenance.qnt) | Two ordered nodes, each with seven possible backends, six independent provenance claims, readiness and step support. Across 13 step kinds and both policy membership bits, check the first eligible node or the exact refusal. | Verify hardware independently and supply current readiness, actual step support and preference order. |
 | [Lease](lease_fencing.qnt) | One stable device, two owners and a separate ledger of outstanding grants. Revisions fence observations. Generations fence stale grants, including same-owner retries. Crash preserves the owner and generation of unresolved effects. | Serialize one writer per identity. A fresh observation must rule out replacement, conflicting inventory, pending freeze records and partial scans. Keep all unresolved records until affirmative cleanup. |
 | [World](world_fork.qnt) | Two writable overlays, immutable root and a three-level binary checkpoint tree. An injective key represents a digest of parent and payload. Both writers can stage the same address. GC removes only unreferenced leaves, preserving the full ancestor chain. | Hash the actual bytes, pin the parent, stage privately, publish atomically without replacement and verify existing content on collision. Sync the file and containing directory. |
+| [Coordinated cut](coordinated_cut.qnt) | Two writers compete for one generation with two participants. A refusal, detected death or timeout before rename leaves the generation unpublished. Recovery and lost replies cannot change the committed membership. | Fence every writer across all copies, including after a participant dies. Verify the complete generation before restoring its seal. After a lost reply, inspect the generation and compare the operation ID before retrying. |
 | [Fault proxy](fault_proxy.qnt) | Two operation IDs, two payloads and six seed phases. A dropped reply follows the durable commit. Reconnect restores transport. A matching journal lookup resolves uncertainty without another mutation. | Persist operation identity, payload binding and outcome across restart. Keep an unknown result uncertain when no authoritative lookup succeeds. |
 
 The policy model treats each decision as a fresh inventory. An extra restriction
@@ -59,6 +60,13 @@ A crash after a durable append replays the new prefix, even if the reply was
 lost. The model treats publication and journal commit as atomic boundaries.
 Torn journal bytes are tested in Rust. The models make no liveness or
 filesystem durability claims.
+
+The coordinated model treats driver health checks and recovery verification
+as atomic. It assumes the pauses exclude all mutations until release. The
+Rust tests interrupt a coordinator and kill a participant with a SQLite WAL
+present. Run `cargo test --locked -p simbox-world --test multi_participant`
+to replay those cases. External services and messages in transit remain
+outside the cut unless drivers drain them before pausing.
 
 ## Apple software boundary
 
