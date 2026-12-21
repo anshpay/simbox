@@ -475,3 +475,101 @@ fn leased_x86sim_restore_requires_a_stopped_device_and_releases_the_slot()
     }
     Ok(())
 }
+
+#[test]
+fn android_preflight_reports_missing_token_only_for_the_selected_serial() {
+    struct MixedInventory;
+    impl ToolRunner for MixedInventory {
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            Some(name.into())
+        }
+
+        fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+            let args: Vec<_> = spec.args.iter().map(String::as_str).collect();
+            let stdout = match args.as_slice() {
+                ["version"] => "Android Debug Bridge version 1.0.41\n",
+                ["-accel-check"] => "accel:\n0\nKVM is installed and usable.\naccel\n",
+                ["-list-avds"] => "pixel\n",
+                ["devices", "-l"] => {
+                    "emulator-5554 device transport_id:1\nemulator-5556 device transport_id:2\n"
+                }
+                ["-s", "emulator-5554", "emu", "avd", "name"] => {
+                    "KO: unknown command, try 'help'\n"
+                }
+                ["-s", "emulator-5556", "emu", "avd", "name"] => "pixel\nOK\n",
+                _ => panic!("unexpected dispatch {args:?}"),
+            };
+            Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: stdout.into(),
+                stderr: vec![],
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let image = "system-images/android-35/google_apis/x86_64";
+    let files = root.path().join(image);
+    fs::create_dir_all(&files).unwrap();
+    for file in ["kernel-ranchu", "ramdisk.img", "system.img"] {
+        fs::write(files.join(file), b"image").unwrap();
+    }
+    let avd = root.path().join("pixel.avd");
+    fs::create_dir(&avd).unwrap();
+    fs::write(
+        avd.join("config.ini"),
+        format!("abi.type=x86_64\nimage.sysdir.1={image}/\n"),
+    )
+    .unwrap();
+    let run = |serial: &str, transport: &str| {
+        let driver = android::AndroidDriver::with_config(
+            "android".parse().unwrap(),
+            Arc::new(MixedInventory),
+            android::AndroidDriverConfig {
+                host_os: "linux".into(),
+                host_arch: "x86_64".into(),
+                sdk_roots: Some(vec![root.path().into()]),
+                avd_home_dirs: Some(vec![root.path().into()]),
+                simbox_home: Some(root.path().into()),
+                console_auth_token_paths: Some(vec![]),
+                kvm_override: Some(true),
+                gpu_override: Some(None),
+                ..Default::default()
+            },
+        );
+        let session = Drivers::new(
+            DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap(),
+            Some(root.path().into()),
+            CopyMode::ForceCopy,
+        );
+        session
+            .run(
+                DeviceIdentity::Android {
+                    avd_name: "pixel".parse().unwrap(),
+                    serial: serial.into(),
+                    transport_id: Some(transport.into()),
+                },
+                &PolicyConfig::default(),
+                Operation::Capture {
+                    bundle_id: BUNDLE.into(),
+                    epoch_ms: 0,
+                    device_snapshot_tag: Some("123".into()),
+                },
+            )
+            .unwrap_err()
+    };
+    let missing = run("emulator-5554", "1");
+    assert_eq!(missing.code, DriverErrorCode::MissingCapability);
+    assert!(missing.message.contains(".emulator_console_auth_token"));
+    assert!(!missing.requires_reconciliation());
+    // The verified peer reaches the driver's numeric-tag guard.
+    assert_eq!(
+        run("emulator-5556", "2").code,
+        DriverErrorCode::InvalidInput
+    );
+    assert_eq!(
+        run("emulator-5556", "3").code,
+        DriverErrorCode::IdentityMismatch
+    );
+}

@@ -184,6 +184,9 @@ impl Drivers {
                     "multiple inventory rows claim the same device",
                 ));
             }
+            if let Some(row) = row {
+                row.check_console_access()?;
+            }
             let row = row.filter(|row| row.identity == identity).ok_or_else(|| {
                 DriverError::new(
                     DriverErrorCode::IdentityMismatch,

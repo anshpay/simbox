@@ -421,7 +421,21 @@ struct RawAdbDevice {
     transport_id: Option<String>,
 }
 
+const CONSOLE_AUTH_REQUIRED: &str = "console_auth_required";
+
 impl AdbInventory {
+    fn require_console_access(&self, expected: Option<&ExpectedAndroid>) -> DriverResult<()> {
+        if let Some(id) = expected
+            && self
+                .unresolved
+                .iter()
+                .any(|row| row.serial == id.serial && row.state == CONSOLE_AUTH_REQUIRED)
+        {
+            return Err(missing_console_token(&id.serial));
+        }
+        Ok(())
+    }
+
     fn require_transport(&self, expected: Option<&ExpectedAndroid>) -> DriverResult<()> {
         if self.unresolved.iter().any(|d| {
             d.state == "device"
@@ -488,6 +502,19 @@ fn parse_adb_devices_output(stdout: &str) -> DriverResult<Vec<RawAdbDevice>> {
         });
     }
     Ok(devices)
+}
+
+impl DeviceRecord {
+    /// Only check a selected row. An unresolved console has a placeholder
+    /// AVD name, so this diagnostic precedes full identity comparison.
+    pub fn check_console_access(&self) -> DriverResult<()> {
+        if let DeviceIdentity::Android { serial, .. } = &self.identity
+            && self.state == CONSOLE_AUTH_REQUIRED
+        {
+            return Err(missing_console_token(serial));
+        }
+        Ok(())
+    }
 }
 
 fn missing_console_token(serial: &str) -> DriverError {
@@ -948,7 +975,7 @@ impl Drop for PrivateTempDir {
     }
 }
 
-// Remove only the directory held immediately after save. Never follow a
+// Remove only the directory reserved before save. Never follow a
 // symlink or descend into a mount if the emulator left partial payloads.
 fn remove_snapshot_dir(
     parent: &File,
@@ -1403,6 +1430,7 @@ impl AndroidDriver {
                 q_timeout,
                 DEFAULT_STDIO_LIMIT,
             );
+            let mut state = "offline";
             if let Ok(out) = name_out {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if out.status_code == Some(0)
@@ -1432,13 +1460,13 @@ impl AndroidDriver {
                 if (auth_error || (out.status_code == Some(0) && stdout.trim().is_empty()))
                     && self.read_console_auth_token().is_none()
                 {
-                    return Err(missing_console_token(&dev.serial));
+                    state = CONSOLE_AUTH_REQUIRED;
                 }
             }
             inv.unresolved.push(UnresolvedEmulator {
                 serial: dev.serial,
                 transport_id: dev.transport_id,
-                state: "offline".to_owned(),
+                state: state.to_owned(),
             });
         }
         if !inv.resolved.is_empty() {
@@ -1455,6 +1483,7 @@ impl AndroidDriver {
     ) -> DriverResult<ResolvedEmulator> {
         let expected = validate_selector_identity(selector)?;
         let inv = self.scan_adb_inventory(adb, deadline)?;
+        inv.require_console_access(expected.as_ref())?;
         inv.require_transport(expected.as_ref())?;
         if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
@@ -2199,7 +2228,6 @@ impl AndroidDriver {
         // every saved root open until the last overlay has been hashed.
         let mut retained = Vec::new();
         for (current, prefix) in &chain {
-            let mut roots = Vec::new();
             for (path, base, before, backing) in &disks {
                 let pair = qcow2::PinnedPair::pin(
                     &avd,
@@ -2221,9 +2249,8 @@ impl AndroidDriver {
                     format!("{prefix}avd/{}", pair.overlay_name),
                     pair.digest,
                 )?;
-                roots.push(pair);
+                retained.push((current, pair));
             }
-            retained.push((current, roots));
         }
 
         let mut agg = Sha256::new();
@@ -2233,10 +2260,7 @@ impl AndroidDriver {
             agg.update(digest.to_string().as_bytes());
             agg.update(b"\n");
         }
-        // Verify the tag we will actually load last.
-        for (current, mut roots) in retained.into_iter().rev() {
-            qcow2::verify_pairs(&avd, &mut roots, current, deadline)?;
-        }
+        qcow2::verify_pairs(&avd, &mut retained, deadline)?;
         Ok(QuickBootPin {
             qb_tag: tag.clone(),
             qb_image_sha256,
@@ -2290,6 +2314,11 @@ impl AndroidDriver {
                         None,
                     )
                 })?;
+                // Only the driver may introduce an ancestor's manifest
+                // prefix. A child file must never impersonate its parent.
+                if rel.is_empty() && leaf == "parents" && prefix.is_empty() {
+                    return Err(unsupported_checkpoint());
+                }
                 let next_rel = if rel.is_empty() {
                     leaf.to_owned()
                 } else {
@@ -2526,18 +2555,18 @@ impl AndroidDriver {
         let name = OsStr::new(tag.as_str());
         // The console can omit damaged checkpoints. Even a dangling link
         // must prevent save and must never authorize rollback.
-        let require_unused = || match cow::kind(&snapshots, name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !existing.contains(tag.as_str()) => {
-                Ok(())
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-            _ => Err(err(
+        let occupied = match cow::kind(&snapshots, name) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if occupied || existing.contains(tag.as_str()) {
+            return Err(err(
                 DriverErrorCode::InvalidInput,
                 format!("Quick Boot snapshot tag '{tag}' already exists; refusing to overwrite"),
                 Some("Choose a unique immutable snapshot tag."),
-            )),
-        };
-        require_unused()?;
+            ));
+        }
 
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
         self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
@@ -2547,38 +2576,64 @@ impl AndroidDriver {
         self.verify_transports(adb, std::slice::from_ref(dev), deadline)
             .map_err(Self::before_quick_boot_effect)?;
         cow::ensure_owned(&avd, snapshots_name, &snapshots)?;
-        require_unused()?;
-        let saved = Self::quick_boot_command(
-            &mut console,
-            dev,
-            &format!("avd snapshot save {tag}"),
-            deadline.min(Instant::now() + Duration::from_secs(120)),
-            DriverErrorCode::CommandFailed,
-        );
-        // An interrupted save can leave a partial tag even without an OK.
-        // Keep both the original socket and directory open through publication.
-        let created = cow::tree_subdir(&snapshots, name);
+        // AOSP Saver uses mkdir-if-needed. Publish a private, already open
+        // directory with NOREPLACE so save cannot confer ownership of a
+        // foreign entry that appeared while the console was processing it.
+        let mut reservation = cow::Stage::new(&snapshots)?;
+        reservation.publish(name)?;
+        let check_owner = || -> io::Result<()> {
+            let current = cow::directory(&avd_dir, false)?;
+            cow::ensure_owned(&current, snapshots_name, &snapshots)?;
+            cow::ensure_owned(&snapshots, name, &reservation.dir)
+        };
+        let saved = check_owner().map_err(DriverError::from).and_then(|()| {
+            Self::quick_boot_command(
+                &mut console,
+                dev,
+                &format!("avd snapshot save {tag}"),
+                deadline.min(Instant::now() + Duration::from_secs(120)),
+                DriverErrorCode::CommandFailed,
+            )
+        });
         let acknowledged = saved.is_ok();
         let result = saved.and_then(|_| {
-            let dir = created.as_ref().map_err(|_| unsupported_checkpoint())?;
+            check_owner()?;
             let pin = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
                 self.quick_boot_pin(&avd_dir, &tag, deadline)
             })?;
-            cow::ensure_owned(&avd, snapshots_name, &snapshots)?;
-            cow::ensure_owned(&snapshots, name, dir)?;
+            check_owner()?;
             self.publish_quick_boot(store, req, dev, pin)
         });
         result.map_err(|mut error| {
-            let cleanup = match created {
-                Ok(dir) => {
-                    Self::rollback_quick_boot(&mut console, dev, &tag, &avd, &snapshots, Some(dir))
+            // A refusal can still leave a partial save. A replaced or
+            // missing reservation never authorizes a name-based delete.
+            let cleanup = check_owner().and_then(|()| {
+                if !acknowledged && cow::names(&reservation.dir)?.is_empty() {
+                    return reservation.cleanup_published();
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound && acknowledged => {
-                    Self::rollback_quick_boot(&mut console, dev, &tag, &avd, &snapshots, None)
+                let delete = Self::quick_boot_command(
+                    &mut console,
+                    dev,
+                    &format!("avd snapshot delete {tag}"),
+                    Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
+                    DriverErrorCode::CommandFailed,
+                );
+                match cow::kind(&snapshots, name) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                    Ok(_) => {
+                        check_owner()?;
+                        remove_snapshot_dir(
+                            &snapshots,
+                            name,
+                            &reservation.dir,
+                            0,
+                            Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
+                        )?;
+                    }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            };
+                delete.map(|_| ()).map_err(io::Error::other)
+            });
             if let Err(reason) = cleanup {
                 error.ownership_unconfirmed = true;
                 error.message.push_str(&format!(
@@ -2587,47 +2642,6 @@ impl AndroidDriver {
             }
             error
         })
-    }
-
-    fn rollback_quick_boot(
-        console: &mut BufReader<TcpStream>,
-        dev: &ResolvedEmulator,
-        tag: &SafeSegment,
-        avd: &File,
-        snapshots: &File,
-        created: Option<File>,
-    ) -> io::Result<()> {
-        let name = OsStr::new(tag.as_str());
-        cow::ensure_owned(avd, OsStr::new("snapshots"), snapshots)?;
-        if let Some(dir) = &created {
-            cow::ensure_owned(snapshots, name, dir)?;
-        }
-        // Prefer deleting the internal QCOW2 snapshots too. Some emulator
-        // versions leave the payload directory even when delete succeeds.
-        let delete = Self::quick_boot_command(
-            console,
-            dev,
-            &format!("avd snapshot delete {tag}"),
-            Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
-            DriverErrorCode::CommandFailed,
-        );
-        match cow::kind(snapshots, name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-            Ok(_) => {
-                let dir = created.ok_or_else(|| {
-                    io::Error::other("snapshot directory appeared during rollback")
-                })?;
-                remove_snapshot_dir(
-                    snapshots,
-                    name,
-                    &dir,
-                    0,
-                    Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
-                )?;
-            }
-        }
-        delete.map(|_| ()).map_err(io::Error::other)
     }
 
     fn publish_quick_boot(
@@ -3644,6 +3658,7 @@ impl WorldDriver for AndroidDriver {
 
         // Pre-boot attachment snapshot.
         let pre_inv = self.scan_adb_inventory(&adb, deadline)?;
+        pre_inv.require_console_access(expected.as_ref())?;
         pre_inv.require_transport(expected.as_ref())?;
         let preexisting_serials: BTreeSet<(String, Option<String>)> = pre_inv
             .resolved
@@ -4083,6 +4098,7 @@ impl WorldDriver for AndroidDriver {
         let adb = self.require_adb()?;
         let inv = self.scan_adb_inventory(&adb, deadline)?;
 
+        inv.require_console_access(expected.as_ref())?;
         let target: Option<ResolvedEmulator> = if let Some(exp) = &expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 if found.avd_name != exp.avd_name {
@@ -4262,6 +4278,7 @@ impl WorldDriver for AndroidDriver {
         let adb = self.require_adb()?;
         let inv = self.scan_adb_inventory(&adb, deadline)?;
 
+        inv.require_console_access(expected.as_ref())?;
         let observation = if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 let tid_ok = exp

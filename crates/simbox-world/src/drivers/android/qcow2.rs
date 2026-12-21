@@ -401,16 +401,15 @@ fn changed(file: &File, before: &Metadata) -> DriverResult<bool> {
 // metadata pass with no intervening rehash of any saved tree.
 pub(super) fn verify_pairs(
     avd: &File,
-    pairs: &mut [PinnedPair],
-    tag: &SafeSegment,
+    pairs: &mut [(&SafeSegment, PinnedPair)],
     deadline: Instant,
 ) -> DriverResult<()> {
     for pass in 0..=MAX_PIN_PASSES {
         let mut dirty = Vec::new();
-        for pair in pairs.iter_mut() {
+        for (tag, pair) in pairs.iter_mut() {
             remaining_budget(deadline, Duration::MAX)?;
             if pair.overlay_changed(avd)? {
-                dirty.push(pair);
+                dirty.push((*tag, pair));
             }
         }
         remaining_budget(deadline, Duration::MAX)?;
@@ -420,7 +419,7 @@ pub(super) fn verify_pairs(
         if pass == MAX_PIN_PASSES {
             break;
         }
-        for pair in dirty {
+        for (tag, pair) in dirty {
             let backing = Reader::new(&pair.base, deadline)?;
             let overlay = Reader::new(&pair.overlay, deadline)?;
             if snapshot_digest(&overlay, &backing, &pair.path, tag)? != pair.digest {
@@ -497,7 +496,7 @@ fn snapshot_digest(
     }]);
     snapshot.hash(r, &h, &mut hash)?;
     #[cfg(test)]
-    super::quick_boot_tests::after_saved_read(path);
+    super::quick_boot_tests::after_saved_read(tag, path);
     Ok(Sha256Digest::from_bytes(hash.finalize().into()))
 }
 

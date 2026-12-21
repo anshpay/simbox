@@ -105,6 +105,22 @@ pub fn overlay_bytes(backing: &str, tag: &str) -> Vec<u8> {
     b
 }
 
+// Add a distinct saved root for "second" using the active data cluster.
+pub fn save_second_mapping(disk: &mut Vec<u8>) {
+    disk[63] = 2;
+    let record = 4 * CLUSTER;
+    disk.copy_within(record..record + 64, record + 64);
+    let second = record + 64;
+    disk[second..second + 8].copy_from_slice(&(10 * CLUSTER as u64).to_be_bytes());
+    disk[second + 56..second + 63].copy_from_slice(b"2second");
+    disk.extend_from_within(5 * CLUSTER..7 * CLUSTER);
+    disk.extend_from_within(9 * CLUSTER..10 * CLUSTER);
+    for cluster in [10, 11] {
+        disk[cluster * CLUSTER..cluster * CLUSTER + 8]
+            .copy_from_slice(&(((cluster + 1) * CLUSTER) as u64).to_be_bytes());
+    }
+}
+
 pub fn paired_layout(root: &Path) -> PathBuf {
     let avd = root.join("avds/pixel9.avd");
     let snap = avd.join("snapshots/paired");

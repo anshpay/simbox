@@ -5,17 +5,26 @@ use std::{cell::RefCell, collections::VecDeque, net::TcpListener, os::unix::fs::
 mod fixture;
 use fixture::*;
 
+struct ScheduledWrite {
+    tag: &'static str,
+    disk: &'static str,
+    target: PathBuf,
+    offset: usize,
+}
+
 thread_local! {
-    static WRITES: RefCell<VecDeque<(&'static str, PathBuf, usize)>> = const { RefCell::new(VecDeque::new()) };
+    static WRITES: RefCell<VecDeque<ScheduledWrite>> = const { RefCell::new(VecDeque::new()) };
 }
 
 // Run synchronously after the saved data has been read, before the digest
 // is finalized. Each pass consumes at most one scheduled write.
-pub(super) fn after_saved_read(path: &Path) {
+pub(super) fn after_saved_read(tag: &SafeSegment, path: &Path) {
     let change = WRITES.with_borrow_mut(|writes| {
-        writes.pop_front_if(|(disk, _, _)| path.file_name() == Some(OsStr::new(disk)))
+        writes.pop_front_if(|write| {
+            tag.as_str() == write.tag && path.file_name() == Some(OsStr::new(write.disk))
+        })
     });
-    if let Some((_, target, offset)) = change {
+    if let Some(ScheduledWrite { target, offset, .. }) = change {
         let file = fs::OpenOptions::new().write(true).open(target).unwrap();
         let old = file.metadata().unwrap().modified().unwrap();
         file.write_all_at(&[0x55], offset as u64).unwrap();
@@ -54,6 +63,18 @@ impl ToolRunner for Adb {
 }
 
 fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool) {
+    let writes: Vec<_> = writes
+        .iter()
+        .map(|&(disk, file, at)| ("paired", disk, file, at))
+        .collect();
+    restore_chain_with_writes(&writes, false, expect_load);
+}
+
+fn restore_chain_with_writes(
+    writes: &[(&'static str, &'static str, &str, usize)],
+    chained: bool,
+    expect_load: bool,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let sdk = root.join("sdk");
@@ -75,6 +96,19 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
     let metadata = avd.join("snapshots/paired/snapshot.pb");
     let mut pb = fs::read(&metadata).unwrap();
     pb.extend(encode_images([(8, cache)]));
+    if chained {
+        let parent = avd.join("snapshots/second");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("ram.bin"), b"parent").unwrap();
+        fs::write(parent.join("snapshot.pb"), &pb).unwrap();
+        pb.extend(b"\x6a\x06second");
+        for file in ["cache.img.qcow2", "userdata-qemu.img.qcow2"] {
+            let path = avd.join(file);
+            let mut disk = fs::read(&path).unwrap();
+            save_second_mapping(&mut disk);
+            fs::write(path, disk).unwrap();
+        }
+    }
     fs::write(metadata, pb).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -111,7 +145,12 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
     WRITES.set(
         writes
             .iter()
-            .map(|&(disk, file, at)| (disk, avd.join(file), at))
+            .map(|&(tag, disk, file, offset)| ScheduledWrite {
+                tag,
+                disk,
+                target: avd.join(file),
+                offset,
+            })
             .collect(),
     );
     let result = driver.restore_mode_b(
@@ -243,4 +282,26 @@ fn snapshot_parent_is_one_optional_safe_tag() {
     ] {
         assert!(snapshot_images(bytes).is_none());
     }
+}
+
+#[test]
+fn child_rehash_rechecks_parent_mappings_across_the_entire_chain() {
+    // Dirty the child's userdata pin just before the parent userdata read.
+    // During the resulting child rehash, change only the parent's cache.
+    let live = (
+        "second",
+        "cache.img",
+        "userdata-qemu.img.qcow2",
+        9 * CLUSTER,
+    );
+    let parent_write = |cluster| {
+        (
+            "paired",
+            "userdata-qemu.img",
+            "cache.img.qcow2",
+            cluster * CLUSTER,
+        )
+    };
+    restore_chain_with_writes(&[live, parent_write(9)], true, true);
+    restore_chain_with_writes(&[live, parent_write(12)], true, false);
 }
