@@ -862,7 +862,24 @@ fn check_bind_mounts(base: &Path) {
         unmount(target);
     }
 
+    // Neither the directory nor its file aliases any participant or store inode.
     let target = fork.path().join("client/state/empty");
+    for nested in [paths[0].join("state/empty"), target.clone()] {
+        bind(&outside, &nested);
+        let error = store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(store.generation(deadline()).unwrap(), Gen::new(1));
+        unmount(&nested);
+    }
+    let next = committed(
+        store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert_eq!(next.manifest.generation, Gen::new(2));
+
     bind(&outside, &target);
     for mode in [0o500, 0o000] {
         fs::set_permissions(&outside, fs::Permissions::from_mode(mode)).unwrap();

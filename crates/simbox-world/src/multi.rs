@@ -193,7 +193,9 @@ fn same_dir(a: &File, b: &File) -> io::Result<()> {
 
 fn private(parent: &File, name: &str) -> io::Result<File> {
     let dir = match cow::mkdir(parent, name.as_ref()) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => cow::subdir(parent, name.as_ref())?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            cow::tree_subdir(parent, name.as_ref())?
+        }
         result => result?,
     };
     if dir.metadata()?.mode() & 0o077 != 0 {
@@ -528,10 +530,14 @@ impl MultiWorld {
         recover(&self.forks, deadline)?;
         let mut stage = cow::Stage::coordinated(&self.forks)?;
         let result = populate(&stage.dir).and_then(|()| {
-            stage.publish_checked(label.as_str().as_ref(), |_| {
-                self.check_store()?;
-                check_time(deadline)
-            })
+            stage.publish_tree_checked(
+                label.as_str().as_ref(),
+                |_| {
+                    self.check_store()?;
+                    check_time(deadline)
+                },
+                &|| check_time(deadline),
+            )
         });
         if let Err(error) = result {
             // A timed-out copy leaves its inode claim for the next writer.
@@ -550,7 +556,7 @@ impl MultiWorld {
         digest: Sha256Digest,
     ) -> io::Result<(Manifest, File)> {
         let file = open_source(dir, "manifest.json".as_ref(), &OpenFiles::default())?;
-        let data = cow::subdir(dir, "data".as_ref())?;
+        let data = cow::tree_subdir(dir, "data".as_ref())?;
         if cow::names(dir)?.len() != 2
             || mode(&data)? != 0o500
             || mode(&file)? != 0o400
@@ -592,7 +598,7 @@ impl MultiWorld {
         let mut budget = Budget::new(deadline);
         let protected = OpenFiles::default();
         for (id, hash) in &manifest.participants {
-            let root = cow::subdir(&data, id.as_str().as_ref())?;
+            let root = cow::tree_subdir(&data, id.as_str().as_ref())?;
             let tree = budget.scan(&root, &protected, true)?;
             if tree.digest()? != *hash {
                 return Err(invalid("participant digest mismatch"));
@@ -660,7 +666,7 @@ impl Budget {
         check_time(self.deadline)?;
         for label in cow::names(root)? {
             check_time(self.deadline)?;
-            let tree = cow::subdir(root, &label)?;
+            let tree = cow::tree_subdir(root, &label)?;
             let mut pending = vec![PathBuf::new()];
             let mut remaining = entries;
             let mut paths = path_bytes;
@@ -741,7 +747,7 @@ impl Budget {
                 let (file, size, sha256, sealed_mode) = match cow::kind(&dir, &name)? {
                     FileType::Directory => {
                         pending.push(path.clone());
-                        (cow::subdir(&dir, &name)?, 0, None, 0o500)
+                        (cow::tree_subdir(&dir, &name)?, 0, None, 0o500)
                     }
                     FileType::RegularFile => {
                         let file = open_source(&dir, &name, protected)?;
