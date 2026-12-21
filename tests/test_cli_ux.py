@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import logging
@@ -42,6 +43,15 @@ def test_help_never_dispatches_remainder(
         assert main(["-v", "help", "dev", "pod"]) == 0
         assert "usage: simbox dev pod" in capsys.readouterr().out
         dispatch.assert_not_called()
+
+
+def test_command_help_flush_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("sys.stdout", encoding="utf-8") as output:
+        output.flush.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        assert main(["help", "status"]) == ExitCode.GENERAL_ERROR
+    assert capsys.readouterr().err.splitlines() == [
+        "error: cannot write to stdout: [Errno 28] No space left on device"
+    ]
 
 
 def test_python_only_simspec_guidance(capsys: pytest.CaptureFixture[str]) -> None:

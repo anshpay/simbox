@@ -473,7 +473,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if verb is not None and raw_argv[verb] == "help":
                 parser.parse_args(raw_argv[:verb])
                 _show_command_help(parser, raw_argv[verb + 1 :])
-                sys.stdout.flush()
+                try:
+                    sys.stdout.flush()
+                except OSError as exc:
+                    return _stdout_error(exc)
                 return int(ExitCode.OK)
             args = parser.parse_args(raw_argv)
             if args.command == "verify" and args.spec and args.spec.endswith(".simspec"):
