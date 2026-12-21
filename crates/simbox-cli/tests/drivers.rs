@@ -148,6 +148,13 @@ fn no_sdk_errors_match_across_transports_and_stdio_recovers() {
         "unsupported_host"
     };
     assert_eq!(unavailable["code"], code);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let tools = cli(root, &["driver", "devices", "linux-x86sim"], 2);
+        let hint = unavailable["hint"].as_str().unwrap();
+        assert!(hint.contains(tools["hint"].as_str().unwrap()));
+        assert!(hint.contains("Installing tools alone cannot satisfy"));
+    }
     assert!(
         unavailable["hint"]
             .as_str()

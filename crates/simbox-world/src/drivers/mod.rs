@@ -534,8 +534,13 @@ impl DriverRegistry {
                     _ => e,
                 };
                 if step.requires_apple() || policy.require_apple_hardware_for.contains(&step) {
-                    reason.hint =
-                        Some("Route this step to a verified genuine Apple hardware node.".into());
+                    let apple = "Route this step to a verified genuine Apple hardware node.";
+                    reason.hint = Some(match (reason.code, reason.hint.take()) {
+                        (DriverErrorCode::MissingTool, Some(tool)) => format!(
+                            "{apple} Installing tools alone cannot satisfy this requirement. For supported local operations: {tool}"
+                        ),
+                        _ => apple.into(),
+                    });
                 }
                 Err(reason)
             }

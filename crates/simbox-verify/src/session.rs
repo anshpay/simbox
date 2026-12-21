@@ -45,18 +45,21 @@ fn snapshot_id(path: &Path) -> Result<Option<String>> {
     } else {
         path
     };
-    let Some(id) = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".simworld"))
-        .filter(|s| is_digest(s))
-    else {
+    let Some(filename) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(id) = filename.strip_suffix(".simworld").filter(|s| is_digest(s)) else {
         return Ok(None);
     };
     // A bare store filename is also a convenient shorthand. An existing
     // path must still identify this store's object.
-    if dir.parent() == Some(Path::new("")) && !dir.try_exists()? {
-        return Ok(Some(id.to_owned()));
+    if dir.parent() == Some(Path::new("")) {
+        // A trailing slash or /. would force even lstat to follow a symlink.
+        match Path::new(filename).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(id.to_owned())),
+            Err(e) => return Err(Error::World("inspect local snapshot reference", e)),
+            Ok(_) => {}
+        }
     }
     let expected = snapshot_data(id)?;
     let selected = if dir == path {
@@ -64,7 +67,10 @@ fn snapshot_id(path: &Path) -> Result<Option<String>> {
     } else {
         path.to_owned()
     };
-    if selected.canonicalize()? != expected.canonicalize()? {
+    let selected = selected
+        .canonicalize()
+        .map_err(|e| Error::World("resolve local snapshot reference", e))?;
+    if selected != expected.canonicalize()? {
         return Err(invalid("snapshot path is outside the active world store"));
     }
     Ok(Some(id.to_owned()))

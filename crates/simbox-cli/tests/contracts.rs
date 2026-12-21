@@ -44,6 +44,26 @@ fn sealed_inputs_are_checked_and_only_copies_are_writable() {
         );
         assert_eq!(run(&["diff", input, id])["equivalent"], true);
     }
+    let local = format!("{id}.simworld");
+    std::os::unix::fs::symlink("missing", root.join(&local)).unwrap();
+    for input in [
+        &local,
+        &format!("{local}/"),
+        &format!("{local}/."),
+        &format!("{local}/data"),
+    ] {
+        let error = cli(root, &["diff", input, id], 2);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("local snapshot reference")
+        );
+    }
+    cli(root, &["fork", &local, "--label", "broken"], 2);
+    assert!(!root.join("state/worlds/forks/broken").exists());
+    fs::remove_file(root.join(&local)).unwrap();
+    assert_eq!(run(&["diff", &local, id])["equivalent"], true);
     let fork = run(&["fork", &sealed, "--label", "writable"]);
     let marker = Path::new(fork["path"].as_str().unwrap()).join("marker");
     assert_ne!(fs::metadata(marker).unwrap().mode() & 0o200, 0);

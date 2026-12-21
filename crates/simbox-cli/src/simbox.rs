@@ -51,26 +51,23 @@ mod compat {
     // Only wheel builds opt in. Locate the environment via the real executable
     // (never argv[0], PATH, VIRTUAL_ENV or the working directory).
     pub fn legacy() -> Option<io::Error> {
-        let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
         let verb = args
             .iter()
             .position(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
         if let Some(i) = verb {
             let name = args[i].to_str()?;
-            // Only translate plain command paths. Never forward options or
-            // trailing child arguments from a help request to a Python verb.
+            // Forward Python help intact. Appending --help to a command
+            // can turn it into a child argument of an argparse REMAINDER.
             let path = &args[i + 1..];
-            if name == "help"
-                && !path.is_empty()
+            let python_help = name == "help"
                 && path
-                    .iter()
-                    .all(|a| a.to_str().is_some_and(|s| !s.starts_with('-')))
-                && path[0] != "verify"
-                && !native(path[0].to_str()?, path)
-            {
-                args.remove(i);
-                args.push("--help".into());
-            } else if native(name, &args) {
+                    .first()
+                    .and_then(|arg| arg.to_str())
+                    .is_some_and(|topic| {
+                        !topic.starts_with('-') && topic != "verify" && !native(topic, path)
+                    });
+            if !python_help && native(name, &args) {
                 return None;
             }
         }

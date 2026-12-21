@@ -434,6 +434,23 @@ def _stdout_error(exc: OSError) -> int:
     return int(ExitCode.GENERAL_ERROR)
 
 
+def _show_command_help(parser: argparse.ArgumentParser, path: Sequence[str]) -> None:
+    """Walk only registered commands. Never parse a help topic as executable argv."""
+    for name in path:
+        child = next(
+            (
+                action.choices[name]
+                for action in parser._actions
+                if isinstance(action, argparse._SubParsersAction) and name in action.choices
+            ),
+            None,
+        )
+        if child is None:
+            parser.error(f"unknown help topic {name!r} for {parser.prog}")
+        parser = child
+    parser.print_help()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -452,6 +469,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser = build_parser()
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
+            verb = next((i for i, arg in enumerate(raw_argv) if not arg.startswith("-")), None)
+            if verb is not None and raw_argv[verb] == "help":
+                parser.parse_args(raw_argv[:verb])
+                _show_command_help(parser, raw_argv[verb + 1 :])
+                sys.stdout.flush()
+                return int(ExitCode.OK)
             args = parser.parse_args(raw_argv)
             if args.command == "verify" and args.spec and args.spec.endswith(".simspec"):
                 parser.error(

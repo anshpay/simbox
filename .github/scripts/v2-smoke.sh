@@ -79,6 +79,9 @@ if [[ "$compat" == true ]]; then
   check_legacy "$version"
   "$bin/simbox" --help | grep -F 'Native verification'
   "$bin/simbox" driver probe --help >/dev/null
+  "$bin/simbox" help dev pod | grep -F 'simbox dev pod'
+  if "$bin/simbox" help dev pod install 2>help-error; then exit 1; fi
+  grep -F 'unknown help topic' help-error
   "$bin/simbox" help status | grep -F 'simbox status'
   "$bin/simbox" help --help | grep -F 'recover-staging'
   "$bin/simbox" --help | grep -F '2 for usage or execution errors'

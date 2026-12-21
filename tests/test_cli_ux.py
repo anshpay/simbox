@@ -30,6 +30,20 @@ from simbox.logging_setup import configure_logging, resolve_log_level, should_us
 _REAL_SHUTIL_WHICH = shutil.which
 
 
+@pytest.mark.parametrize("path", [["dev", "pod", "install"], ["build", "swift", "build"]])
+def test_help_never_dispatches_remainder(
+    path: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch("simbox.cli.app._handle_command") as dispatch:
+        with pytest.raises(SystemExit) as error:
+            main(["help", *path])
+        assert error.value.code == 2
+        assert "unknown help topic" in capsys.readouterr().err
+        assert main(["-v", "help", "dev", "pod"]) == 0
+        assert "usage: simbox dev pod" in capsys.readouterr().out
+        dispatch.assert_not_called()
+
+
 def test_python_only_simspec_guidance(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["verify", "--spec=sample.simspec", "--json"]) == ExitCode.USAGE_ERROR
     result = json.loads(capsys.readouterr().out)
