@@ -379,6 +379,7 @@ struct FakeAndroidState {
     installed_apk: Option<Vec<u8>>,
     /// Corrupt sha256sum output for staging verification testing
     corrupt_sha256: bool,
+    cancel_after_prefs_backup: Option<Arc<AtomicBool>>,
     /// Simulate failure on `mv` matching this target substring
     fail_mv_containing: Option<String>,
     /// When failing `mv`, still perform the guest filesystem move first (simulates ADB lost reply!)
@@ -420,6 +421,12 @@ impl ToolRunner for FakeAndroidRunner {
     }
 
     fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+        if simbox_world::cancellation::is_cancelled() {
+            return Err(DriverError::new(
+                DriverErrorCode::CommandFailed,
+                "request cancelled before spawn",
+            ));
+        }
         let mut s = self.state.lock().unwrap();
         let prog = spec
             .program
@@ -689,6 +696,12 @@ impl ToolRunner for FakeAndroidRunner {
                         return err_out(1, "simulated adb mv transport timeout");
                     }
                     fs::rename(root.join(src), root.join(dst)).unwrap();
+                    if *src == "shared_prefs"
+                        && dst.starts_with(".simbox-bak-")
+                        && let Some(flag) = s.cancel_after_prefs_backup.take()
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                     ok_out("")
                 }
                 ["-s", _, "shell", "run-as", _, "rm", "-rf", path] => {
@@ -1418,6 +1431,49 @@ fn mode_a_restore_reconciled_rollback_and_ambiguous_triad_preservation() {
         fs::read(guest_root.join("shared_prefs/p.xml")).unwrap(),
         b"live-prefs-v2"
     );
+
+    // Cancellation between backup and replacement must allow rollback of both
+    // the missing shared_prefs and the previously replaced databases root.
+    let flag = Arc::new(AtomicBool::new(false));
+    state.lock().unwrap().cancel_after_prefs_backup = Some(flag.clone());
+    let err = simbox_world::cancellation::with_cancellation(flag, || {
+        let err = driver
+            .restore(
+                &store,
+                &RestoreRequest {
+                    selector: sel.clone(),
+                    bundle_id: BUNDLE.to_owned(),
+                    snapshot_digest: cap.snapshot_digest,
+                    strict_permissions: false,
+                    quiesce_timeout: TIMEOUT,
+                    timeout: TIMEOUT,
+                },
+            )
+            .unwrap_err();
+        assert!(simbox_world::cancellation::is_cancelled());
+        err
+    });
+    assert_eq!(err.code, DriverErrorCode::CommandFailed);
+    assert!(err.message.contains("cancelled before spawn"));
+    assert!(!err.requires_reconciliation());
+    assert_eq!(
+        fs::read(guest_root.join("databases/a.db")).unwrap(),
+        b"live-db-v2"
+    );
+    assert_eq!(
+        fs::read(guest_root.join("shared_prefs/p.xml")).unwrap(),
+        b"live-prefs-v2"
+    );
+    assert_eq!(
+        fs::read(guest_root.join("files/f.txt")).unwrap(),
+        b"live-file-v2"
+    );
+    assert!(!fs::read_dir(&guest_root).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".simbox-")
+    }));
 
     // Case 3: Ambiguous triad (all 3 paths exist simultaneously) -> fail closed with
     // UnconfirmedEffect + ownership_unconfirmed = true AND preserve backup/staging dirs!

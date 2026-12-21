@@ -1685,16 +1685,19 @@ impl AndroidDriver {
         bak_name: &str,
         deadline: Instant,
     ) -> Vec<String> {
-        let mut warnings = Vec::new();
-        for dir in [stage_name, bak_name] {
-            if let Err(e) = self.run_as_rm_rf(adb, target, pkg, dir, deadline) {
-                warnings.push(format!(
-                    "leftover remote staging directory '{dir}' could not be removed: {}",
-                    e.message
-                ));
+        // Cleanup must remain possible after cancellation, within the supplied deadline.
+        crate::cancellation::scope(None, || {
+            let mut warnings = Vec::new();
+            for dir in [stage_name, bak_name] {
+                if let Err(e) = self.run_as_rm_rf(adb, target, pkg, dir, deadline) {
+                    warnings.push(format!(
+                        "leftover remote staging directory '{dir}' could not be removed: {}",
+                        e.message
+                    ));
+                }
             }
-        }
-        warnings
+            warnings
+        })
     }
 
     fn spawn_emulator_detached(
@@ -2796,16 +2799,20 @@ impl AndroidDriver {
 
         if let Some(primary_err) = swap_error {
             let rollback_deadline = Instant::now() + Duration::from_secs(30);
-            self.reconcile_restore_rollback(
-                adb,
-                dev,
-                pkg,
-                &dispatched_roots,
-                &initial_exists,
-                &stage_name,
-                &bak_name,
-                rollback_deadline,
-            )?;
+            // Once a move was attempted the guest may have no live root.
+            // Use the recovery budget even if the forward request was cancelled.
+            crate::cancellation::scope(None, || {
+                self.reconcile_restore_rollback(
+                    adb,
+                    dev,
+                    pkg,
+                    &dispatched_roots,
+                    &initial_exists,
+                    &stage_name,
+                    &bak_name,
+                    rollback_deadline,
+                )
+            })?;
             let _ = self.cleanup_remote_staging(
                 adb,
                 dev,

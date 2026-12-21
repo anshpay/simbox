@@ -1752,15 +1752,25 @@ impl X86SimDriver {
         // wait without extending the command deadline or detaching a thread.
         thread::scope(|scope| {
             let (done, completion) = mpsc::channel();
+            let request = crate::cancellation::current();
             let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                let result = run();
+                let result = crate::cancellation::scope(request, run);
                 let _ = done.send(());
                 result
             })?;
             let grace =
                 STOP_GRACE_PERIOD.min(deadline.saturating_duration_since(Instant::now()) / 2);
-            if completion.recv_timeout(grace) == Err(mpsc::RecvTimeoutError::Timeout) {
-                self.kill_remaining_bound_pids(pinned, deadline);
+            let until = Instant::now() + grace;
+            loop {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || crate::cancellation::is_cancelled() {
+                    self.kill_remaining_bound_pids(pinned, deadline);
+                    break;
+                }
+                let poll = remaining.min(Duration::from_millis(5));
+                if completion.recv_timeout(poll) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
             }
             worker
                 .join()

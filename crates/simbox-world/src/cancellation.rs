@@ -14,13 +14,24 @@ thread_local! {
 /// Scope cancellation to the current synchronous request, including all
 /// replay probes. Other sessions and standalone commands remain independent.
 pub fn with_cancellation<T>(flag: Arc<AtomicBool>, run: impl FnOnce() -> T) -> T {
+    scope(Some(flag), run)
+}
+
+/// Capture the calling request before starting a scoped worker.
+pub(crate) fn current() -> Option<Arc<AtomicBool>> {
+    CANCELLATION.with_borrow(Clone::clone)
+}
+
+/// Pass None only for mandatory cleanup with its own deadline, or when
+/// propagating a standalone caller's scope to a worker.
+pub(crate) fn scope<T>(flag: Option<Arc<AtomicBool>>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Arc<AtomicBool>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             CANCELLATION.replace(self.0.take());
         }
     }
-    let _restore = Restore(CANCELLATION.replace(Some(flag)));
+    let _restore = Restore(CANCELLATION.replace(flag));
     run()
 }
 

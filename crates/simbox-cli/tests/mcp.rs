@@ -389,6 +389,55 @@ fn running(pid: u32) -> io::Result<bool> {
 }
 
 #[test]
+fn cancellation_reaches_child_while_overload_reply_blocks_stdout() -> TestResult {
+    let root = tempfile::tempdir()?;
+    fs::write(root.path().join("trace"), "[1]")?;
+    let ready = root.path().join("ready");
+    let cmd = json!([
+        "/bin/sh",
+        "-c",
+        r#"echo "$$" > "$1.tmp" && /bin/mv "$1.tmp" "$1"; exec /bin/sleep 15"#,
+        "sh",
+        ready
+    ]);
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        "{}",
+        call(1, "simbox_shrink", json!({"trace":"trace", "cmd":cmd}))
+    )?;
+    wait_until(|| ready.exists())?;
+    let pid = fs::read_to_string(ready)?.trim().parse()?;
+    assert!(running(pid)?);
+    for id in 2..6 {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"ping","id":id})
+        )?;
+    }
+    // Leave stdout unread. This error frame is larger than a pipe buffer.
+    let large_id = "x".repeat(512 * 1024);
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"ping","id":large_id})
+    )?;
+    writeln!(input, "{}", cancel(&json!(1)))?;
+    let stopped = wait_until(|| matches!(running(pid), Ok(false)));
+    let replies = responses(child)?;
+    stopped?;
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0]["id"], large_id);
+    assert_eq!(replies[0]["error"]["code"], -32000);
+    for (row, id) in replies[1..].iter().zip(2..6) {
+        assert_eq!(row, &json!({"jsonrpc":"2.0","id":id,"result":{}}));
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_reaps_the_group_even_with_a_saturated_queue() -> TestResult {
     for (id, name) in [(json!("job"), "simbox_equiv"), (json!(42), "simbox_shrink")] {
         let root = tempfile::tempdir()?;

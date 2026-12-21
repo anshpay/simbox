@@ -89,6 +89,7 @@ struct MockState {
     terminate_not_running: bool,
     screenshot_bytes: Option<Vec<u8>>,
     failing_privacy_services: BTreeSet<String>,
+    unconfirmed_privacy_service: Option<String>,
     clone_returns_udid: String,
     calls: Vec<(String, Vec<String>)>,
     which_calls: Vec<String>,
@@ -125,6 +126,7 @@ impl MockState {
             terminate_not_running: false,
             screenshot_bytes: Some(valid_png_bytes()),
             failing_privacy_services: BTreeSet::new(),
+            unconfirmed_privacy_service: None,
             clone_returns_udid: UDID_CLONE.into(),
             calls: Vec::new(),
             which_calls: Vec::new(),
@@ -340,6 +342,12 @@ impl ToolRunner for MockRunner {
                         }
                     }
                     ["simctl", "privacy", _udid, _action, service, _bundle] => {
+                        if st.unconfirmed_privacy_service.as_deref() == Some(*service) {
+                            return Err(simbox_world::drivers::DriverError::new(
+                                DriverErrorCode::UnconfirmedEffect,
+                                "cancelled after dispatch",
+                            ));
+                        }
                         if st.failing_privacy_services.contains(*service) {
                             Ok(fail(1, "tcc failed"))
                         } else {
@@ -866,6 +874,44 @@ fn restore_applies_tcc_permissions_and_enforces_strict_mode() {
         fs::read(container.join("Documents/a.txt")).unwrap(),
         b"hello"
     );
+
+    // Cancellation after dispatch is ambiguous even for best-effort TCC.
+    let mut st = MockState::genuine_apple_silicon();
+    st.container_path = Some(container.clone());
+    st.unconfirmed_privacy_service = Some("photos".into());
+    let driver = darwin_driver(MockRunner::new(st), &tmp.path().join("staging"));
+    for strict_permissions in [false, true] {
+        let err = driver
+            .restore(
+                &store,
+                &RestoreRequest {
+                    selector: primary_selector(),
+                    bundle_id: BUNDLE_UNDERSCORE.into(),
+                    snapshot_digest: digest,
+                    strict_permissions,
+                    quiesce_timeout: Duration::from_secs(2),
+                    timeout: TIMEOUT,
+                },
+            )
+            .unwrap_err();
+        assert!(err.requires_reconciliation() && err.ownership_unconfirmed);
+        assert_eq!(err.code, DriverErrorCode::UnconfirmedEffect);
+        let partial = err
+            .source
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<simbox_world::drivers::mac_native::PartialRestore>()
+            .unwrap();
+        assert!(partial.container_committed);
+        assert_eq!(partial.identity, res.identity);
+        assert_eq!(partial.permissions.requested, manifest.permissions);
+        assert_eq!(partial.permissions.applied["camera"], "revoke");
+        assert_eq!(
+            partial.permissions.failed["photos"],
+            "cancelled after dispatch"
+        );
+        assert_eq!(partial.warnings, res.warnings);
+    }
 }
 
 #[test]

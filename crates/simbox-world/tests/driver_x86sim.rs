@@ -3175,6 +3175,46 @@ fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
 }
 
 #[test]
+fn cancelled_pinned_teardown_propagates_to_worker_and_reaps_cohort() {
+    use simbox_world::cancellation;
+    let f = Fixture::new("running");
+    f.add_process();
+    let proc = f.env.proc_root.clone();
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = flag.clone();
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+        if spec.args[1] == "list" {
+            return ok_json(
+                json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
+            );
+        }
+        assert!(!cancellation::is_cancelled());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(cancellation::is_cancelled());
+        // Simulate a command waiting for the stopped boot process to exit.
+        let until = Instant::now() + spec.timeout;
+        while proc.join("46001").exists() {
+            if Instant::now() >= until {
+                return Err(DriverErrorCode::Timeout);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Err(DriverErrorCode::UnconfirmedEffect)
+    });
+    let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+    let req = f.teardown(TeardownMode::Stop);
+    let err = cancellation::with_cancellation(flag, || driver.teardown(&req)).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::UnconfirmedEffect);
+    assert!(err.requires_reconciliation());
+    assert!(!cancellation::is_cancelled());
+    assert_eq!(
+        f.signaler.recorded(),
+        [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Kill)]
+    );
+    assert!(!f.record_path().with_extension("stopping").exists());
+}
+
+#[test]
 fn teardown_unblocks_a_command_waiting_for_a_stopped_root() {
     for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
         let f = Fixture::new("running");

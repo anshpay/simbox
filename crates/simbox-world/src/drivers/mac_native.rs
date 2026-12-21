@@ -1323,6 +1323,7 @@ impl WorldDriver for MacNativeDriver {
                 "simctl privacy updates are non-transactional and applied after container commit"
                     .into(),
             );
+            let mut unconfirmed = None;
             for (service, action) in &manifest.permissions {
                 if !matches!(action.as_str(), "grant" | "revoke" | "reset")
                     || !is_safe_tcc_service(service)
@@ -1361,27 +1362,40 @@ impl WorldDriver for MacNativeDriver {
                         );
                     }
                     Err(err) => {
-                        permissions.failed.insert(service.clone(), err.message);
+                        permissions
+                            .failed
+                            .insert(service.clone(), err.message.clone());
+                        // An already dispatched command may still take effect.
+                        // Stop here and retain the lease even in best-effort mode.
+                        if err.requires_reconciliation() {
+                            unconfirmed = Some(err);
+                            break;
+                        }
                     }
                 }
             }
-            if req.strict_permissions && !permissions.failed.is_empty() {
-                return Err(DriverError {
-                    ownership_unconfirmed: true,
-                    hint: Some("Container committed. Reconcile failed privacy actions without replaying the restore.".into()),
-                    source: Some(Box::new(PartialRestore {
-                        container_committed: true,
-                        identity: resolved.identity(&req.selector),
-                        permissions: permissions.clone(),
-                        warnings,
-                    })),
-                    ..DriverError::new(
+            let failure = unconfirmed.or_else(|| {
+                (req.strict_permissions && !permissions.failed.is_empty()).then(|| {
+                    DriverError::new(
                         DriverErrorCode::CommandFailed,
                         format!(
                             "strict_permissions enabled and {} TCC service(s) failed",
                             permissions.failed.len()
                         ),
                     )
+                })
+            });
+            if let Some(err) = failure {
+                return Err(DriverError {
+                    ownership_unconfirmed: true,
+                    hint: Some("Container committed. Reconcile failed privacy actions without replaying the restore.".into()),
+                    source: Some(Box::new(PartialRestore {
+                        container_committed: true,
+                        identity: resolved.identity(&req.selector),
+                        permissions,
+                        warnings,
+                    })),
+                    ..err
                 });
             }
         }
