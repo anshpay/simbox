@@ -19,6 +19,10 @@ use simbox_kernel::Sha256Digest;
 
 use crate::{invalid, open_files::OpenFiles};
 
+#[cfg(target_os = "linux")]
+mod mount;
+#[cfg(target_os = "linux")]
+pub(crate) use mount::mount_id;
 mod recovery;
 pub(crate) use recovery::{StageName, recover};
 
@@ -306,23 +310,6 @@ pub(crate) fn ensure_owned(parent: &File, name: &OsStr, file: &File) -> io::Resu
     Ok(())
 }
 
-// A bind mount can expose live participant data on the same device. Check
-// the pinned descriptor as well as any name used to reach it.
-#[cfg(target_os = "linux")]
-pub(crate) fn mount_id(dir: &File, name: &OsStr) -> io::Result<u64> {
-    let flag = fs::StatxFlags::MNT_ID;
-    let info = fs::statx(
-        dir,
-        name,
-        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-        flag,
-    )?;
-    if info.stx_mask & flag.bits() == 0 {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    Ok(info.stx_mnt_id)
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) fn check_entry_mount(parent: &File, name: &OsStr) -> io::Result<()> {
     if mount_id(parent, name)? != mount_id(parent, OsStr::new(""))? {
@@ -486,6 +473,10 @@ impl Stage {
     }
 
     fn create(parent: &File, name: OsString) -> io::Result<Self> {
+        // Drop needs both named and descriptor mount IDs. Probe both before
+        // allocating scratch, including for standalone clones without recovery.
+        #[cfg(target_os = "linux")]
+        check_entry_mount(parent, OsStr::new("."))?;
         let parent = parent.try_clone()?;
         let dir = mkdir(&parent, &name)?;
         Ok(Self {
