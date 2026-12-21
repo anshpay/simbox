@@ -121,7 +121,7 @@ fn missing_tools_and_failed_hardware_are_distinct() {
             .route(StepKind::Sign, None, &policy)
             .unwrap_err()
             .code,
-        DriverErrorCode::MissingCapability
+        DriverErrorCode::MissingTool
     );
     assert_eq!(
         host.session()

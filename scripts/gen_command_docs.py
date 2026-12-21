@@ -148,11 +148,16 @@ Capture a paused directory (including SQLite WAL sidecars) in the private world 
 - `world`: Directory to capture.
 - `--epoch-ms EPOCH_MS`: Logical starting timestamp in milliseconds (default: `0`).
 
+### simbox recover-staging
+
+Remove abandoned snapshot and fork stages after interruption. Published worlds stay intact.
+Retry after active writers finish. With `--json`, `removed` gives the number reclaimed.
+
 ### simbox fork
 
 Create an isolated writable fork (copy-on-write reflink when available, verified copy fallback).
 
-- `digest`: 64-character hex snapshot digest from `simbox snap`.
+- `digest`: 64-character hex snapshot digest from `simbox snap` or its sealed `.simworld` path.
 - `--label LABEL` (required): Unique label for the new fork.
 
 ### simbox chaos
@@ -173,14 +178,17 @@ Run a client command through a loopback HTTP fault-injecting proxy (`SIMBOX_PROX
 Find the first semantic difference between two snapshots (SQLite, JSON, TOML, XML/binary plists,
 HTTP transcripts, and raw files).
 
+For diff, verify and equiv, use a directory, a digest from the active store, or the
+corresponding sealed `<digest>.simworld` directory or its `data/` child.
+
 - `world_a`: Baseline directory.
 - `world_b`: Candidate directory.
 
 ### simbox verify (native `.simspec` mode)
 
 Check a world snapshot against a SHA-256-pinned TOML `.simspec`. Invoked automatically when
-`--world`, `--spec-sha256`, or `--before` is passed (without those flags, `simbox verify` runs the
-cross-device app verification command listed under [Project workflows](#simbox-verify)).
+`--world`, `--spec-sha256`, `--before` or `--spec FILE.simspec` is passed. Otherwise,
+`simbox verify` runs the cross-device check under [Project workflows](#simbox-verify).
 
 - `--spec PATH` (required): Path to the `.simspec` file.
 - `--world PATH` (required): World directory to verify.
@@ -279,6 +287,7 @@ def render() -> str:
     lines.append(
         "- **Native verification & MCP:** [`driver`](#simbox-driver) · "
         "[`mcp`](#simbox-mcp) · [`init-spec`](#simbox-init-spec) · [`snap`](#simbox-snap) · "
+        "[`recover-staging`](#simbox-recover-staging) · "
         "[`fork`](#simbox-fork) · [`chaos`](#simbox-chaos) · [`diff`](#simbox-diff) · "
         "[`verify` (native)](#simbox-verify-native-simspec-mode) · [`equiv`](#simbox-equiv) · "
         "[`shrink`](#simbox-shrink) · [`bisect`](#simbox-bisect) · [`help`](#simbox-help)"

@@ -18,6 +18,7 @@ MCP_RS = REPO_ROOT / "crates" / "simbox-cli" / "src" / "mcp.rs"
 NATIVE_VERBS: frozenset[str] = frozenset(
     {
         "snap",
+        "recover-staging",
         "fork",
         "chaos",
         "diff",
@@ -203,7 +204,12 @@ def is_native_simbox_argv(argv: Sequence[str]) -> bool:
     if verb in NATIVE_VERBS:
         return True
     if verb == "verify":
-        return any(tok.split("=", 1)[0] in NATIVE_VERIFY_FLAGS for tok in argv)
+        return any(
+            tok.split("=", 1)[0] in NATIVE_VERIFY_FLAGS
+            or (tok.startswith("--spec=") and tok.endswith(".simspec"))
+            or (i > 0 and argv[i - 1] == "--spec" and tok.endswith(".simspec"))
+            for i, tok in enumerate(argv)
+        )
     return False
 
 
@@ -249,6 +255,7 @@ def build_native_parser() -> argparse.ArgumentParser:
     def _add(name: str) -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[json_parent], allow_abbrev=False)
 
+    _add("recover-staging")
     snap = _add("snap")
     snap.add_argument("world")
     snap.add_argument("--epoch-ms", type=_parse_i64, action=_StoreOnceAction, default=0)

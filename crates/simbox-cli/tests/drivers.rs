@@ -142,7 +142,30 @@ fn no_sdk_errors_match_across_transports_and_stdio_recovers() {
         &["driver", "route", "sign", "--backend", "linux-x86sim"],
         2,
     );
-    assert_eq!(unavailable["code"], "missing_capability");
+    let code = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "missing_tool"
+    } else {
+        "unsupported_host"
+    };
+    assert_eq!(unavailable["code"], code);
+    assert!(
+        unavailable["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Apple hardware")
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        cli(
+            root,
+            &["driver", "route", "sign", "--backend", "mac-native"],
+            2
+        )["code"],
+        "unsupported_host"
+    );
+    let human = isolated(root).args(["driver", "probe"]).output().unwrap();
+    let banner = String::from_utf8_lossy(&human.stderr);
+    assert!(human.status.success() && banner.contains("0/3") && !banner.contains("PASS"));
     let id =
         json!({"kind":"android","avd_name":"Pixel","serial":"emulator-5554","transport_id":"19"});
     let rows = rpc(

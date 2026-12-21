@@ -147,7 +147,7 @@ impl Drivers {
             None => self.registry,
         };
         registry
-            .route(step, policy, Instant::now() + BUDGET)
+            .route_checked(step, policy, Instant::now() + BUDGET)
             .map(|(_, report)| report)
     }
 

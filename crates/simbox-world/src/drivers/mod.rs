@@ -510,16 +510,34 @@ impl DriverRegistry {
         policy: &PolicyConfig,
         deadline: Instant,
     ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
-        let [driver] = self.drivers.as_slice() else {
+        let [_] = self.drivers.as_slice() else {
             return Err(DriverError::new(
                 DriverErrorCode::MissingCapability,
                 "device operations require one registered backend",
             ));
         };
-        match self.route(StepKind::Verify, policy, deadline) {
+        self.route_checked(StepKind::Verify, policy, deadline)
+    }
+
+    /// Preserve admission decisions but report a selected driver's host/tool
+    /// refusal when its probe could not advertise a ready node.
+    pub fn route_checked(
+        &self,
+        step: StepKind,
+        policy: &PolicyConfig,
+        deadline: Instant,
+    ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
+        match self.route(step, policy, deadline) {
             Err(e) if e.code == DriverErrorCode::MissingCapability => {
-                driver.check_tools(deadline)?;
-                Err(e)
+                let mut reason = match self.drivers.as_slice() {
+                    [driver] => driver.check_tools(deadline).err().unwrap_or(e),
+                    _ => e,
+                };
+                if step.requires_apple() || policy.require_apple_hardware_for.contains(&step) {
+                    reason.hint =
+                        Some("Route this step to a verified genuine Apple hardware node.".into());
+                }
+                Err(reason)
             }
             result => result,
         }

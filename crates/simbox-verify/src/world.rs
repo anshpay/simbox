@@ -270,7 +270,7 @@ pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<()> {
         }
     }
     output.set_permissions(fs::Permissions::from_mode(
-        input.metadata()?.permissions().mode() & 0o777,
+        (input.metadata()?.permissions().mode() & 0o777) | 0o600,
     ))?;
     Ok(())
 }

@@ -73,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Installation
 
-The platform wheels combine the native CLI with the existing Python commands, including `verify --spec simbox.toml`. The standalone downloads run native commands without Python. The universal wheel and source install provide the Python commands only. See [platform coverage](docs/PARITY.md#native-verification-in-020).
+The platform wheels combine the native CLI with the existing Python commands, including `verify --spec simbox.toml`. The standalone downloads run native commands without Python. The universal wheel and source install provide the Python commands only. See [platform coverage](docs/PARITY.md#tier-0-native-rust-world-engine).
 
 ## [0.1.7] - 2026-12-19
 

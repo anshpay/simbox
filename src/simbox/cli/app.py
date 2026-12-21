@@ -69,7 +69,7 @@ _APPLE_NOTICE = (
 
 _CLI_EPILOG = f"""\
 Native verification (v2 platform wheels or simbox-v2)
-  init-spec, snap, fork, chaos, diff, equiv, verify --world, shrink, bisect
+  init-spec, snap, fork, recover-staging, chaos, diff, equiv, verify --world, shrink, bisect
   mcp     Serve local tools over stdio.
   driver  Probe, route, capture, restore and stop mobile devices.
 Run 'simbox help' for native commands or 'simbox help verify' for .simspec flags.
@@ -80,7 +80,9 @@ Run 'simbox <command> --help' for details on any command.
 
 {_APPLE_NOTICE}
 
-Exit codes: 0=ok, 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
+Exit codes: 0=success. Native commands use 1 for differences, failed checks,
+uncertain results or required reconciliation, and 2 for usage or execution errors.
+Python commands use 1=error, 2=usage. Set SIMBOX_STRUCTURED_EXIT_CODES=1 for
 3=host not ready, 4=missing engine, 5=guest or simulator error."""
 
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -451,6 +453,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
             args = parser.parse_args(raw_argv)
+            if args.command == "verify" and args.spec and args.spec.endswith(".simspec"):
+                parser.error(
+                    "Native .simspec verification requires --world. Use "
+                    "simbox-v2 verify --spec FILE.simspec --world WORLD."
+                )
         except _CliUsageError as exc:
             print_json({"ok": False, "error": exc.message, "type": "UsageError"})
             sys.stdout.flush()

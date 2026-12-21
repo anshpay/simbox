@@ -56,6 +56,26 @@ def _extract_command_tree(
         elif action.choices is not None:
             positional_choices.append(tuple(str(c) for c in action.choices))
 
+    if not path and parser.prog == "simbox":
+        for verb in (
+            "snap",
+            "fork",
+            "recover-staging",
+            "chaos",
+            "diff",
+            "equiv",
+            "shrink",
+            "bisect",
+            "mcp",
+            "driver",
+            "init-spec",
+        ):
+            subcommands.append(
+                _CommandNode((verb,), "Native verification", (), ("--help", "--json"), (), ())
+            )
+    elif path == ("verify",):
+        options.extend(("--world", "--spec-sha256", "--before"))
+
     return _CommandNode(
         path=path,
         help_text=help_text,

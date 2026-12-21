@@ -65,7 +65,7 @@ def test_documented_commands_parse(doc: str, command: str) -> None:
         pytest.fail(f"{doc}: `{command}` is not a valid command (exit {exc.code})")
 
 
-@pytest.mark.parametrize("path", USER_DOCS, ids=lambda p: p.name)
+@pytest.mark.parametrize("path", [*USER_DOCS, REPO_ROOT / "CHANGELOG.md"], ids=lambda p: p.name)
 def test_local_links_resolve(path: Path) -> None:
     broken: list[str] = []
     for link in _LINK_RE.findall(path.read_text(encoding="utf-8")):

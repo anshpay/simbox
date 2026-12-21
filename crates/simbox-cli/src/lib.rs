@@ -28,6 +28,13 @@ struct Cli {
     /// Emit a single compact JSON result to stdout.
     #[arg(long, global = true)]
     json: bool,
+    // Accepted for parity with Python. Native reports have no logging stream.
+    #[arg(short, long, global = true, hide = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    #[arg(short, long, global = true, hide = true)]
+    quiet: bool,
+    #[arg(long, global = true, hide = true)]
+    debug: bool,
     #[command(subcommand)]
     command: Action,
 }
@@ -94,6 +101,9 @@ impl Rule {
 #[derive(Subcommand, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    /// Remove abandoned snapshot and fork staging directories.
+    #[serde(skip)]
+    RecoverStaging,
     /// Capture a quiescent directory in the private world store.
     #[serde(rename = "world_snap")]
     Snap {
@@ -196,14 +206,18 @@ impl Report {
             summary: summary.into(),
         })
     }
-    fn print(&self) -> io::Result<()> {
+    fn print(&self, probe: bool) -> io::Result<()> {
         let mut stderr = io::stderr().lock();
         let color = stderr.is_terminal() && env::var_os("NO_COLOR").is_none();
-        let tag = match (self.ok, color) {
-            (true, true) => "\x1b[32mPASS\x1b[0m",
-            (false, true) => "\x1b[31mFAIL\x1b[0m",
-            (true, false) => "PASS",
-            (false, false) => "FAIL",
+        let tag = if probe {
+            "INFO"
+        } else {
+            match (self.ok, color) {
+                (true, true) => "\x1b[32mPASS\x1b[0m",
+                (false, true) => "\x1b[31mFAIL\x1b[0m",
+                (true, false) => "PASS",
+                (false, false) => "FAIL",
+            }
         };
         writeln!(stderr, "{tag}  {}", self.summary.escape_debug())?;
         if let Some(d) = self.data.get("first_difference").filter(|v| v.is_object()) {
@@ -236,6 +250,14 @@ impl Report {
 impl Action {
     fn execute(self) -> Result<Report> {
         match self {
+            Self::RecoverStaging => {
+                let removed = session::recover_staging()?;
+                Report::new(
+                    true,
+                    json!({"ok":true,"removed":removed}),
+                    format!("Removed {removed} abandoned stages"),
+                )
+            }
             Self::Snap { world, epoch_ms } => {
                 let r = session::snap(&world, epoch_ms)?;
                 Report::new(
@@ -264,7 +286,10 @@ impl Action {
                 )
             }
             Self::Diff { world_a, world_b } => {
-                let d = diff::diff(&world_a, &world_b)?;
+                let d = diff::diff(
+                    &session::resolve_world(&world_a)?,
+                    &session::resolve_world(&world_b)?,
+                )?;
                 Report::new(
                     d.equivalent,
                     &d,
@@ -282,7 +307,15 @@ impl Action {
                 before,
             } => {
                 let spec = PinnedSpec::load(&spec, spec_sha256.as_deref())?;
-                let r = session::verify(&spec, &world, before.as_deref())?;
+                let r = session::verify(
+                    &spec,
+                    &session::resolve_world(&world)?,
+                    before
+                        .as_deref()
+                        .map(session::resolve_world)
+                        .transpose()?
+                        .as_deref(),
+                )?;
                 Report::new(
                     r.receipt.passed,
                     &r,
@@ -306,7 +339,13 @@ impl Action {
                 let pinned = spec
                     .map(|p| PinnedSpec::load(&p, spec_sha256.as_deref()))
                     .transpose()?;
-                let r = equiv::equiv(&from, &old, &new, pinned.as_ref(), seed)?;
+                let r = equiv::equiv(
+                    &session::resolve_world(&from)?,
+                    &old,
+                    &new,
+                    pinned.as_ref(),
+                    seed,
+                )?;
                 Report::new(
                     r.equivalent,
                     &r,
@@ -398,7 +437,18 @@ fn argv(args: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
         "trace",
         "retries",
     ];
-    let verb = args.iter().skip(1).find(|arg| *arg != "--json");
+    let verb = args
+        .iter()
+        .skip(1)
+        .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
+    if verb.is_some_and(|arg| arg == "help")
+        && args.last().is_some_and(|a| a == "--help" || a == "-h")
+    {
+        return args
+            .into_iter()
+            .take_while(|a| a != "--help" && a != "-h")
+            .collect();
+    }
     if verb.is_some_and(|arg| arg == "chaos")
         && let Some(chaos) = command.find_subcommand("chaos")
     {
@@ -467,6 +517,13 @@ pub fn command() -> clap::Command {
 }
 
 pub fn run(name: &'static str) -> ExitCode {
+    // SAFETY: install the constant ignore disposition, never a Rust callback.
+    // EFBIG can then unwind staged writes normally under RLIMIT_FSIZE.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
     let mut args = env::args_os().collect::<Vec<_>>();
     if args.len() == 1 {
         args.push("--help".into());
@@ -474,11 +531,23 @@ pub fn run(name: &'static str) -> ExitCode {
     let json = args.iter().any(|a| a == "--json");
     let command = command().name(name);
     let args = argv(args, &command);
+    let verifying = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
+        .is_some_and(|a| a == "verify");
     let parsed = command
         .try_get_matches_from(args)
         .and_then(|m| Cli::from_arg_matches(&m));
     let cli = match parsed {
         Ok(c) => c,
+        Err(e) if verifying && e.kind() == clap::error::ErrorKind::MissingRequiredArgument => {
+            return error(
+                json,
+                "usage",
+                "Native verification needs both --spec and --world. Run simbox init-spec, then simbox verify --spec example.simspec --world example.simspec.world.",
+            );
+        }
         Err(e) if e.use_stderr() && json => return error(true, "usage", &e.to_string()),
         Err(e) => {
             if let Err(err) = e.print()
@@ -493,6 +562,7 @@ pub fn run(name: &'static str) -> ExitCode {
             return ExitCode::from(e.exit_code() as u8);
         }
     };
+    let probe = matches!(cli.command, Action::Driver(driver::Driver::Probe));
     let mobile = matches!(cli.command, Action::Driver(_));
     let mcp = matches!(cli.command, Action::Mcp);
     match cli.command.execute() {
@@ -504,7 +574,7 @@ pub fn run(name: &'static str) -> ExitCode {
                 }
             } else {
                 // A failed diagnostic must not change the verification outcome.
-                let _ = report.print();
+                let _ = report.print(probe);
                 if mobile {
                     let _ = writeln!(io::stderr().lock(), "{:#}", report.data);
                 }

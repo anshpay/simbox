@@ -27,6 +27,66 @@ fn open_store(root: &Path) -> Result<WorldStore> {
     WorldStore::open(root).map_err(|e| Error::World("open world store", e))
 }
 
+pub fn recover_staging() -> Result<usize> {
+    open_store(&store_path()?)?
+        .recover_staging()
+        .map_err(|e| Error::World("recover abandoned stages", e))
+}
+
+// Only interpret a snapshot path as a store reference when it names the
+// actual sealed object. Never silently substitute a same-named directory.
+fn snapshot_id(path: &Path) -> Result<Option<String>> {
+    let is_digest = |s: &str| s.parse::<drivers::Sha256Digest>().is_ok();
+    if let Some(id) = path.to_str().filter(|s| is_digest(s)) {
+        return Ok(Some(id.to_owned()));
+    }
+    let dir = if path.ends_with("data") {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let Some(id) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".simworld"))
+        .filter(|s| is_digest(s))
+    else {
+        return Ok(None);
+    };
+    // A bare store filename is also a convenient shorthand. An existing
+    // path must still identify this store's object.
+    if dir.parent() == Some(Path::new("")) && !dir.try_exists()? {
+        return Ok(Some(id.to_owned()));
+    }
+    let expected = snapshot_data(id)?;
+    let selected = if dir == path {
+        path.join("data")
+    } else {
+        path.to_owned()
+    };
+    if selected.canonicalize()? != expected.canonicalize()? {
+        return Err(invalid("snapshot path is outside the active world store"));
+    }
+    Ok(Some(id.to_owned()))
+}
+
+fn snapshot_data(id: &str) -> Result<PathBuf> {
+    Ok(store_path()?
+        .join("snapshots")
+        .join(format!("{id}.simworld"))
+        .join("data"))
+}
+
+pub fn resolve_world(path: &Path) -> Result<PathBuf> {
+    let Some(id) = snapshot_id(path)? else {
+        return Ok(path.to_owned());
+    };
+    open_store(&store_path()?)?
+        .inspect(&id)
+        .map_err(|e| Error::World("validate snapshot digest in SIMBOX_HOME", e))?;
+    snapshot_data(&id)
+}
+
 #[derive(Serialize)]
 pub struct Snapshot {
     pub digest: String,
@@ -67,8 +127,10 @@ pub struct Fork {
 }
 
 pub fn fork(digest: &str, label: &str) -> Result<Fork> {
+    let digest = snapshot_id(Path::new(digest))?
+        .ok_or_else(|| invalid("expected snapshot digest or sealed .simworld path"))?;
     let handle = open_store(&store_path()?)?
-        .fork_world(digest, label)
+        .fork_world(&digest, label)
         .map_err(|e| Error::World("fork snapshot", e))?;
     Ok(Fork {
         path: handle.path().into(),

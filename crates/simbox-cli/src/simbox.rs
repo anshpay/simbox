@@ -19,7 +19,8 @@ mod compat {
     fn native(verb: &str, args: &[OsString]) -> bool {
         matches!(
             verb,
-            "snap"
+            "recover-staging"
+                | "snap"
                 | "fork"
                 | "chaos"
                 | "diff"
@@ -31,7 +32,15 @@ mod compat {
                 | "init-spec"
                 | "help"
         ) || (verb == "verify"
-            && args.iter().any(|v| {
+            && args.iter().enumerate().any(|(i, v)| {
+                let spec = if v == "--spec" {
+                    args.get(i + 1).and_then(|a| a.to_str())
+                } else {
+                    v.to_str().and_then(|a| a.strip_prefix("--spec="))
+                };
+                if spec.is_some_and(|s| s.ends_with(".simspec")) {
+                    return true;
+                }
                 matches!(
                     v.to_string_lossy().split('=').next(),
                     Some("--world" | "--spec-sha256" | "--before")
@@ -42,14 +51,28 @@ mod compat {
     // Only wheel builds opt in. Locate the environment via the real executable
     // (never argv[0], PATH, VIRTUAL_ENV or the working directory).
     pub fn legacy() -> Option<io::Error> {
-        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        let mut args = env::args_os().skip(1).collect::<Vec<_>>();
         let verb = args
             .iter()
-            .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
-        if let Some(arg) = verb
-            && native(arg.to_str()?, &args)
-        {
-            return None;
+            .position(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
+        if let Some(i) = verb {
+            let name = args[i].to_str()?;
+            // Only translate plain command paths. Never forward options or
+            // trailing child arguments from a help request to a Python verb.
+            let path = &args[i + 1..];
+            if name == "help"
+                && !path.is_empty()
+                && path
+                    .iter()
+                    .all(|a| a.to_str().is_some_and(|s| !s.starts_with('-')))
+                && path[0] != "verify"
+                && !native(path[0].to_str()?, path)
+            {
+                args.remove(i);
+                args.push("--help".into());
+            } else if native(name, &args) {
+                return None;
+            }
         }
         let exe = match env::current_exe().and_then(|p| p.canonicalize()) {
             Ok(p) => p,

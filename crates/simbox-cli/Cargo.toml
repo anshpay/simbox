@@ -24,6 +24,7 @@ standalone = []
 python-compat = []
 
 [dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["event", "fs"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

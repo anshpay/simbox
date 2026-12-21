@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import shutil
 import subprocess
@@ -27,6 +28,13 @@ from simbox.errors import (
 from simbox.logging_setup import configure_logging, resolve_log_level, should_use_color
 
 _REAL_SHUTIL_WHICH = shutil.which
+
+
+def test_python_only_simspec_guidance(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["verify", "--spec=sample.simspec", "--json"]) == ExitCode.USAGE_ERROR
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert "simbox-v2 verify --spec FILE.simspec --world WORLD" in result["error"]
 
 
 class TestLoggingAndColor:
@@ -83,7 +91,27 @@ class TestShellCompletions:
         assert rc == 0
         out = capsys.readouterr().out
         assert "simbox" in out
-        for expected in ("doctor", "vm", "iphone", "native", "turbo", "dev", "completion"):
+        assert ("-l 'world'" if shell == "fish" else "--world") in out
+        for expected in (
+            "snap",
+            "fork",
+            "recover-staging",
+            "chaos",
+            "diff",
+            "equiv",
+            "shrink",
+            "bisect",
+            "driver",
+            "init-spec",
+            "mcp",
+            "doctor",
+            "vm",
+            "iphone",
+            "native",
+            "turbo",
+            "dev",
+            "completion",
+        ):
             assert expected in out
 
     def test_bash_completion_structure_is_deterministic_without_host_shell(self) -> None:

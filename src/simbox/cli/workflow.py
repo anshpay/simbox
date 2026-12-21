@@ -271,6 +271,8 @@ def register_workflow_parsers(
         "verify",
         parents=[json_parent],
         allow_abbrev=False,
+        epilog="For native verification use simbox verify --spec FILE.simspec --world WORLD. "
+        "See simbox help verify.",
         help="Run cross-backend differential verification and capture .simtrace on divergence.",
     )
     verify_p.add_argument("--bundle-id", help="Launch ID (inferred from --app or --artifact-id).")

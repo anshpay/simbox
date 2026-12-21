@@ -111,10 +111,12 @@ impl Driver {
         let drivers = Drivers::local();
         let (identity, rules, operation) = match self {
             Self::Probe => {
+                let reports = drivers.probe();
+                let ready = reports.iter().filter(|r| r.node.ready).count();
                 return Report::new(
                     true,
-                    json!({"drivers":drivers.probe()}),
-                    "Local driver capabilities",
+                    json!({"drivers":reports}),
+                    format!("{ready}/{} local drivers ready", reports.len()),
                 );
             }
             Self::Route {

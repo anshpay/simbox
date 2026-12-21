@@ -113,6 +113,30 @@ fn oversize_blanks_and_invalid_shrink_do_not_desynchronize_stdio() -> TestResult
 }
 
 #[test]
+fn world_fork_keeps_digest_only_schema() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut child = server(root.path())?;
+    let input = child.stdin.as_mut().unwrap();
+    let path = format!("{}.simworld", "0".repeat(64));
+    writeln!(
+        input,
+        "{}",
+        call(1, "world_fork", json!({"digest":path,"label":"test"}))
+    )?;
+    drop(child.stdin.take());
+    let row = common::reply(&mut BufReader::new(child.stdout.take().unwrap()))?;
+    assert!(child.wait()?.success());
+    assert_eq!(row["result"]["isError"], true);
+    assert!(
+        row["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("SHA-256")
+    );
+    Ok(())
+}
+
+#[test]
 fn parent_components_are_refused_before_io_or_device_admission() -> TestResult {
     let root = tempfile::tempdir()?;
     let mut child = server(root.path())?;

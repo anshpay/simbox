@@ -229,6 +229,17 @@ fn validate_paths(args: &Value) -> simbox_verify::Result<()> {
             simbox_verify::check_path(Path::new(path))?;
         }
     }
+    // The CLI also accepts a sealed path. The MCP world_fork schema only
+    // permits a digest, so reject path-like values before store resolution.
+    if let Some(id) = args["digest"].as_str()
+        && id
+            .parse::<simbox_verify::session::drivers::Sha256Digest>()
+            .is_err()
+    {
+        return Err(Error::Invalid(
+            "expected a lowercase SHA-256 snapshot digest".into(),
+        ));
+    }
     if let Some(path) = args["identity"]["device_dir"].as_str() {
         simbox_verify::check_path(Path::new(path))?;
     }

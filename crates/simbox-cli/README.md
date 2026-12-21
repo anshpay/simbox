@@ -18,6 +18,8 @@ In the mixed wheel, `simbox --help` and `simbox --version` use the installed Pyt
 
 Pause writers and close same-process SQLite handles before capture. Keep the store under a private `SIMBOX_HOME` outside the input tree. The input must stay quiescent through capture. A snapshot includes the database and its sidecars, file modes, hashes and logical epoch. A fork persists as a writable directory. Its label must be new.
 
+Use the digest or its sealed `<digest>.simworld` path for `fork`, `diff`, `verify --world`, `verify --before` and `equiv --from`. Simbox checks the snapshot against the active store before using its data. Comparison commands get writable copies. After an interrupted capture or fork, run `simbox-v2 recover-staging --json` to remove abandoned stages. The command reports the number removed and refuses to run while a publisher holds the store lock.
+
 ```sh
 simbox-v2 snap before --epoch-ms 17 --json
 simbox-v2 fork "$DIGEST" --label retry --json
