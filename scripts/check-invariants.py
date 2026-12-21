@@ -229,6 +229,10 @@ def bind_import(node: ast.Import | ast.ImportFrom, bindings: Bindings) -> None:
 def call_targets(func: ast.expr, bindings: Bindings) -> set[str]:
     if isinstance(func, ast.NamedExpr):
         return call_targets(func.value, bindings)
+    if isinstance(func, ast.IfExp):
+        return call_targets(func.body, bindings) | call_targets(func.orelse, bindings)
+    if isinstance(func, ast.BoolOp):
+        return {name for value in func.values for name in call_targets(value, bindings)}
     if isinstance(func, ast.Name):
         return bindings.get(func.id, {func.id})
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -237,7 +241,24 @@ def call_targets(func: ast.expr, bindings: Bindings) -> set[str]:
     return set()
 
 
+def assignment_pairs(target: ast.expr, value: ast.expr) -> Iterator[tuple[ast.expr, ast.expr]]:
+    if (
+        isinstance(target, (ast.Tuple, ast.List))
+        and isinstance(value, (ast.Tuple, ast.List))
+        and len(target.elts) == len(value.elts)
+        and not any(isinstance(e, ast.Starred) for e in (*target.elts, *value.elts))
+    ):
+        for left, right in zip(target.elts, value.elts, strict=True):
+            yield from assignment_pairs(left, right)
+    else:
+        yield target, value
+
+
 def may_raise(node: ast.AST, bindings: Bindings) -> bool:
+    if isinstance(node, ast.Assign):
+        return len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name)
+    if isinstance(node, ast.AnnAssign):
+        return not isinstance(node.target, ast.Name)
     if isinstance(node, ast.Name):
         return (
             isinstance(node.ctx, ast.Load)
@@ -389,9 +410,14 @@ def python_calls(
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
                 yield from visit(node.value, bindings)
-                assigned = call_targets(node.value, bindings)
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
+                # Resolve all values before stores so swaps preserve the original bindings.
+                assignments = [
+                    (left, call_targets(right, bindings))
+                    for target in targets
+                    for left, right in assignment_pairs(target, node.value)
+                ]
+                for target, assigned in assignments:
                     if isinstance(target, ast.Name):
                         bindings[target.id] = assigned
                     else:
@@ -680,7 +706,7 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     pending_lets: dict[int, str] = {}
     for token in re.finditer(
         r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
-        r"|\bmod\s+(?P<module>\w+)\s*\{|[{}]|\bfn\s+(?P<fn>\w+)"
+        r"|\bmod\s+(?P<module>\w+)\s*[{;]|[{}]|\bfn\s+(?P<fn>\w+)"
         r"|\blet\s+(?:mut\s+)?(?P<binding>\w+)\s*(?::[^;=]+)?=|;"
         r"|\.\s*\w+\s*\(|\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*\(",
         code,
@@ -690,6 +716,8 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
                 if alias != "*":
                     scope[alias] = ""
                 imports.append((scope, rust_path(module, full), alias))
+        elif token["module"] and token[0].endswith(";"):
+            scope[token["module"]] = ""
         elif token["module"] or token[0] == "{":
             parents.append((scope, module, locals_in_scope))
             if child := token["module"]:
@@ -699,9 +727,12 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
                 scope = ChainMap()
                 modules[module] = scope
             else:
+                # Inner items take precedence over the enclosing block's live locals.
+                if locals_in_scope:
+                    scope = scope.new_child(dict.fromkeys(locals_in_scope, ""))
                 scope = scope.new_child()
-                locals_in_scope = locals_in_scope | parameters
-                parameters.clear()
+                locals_in_scope = parameters
+                parameters = set()
         elif token[0] == "}" and parents:
             scope, module, locals_in_scope = parents.pop()
         elif token["fn"]:
