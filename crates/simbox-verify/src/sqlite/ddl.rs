@@ -1,16 +1,13 @@
-//! Schema details absent from the SQLite pragmas. Only tokenize stored SQL,
-//! never execute a trigger, expand a view or evaluate a CHECK to compare it.
+//! Extract the parts of stored SQL missing from SQLite metadata. Tokenization
+//! preserves literal contents and never runs a trigger or evaluates a CHECK.
 use super::{MAX_CONSTRAINT_ENTRIES, ident};
-use crate::{Result, diff::Difference, invalid};
-use rusqlite::Connection;
+use crate::{Result, invalid};
 use serde::Serialize;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlite3_parser::lexer::{
     Scanner,
     sql::{TokenType, TokenType::*, Tokenizer},
 };
-use std::collections::BTreeMap;
 
 struct Tokens<'a> {
     sql: &'a str,
@@ -39,6 +36,7 @@ impl<'a> Tokens<'a> {
     fn fingerprint(&mut self, check: bool) -> Result<String> {
         let mut digest = Sha256::new();
         let mut depth = 0usize;
+        let mut previous = (TK_EOF, TK_EOF);
         while let Some((kind, text)) = self.next()? {
             if check {
                 match kind {
@@ -49,6 +47,18 @@ impl<'a> Tokens<'a> {
                     _ => {}
                 }
             }
+            let kind = if matches!(kind, TK_CAST | TK_RAISE) {
+                // Unlike a fallback name, CAST and RAISE introduce a call.
+                self.scanner.mark();
+                let call = matches!(self.next()?, Some((TK_LP, _)));
+                self.scanner.reset_to_mark();
+                if call { kind } else { TK_ID }
+            } else if fallback_identifier(previous, kind) {
+                TK_ID
+            } else {
+                kind
+            };
+            previous = (previous.1, kind);
             let canonical = match kind {
                 TK_STRING => text.to_owned(),
                 // SQLite also accepts these unquoted identifiers as constants.
@@ -72,6 +82,73 @@ impl<'a> Tokens<'a> {
             return Err(invalid("unterminated SQLite CHECK expression"));
         }
         Ok(hex::encode(digest.finalize()))
+    }
+}
+
+// SQLite's %fallback ID applies when the grammar expects a name instead
+// of the token's keyword meaning. Only CHECK expressions, views and triggers
+// reach this path. Keep operators (in particular LIKE_KW) and constants
+// distinct from quoted names, and leave CASE/trigger terminators as END.
+fn fallback_identifier(previous: (TokenType, TokenType), kind: TokenType) -> bool {
+    match previous {
+        (TK_RAISE, TK_LP) | (TK_INSERT | TK_UPDATE, TK_OR) => return false,
+        (_, TK_UPDATE | TK_INSTEAD) if kind == TK_OF => return false,
+        (_, TK_ON) if kind == TK_CONFLICT => return false,
+        (_, TK_NOT) if kind == TK_MATCH => return false,
+        (TK_OVER | TK_AS, TK_LP)
+            if matches!(kind, TK_PARTITION | TK_ROWS | TK_RANGE | TK_GROUPS) =>
+        {
+            return false;
+        }
+        (_, TK_LP | TK_AS) if kind == TK_WITH => return false,
+        (_, TK_AS | TK_NOT) if kind == TK_MATERIALIZED => return false,
+        _ => {}
+    }
+    match kind {
+        TK_LIKE_KW | TK_CTIME_KW => false,
+        // These keywords have no syntax role inside the statements we hash.
+        TK_ACTION | TK_ANALYZE | TK_ATTACH | TK_CASCADE | TK_COLUMNKW | TK_DATABASE
+        | TK_DEFERRED | TK_DETACH | TK_EXCLUSIVE | TK_EXPLAIN | TK_IMMEDIATE | TK_INITIALLY
+        | TK_KEY | TK_PLAN | TK_PRAGMA | TK_QUERY | TK_RELEASE | TK_RESTRICT | TK_SAVEPOINT
+        | TK_VACUUM | TK_VIRTUAL | TK_WITHOUT | TK_GENERATED | TK_ALWAYS | TK_REINDEX
+        | TK_RENAME => true,
+        TK_ABORT | TK_AFTER | TK_ASC | TK_BEFORE | TK_BEGIN | TK_BY | TK_CONFLICT | TK_DESC
+        | TK_DO | TK_EACH | TK_END | TK_FAIL | TK_FOR | TK_IGNORE | TK_INSTEAD | TK_MATCH
+        | TK_NO | TK_OF | TK_OFFSET | TK_RECURSIVE | TK_REPLACE | TK_ROW | TK_ROWS
+        | TK_ROLLBACK | TK_TEMP | TK_TRIGGER | TK_VIEW | TK_WITH | TK_NULLS | TK_FIRST
+        | TK_LAST | TK_CURRENT | TK_FOLLOWING | TK_PARTITION | TK_PRECEDING | TK_RANGE
+        | TK_UNBOUNDED | TK_EXCLUDE | TK_GROUPS | TK_OTHERS | TK_TIES | TK_MATERIALIZED | TK_IF => {
+            // A name can follow an object introducer, a qualifier, or an
+            // operator that expects its next operand.
+            const NAMES: &[TokenType] = &[
+                TK_VIEW, TK_TRIGGER, TK_DOT, TK_AS, TK_FROM, TK_JOIN, TK_INTO, TK_UPDATE, TK_ON,
+                TK_OF,
+            ];
+            const EXPRESSIONS: &[TokenType] = &[
+                TK_SELECT,
+                TK_DISTINCT,
+                TK_ALL,
+                TK_LP,
+                TK_COMMA,
+                TK_WHERE,
+                TK_BY,
+                TK_HAVING,
+                TK_SET,
+                TK_WHEN,
+                TK_THEN,
+                TK_ELSE,
+                TK_CASE,
+            ];
+            const OPERATORS: &[TokenType] = &[
+                TK_AND, TK_OR, TK_NOT, TK_EQ, TK_NE, TK_GT, TK_GE, TK_LT, TK_LE, TK_IS, TK_BETWEEN,
+                TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_REM, TK_CONCAT, TK_BITAND, TK_BITOR,
+                TK_BITNOT, TK_LSHIFT, TK_RSHIFT, TK_LIKE_KW, TK_MATCH, TK_ESCAPE, TK_PTR,
+            ];
+            NAMES.contains(&previous.1)
+                || EXPRESSIONS.contains(&previous.1)
+                || OPERATORS.contains(&previous.1)
+        }
+        _ => false,
     }
 }
 
@@ -124,48 +201,50 @@ pub(super) fn constraints(sql: &str) -> Result<(Vec<String>, Vec<Timing>)> {
     Ok((checks, timing))
 }
 
-fn objects(c: &Connection) -> Result<BTreeMap<(String, String), String>> {
-    let mut stmt =
-        c.prepare("SELECT type,name,sql FROM main.sqlite_schema WHERE type IN ('trigger','view')")?;
-    let mut rows = stmt.query([])?;
-    let mut objects = BTreeMap::new();
-    let mut remaining = 16 * 1024 * 1024usize;
-    while let Some(row) = rows.next()? {
-        let sql: String = row.get(2)?;
-        remaining = remaining
-            .checked_sub(sql.len())
-            .ok_or_else(|| invalid("SQLite trigger/view DDL exceeds 16 MiB"))?;
-        if objects.len() >= MAX_CONSTRAINT_ENTRIES {
-            return Err(invalid("too many SQLite triggers or views"));
-        }
-        let key = (row.get(0)?, row.get(1)?);
-        objects.insert(key, Tokens::new(&sql).fingerprint(false)?);
-    }
-    Ok(objects)
+pub(super) fn fingerprint(sql: &str) -> Result<String> {
+    Tokens::new(sql).fingerprint(false)
 }
 
-pub(super) fn compare_objects(
-    path: &str,
-    a: &Connection,
-    b: &Connection,
-) -> Result<Option<Difference>> {
-    let (left, right) = (objects(a)?, objects(b)?);
-    for key in left.keys().chain(right.keys()) {
-        let (before, after) = (left.get(key), right.get(key));
-        if before != after {
-            let mut d = Difference::new(
-                if key.0 == "trigger" {
-                    "trigger_changed"
-                } else {
-                    "view_changed"
-                },
-                path,
-            );
-            d.key = Some(json!({"name":key.1}));
-            d.expected = before.map(|hash| json!({"ddl_sha256":hash}));
-            d.actual = after.map(|hash| json!({"ddl_sha256":hash}));
-            return Ok(Some(d));
-        }
+// sqlite_schema stores CREATE TRIGGER <name> without an IF NOT EXISTS or
+// database qualifier. A missing timing clause means BEFORE.
+pub(super) fn trigger_group(sql: &str) -> Result<(&'static str, &'static str)> {
+    let mut tokens = Tokens::new(sql);
+    let mut next = || tokens.next().map(|token| token.map(|(kind, _)| kind));
+    if next()? != Some(TK_CREATE) || next()? != Some(TK_TRIGGER) || next()?.is_none() {
+        return Err(invalid("invalid SQLite trigger header"));
     }
-    Ok(None)
+    let (timing, event) = match next()? {
+        Some(TK_AFTER) => ("after", next()?),
+        Some(TK_BEFORE) => ("before", next()?),
+        Some(TK_INSTEAD) if next()? == Some(TK_OF) => ("instead of", next()?),
+        event => ("before", event),
+    };
+    let event = match event {
+        Some(TK_INSERT) => "insert",
+        Some(TK_DELETE) => "delete",
+        Some(TK_UPDATE) => "update",
+        _ => return Err(invalid("invalid SQLite trigger event")),
+    };
+    Ok((timing, event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operators_and_constants_keep_their_keyword_role() -> Result<()> {
+        assert_eq!(fingerprint("a LIKE b")?, fingerprint("a like b")?);
+        assert_eq!(fingerprint("a NOT MATCH b")?, fingerprint("a not match b")?);
+        assert_eq!(
+            fingerprint("CASE WHEN x THEN 1 END")?,
+            fingerprint("case when x then 1 end")?
+        );
+        assert_eq!(
+            fingerprint("CAST(a AS TEXT)")?,
+            fingerprint("cast(a as TEXT)")?
+        );
+        assert_ne!(fingerprint("TRUE")?, fingerprint("[TRUE]")?);
+        Ok(())
+    }
 }

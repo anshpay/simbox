@@ -1,5 +1,6 @@
 //! A streaming merge join. SQLite sorts the keys; only two rows are held in Rust.
 mod ddl;
+mod objects;
 
 use crate::{
     Result,
@@ -459,12 +460,7 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
             result.push(Value::Array(fields));
         }
     }
-    let sql: String = c.query_row(
-        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?",
-        [table],
-        |row| row.get(0),
-    )?;
-    let (checks, timing) = ddl::constraints(&sql)?;
+    let (checks, timing) = objects::table_constraints(c, table)?;
     if result.len() + checks.len() > MAX_CONSTRAINT_ENTRIES {
         return Err(invalid("too many index or constraint entries"));
     }
@@ -509,7 +505,7 @@ pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Di
             return Ok(Some(d));
         }
     }
-    if let Some(d) = ddl::compare_objects(name, &a.conn, &b.conn)? {
+    if let Some(d) = objects::compare(name, &a.conn, &b.conn)? {
         return Ok(Some(d));
     }
     let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));

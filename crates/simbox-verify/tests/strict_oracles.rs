@@ -59,6 +59,17 @@ fn numeric_comparisons_are_exact_across_sqlite_storage_classes() -> Test {
         ("3", "<", "3.5", true),
         ("0", ">=", "0.25", false),
         ("1e30", ">", "9223372036854775807", true),
+        ("-9223372036854775808", "==", "-9223372036854775808.0", true),
+        ("-9223372036854775808.0", "==", "-9223372036854775808", true),
+        ("9223372036854775807", "==", "9223372036854775807", true),
+        ("9223372036854775807", "<", "9223372036854775808.0", true),
+        ("9223372036854775808.0", "==", "9223372036854775807", false),
+        ("9223372036854775808.0", ">", "9223372036854775807", true),
+        ("CAST(42 AS BLOB)", "==", "42", false),
+        ("CAST(42 AS BLOB)", "==", "{blob_hex='3432'}", true),
+        ("1e999", "==", "1.0", false),
+        ("1e999", "==", "{real='inf'}", true),
+        ("-1e999", "!=", "0", true),
     ] {
         let spec = pin(
             &meta.path().join("test.simspec"),
@@ -207,6 +218,32 @@ fn ambiguous_json_cannot_hide_a_change_or_an_extra_commit() -> Test {
             fs::write(path.join("wire.jsonl"), &record)?;
         }
         assert!(diff(a.path(), b.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_blob_and_infinite_values_remain_distinct_in_snapshots() -> Test {
+    let make = |value: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        Connection::open(dir.path().join("app.db"))?.execute_batch(&format!(
+            "CREATE TABLE t(x); INSERT INTO t VALUES ({value})"
+        ))?;
+        Ok(dir)
+    };
+    for (value, other) in [
+        ("1e999", "-1e999"),
+        ("1e999", "NULL"),
+        ("x'3432'", "'42'"),
+        ("x'3432'", "42"),
+    ] {
+        let original = make(value)?;
+        assert!(diff(original.path(), make(value)?.path())?.equivalent);
+        let d = diff(original.path(), make(other)?.path())?
+            .first_difference
+            .ok_or("lost storage class")?;
+        assert_eq!(d.kind, "column_changed");
+        assert_ne!(d.expected, d.actual);
     }
     Ok(())
 }

@@ -11,11 +11,7 @@ fn database(sql: &str) -> Test<TempDir> {
     Ok(dir)
 }
 
-#[test]
-fn trigger_and_view_changes_have_the_same_witness_in_diff_and_equiv() -> Test {
-    let empty = tempdir()?;
-    let base = "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);";
-    let plain = database(base)?;
+fn execute(a: &TempDir, b: &TempDir) -> Test<simbox_verify::equiv::Equivalence> {
     let copy = |dir: &TempDir| {
         vec![
             "cp".to_owned(),
@@ -23,6 +19,13 @@ fn trigger_and_view_changes_have_the_same_witness_in_diff_and_equiv() -> Test {
             "app.db".to_owned(),
         ]
     };
+    Ok(equiv(tempdir()?.path(), &copy(a), &copy(b), None, 1)?)
+}
+
+#[test]
+fn trigger_and_view_changes_have_the_same_witness_in_diff_and_equiv() -> Test {
+    let base = "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);";
+    let plain = database(base)?;
     for (kind, ddl, formatted) in [
         (
             "trigger_changed",
@@ -53,7 +56,7 @@ fn trigger_and_view_changes_have_the_same_witness_in_diff_and_equiv() -> Test {
             assert_eq!(d.expected.is_some(), a.path() != plain.path());
             assert_eq!(d.actual.is_some(), b.path() != plain.path());
             assert_ne!(d.expected, d.actual);
-            let executed = equiv(empty.path(), &copy(a), &copy(b), None, 1)?;
+            let executed = execute(a, b)?;
             assert!(!executed.equivalent);
             assert_eq!(executed.first_difference, Some(d));
             assert_eq!(executed.failure_id, direct.failure_id);
@@ -184,6 +187,113 @@ fn foreign_key_timing_follows_each_constraint_across_reordering() -> Test {
             .ok_or("lost FK timing")?;
         assert_eq!(d.kind, "table_constraints_changed");
         assert_eq!(d.table.as_deref(), Some("child"));
+    }
+    Ok(())
+}
+
+#[test]
+fn view_column_names_are_observable_in_diff_and_equiv() -> Test {
+    for (suffix, equal) in [("", false), (" AS x", true)] {
+        let make =
+            |expr: &str| database(&format!("CREATE VIEW v AS SELECT 0 AS id, {expr}{suffix}"));
+        let (a, b) = (make("1+2")?, make("1 + 2")?);
+        let direct = diff(a.path(), b.path())?;
+        let executed = execute(&a, &b)?;
+        assert_eq!(direct.equivalent, equal);
+        assert_eq!(executed.equivalent, equal);
+        assert_eq!(direct.first_difference, executed.first_difference);
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolved_views_use_exact_source_without_evaluating_the_view() -> Test {
+    for source in ["v", "missing_table"] {
+        let make = |expr: &str| database(&format!("CREATE VIEW v AS SELECT {expr} FROM {source}"));
+        let (a, b, c) = (make("1+2")?, make("1+2")?, make("1 + 2")?);
+        assert!(diff(a.path(), b.path())?.equivalent);
+        assert!(!diff(a.path(), c.path())?.equivalent);
+    }
+    Ok(())
+}
+
+#[test]
+fn trigger_order_only_matters_within_the_same_table_timing_and_event() -> Test {
+    let make = |triggers: &[&str]| {
+        database(&format!(
+            "CREATE TABLE t(x); CREATE TABLE other(x); CREATE TABLE log(value); {}",
+            triggers.join(" ")
+        ))
+    };
+    let first = "CREATE TRIGGER a INSERT ON t BEGIN INSERT INTO log VALUES (1); END;";
+    let second = "CREATE TRIGGER b BEFORE INSERT ON T BEGIN INSERT INTO log VALUES (2); END;";
+    let independent = "CREATE TRIGGER c AFTER INSERT ON t BEGIN SELECT 1; END;
+                       CREATE TRIGGER d BEFORE DELETE ON t BEGIN SELECT 1; END;
+                       CREATE TRIGGER e BEFORE INSERT ON other BEGIN SELECT 1; END;
+                       CREATE VIEW entries AS SELECT * FROM log;";
+    let original = make(&[first, independent, second])?;
+    let reordered = make(&[second, independent, first])?;
+    let same = make(&[independent, first, second])?;
+    assert!(diff(original.path(), same.path())?.equivalent);
+    let d = diff(original.path(), reordered.path())?
+        .first_difference
+        .ok_or("lost trigger order")?;
+    assert_eq!(d.kind, "trigger_changed");
+    assert_eq!(execute(&original, &reordered)?.first_difference, Some(d));
+    let observe = |dir: &TempDir| -> Test<i64> {
+        let db = Connection::open(dir.path().join("app.db"))?;
+        db.execute("INSERT INTO t VALUES (0)", [])?;
+        Ok(
+            db.query_row("SELECT value FROM log ORDER BY rowid LIMIT 1", [], |row| {
+                row.get(0)
+            })?,
+        )
+    };
+    assert_ne!(observe(&original)?, observe(&reordered)?);
+    Ok(())
+}
+
+#[test]
+fn fallback_keyword_identifiers_and_operators_keep_their_roles() -> Test {
+    for word in ["key", "initially", "action", "end"] {
+        let make = |id: &str, op: &str| {
+            database(&format!(
+                "CREATE TABLE t([{word}] TEXT CHECK({id} {op} 'a%'));
+             CREATE VIEW v AS SELECT {id} FROM t WHERE {id} {op} 'a%';
+             CREATE TRIGGER tr BEFORE INSERT ON t WHEN NEW.{id} {op} 'a%'
+             BEGIN SELECT CASE WHEN NEW.{id} IS NULL THEN 1 ELSE 2 end; END;"
+            ))
+        };
+        let a = make(word, "LIKE")?;
+        let b = make(&format!("[{word}]"), "like")?;
+        assert!(diff(a.path(), b.path())?.equivalent, "{word}");
+        assert!(execute(&a, &b)?.equivalent, "{word}");
+    }
+    Ok(())
+}
+
+#[test]
+fn foreign_keys_retain_actions_and_duplicate_declarations() -> Test {
+    let make = |fk: &str| {
+        database(&format!(
+            "CREATE TABLE p(id PRIMARY KEY); CREATE TABLE child(a, {fk})"
+        ))
+    };
+    let key = "FOREIGN KEY(a) REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED";
+    let original = make(key)?;
+    for changed in [
+        key.replace("CASCADE", "RESTRICT"),
+        key.replace("SET NULL", "CASCADE"),
+        format!("{key}, {key}"),
+    ] {
+        let candidate = make(&changed)?;
+        assert_eq!(
+            diff(original.path(), candidate.path())?
+                .first_difference
+                .ok_or("lost foreign key")?
+                .kind,
+            "table_constraints_changed"
+        );
     }
     Ok(())
 }
