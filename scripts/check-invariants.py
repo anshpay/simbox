@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import io
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # One fingerprint per legacy occurrence. Delete the reported stale ID when fixing it.
+# Android driver test 0f95eb1cd2 polls for the grandchild lock and PID file via real_sleep.
 LEGACY = """
 crates/simbox-cli/src/lib.rs suppression c85e15acbf
 crates/simbox-cli/tests/mcp.rs sleep 62c481cd71 a538ddfda7 be28457b76
@@ -65,7 +67,7 @@ tests/test_doctor.py suppression a7b81a0289
 tests/test_engine_source_build.py suppression c1daa2c481 e63ddd636b 7647fa4e29 2a71f4547f 1bc966da69
 tests/test_engine_source_build.py suppression 59b24c3ada
 tests/test_fabric_cas_transfer.py suppression d0fcfb9258 a70d40e059 101d42e423 a004aea32b f8ae7a12b0
-tests/test_fabric_driver_android.py sleep 3ba808dc4d 644c85cf3e 9ba16f42e3
+tests/test_fabric_driver_android.py sleep 0f95eb1cd2 3ba808dc4d 644c85cf3e 9ba16f42e3
 tests/test_fabric_driver_android.py suppression d9a430297e db36635a81 d73d6ed23a 615b682bec
 tests/test_fabric_driver_android.py suppression cf574ff702 a126c1fb3e 6e049ec570 86abeceb7c
 tests/test_fabric_driver_contracts.py suppression 7d9a8c93f4 7d9a8c93f4 b2d76ddd19 8c5aec018f
@@ -225,12 +227,41 @@ def bind_import(node: ast.Import | ast.ImportFrom, bindings: Bindings) -> None:
 
 
 def call_targets(func: ast.expr, bindings: Bindings) -> set[str]:
+    if isinstance(func, ast.NamedExpr):
+        return call_targets(func.value, bindings)
     if isinstance(func, ast.Name):
         return bindings.get(func.id, {func.id})
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         module = func.value.id
         return {f"{name}.{func.attr}" for name in bindings.get(module, {module})}
     return set()
+
+
+def may_raise(node: ast.AST, bindings: Bindings) -> bool:
+    if isinstance(node, ast.Name):
+        return (
+            isinstance(node.ctx, ast.Load)
+            and node.id not in bindings
+            and node.id not in vars(builtins)
+        )
+    if isinstance(node, ast.expr):
+        # Visit container elements, lambda defaults and assignment values individually.
+        return not isinstance(
+            node, (ast.Constant, ast.Lambda, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.NamedExpr)
+        )
+    return isinstance(
+        node,
+        (
+            ast.Assert,
+            ast.Import,
+            ast.ImportFrom,
+            ast.AugAssign,
+            ast.Delete,
+            ast.For,
+            ast.AsyncFor,
+            ast.Match,
+        ),
+    )
 
 
 def may_suppress(expr: ast.expr, bindings: Bindings) -> bool:
@@ -341,28 +372,7 @@ def python_calls(
         return join_paths(bindings, outcomes)
 
     def visit(node: ast.AST, bindings: Bindings) -> Walk:
-        # Control transfers only raise through their operands. Even a name load can fail.
-        if suppressible and (
-            (
-                isinstance(node, ast.expr)
-                and not isinstance(node, ast.Constant)
-                and not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
-            )
-            or isinstance(
-                node,
-                (
-                    ast.Assert,
-                    ast.Import,
-                    ast.ImportFrom,
-                    ast.AugAssign,
-                    ast.Delete,
-                    ast.ClassDef,
-                    ast.For,
-                    ast.AsyncFor,
-                    ast.Match,
-                ),
-            )
-        ):
+        if suppressible and may_raise(node, bindings):
             for snapshots in suppressible:
                 snapshots.append(bindings.copy())
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -374,14 +384,18 @@ def python_calls(
                 bindings[node.name] = set()
             return False
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # Walruses only clear targets. Joining with zero iterations preserves outer aliases.
+            # Comprehension targets are local and the body may never run.
             return (yield from block(comprehension_steps(node), bindings.copy()))
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
                 yield from visit(node.value, bindings)
+                assigned = call_targets(node.value, bindings)
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
-                    yield from visit(target, bindings)
+                    if isinstance(target, ast.Name):
+                        bindings[target.id] = assigned
+                    else:
+                        yield from visit(target, bindings)
             if isinstance(node, ast.AnnAssign):
                 yield from visit(node.annotation, bindings)
             return False
@@ -617,6 +631,7 @@ def rust_use_paths(prefix: str, expr: str, level: int = 0) -> Iterator[tuple[str
         yield full, match[2] or leaf
 
 
+RUST_ARGS = re.compile(r"\s*(?:<[^;{]*?>\s*)?\(")
 RUST_SLEEP_MODULES = ("std::thread", "tokio::time", "async_std::task")
 
 
@@ -644,7 +659,6 @@ def rust_target(
 
 
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
-    yield from re.finditer(r"\bthread\s*::\s*sleep\s*\(", code)
     if "sleep" not in code:
         return
 
@@ -661,9 +675,13 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
     parents = []
     imports = []
     calls = []
+    locals_in_scope: set[str] = set()
+    parameters: set[str] = set()
+    pending_lets: dict[int, str] = {}
     for token in re.finditer(
         r"\buse(?=\s|::|\{)\s*+(?!<)(?P<items>[^;]+);"
         r"|\bmod\s+(?P<module>\w+)\s*\{|[{}]|\bfn\s+(?P<fn>\w+)"
+        r"|\blet\s+(?:mut\s+)?(?P<binding>\w+)\s*(?::[^;=]+)?=|;"
         r"|\.\s*\w+\s*\(|\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*\(",
         code,
     ):
@@ -673,21 +691,34 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
                     scope[alias] = ""
                 imports.append((scope, rust_path(module, full), alias))
         elif token["module"] or token[0] == "{":
-            parents.append((scope, module))
+            parents.append((scope, module, locals_in_scope))
             if child := token["module"]:
                 module = f"{module}::{child}"
                 scope[child] = module
+                locals_in_scope = set()
                 scope = ChainMap()
                 modules[module] = scope
             else:
                 scope = scope.new_child()
+                locals_in_scope = locals_in_scope | parameters
+                parameters.clear()
         elif token[0] == "}" and parents:
-            scope, module = parents.pop()
+            scope, module, locals_in_scope = parents.pop()
         elif token["fn"]:
             scope[token["fn"]] = ""
+            if args := RUST_ARGS.match(code, token.end()):
+                start = args.end() - 1
+                signature = code[start : closing_offset(code, start, "()")]
+                parameters = set(re.findall(r"[(,]\s*(?:mut\s+)?(\w+)\s*:(?!:)", signature))
+        elif name := token["binding"]:
+            pending_lets[len(parents)] = name
+        elif token[0] == ";":
+            parameters.clear()
+            if name := pending_lets.pop(len(parents), ""):
+                locals_in_scope.add(name)
         elif token["call"]:
             path = "".join(token["call"].split())
-            if path != "thread::sleep" and not path.endswith("::thread::sleep"):
+            if path not in locals_in_scope:
                 calls.append((token, scope, rust_path(module, path)))
     # A forward chain can resolve one use per pass. Cycles cannot require more passes.
     for _ in range(len(imports)):
@@ -706,7 +737,9 @@ def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
         if not changed:
             break
     for call, bindings, path in calls:
-        if rust_target(bindings, modules, path) in sleeps:
+        if (path == "thread::sleep" and "thread" not in bindings) or rust_target(
+            bindings, modules, path
+        ) in sleeps:
             yield call
 
 
