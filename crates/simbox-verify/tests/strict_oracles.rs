@@ -337,3 +337,46 @@ fn http_fallback_identity_uses_exact_nested_numbers_and_diff_tracks_ack() -> Tes
     assert_eq!(change.pointer.as_deref(), Some("/0/acknowledged"));
     Ok(())
 }
+
+#[test]
+fn convergence_compares_exact_decimals_across_formats_but_keeps_plist_types() -> Test {
+    let (world, tmp) = (tempdir()?, tempdir()?);
+    let write_plist = |name: &str, amount: &str| {
+        fs::write(
+            world.path().join(name),
+            format!(r#"<plist version="1.0"><dict><key>amount</key>{amount}</dict></plist>"#),
+        )
+    };
+    let rule = |backend: &str, participants: &str| {
+        pin(
+            &tmp.path().join("case.simspec"),
+            &format!("kind='world_converged'\nbackend='{backend}'\nparticipants=[{participants}]"),
+        )
+    };
+    fs::write(world.path().join("a.json"), r#"{"amount":1.50}"#)?;
+    fs::write(world.path().join("b.toml"), "amount=15e-1")?;
+    for (backend, participants) in [
+        ("a.json", "'c.plist'"),
+        ("c.plist", "'a.json','b.toml'"),
+        ("b.toml", "'c.plist'"),
+    ] {
+        let spec = rule(backend, participants)?;
+        write_plist("c.plist", "<real>1.5</real>")?;
+        assert!(verify(&spec, world.path(), None)?.passed);
+        write_plist("c.plist", "<real>1.51</real>")?;
+        let d = verify(&spec, world.path(), None)?
+            .first_difference
+            .ok_or("missed amount")?;
+        assert_eq!(d.kind, "world_diverged");
+        assert_eq!(d.pointer.as_deref(), Some("/amount"));
+    }
+    write_plist("c.plist", "<real>1.0</real>")?;
+    write_plist("d.plist", "<integer>1</integer>")?;
+    fs::write(world.path().join("a.json"), r#"{"amount":1}"#)?;
+    let spec = rule("c.plist", "'a.json','d.plist'")?;
+    let d = verify(&spec, world.path(), None)?
+        .first_difference
+        .ok_or("lost plist type")?;
+    assert_eq!(d.path, "d.plist");
+    Ok(())
+}

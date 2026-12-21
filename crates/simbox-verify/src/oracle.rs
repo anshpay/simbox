@@ -152,14 +152,32 @@ fn check(inv: &Invariant, world: &World, before: Option<&World>) -> Result<Optio
         )?,
         Invariant::WorldConverged { participants, .. } => {
             let expected = config::load(&file)?;
+            // JSON and TOML already use canonical decimals. Keep the original
+            // plist for typed plist comparisons, even in a mixed participant list.
+            let decimal_format = |path: &str| path.ends_with(".json") || path.ends_with(".toml");
+            let mut decimal_backend = None;
             for p in participants {
                 crate::runner::check_cancelled()?;
                 if !world.entries.contains_key(p) {
                     return Ok(Some(Difference::new("missing_file", p)));
                 }
-                if let Some(mut d) =
-                    fields(p, "", &expected, &config::load(&world.file(p)?)?, false)
-                {
+                let mut actual = config::load(&world.file(p)?)?;
+                if decimal_format(name) && p.ends_with(".plist") {
+                    crate::json::normalize(&mut actual)?;
+                }
+                let reference = if name.ends_with(".plist") && decimal_format(p) {
+                    match &decimal_backend {
+                        Some(value) => value,
+                        None => {
+                            let mut value = expected.clone();
+                            crate::json::normalize(&mut value)?;
+                            decimal_backend.insert(value)
+                        }
+                    }
+                } else {
+                    &expected
+                };
+                if let Some(mut d) = fields(p, "", reference, &actual, false) {
                     d.kind = "world_diverged";
                     return Ok(Some(d));
                 }
