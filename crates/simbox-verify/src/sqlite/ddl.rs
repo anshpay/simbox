@@ -31,6 +31,55 @@ impl<'a> Tokens<'a> {
         Ok(token.map(|(_, kind)| (kind, &self.sql[start..end])))
     }
 
+    fn peek(&mut self) -> Result<TokenType> {
+        self.scanner.mark();
+        let kind = self.next()?.map_or(TK_EOF, |(kind, _)| kind);
+        self.scanner.reset_to_mark();
+        Ok(kind)
+    }
+
+    fn role(&mut self, previous: (TokenType, TokenType), kind: TokenType) -> Result<TokenType> {
+        Ok(match kind {
+            TK_CAST | TK_RAISE if self.peek()? == TK_LP => kind,
+            TK_CAST | TK_RAISE => TK_ID,
+            TK_UNBOUNDED if matches!(self.peek()?, TK_PRECEDING | TK_FOLLOWING) => kind,
+            // WITH starts a CTE only when followed by its name or RECURSIVE.
+            TK_WITH if matches!(previous.1, TK_LP | TK_AS) => {
+                let next = self.peek()?;
+                if matches!(
+                    next,
+                    TK_ID | TK_STRING | TK_RECURSIVE | TK_JOIN_KW | TK_INDEXED
+                ) || fallback_identifier((TK_EOF, TK_VIEW), next)
+                {
+                    kind
+                } else {
+                    TK_ID
+                }
+            }
+            // In "x NOT MATCH y" NOT follows a value. In "NOT match"
+            // it begins a new expression and match is the operand.
+            TK_MATCH
+                if previous.1 == TK_NOT
+                    && matches!(
+                        previous.0,
+                        TK_ID
+                            | TK_RP
+                            | TK_INTEGER
+                            | TK_FLOAT
+                            | TK_STRING
+                            | TK_BLOB
+                            | TK_NULL
+                            | TK_CTIME_KW
+                            | TK_END
+                    ) =>
+            {
+                kind
+            }
+            _ if fallback_identifier(previous, kind) => TK_ID,
+            _ => kind,
+        })
+    }
+
     // Fingerprint length-delimited tokens so formatting and comments disappear
     // without merging tokens or exposing SQL literals in a receipt.
     fn fingerprint(&mut self, check: bool) -> Result<String> {
@@ -47,17 +96,7 @@ impl<'a> Tokens<'a> {
                     _ => {}
                 }
             }
-            let kind = if matches!(kind, TK_CAST | TK_RAISE) {
-                // Unlike a fallback name, CAST and RAISE introduce a call.
-                self.scanner.mark();
-                let call = matches!(self.next()?, Some((TK_LP, _)));
-                self.scanner.reset_to_mark();
-                if call { kind } else { TK_ID }
-            } else if fallback_identifier(previous, kind) {
-                TK_ID
-            } else {
-                kind
-            };
+            let kind = self.role(previous, kind)?;
             previous = (previous.1, kind);
             let canonical = match kind {
                 TK_STRING => text.to_owned(),
@@ -94,13 +133,11 @@ fn fallback_identifier(previous: (TokenType, TokenType), kind: TokenType) -> boo
         (TK_RAISE, TK_LP) | (TK_INSERT | TK_UPDATE, TK_OR) => return false,
         (_, TK_UPDATE | TK_INSTEAD) if kind == TK_OF => return false,
         (_, TK_ON) if kind == TK_CONFLICT => return false,
-        (_, TK_NOT) if kind == TK_MATCH => return false,
         (TK_OVER | TK_AS, TK_LP)
             if matches!(kind, TK_PARTITION | TK_ROWS | TK_RANGE | TK_GROUPS) =>
         {
             return false;
         }
-        (_, TK_LP | TK_AS) if kind == TK_WITH => return false,
         (_, TK_AS | TK_NOT) if kind == TK_MATERIALIZED => return false,
         _ => {}
     }
@@ -243,6 +280,14 @@ mod tests {
         assert_eq!(
             fingerprint("CAST(a AS TEXT)")?,
             fingerprint("cast(a as TEXT)")?
+        );
+        assert_eq!(
+            fingerprint("unbounded following")?,
+            fingerprint("UNBOUNDED FOLLOWING")?
+        );
+        assert_ne!(
+            fingerprint("AND unbounded following")?,
+            fingerprint("AND [unbounded] following")?
         );
         assert_ne!(fingerprint("TRUE")?, fingerprint("[TRUE]")?);
         Ok(())

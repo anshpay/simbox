@@ -2,7 +2,7 @@
 //! more than the normalized tokens in their own CREATE statements.
 use super::{MAX_CONSTRAINT_ENTRIES, ddl};
 use crate::{Error, Result, diff::Difference, invalid};
-use rusqlite::{Connection, Row, limits::Limit, types::ValueRef};
+use rusqlite::{Connection, Row, types::ValueRef};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -31,11 +31,16 @@ impl Budget {
         let ValueRef::Text(bytes) = row.get_ref(column)? else {
             return Err(invalid("expected SQLite schema text"));
         };
+        self.charge(bytes.len())?;
+        std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 in SQLite schema"))
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
         self.bytes = self
             .bytes
-            .checked_sub(bytes.len())
+            .checked_sub(bytes)
             .ok_or_else(|| invalid("SQLite schema text exceeds 16 MiB"))?;
-        std::str::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 in SQLite schema"))
+        Ok(())
     }
 }
 
@@ -66,14 +71,45 @@ enum Definition {
     },
 }
 
+// sqlite3ColumnsFromExprList tries :1 through :4 in a case-insensitive
+// namespace before using a random u32. Only discard the suffix after all
+// four collisions. The DDL digest still records explicit aliases verbatim.
+fn stable_column<'a>(
+    column: &'a str,
+    suffixes: &mut BTreeMap<String, u8>,
+    budget: &mut Budget,
+) -> Result<&'a str> {
+    let Some((base, suffix)) = column.rsplit_once(':') else {
+        return Ok(column);
+    };
+    if suffix.len() > 10 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(column);
+    }
+    let Ok(number) = suffix.parse::<u32>() else {
+        return Ok(column);
+    };
+    let seen = suffixes.entry(base.to_ascii_lowercase()).or_default();
+    if *seen == 0b1111 {
+        // Charge the maximum decimal width even for a short random number,
+        // so the aggregate budget is deterministic too.
+        budget.charge(10 - suffix.len())?;
+        return Ok(base);
+    }
+    if suffix.len() == 1 && (1..=4).contains(&number) {
+        *seen |= 1 << (number - 1);
+    }
+    Ok(column)
+}
+
 fn view_columns(c: &Connection, name: &str, budget: &mut Budget) -> Result<String> {
     // SQLite uses the exact source spelling as the name of an unaliased
     // expression. Ask for metadata only, without executing the SELECT.
     let mut stmt = c.prepare("SELECT name FROM pragma_table_xinfo(?, 'main') ORDER BY cid")?;
     let mut rows = stmt.query([name])?;
     let mut digest = Sha256::new();
+    let mut suffixes = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let column = budget.text(row, 0)?;
+        let column = stable_column(budget.text(row, 0)?, &mut suffixes, budget)?;
         digest.update((column.len() as u64).to_be_bytes());
         digest.update(column);
     }
@@ -81,9 +117,6 @@ fn view_columns(c: &Connection, name: &str, budget: &mut Budget) -> Result<Strin
 }
 
 fn objects(c: &Connection) -> Result<BTreeMap<(String, String), Definition>> {
-    // Schema loading is complete. Bound nested view expansion separately
-    // from the number and aggregate size of the resulting names.
-    c.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 100)?;
     let mut stmt = c.prepare(
         "SELECT type,name,sql,tbl_name FROM main.sqlite_schema
          WHERE type IN ('trigger','view') ORDER BY rowid",

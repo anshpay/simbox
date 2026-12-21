@@ -297,3 +297,94 @@ fn foreign_keys_retain_actions_and_duplicate_declarations() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn repeated_view_names_are_stable_across_connections() -> Test {
+    let original = database("CREATE VIEW v AS SELECT 1,1,1,1,1,1,1,1+2")?;
+    let copy = tempdir()?;
+    std::fs::copy(original.path().join("app.db"), copy.path().join("app.db"))?;
+    let changed = database("CREATE VIEW v AS SELECT 1,1,1,1,1,1,1,1 + 2")?;
+    let mismatch = diff(original.path(), changed.path())?;
+    assert!(!mismatch.equivalent);
+    for _ in 0..4 {
+        assert!(diff(original.path(), copy.path())?.equivalent);
+        assert!(execute(&original, &copy)?.equivalent);
+        assert_eq!(
+            diff(original.path(), changed.path())?.failure_id,
+            mismatch.failure_id
+        );
+    }
+    let explicit = |suffix| {
+        database(&format!(
+            "CREATE VIEW v AS SELECT 1,1,1,1,1,1 AS [1:{suffix}]"
+        ))
+    };
+    assert!(!diff(explicit(123)?.path(), explicit(456)?.path())?.equivalent);
+    Ok(())
+}
+
+#[test]
+fn fallback_with_and_match_are_names_in_operand_positions() -> Test {
+    let make = |check: &str| {
+        database(&format!(
+            "CREATE TABLE t([with] INT, [match] INT, CHECK({check}))"
+        ))
+    };
+    for (bare, quoted) in [("with > 0", "[with] > 0"), ("NOT match", "NOT [match]")] {
+        assert!(
+            diff(make(bare)?.path(), make(quoted)?.path())?.equivalent,
+            "{bare}"
+        );
+    }
+    let controls = |keyword: &str, op: &str| {
+        database(&format!(
+            "CREATE VIEW v AS SELECT * FROM ({keyword} t(x) AS (VALUES ('a')) SELECT x FROM t);
+             CREATE TABLE items(x);
+             CREATE TRIGGER tr AFTER INSERT ON items WHEN NEW.x NOT {op} 'b' BEGIN SELECT 1; END;"
+        ))
+    };
+    assert!(
+        diff(
+            controls("WITH", "MATCH")?.path(),
+            controls("with", "match")?.path()
+        )?
+        .equivalent
+    );
+    Ok(())
+}
+
+#[test]
+fn frame_keyword_is_distinct_from_a_column_named_unbounded() -> Test {
+    let make = |bound: &str| {
+        database(&format!(
+            "CREATE TABLE t(x, [unbounded]);
+         CREATE VIEW v AS SELECT sum(x) OVER (
+           ORDER BY x ROWS BETWEEN {bound} PRECEDING AND CURRENT ROW
+         ) AS total FROM t"
+        ))
+    };
+    let keyword = make("unbounded")?;
+    let quoted = make("[unbounded]")?;
+    assert!(diff(keyword.path(), make("UNBOUNDED")?.path())?.equivalent);
+    let d = diff(keyword.path(), quoted.path())?
+        .first_difference
+        .ok_or("lost frame bound")?;
+    assert_eq!(d.kind, "view_changed");
+    Ok(())
+}
+
+#[test]
+fn expression_depth_is_bounded_before_table_list_resolves_views() -> Test {
+    let make = |terms: usize| {
+        database(&format!(
+            "CREATE TABLE t(x); CREATE VIEW v AS SELECT {} AS total FROM t",
+            vec!["x"; terms].join("+")
+        ))
+    };
+    let shallow = make(50)?;
+    assert!(diff(shallow.path(), shallow.path())?.equivalent);
+    let deep = make(125)?;
+    let err = diff(deep.path(), deep.path()).unwrap_err();
+    assert!(err.to_string().contains("maximum depth 100"), "{err}");
+    Ok(())
+}

@@ -473,6 +473,11 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
 
 pub(crate) fn compare(name: &str, left: &Path, right: &Path) -> Result<Option<Difference>> {
     let (a, b) = (open(left)?, open(right)?);
+    // Reading the schema and pragma_table_list can resolve and cache view
+    // columns. Apply the comparison limit before either connection does so.
+    for db in [&a, &b] {
+        db.conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 100)?;
+    }
     let (x, y) = (tables(&a.conn)?, tables(&b.conn)?);
     // Prefer missing or changed application rows over sequence metadata.
     let sequence = x
