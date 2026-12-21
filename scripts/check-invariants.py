@@ -253,20 +253,40 @@ def closing_offset(code: str, start: int, delimiters: str) -> int:
 TEST_CFG = r"cfg\s*\(\s*(?:test|(?:all|any)\s*\(\s*(?:[^\]]*,\s*)?test\s*(?:,[^\]]*)?\))\s*\)"
 
 
-def rust_test_file(path: Path) -> bool:
+def rust_test_file(path: Path, seen: set[Path] | None = None) -> bool:
     if "tests" in path.parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
         return True
+    visited = set() if seen is None else seen
+    if path in visited:
+        return False
+    visited.add(path)
     module = path.parent.name if path.name == "mod.rs" else path.stem
     directory = path.parent.parent if path.name == "mod.rs" else path.parent
     parents = [directory / "mod.rs", directory.parent / f"{directory.name}.rs"]
     if directory.name == "src":
         parents = [directory / "lib.rs", directory / "main.rs"]
-    declaration = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*mod\s+{re.escape(module)}\s*;"
+    test_decl = rf"#\s*\[\s*{TEST_CFG}\s*\]\s*mod\s+{re.escape(module)}\s*;"
+    plain_decl = rf"\bmod\s+{re.escape(module)}\s*;"
     for parent in parents:
         file = ROOT / parent
         if not file.is_file() or file.is_symlink():
             continue
-        if re.search(declaration, RUST_LITERAL.sub(" ", file.read_text(encoding="utf-8"))):
+        parent_code = RUST_LITERAL.sub(" ", file.read_text(encoding="utf-8"))
+        if re.search(test_decl, parent_code):
+            return True
+        if re.search(plain_decl, parent_code) and rust_test_file(parent, visited):
+            return True
+    return False
+
+
+def rust_file_cfg_test(code: str) -> bool:
+    depth = 0
+    for token in re.finditer(rf"[{{}}]|#!\s*\[\s*{TEST_CFG}\s*\]", code):
+        if token[0] == "{":
+            depth += 1
+        elif token[0] == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
             return True
     return False
 
@@ -274,6 +294,15 @@ def rust_test_file(path: Path) -> bool:
 def rust_test_ranges(code: str) -> Iterator[tuple[int, int]]:
     for attr in re.finditer(rf"#\s*\[\s*(?:{TEST_CFG}|test)\s*\]\s*[^;{{]*{{", code):
         yield attr.start(), closing_offset(code, attr.end() - 1, "{}")
+    opens: list[int] = []
+    for token in re.finditer(rf"[{{}}]|#!\s*\[\s*{TEST_CFG}\s*\]", code):
+        if token[0] == "{":
+            opens.append(token.start())
+        elif token[0] == "}":
+            if opens:
+                opens.pop()
+        elif opens:
+            yield opens[-1], closing_offset(code, opens[-1], "{}")
 
 
 def rust_sleeps(code: str) -> Iterator[re.Match[str]]:
@@ -325,7 +354,7 @@ def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
     sleeps = list(rust_sleeps(code))
     if not sleeps:
         return
-    tests = rust_test_file(path) or bool(re.search(rf"#!\s*\[\s*{TEST_CFG}\s*\]", code))
+    tests = rust_test_file(path) or rust_file_cfg_test(code)
     ranges = [] if tests else list(rust_test_ranges(code))
     for match in sleeps:
         if tests or any(start <= match.start() < end for start, end in ranges):
