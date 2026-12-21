@@ -1678,8 +1678,13 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     assert!(avd_dir.join("snapshots/qb1/ram.bin").is_file());
 }
 
+// On Linux, a concurrent fork can inherit a script writer until exec,
+// causing ETXTBSY when the other test tries to execute that script.
+static FAKE_TOOL_EXEC: Mutex<()> = Mutex::new(());
+
 #[test]
 fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
+    let _exec = FAKE_TOOL_EXEC.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let mut config = pixel_config(&root);
@@ -2485,6 +2490,7 @@ fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots(
 
 #[test]
 fn real_default_tool_runner_preserves_run_as_broken_pipe_diagnostics() {
+    let _exec = FAKE_TOOL_EXEC.lock().unwrap_or_else(|e| e.into_inner());
     // Exercise Stage 1's real DefaultToolRunner with a fake `adb` shell script that
     // closes stdin immediately and exits non-zero during `exec-in` (triggering real EPIPE)
     // while streaming a large (>256 KiB) tar payload from a real WorldStore snapshot!
