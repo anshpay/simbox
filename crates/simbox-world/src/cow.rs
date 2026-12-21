@@ -913,6 +913,51 @@ fn clone_children(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unshared_files_restore_access_only_to_the_workers_pinned_directory() -> io::Result<()> {
+        use nix::sched::{CloneFlags, unshare};
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir()?;
+        let parent = File::open(tmp.path())?;
+        let name = OsStr::new("stage");
+        let stage = mkdir(&parent, name)?;
+        set_mode(&stage, 0o200)?;
+        let before = fs::fstat(&stage)?;
+        let unrelated = create_file(&parent, "unrelated".as_ref())?;
+        set_mode(&unrelated, 0o600)?;
+        let slot = unrelated.as_raw_fd();
+
+        let restored = std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> io::Result<()> {
+                    unshare(CloneFlags::CLONE_FILES)?;
+                    // Free only the worker's copy. Fill lower gaps left by parallel
+                    // tests so the next open in restore_access must reuse this slot.
+                    nix::unistd::close(slot)?;
+                    let mut lower = Vec::new();
+                    loop {
+                        let probe = parent.try_clone()?;
+                        if probe.as_raw_fd() == slot {
+                            break;
+                        }
+                        assert!(probe.as_raw_fd() < slot);
+                        lower.push(probe);
+                    }
+                    restore_access(&parent, name, &before, Mode::RWXU)?;
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        });
+
+        assert_eq!(unrelated.metadata()?.mode() & 0o777, 0o600);
+        restored?;
+        assert_eq!(stage.metadata()?.mode() & 0o777, 0o700);
+        Ok(())
+    }
+
     #[test]
     fn publishes_writable_and_sealed_directories_without_clobbering() {
         let tmp = tempfile::tempdir().unwrap();

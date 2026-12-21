@@ -185,6 +185,13 @@ fn worker() {
         check_bind_mounts(&base);
         process::exit(0);
     }
+    #[cfg(target_os = "linux")]
+    if mode == "unshared-sqlite" {
+        thread::spawn(move || check_worker_sqlite(&base))
+            .join()
+            .unwrap();
+        return;
+    }
     if mode == "backend" {
         // Keep the participant database and its uncheckpointed WAL open,
         // without changing any bytes on restart or on a forced exit.
@@ -224,6 +231,37 @@ fn worker() {
     );
     // Lose the response after commit. No Rust destructors run in either case.
     process::exit(72);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unshared_files_capture_refuses_a_worker_only_sqlite_connection() {
+    // Isolate the leader's table so parallel tests cannot accidentally
+    // populate the same descriptor numbers as the worker's SQLite handles.
+    let tmp = common::Fixture::new();
+    assert!(
+        Worker::spawn(tmp.path(), "unshared-sqlite")
+            .wait()
+            .success()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn check_worker_sqlite(base: &Path) {
+    use nix::sched::{CloneFlags, unshare};
+
+    unshare(CloneFlags::CLONE_FILES).unwrap();
+    let paths = setup(base);
+    let store = world(base);
+    let db = Connection::open(paths[0].join("db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE balance SET amount = 1;")
+        .unwrap();
+    let capture = || store.snapshot(request(0), &enrolled(&paths), deadline());
+    assert_eq!(capture().unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::ZERO);
+    db.execute_batch("COMMIT;").unwrap();
+    drop(db);
+    committed(capture().unwrap());
 }
 
 #[test]

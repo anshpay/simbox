@@ -7,7 +7,12 @@ use nix::sys::stat::fstat;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn proc_fds() -> io::Result<fs::File> {
-    let dir = fs::File::open("/proc/self/fd")?;
+    use rustix::fs::{Mode, OFlags, open};
+
+    // After unshare(CLONE_FILES), only the caller's table matches both
+    // fstat and the pinned descriptor used by recovery's chmodat.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = fs::File::from(open("/proc/thread-self/fd", flags, Mode::empty())?);
     if rustix::fs::fstatfs(&dir)?.f_type != rustix::fs::PROC_SUPER_MAGIC {
         return Err(io::Error::other("expected procfs for descriptor listing"));
     }
