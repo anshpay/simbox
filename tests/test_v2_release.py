@@ -398,3 +398,40 @@ def test_promote_verified_nightly(tmp_path: Path, fault: str) -> None:
         assert (dist / binary.name).read_bytes() == binary.read_bytes()
     else:
         assert not (dist / binary.name).exists()
+
+
+@pytest.mark.parametrize("fault", ["none", "tamper", "unlisted"])
+def test_installer_requires_a_matching_checksum(tmp_path: Path, fault: str) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    asset = release / "simbox-aarch64-unknown-linux-musl"
+    asset.write_text("#!/bin/sh\necho new\n")
+    name = "other" if fault == "unlisted" else asset.name
+    digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+    (release / "SHA256SUMS.txt").write_text(f"{digest}  {name}\n")
+    if fault == "tamper":
+        asset.write_text("#!/bin/sh\necho evil\n")
+    stubs = {
+        "uname": 'case "$1" in -s) echo Linux ;; -m) echo aarch64 ;; esac',
+        "curl": f"""while [ "$1" != -o ]; do shift; done; cp "{release}/${{4##*/}}" "$2" """,
+    }
+    for command, body in stubs.items():
+        stub = tmp_path / command
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    installed = tmp_path / "bin/simbox-v2"
+    installed.parent.mkdir()
+    installed.write_text("previous")
+    result = subprocess.run(
+        ["sh", str(WORKFLOWS.parents[1] / "install.sh")],
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "SIMBOX_INSTALL_DIR": str(tmp_path / "bin"),
+        },
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert (result.returncode == 0) == (fault == "none"), result.stderr
+    assert installed.read_bytes() == (asset.read_bytes() if fault == "none" else b"previous")
+    assert list(installed.parent.iterdir()) == [installed]

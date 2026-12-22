@@ -146,6 +146,17 @@ and [snapshot and replay](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) 
 
 ## Install
 
+Starting with the next release, you can also install just the native engine on Linux or macOS. Download `install.sh` from the release's source tree, inspect it and run `sh install.sh`. It requires curl, checks the release SHA-256 checksum and writes `~/.local/bin/simbox-v2`. Set `SIMBOX_VERSION` to pin a release or `SIMBOX_INSTALL_DIR` to change the destination. Remove that executable to uninstall.
+
+For GitHub Actions, use the same release tag in place of `<tag>`. Omit the inputs to install only.
+
+```yaml
+- uses: anshpay/simbox@<tag>
+  with:
+    spec: example.simspec
+    world: example.simspec.world
+```
+
 The next release adds native wheels for Linux x86-64 and ARM64 with glibc 2.17+ or musl 1.1+. The commands below describe the published 0.4.1 release.
 
 Install Simbox `0.4.1` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):

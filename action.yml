@@ -1,0 +1,44 @@
+name: Simbox verify
+description: Install the native Simbox engine and optionally check a world against a .simspec
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  version:
+    description: Release to install, such as 0.5.0. Defaults to the version of this action's tag.
+    default: ""
+  spec:
+    description: Path to a .simspec file. Omit it to install simbox-v2 only.
+    default: ""
+  world:
+    description: Directory or snapshot to check. Required with spec.
+    default: ""
+  spec-sha256:
+    description: Trusted digest of the spec. Without it, the .sha256 sidecar is used.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install simbox-v2
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        version=${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ACTION_PATH/Cargo.toml")}
+        dir="$RUNNER_TEMP/simbox-bin"
+        SIMBOX_VERSION=$version SIMBOX_INSTALL_DIR=$dir sh "$ACTION_PATH/install.sh"
+        echo "$dir" >> "$GITHUB_PATH"
+    - name: Verify the world
+      if: inputs.spec != ''
+      shell: bash
+      env:
+        SPEC: ${{ inputs.spec }}
+        WORLD: ${{ inputs.world }}
+        SPEC_SHA256: ${{ inputs.spec-sha256 }}
+      run: |
+        set -euo pipefail
+        args=(--spec "$SPEC" --world "$WORLD")
+        if [[ -n "$SPEC_SHA256" ]]; then args+=(--spec-sha256 "$SPEC_SHA256"); fi
+        simbox-v2 verify "${args[@]}"

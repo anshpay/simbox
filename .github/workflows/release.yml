@@ -43,7 +43,7 @@ jobs:
           for f in src/simbox/guest/*.sh; do
             bash -O compat32 -n "$f" || exit 1
           done
-          shellcheck src/simbox/guest/*.sh examples/physical-ios/android/build.sh
+          shellcheck install.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh
           pytest -n auto
 
       - name: Build sdist and wheel
