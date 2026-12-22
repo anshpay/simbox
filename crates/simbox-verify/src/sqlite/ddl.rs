@@ -9,23 +9,29 @@ use sqlite3_parser::lexer::{
     Scanner,
     sql::{TokenType, TokenType::*, Tokenizer},
 };
+use std::collections::BTreeMap;
+
+pub(super) type Columns = BTreeMap<String, i64>;
 
 enum Fragment {
     Statement,
     Parenthesized,
-    Generated,
+    Key,
     Index,
 }
 
 struct Tokens<'a> {
     sql: &'a str,
     scanner: Scanner<Tokenizer>,
+    columns: &'a Columns,
 }
 
 impl<'a> Tokens<'a> {
     fn new(sql: &'a str) -> Self {
+        static EMPTY: Columns = Columns::new();
         Self {
             sql,
+            columns: &EMPTY,
             scanner: Scanner::new(Tokenizer::new()),
         }
     }
@@ -121,10 +127,33 @@ impl<'a> Tokens<'a> {
         })
     }
 
+    fn key(&mut self, column: usize) -> Result<String> {
+        if self.peek()? != TK_LP {
+            return Ok(column.to_string());
+        }
+        self.scanner.mark();
+        self.next_kind()?;
+        let (_, name) = self
+            .next()?
+            .ok_or_else(|| invalid("missing SQLite key column"))?;
+        let mut end = self.next_kind()?;
+        if matches!(end, TK_ASC | TK_DESC) {
+            end = self.next_kind()?;
+        }
+        if end == TK_RP {
+            let name = identifier(name).to_ascii_uppercase();
+            if let Some(ordinal) = self.columns.get(&name) {
+                return Ok(ordinal.to_string());
+            }
+        }
+        self.scanner.reset_to_mark();
+        self.fingerprint(Fragment::Key)
+    }
+
     // Fingerprint length-delimited tokens so formatting and comments disappear
     // without merging tokens or exposing SQL literals in a receipt.
     fn fingerprint(&mut self, fragment: Fragment) -> Result<String> {
-        let parenthesized = matches!(fragment, Fragment::Parenthesized | Fragment::Generated);
+        let parenthesized = matches!(fragment, Fragment::Parenthesized | Fragment::Key);
         let mut digest = Sha256::new();
         let mut depth = 0usize;
         let mut previous = (TK_EOF, TK_EOF);
@@ -149,6 +178,14 @@ impl<'a> Tokens<'a> {
                 _ => {}
             }
             let kind = self.role(previous, kind, frame_depths.last() == Some(&depth))?;
+            if matches!(fragment, Fragment::Index | Fragment::Key)
+                && depth == 1
+                && kind == TK_ASC
+                && previous.1 != TK_COLLATE
+                && matches!(self.peek()?, TK_COMMA | TK_RP)
+            {
+                continue;
+            }
             previous = (previous.1, kind);
             let mut canonical = match kind {
                 TK_STRING => text.to_owned(),
@@ -158,19 +195,14 @@ impl<'a> Tokens<'a> {
                 {
                     text.to_ascii_uppercase()
                 }
-                TK_ID => match text.as_bytes()[0] {
-                    b'"' => text.to_owned(),
-                    b'[' => ident(&text[1..text.len() - 1]),
-                    b'`' => ident(&text[1..text.len() - 1].replace("``", "`")),
-                    _ => ident(text),
-                },
+                TK_ID => identifier(text),
                 _ => text.to_ascii_uppercase(),
             };
-            // Function names are case-insensitive. Preserve case inside
-            // quoted operands, which SQLite can interpret as string literals.
-            if matches!(fragment, Fragment::Generated | Fragment::Index)
-                && kind == TK_ID
-                && self.peek()? == TK_LP
+            // Double-quoted operands can be string literals when no column resolves.
+            if kind == TK_ID
+                && !matches!(fragment, Fragment::Statement)
+                && (!text.starts_with('"')
+                    || self.columns.contains_key(&canonical.to_ascii_uppercase()))
             {
                 canonical.make_ascii_uppercase();
             }
@@ -181,6 +213,16 @@ impl<'a> Tokens<'a> {
             return Err(invalid("unterminated SQLite parenthesized expression"));
         }
         Ok(hex::encode(digest.finalize()))
+    }
+}
+
+fn identifier(text: &str) -> String {
+    match text.as_bytes()[0] {
+        b'"' => text.to_owned(),
+        b'[' => ident(&text[1..text.len() - 1]),
+        b'`' => ident(&text[1..text.len() - 1].replace("``", "`")),
+        b'\'' => ident(&text[1..text.len() - 1].replace("''", "'")),
+        _ => ident(text),
     }
 }
 
@@ -262,8 +304,9 @@ pub(super) struct Constraints {
     pub extra: Vec<Value>,
 }
 
-pub(super) fn constraints(sql: &str) -> Result<Constraints> {
+pub(super) fn constraints(sql: &str, columns: &Columns) -> Result<Constraints> {
     let mut tokens = Tokens::new(sql);
+    tokens.columns = columns;
     let mut result = Constraints::default();
     let Constraints {
         checks,
@@ -271,8 +314,7 @@ pub(super) fn constraints(sql: &str) -> Result<Constraints> {
         extra,
     } = &mut result;
     let mut column = 0usize;
-    let mut target = "column";
-    let mut key = None;
+    let mut policies = BTreeMap::new();
     let mut depth = 0usize;
     let mut previous = (TK_EOF, TK_EOF);
     while let Some((kind, _)) = tokens.next()? {
@@ -288,43 +330,45 @@ pub(super) fn constraints(sql: &str) -> Result<Constraints> {
             _ if depth != 1 => {}
             TK_COMMA => {
                 column += 1;
-                key = None;
-                target = "column";
             }
             TK_AS if tokens.peek()? == TK_LP => {
                 extra.push(json!({
                     "generated_column": column,
-                    "expression_sha256": tokens.fingerprint(Fragment::Generated)?,
+                    "expression_sha256": tokens.fingerprint(Fragment::Parenthesized)?,
                 }));
             }
             TK_CHECK => {
-                target = "check";
                 checks.push(tokens.fingerprint(Fragment::Parenthesized)?);
             }
-            TK_UNIQUE | TK_PRIMARY => {
-                target = if kind == TK_UNIQUE {
-                    "unique"
-                } else {
-                    "primary_key"
+            TK_UNIQUE | TK_PRIMARY | TK_NULL if kind != TK_NULL || previous.1 == TK_NOT => {
+                let target = match kind {
+                    TK_PRIMARY => {
+                        tokens.next_kind()?;
+                        "primary_key"
+                    }
+                    TK_UNIQUE => "unique",
+                    _ => "not_null",
                 };
-                if kind == TK_PRIMARY && tokens.peek()? == TK_KEY {
+                let key = tokens.key(column)?;
+                if kind == TK_PRIMARY && matches!(tokens.peek()?, TK_ASC | TK_DESC) {
                     tokens.next_kind()?;
                 }
-                if tokens.peek()? == TK_LP {
-                    key = Some(tokens.fingerprint(Fragment::Parenthesized)?);
+                // SQLite uses the last NOT NULL declaration, including its default policy.
+                if kind == TK_NULL {
+                    policies.remove(&(target, key.clone()));
                 }
-            }
-            TK_NULL => target = "null",
-            TK_CONFLICT if previous.1 == TK_ON => {
-                let (_, policy) = tokens
-                    .next()?
-                    .ok_or_else(|| invalid("missing conflict policy"))?;
-                // A policy belongs to a particular constraint, even if several
-                // columns share the same set of policies.
-                extra.push(json!({
-                    "on_conflict":policy.to_ascii_uppercase(), "constraint":target,
-                    "column":key.is_none().then_some(column), "key_sha256":key,
-                }));
+                if tokens.peek()? == TK_ON {
+                    tokens.next_kind()?;
+                    if tokens.next_kind()? != TK_CONFLICT {
+                        return Err(invalid("expected SQLite ON CONFLICT"));
+                    }
+                    let (action, policy) = tokens
+                        .next()?
+                        .ok_or_else(|| invalid("missing conflict policy"))?;
+                    if action != TK_ABORT {
+                        policies.insert((target, key), policy.to_ascii_uppercase());
+                    }
+                }
             }
             TK_REFERENCES => timing.push(Timing::default()),
             // SQLite applies a defer clause to the most recent REFERENCES.
@@ -342,18 +386,22 @@ pub(super) fn constraints(sql: &str) -> Result<Constraints> {
             }
             _ => {}
         }
-        if checks.len() + timing.len() + extra.len() > MAX_CONSTRAINT_ENTRIES {
+        if checks.len() + timing.len() + extra.len() + policies.len() > MAX_CONSTRAINT_ENTRIES {
             return Err(invalid("too many index or constraint entries"));
         }
         previous = (previous.1, kind);
+    }
+    for ((target, key), policy) in policies {
+        extra.push(json!({"on_conflict":policy, "constraint":target, "key":key}));
     }
     checks.sort_unstable();
     Ok(result)
 }
 
-pub(super) fn index(sql: &str) -> Result<String> {
+pub(super) fn index(sql: &str, columns: &Columns) -> Result<String> {
     // Skip the header. SQLite already supplies the index and table names.
     let mut tokens = Tokens::new(sql);
+    tokens.columns = columns;
     while tokens.peek()? != TK_LP {
         if tokens.next()?.is_none() {
             return Err(invalid("missing SQLite index terms"));

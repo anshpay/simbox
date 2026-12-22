@@ -46,10 +46,19 @@ impl Budget {
 
 pub(super) fn table_constraints(c: &Connection, table: &str) -> Result<ddl::Constraints> {
     let mut budget = Budget::new();
+    let columns = c
+        .prepare("SELECT name,cid FROM pragma_table_xinfo(?)")?
+        .query_map([table], |row| {
+            Ok((
+                super::ident(&row.get::<_, String>(0)?).to_ascii_uppercase(),
+                row.get(1)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     let mut result = c.query_row_and_then(
         "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?",
         [table],
-        |row| ddl::constraints(budget.text(row, 0)?),
+        |row| ddl::constraints(budget.text(row, 0)?, &columns),
     )?;
     let mut stmt = c.prepare(
         "SELECT name,sql FROM main.sqlite_schema WHERE type='index' AND name IN (
@@ -60,7 +69,7 @@ pub(super) fn table_constraints(c: &Connection, table: &str) -> Result<ddl::Cons
     let mut rows = stmt.query([table])?;
     let mut indexes = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let hash = ddl::index(budget.text(row, 1)?)?;
+        let hash = ddl::index(budget.text(row, 1)?, &columns)?;
         indexes.insert(row.get::<_, String>(0)?, hash);
     }
     for (name, hash) in indexes {
