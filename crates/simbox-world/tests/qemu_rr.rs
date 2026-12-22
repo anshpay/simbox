@@ -356,6 +356,30 @@ fn invalid_logs_are_never_published_or_launched_even_with_matching_digests() {
 }
 
 #[test]
+fn interior_log_corruption_is_rejected_before_replay_launches() {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    let mut plan = vm.record(&config()).unwrap();
+    script(
+        &tool,
+        &MONITOR.replace("mode=play", r#"touch "$0.launched"; mode=play"#),
+    );
+    for (offset, value) in [(12, 0x00), (12, 0x28), (13, 0x04), (14, 0x07), (15, 0x05)] {
+        let mut log = FINALIZED_LOG.to_vec();
+        log[offset] = value;
+        fs::write(tmp.path().join("run-1/events.rr"), &log).unwrap();
+        plan.rrfile = Sha256Digest::of(&log);
+        let result = vm.replay(&plan);
+        assert!(
+            matches!(result, Err(Error::InvalidImage)),
+            "{log:x?}: {result:?}"
+        );
+        assert!(!tool.with_extension("launched").exists());
+        assert_no_stage(tmp.path());
+    }
+}
+
+#[test]
 fn qcow2_header_geometry_is_checked_before_arithmetic() {
     let (tmp, vm) = fixture();
     let template = tmp.path().join("qemu-img.template");

@@ -1053,8 +1053,10 @@ fn replay_format(qemu_version: &str) -> Option<(u32, u8)> {
 }
 
 // replay_finish() appends EVENT_END, then seeks back to write REPLAY_VERSION.
-// QEMU can exit successfully after a write error. Check both markers on the
-// pinned file without moving its cursor or decoding the intervening events.
+// QEMU can exit successfully after a write error. Verify both markers and
+// decode every intervening record so malformed payloads are refused as
+// InvalidImage before QEMU can stall or exit on them. Positional reads leave
+// the pinned file's cursor untouched.
 fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Result<()> {
     deadline.remaining()?;
     let size = artifact_size(file, MAX_ARTIFACT)?;
@@ -1074,17 +1076,484 @@ fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Resu
     file.read_exact_at(&mut last, size - 1)?;
     deadline.remaining()?;
     let format = (version, last[0]);
-    let compatible = match replay_format(qemu_version) {
-        Some(expected) => format == expected,
-        None => matches!(
-            format,
-            (0x00e0_200a, 0x20) | (0x00e0_200c, 0x26) | (0x00e0_200c..=0x00e0_200e, 0x27)
-        ),
+    if replay_format(qemu_version).is_some_and(|expected| format != expected) {
+        return Err(Error::InvalidImage);
+    }
+    let layout = replay_layout(format, qemu_version).ok_or(Error::InvalidImage)?;
+    if last[0] != layout.end {
+        return Err(Error::InvalidImage);
+    }
+    let end = size - 1;
+    let mut cursor = ReplayCursor::new(file, header.len() as u64, end, deadline);
+    while cursor.position() < end {
+        let event = cursor.byte()?;
+        check_replay_event(event, &layout, &mut cursor)?;
+    }
+    Ok(())
+}
+
+// Event codes in replay/replay-internal.h depend on REPLAY_VERSION and
+// EVENT_END together. Decoding records is required because QEMU's reader
+// trusts every payload boundary; a corrupted interior byte can stall replay
+// or surface as an exit status instead of an invalid image.
+#[derive(Clone, Copy)]
+struct ReplayLayout {
+    end: u8,
+    legacy_async: bool,
+    shutdown: u8,
+    shutdown_last: u8,
+    char_write: u8,
+    char_read_all: u8,
+    char_read_all_error: u8,
+    audio_out: u8,
+    audio_in: u8,
+    random: u8,
+    clock: u8,
+    clock_last: u8,
+    checkpoint: u8,
+    checkpoint_last: u8,
+    input: InputLayout,
+    framed_audio_in: bool,
+}
+
+#[derive(Clone, Copy)]
+enum InputLayout {
+    // QEMU 5.2 through 11.0 write an InputEvent with an explicit key-value
+    // type: kind 0 is a key. Multi-touch is kind 4 from QEMU 8.1, while the
+    // button and QKeyCode tables grow across releases.
+    KeyValue { kinds: u8, buttons: u8, qcodes: u16 },
+    // QEMU 11.1 and later write a flat QemuInputEvent with a numeric key.
+    Qemu { kinds: u8, buttons: u8 },
+}
+
+const LOG_CHECKPOINTS: u8 = 9;
+const LOG_BUFFER: usize = 64 * 1024;
+const INPUT_AXES: u32 = 2;
+const INPUT_MULTITOUCH_TYPES: u32 = 5;
+
+const REPLAY_LAYOUTS: [ReplayLayout; 5] = [
+    // 5.2 through 7.0: EVENT_ASYNC carries checkpoint id and kind.
+    ReplayLayout {
+        end: 0x20,
+        legacy_async: true,
+        shutdown: 4,
+        shutdown_last: 14,
+        char_write: 15,
+        char_read_all: 16,
+        char_read_all_error: 17,
+        audio_out: 18,
+        audio_in: 19,
+        random: 20,
+        clock: 21,
+        clock_last: 22,
+        checkpoint: 23,
+        checkpoint_last: 31,
+        input: InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 9,
+            qcodes: 150,
+        },
+        framed_audio_in: false,
+    },
+    // 7.1: one event code per async kind; no snapshot-load shutdown cause.
+    ReplayLayout {
+        end: 0x26,
+        legacy_async: false,
+        shutdown: 10,
+        shutdown_last: 20,
+        char_write: 21,
+        char_read_all: 22,
+        char_read_all_error: 23,
+        audio_out: 24,
+        audio_in: 25,
+        random: 26,
+        clock: 27,
+        clock_last: 28,
+        checkpoint: 29,
+        checkpoint_last: 37,
+        input: InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 9,
+            qcodes: 150,
+        },
+        framed_audio_in: false,
+    },
+    // 7.2 through 10.2: snapshot-load widens the shutdown range.
+    ReplayLayout {
+        end: 0x27,
+        legacy_async: false,
+        shutdown: 10,
+        shutdown_last: 21,
+        char_write: 22,
+        char_read_all: 23,
+        char_read_all_error: 24,
+        audio_out: 25,
+        audio_in: 26,
+        random: 27,
+        clock: 28,
+        clock_last: 29,
+        checkpoint: 30,
+        checkpoint_last: 38,
+        input: InputLayout::KeyValue {
+            kinds: 5,
+            buttons: 10,
+            qcodes: 162,
+        },
+        framed_audio_in: false,
+    },
+    // 11.0: audio-in records a sample count before the samples.
+    ReplayLayout {
+        end: 0x27,
+        legacy_async: false,
+        shutdown: 10,
+        shutdown_last: 21,
+        char_write: 22,
+        char_read_all: 23,
+        char_read_all_error: 24,
+        audio_out: 25,
+        audio_in: 26,
+        random: 27,
+        clock: 28,
+        clock_last: 29,
+        checkpoint: 30,
+        checkpoint_last: 38,
+        input: InputLayout::KeyValue {
+            kinds: 5,
+            buttons: 10,
+            qcodes: 162,
+        },
+        framed_audio_in: true,
+    },
+    // 11.1 and 11.2: QemuInputEvent input records.
+    ReplayLayout {
+        end: 0x27,
+        legacy_async: false,
+        shutdown: 10,
+        shutdown_last: 21,
+        char_write: 22,
+        char_read_all: 23,
+        char_read_all_error: 24,
+        audio_out: 25,
+        audio_in: 26,
+        random: 27,
+        clock: 28,
+        clock_last: 29,
+        checkpoint: 30,
+        checkpoint_last: 38,
+        input: InputLayout::Qemu {
+            kinds: 5,
+            buttons: 10,
+        },
+        framed_audio_in: true,
+    },
+];
+
+fn replay_layout(format: (u32, u8), qemu_version: &str) -> Option<ReplayLayout> {
+    let index = match format {
+        (0x00e0_200a, 0x20) => 0,
+        (0x00e0_200c, 0x26) => 1,
+        (0x00e0_200c, 0x27) => 2,
+        (0x00e0_200d, 0x27) => 3,
+        (0x00e0_200e, 0x27) => 4,
+        _ => return None,
     };
-    if !compatible {
+    let mut layout = REPLAY_LAYOUTS[index];
+    if let Some(input) = replay_input_layout(index, qemu_version) {
+        layout.input = input;
+    }
+    Some(layout)
+}
+
+fn replay_branch(qemu_version: &str) -> Option<(u32, u32)> {
+    let release = qemu_version.strip_prefix("QEMU emulator version ")?;
+    let mut parts = release.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn replay_input_layout(index: usize, qemu_version: &str) -> Option<InputLayout> {
+    // Development builds report the previous branch (8.0.90 is 8.1 rc0).
+    replay_format(qemu_version)?;
+    let branch = replay_branch(qemu_version)?;
+    match (index, branch) {
+        (0, (6, 1)) | (0, (6, 2)) => Some(InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 7,
+            qcodes: 150,
+        }),
+        (0, (5, _)) | (0, (6, 0)) => Some(InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 7,
+            qcodes: 148,
+        }),
+        (0, (7, _)) | (2, (7, _)) => Some(InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 9,
+            qcodes: 150,
+        }),
+        (2, (8, 0)) => Some(InputLayout::KeyValue {
+            kinds: 4,
+            buttons: 9,
+            qcodes: 162,
+        }),
+        _ => None,
+    }
+}
+
+struct ReplayCursor<'a> {
+    file: &'a File,
+    deadline: Deadline,
+    end: u64,
+    pos: u64,
+    buf_start: u64,
+    buf_len: usize,
+    buf: Vec<u8>,
+}
+
+impl<'a> ReplayCursor<'a> {
+    fn new(file: &'a File, start: u64, end: u64, deadline: Deadline) -> Self {
+        Self {
+            file,
+            deadline,
+            end,
+            pos: start,
+            buf_start: 0,
+            buf_len: 0,
+            buf: vec![0; LOG_BUFFER],
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        if self.buf_len != 0
+            && self.pos >= self.buf_start
+            && self.pos < self.buf_start + self.buf_len as u64
+        {
+            return Ok(());
+        }
+        if self.pos >= self.end {
+            return Err(Error::InvalidImage);
+        }
+        self.deadline.remaining()?;
+        let len = (self.end - self.pos).min(self.buf.len() as u64) as usize;
+        self.file.read_exact_at(&mut self.buf[..len], self.pos)?;
+        self.buf_start = self.pos;
+        self.buf_len = len;
+        Ok(())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        if self.pos >= self.end {
+            return Err(Error::InvalidImage);
+        }
+        self.fill()?;
+        let index = (self.pos - self.buf_start) as usize;
+        let byte = self.buf[index];
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn flag(&mut self) -> Result<()> {
+        if self.byte()? > 1 {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
+
+    fn dword(&mut self) -> Result<u32> {
+        let mut bytes = [0; 4];
+        for byte in &mut bytes {
+            *byte = self.byte()?;
+        }
+        Ok(u32::from_be_bytes(bytes))
+    }
+
+    fn qword(&mut self) -> Result<u64> {
+        let mut bytes = [0; 8];
+        for byte in &mut bytes {
+            *byte = self.byte()?;
+        }
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    fn skip(&mut self, count: u64) -> Result<()> {
+        let Some(next) = self.pos.checked_add(count) else {
+            return Err(Error::InvalidImage);
+        };
+        if next > self.end {
+            return Err(Error::InvalidImage);
+        }
+        self.deadline.remaining()?;
+        self.pos = next;
+        Ok(())
+    }
+
+    fn array(&mut self) -> Result<()> {
+        let len = u64::from(self.dword()?);
+        self.skip(len)
+    }
+}
+
+fn check_replay_event(event: u8, layout: &ReplayLayout, cursor: &mut ReplayCursor) -> Result<()> {
+    if event == 0 {
+        let count = cursor.dword()?;
+        if count == 0 || count > i32::MAX as u32 {
+            return Err(Error::InvalidImage);
+        }
+    } else if event == 1 || event == 2 {
+        // Interrupt and exception events carry no payload.
+    } else if layout.legacy_async && event == 3 {
+        // 5.2 through 7.0 prefix every async event with checkpoint and kind.
+        let checkpoint = cursor.byte()?;
+        if checkpoint >= LOG_CHECKPOINTS {
+            return Err(Error::InvalidImage);
+        }
+        let kind = cursor.byte()?;
+        check_async_event(kind, layout, cursor)?;
+    } else if !layout.legacy_async && (3..=9).contains(&event) {
+        check_async_event(event - 3, layout, cursor)?;
+    } else if (layout.shutdown..layout.shutdown_last).contains(&event) {
+        // EVENT_SHUTDOWN_LAST is a sentinel; the cause is encoded in the code.
+    } else if event == layout.char_write {
+        cursor.dword()?;
+        cursor.dword()?;
+    } else if event == layout.char_read_all {
+        cursor.array()?;
+    } else if event == layout.char_read_all_error {
+        // QEMU asserts the recorded error result is negative.
+        if cursor.dword()? & 0x8000_0000 == 0 {
+            return Err(Error::InvalidImage);
+        }
+    } else if event == layout.audio_out {
+        cursor.qword()?;
+    } else if event == layout.audio_in {
+        check_audio_in(layout, cursor)?;
+    } else if event == layout.random {
+        cursor.dword()?;
+        cursor.array()?;
+    } else if (layout.clock..=layout.clock_last).contains(&event) {
+        cursor.qword()?;
+    } else if (layout.checkpoint..=layout.checkpoint_last).contains(&event) {
+        // The checkpoint id is encoded in the event code.
+    } else {
         return Err(Error::InvalidImage);
     }
     Ok(())
+}
+
+fn check_async_event(kind: u8, layout: &ReplayLayout, cursor: &mut ReplayCursor) -> Result<()> {
+    match kind {
+        // Bottom halves and block requests carry their request id.
+        0 | 1 | 5 => cursor.qword().map(|_| ()),
+        2 => check_input_event(layout.input, cursor),
+        // Input sync carries no payload.
+        3 => Ok(()),
+        // Character reads need a replay chardev driver and simbox registers
+        // none with -nodefaults -display none -nic none.
+        4 => Err(Error::InvalidImage),
+        // Network packets need an attached filter and simbox uses -nic none,
+        // so a valid recording from this machine cannot contain one.
+        6 => Err(Error::InvalidImage),
+        _ => Err(Error::InvalidImage),
+    }
+}
+
+fn check_input_event(input: InputLayout, cursor: &mut ReplayCursor) -> Result<()> {
+    let kind = cursor.dword()?;
+    match input {
+        InputLayout::KeyValue {
+            kinds,
+            buttons,
+            qcodes,
+        } => {
+            if kind >= u32::from(kinds) {
+                return Err(Error::InvalidImage);
+            }
+            match kind {
+                0 => match cursor.dword()? {
+                    0 => {
+                        cursor.qword()?;
+                        cursor.flag()?;
+                    }
+                    1 => {
+                        if cursor.dword()? >= u32::from(qcodes) {
+                            return Err(Error::InvalidImage);
+                        }
+                        cursor.flag()?;
+                    }
+                    _ => return Err(Error::InvalidImage),
+                },
+                1 => {
+                    check_button(buttons, cursor)?;
+                    cursor.flag()?;
+                }
+                2 | 3 => check_axis_value(cursor)?,
+                4 => check_multitouch(cursor)?,
+                _ => return Err(Error::InvalidImage),
+            }
+        }
+        InputLayout::Qemu { kinds, buttons } => {
+            if kind >= u32::from(kinds) {
+                return Err(Error::InvalidImage);
+            }
+            match kind {
+                0 => {
+                    cursor.dword()?;
+                    cursor.flag()?;
+                }
+                1 => {
+                    check_button(buttons, cursor)?;
+                    cursor.flag()?;
+                }
+                2 | 3 => check_axis_value(cursor)?,
+                4 => check_multitouch(cursor)?,
+                _ => return Err(Error::InvalidImage),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_button(buttons: u8, cursor: &mut ReplayCursor) -> Result<()> {
+    if cursor.dword()? >= u32::from(buttons) {
+        return Err(Error::InvalidImage);
+    }
+    Ok(())
+}
+
+fn check_axis_value(cursor: &mut ReplayCursor) -> Result<()> {
+    if cursor.dword()? >= INPUT_AXES {
+        return Err(Error::InvalidImage);
+    }
+    cursor.qword().map(|_| ())
+}
+
+fn check_multitouch(cursor: &mut ReplayCursor) -> Result<()> {
+    if cursor.dword()? >= INPUT_MULTITOUCH_TYPES {
+        return Err(Error::InvalidImage);
+    }
+    cursor.qword()?;
+    cursor.qword()?;
+    if cursor.dword()? >= INPUT_AXES {
+        return Err(Error::InvalidImage);
+    }
+    cursor.qword().map(|_| ())
+}
+
+fn check_audio_in(layout: &ReplayLayout, cursor: &mut ReplayCursor) -> Result<()> {
+    if !layout.framed_audio_in {
+        // Before QEMU 11.0 the audio-in record was framed by runtime ring-buffer
+        // state rather than the log. The fixed simbox machine exposes no audio
+        // device, so refuse a legacy recording that cannot be fully checked.
+        return Err(Error::InvalidImage);
+    }
+    let samples = cursor.qword()?;
+    let bytes = samples.checked_mul(16).ok_or(Error::InvalidImage)?;
+    cursor.skip(bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1823,6 +2292,294 @@ mod tests {
             check_replay_log(&file, qemu, deadline),
             Err(Error::InvalidImage)
         ));
+    }
+
+    fn push_dword(bytes: &mut Vec<u8>, value: u32) {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn push_qword(bytes: &mut Vec<u8>, value: u64) {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn push_async(body: &mut Vec<u8>, layout: &ReplayLayout, kind: u8, payload: &[u8]) {
+        if layout.legacy_async {
+            body.extend_from_slice(&[3, 7, kind]);
+        } else {
+            body.push(3 + kind);
+        }
+        body.extend_from_slice(payload);
+    }
+
+    fn push_input_key(payload: &mut Vec<u8>, layout: &ReplayLayout) {
+        push_dword(payload, 0);
+        match layout.input {
+            InputLayout::KeyValue { .. } => {
+                push_dword(payload, 0);
+                push_qword(payload, 30);
+            }
+            InputLayout::Qemu { .. } => push_dword(payload, 30),
+        }
+        payload.push(1);
+    }
+
+    fn replay_log_file(version: u32, body: &[u8], end: u8) -> File {
+        let file = tempfile::tempfile().unwrap();
+        let mut log = Vec::from(version.to_be_bytes());
+        log.extend_from_slice(&[0; 8]);
+        log.extend_from_slice(body);
+        log.push(end);
+        file.write_all_at(&log, 0).unwrap();
+        file
+    }
+
+    fn layout_for(release: &str) -> ReplayLayout {
+        let qemu = format!("QEMU emulator version {release}");
+        let format = replay_format(&qemu).unwrap_or((0x00e0_200c, 0x27));
+        replay_layout(format, &qemu).unwrap()
+    }
+
+    fn valid_log_body(layout: &ReplayLayout) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0);
+        push_dword(&mut body, 12);
+        body.push(1);
+        body.push(2);
+        body.push(layout.checkpoint + 7);
+        body.push(layout.clock + 1);
+        push_qword(&mut body, 34);
+        body.push(layout.char_write);
+        push_dword(&mut body, 3);
+        push_dword(&mut body, 4);
+        body.push(layout.char_read_all);
+        push_dword(&mut body, 2);
+        body.extend_from_slice(&[0xaa, 0xbb]);
+        body.push(layout.char_read_all_error);
+        push_dword(&mut body, (-5i32) as u32);
+        body.push(layout.audio_out);
+        push_qword(&mut body, 6);
+        body.push(layout.random);
+        push_dword(&mut body, 1);
+        push_dword(&mut body, 1);
+        body.push(0x11);
+        let mut payload = Vec::new();
+        push_input_key(&mut payload, layout);
+        push_async(&mut body, layout, 2, &payload);
+        push_async(&mut body, layout, 3, &[]);
+        push_async(&mut body, layout, 0, &7u64.to_be_bytes());
+        push_async(&mut body, layout, 1, &8u64.to_be_bytes());
+        push_async(&mut body, layout, 5, &9u64.to_be_bytes());
+        let kinds = match layout.input {
+            InputLayout::KeyValue { kinds, .. } | InputLayout::Qemu { kinds, .. } => kinds,
+        };
+        if kinds >= 5 {
+            let mut payload = Vec::new();
+            push_dword(&mut payload, 4);
+            push_dword(&mut payload, 0);
+            push_qword(&mut payload, 2);
+            push_qword(&mut payload, 3);
+            push_dword(&mut payload, 1);
+            push_qword(&mut payload, 4);
+            push_async(&mut body, layout, 2, &payload);
+        }
+        if layout.framed_audio_in {
+            body.push(layout.audio_in);
+            push_qword(&mut body, 2);
+            body.extend_from_slice(&[0; 32]);
+        }
+        body.push(layout.shutdown + 1);
+        body
+    }
+
+    #[test]
+    fn replay_log_uses_release_specific_input_tables() {
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        let valid = |release: &str, body: &[u8]| {
+            let qemu = format!("QEMU emulator version {release}");
+            let (version, end) = replay_format(&qemu).unwrap_or((0x00e0_200c, 0x27));
+            let file = replay_log_file(version, body, end);
+            assert!(check_replay_log(&file, &qemu, deadline).is_ok(), "{qemu}");
+        };
+        let invalid = |release: &str, body: &[u8]| {
+            let qemu = format!("QEMU emulator version {release}");
+            let (version, end) = replay_format(&qemu).unwrap_or((0x00e0_200c, 0x27));
+            let file = replay_log_file(version, body, end);
+            assert!(matches!(
+                check_replay_log(&file, &qemu, deadline),
+                Err(Error::InvalidImage)
+            ));
+        };
+        let input = |release: &str, kind: u8, payload: &[u8]| {
+            let layout = layout_for(release);
+            let mut body = if layout.legacy_async {
+                vec![3, 7, kind]
+            } else {
+                vec![3 + kind]
+            };
+            body.extend_from_slice(payload);
+            body
+        };
+        let key = |release: &str, value_kind: u32, value: u32| {
+            let mut payload = Vec::new();
+            push_dword(&mut payload, 0);
+            push_dword(&mut payload, value_kind);
+            push_dword(&mut payload, value);
+            payload.push(1);
+            input(release, 2, &payload)
+        };
+        let button = |release: &str, value: u32| {
+            let mut payload = Vec::new();
+            push_dword(&mut payload, 1);
+            push_dword(&mut payload, value);
+            payload.push(1);
+            input(release, 2, &payload)
+        };
+        let multitouch = |release: &str| {
+            let mut payload = Vec::new();
+            push_dword(&mut payload, 4);
+            push_dword(&mut payload, 0);
+            push_qword(&mut payload, 2);
+            push_qword(&mut payload, 3);
+            push_dword(&mut payload, 1);
+            push_qword(&mut payload, 4);
+            input(release, 2, &payload)
+        };
+        valid("5.2.0", &key("5.2.0", 1, 147));
+        invalid("5.2.0", &key("5.2.0", 1, 148));
+        valid("6.1.0", &key("6.1.0", 1, 149));
+        invalid("6.1.0", &key("6.1.0", 1, 150));
+        valid("7.0.0", &button("7.0.0", 8));
+        invalid("7.0.0", &button("7.0.0", 9));
+        valid("8.0.0", &key("8.0.0", 1, 161));
+        invalid("8.0.0", &key("8.0.0", 1, 162));
+        invalid("8.0.0", &multitouch("8.0.0"));
+        valid("8.0.90", &multitouch("8.0.90"));
+        valid("8.1.0", &button("8.1.0", 9));
+        invalid("8.1.0", &button("8.1.0", 10));
+        valid("8.1.0", &multitouch("8.1.0"));
+    }
+
+    #[test]
+    fn replay_log_decodes_every_record_for_each_layout() {
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        for release in [
+            "5.2.0", "6.0.0", "6.1.0", "7.0.0", "7.1.0", "7.2.0", "8.0.0", "8.1.0", "11.0.0",
+            "11.1.3",
+        ] {
+            let qemu = format!("QEMU emulator version {release}");
+            let layout = layout_for(release);
+            let format = replay_format(&qemu).unwrap();
+            let body = valid_log_body(&layout);
+            let file = replay_log_file(format.0, &body, layout.end);
+            check_replay_log(&file, &qemu, deadline).unwrap();
+            let file = replay_log_file(format.0, &body, layout.end);
+            file.write_all_at(&[0], body.len() as u64 + 13).unwrap();
+            assert!(matches!(
+                check_replay_log(&file, &qemu, deadline),
+                Err(Error::InvalidImage)
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_log_rejects_malformed_records() {
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        let qemu = "QEMU emulator version 11.1.3";
+        let (version, end) = replay_format(qemu).unwrap();
+        let layout = replay_layout((version, end), qemu).unwrap();
+        let invalid = |body: &[u8], qemu: &str, version: u32, end: u8| {
+            let file = replay_log_file(version, body, end);
+            assert!(matches!(
+                check_replay_log(&file, qemu, deadline),
+                Err(Error::InvalidImage)
+            ));
+        };
+        invalid(&[0x28], qemu, version, end);
+        let mut zero = vec![0];
+        push_dword(&mut zero, 0);
+        invalid(&zero, qemu, version, end);
+        let mut huge = vec![0];
+        push_dword(&mut huge, 0x8000_0000);
+        invalid(&huge, qemu, version, end);
+        invalid(&[0, 0, 0, 0], qemu, version, end);
+        let mut input = vec![5];
+        push_dword(&mut input, 5);
+        invalid(&input, qemu, version, end);
+        let mut down = vec![5];
+        push_dword(&mut down, 0);
+        push_dword(&mut down, 30);
+        down.push(2);
+        invalid(&down, qemu, version, end);
+        let mut array = vec![layout.char_read_all];
+        push_dword(&mut array, 1000);
+        array.push(0);
+        invalid(&array, qemu, version, end);
+        let mut audio = vec![layout.audio_in];
+        push_qword(&mut audio, 2);
+        audio.extend_from_slice(&[0; 16]);
+        invalid(&audio, qemu, version, end);
+        invalid(&[layout.end], qemu, version, end);
+        invalid(&[layout.shutdown_last], qemu, version, end);
+        let mut char_error = vec![layout.char_read_all_error];
+        push_dword(&mut char_error, 5);
+        invalid(&char_error, qemu, version, end);
+        let mut char_zero = vec![layout.char_read_all_error];
+        push_dword(&mut char_zero, 0);
+        invalid(&char_zero, qemu, version, end);
+        let mut net = vec![3 + 6];
+        net.push(1);
+        push_dword(&mut net, 0);
+        push_dword(&mut net, 1);
+        net.push(0x55);
+        invalid(&net, qemu, version, end);
+        let mut char_read = vec![3 + 4];
+        char_read.push(2);
+        push_dword(&mut char_read, 1);
+        char_read.push(0x33);
+        invalid(&char_read, qemu, version, end);
+
+        let legacy_qemu = "QEMU emulator version 5.2.0";
+        let (legacy_version, legacy_end) = replay_format(legacy_qemu).unwrap();
+        let legacy = layout_for("5.2.0");
+        invalid(&[legacy.audio_in], legacy_qemu, legacy_version, legacy_end);
+        invalid(&[3, 9, 3], legacy_qemu, legacy_version, legacy_end);
+        let old_qemu = "QEMU emulator version 7.2.0";
+        let (old_version, old_end) = replay_format(old_qemu).unwrap();
+        let mut keyvalue = vec![3 + 2];
+        push_dword(&mut keyvalue, 0);
+        push_dword(&mut keyvalue, 2);
+        invalid(&keyvalue, old_qemu, old_version, old_end);
+        let mut multitouch = vec![3 + 2];
+        push_dword(&mut multitouch, 4);
+        invalid(
+            &multitouch,
+            "QEMU emulator version 7.1.0",
+            0x00e0_200c,
+            0x26,
+        );
+        invalid(&multitouch, old_qemu, old_version, old_end);
+        let mut qcode = vec![3 + 2];
+        push_dword(&mut qcode, 0);
+        push_dword(&mut qcode, 1);
+        push_dword(&mut qcode, 150);
+        qcode.push(1);
+        invalid(&qcode, old_qemu, old_version, old_end);
+        let new_qemu = "QEMU emulator version 8.1.0";
+        let (new_version, new_end) = replay_format(new_qemu).unwrap();
+        let mut button = vec![3 + 2];
+        push_dword(&mut button, 1);
+        push_dword(&mut button, 10);
+        button.push(1);
+        invalid(&button, new_qemu, new_version, new_end);
+        let mut axis = vec![3 + 2];
+        push_dword(&mut axis, 2);
+        push_dword(&mut axis, 2);
+        push_qword(&mut axis, 0);
+        invalid(&axis, new_qemu, new_version, new_end);
+        let mut touch_type = vec![3 + 2];
+        push_dword(&mut touch_type, 4);
+        push_dword(&mut touch_type, 5);
+        invalid(&touch_type, new_qemu, new_version, new_end);
     }
 
     #[test]
