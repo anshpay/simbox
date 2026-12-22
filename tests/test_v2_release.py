@@ -19,7 +19,13 @@ import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin")
+TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+)
 
 
 def jobs(workflow: str) -> dict[str, Any]:
@@ -388,7 +394,7 @@ def test_promote_verified_nightly(tmp_path: Path, fault: str) -> None:
     tag = "v0.2.1" if fault == "version" else "v0.2.0"
     assert (promote(tmp_path, tag) == 0) == (fault == "none")
     if fault == "none":
-        assert len((dist / "SHA256SUMS.txt").read_text().splitlines()) == 8
+        assert len((dist / "SHA256SUMS.txt").read_text().splitlines()) == 12
         assert (dist / binary.name).read_bytes() == binary.read_bytes()
     else:
         assert not (dist / binary.name).exists()

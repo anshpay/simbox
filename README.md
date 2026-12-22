@@ -138,6 +138,8 @@ and [snapshot and replay](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) 
 
 ## Install
 
+The next release adds native wheels for Linux x86-64 and ARM64 with glibc 2.17+ or musl 1.1+. The commands below describe the published 0.4.1 release.
+
 Install Simbox `0.4.1` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash

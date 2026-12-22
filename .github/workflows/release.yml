@@ -106,8 +106,9 @@ jobs:
             (
               cd nightly
               wheels=(simbox-"${GITHUB_REF_NAME#v}"-*.whl)
-              test "${#wheels[@]}" = 3
-              files=(simbox-x86_64-unknown-linux-gnu simbox-aarch64-apple-darwin simbox-x86_64-apple-darwin "${wheels[@]}")
+              test "${#wheels[@]}" = 5
+              files=(simbox-x86_64-unknown-linux-{gnu,musl} simbox-aarch64-unknown-linux-musl
+                simbox-aarch64-apple-darwin simbox-x86_64-apple-darwin "${wheels[@]}")
               sha256sum "${files[@]}" | diff - SHA256SUMS.txt
               cp "${files[@]}" ../dist/
             )
@@ -288,7 +289,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-22.04, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     permissions:

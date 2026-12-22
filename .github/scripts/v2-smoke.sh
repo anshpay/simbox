@@ -3,7 +3,10 @@
 set -euo pipefail
 
 target=${1:?Rust target required}
-[[ "$(rustc -vV | awk '/^host:/ {print $2}')" == "$target" ]]
+host=$(rustc -vV | awk '/^host:/ {print $2}')
+# Static musl builds run on the glibc host of the same architecture.
+[[ "${host/%-musl/-gnu}" == "${target/%-musl/-gnu}" ]]
+if [[ "$target" == *-musl ]]; then export TARGET_CC=musl-gcc; fi
 version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 python_version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
 root=$PWD
@@ -48,6 +51,8 @@ PYTHON
   else
     set --
   fi
+  # A static executable has no libc floor, so one wheel serves glibc and musl hosts.
+  if [[ "$target" == *-musl ]]; then set -- "$@" --compatibility manylinux2014 musllinux_1_1; fi
   maturin build --release --locked --target "$target" --out "$out" "$@"
 )
 python -m venv "$stage/venv"
@@ -70,6 +75,10 @@ if [[ "$compat" == true ]]; then
 fi
 "$bin/python" -m pip install --no-index --no-deps "$out"/*.whl
 for exe in "$out/simbox-$target" "$bin/simbox"; do
+  if [[ "$target" == *-musl ]]; then
+    dynamic=$(readelf -d "$exe")
+    [[ "$dynamic" != *NEEDED* ]]
+  fi
   test "$("$exe" --version)" = "simbox $version"
   "$exe" --help | grep -i simbox
 done

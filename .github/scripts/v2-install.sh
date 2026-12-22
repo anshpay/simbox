@@ -56,15 +56,21 @@ exe="$UV_TOOL_BIN_DIR/simbox"
 # from the platform wheel that passed the native build and smoke tests.
 arch=$(uname -m)
 case "$(uname -s)-$arch" in
-  Linux-x86_64) platform=manylinux ;;
+  Linux-x86_64|Linux-aarch64) platform=manylinux ;;
   Darwin-arm64|Darwin-x86_64) platform=macosx ;;
   *) exit 2 ;;
 esac
 shopt -s nullglob
-wheels=("$dist/simbox-$version-py3-none-$platform"*_"$arch.whl")
-test "${#wheels[@]}" = 1
-echo "Checking ${wheels[0]##*/}"
-unzip -p "${wheels[0]}" "simbox-$version.data/scripts/simbox" | cmp - "$exe"
+matched=
+# x86-64 Linux has a glibc and a static wheel. uv picks one from the host's glibc version.
+for wheel in "$dist/simbox-$version-py3-none-$platform"*_"$arch.whl"; do
+  if unzip -p "$wheel" "simbox-$version.data/scripts/simbox" | cmp -s - "$exe"; then
+    matched=$wheel
+    break
+  fi
+done
+test -n "$matched"
+echo "Verified ${matched##*/}"
 test "$("$exe" --version)" = "simbox $version"
 "$exe" acceptance --help >/dev/null
 "$exe" verify --spec simbox.toml --help >/dev/null

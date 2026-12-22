@@ -36,6 +36,10 @@ jobs:
         include:
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - runner: macos-latest
             target: aarch64-apple-darwin
           - runner: macos-15-intel
@@ -48,6 +52,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install maturin==1.16.0 tomli-w==1.2.0
+      - name: Install the static Linux toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "${{ matrix.target }}"
       - run: bash .github/scripts/v2-smoke.sh "${{ matrix.target }}"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -74,9 +84,9 @@ jobs:
       - working-directory: dist
         run: |
           wheels=(simbox-*.whl)
-          test "${#wheels[@]}" = 3
-          sha256sum simbox-x86_64-unknown-linux-gnu simbox-aarch64-apple-darwin \
-            simbox-x86_64-apple-darwin "${wheels[@]}" > SHA256SUMS.txt
+          test "${#wheels[@]}" = 5
+          sha256sum simbox-x86_64-unknown-linux-{gnu,musl} simbox-aarch64-unknown-linux-musl \
+            simbox-aarch64-apple-darwin simbox-x86_64-apple-darwin "${wheels[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
