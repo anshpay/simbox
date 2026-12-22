@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Static Linux builds for x86-64 and ARM64. PyPI wheels with native commands now install on older glibc (Ubuntu 20.04 and 22.04, Debian 11 and 12), musl and ARM64 hosts. Hosts with glibc 2.39 or newer keep the existing x86-64 wheel.
 - `install.sh` downloads the native engine from GitHub Releases, checks its SHA-256 digest and installs it as `simbox-v2`. No Python needed.
 - A GitHub Action (`uses: anshpay/simbox@<tag>`) installs `simbox-v2` and can check a world against a `.simspec`.
+- MCP registry metadata for the Python package.
 
 ## [0.4.1] - 2026-12-21
 

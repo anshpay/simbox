@@ -46,7 +46,9 @@ def test_native_python_and_uninstalled_source_versions_match(tmp_path: Path) -> 
         timeout=10,
         text=True,
     )
-    assert source.strip() == project["version"] == cargo["version"]
+    server = json.loads((root / "server.json").read_text())
+    published = {server["version"], *(p["version"] for p in server["packages"])}
+    assert published == {source.strip()} == {project["version"]} == {cargo["version"]}
 
 
 def promote(root: Path, version: str) -> int:
