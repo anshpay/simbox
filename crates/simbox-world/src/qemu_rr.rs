@@ -40,6 +40,9 @@ const MAX_STEPS: usize = 1024;
 const MAX_BOOT: u64 = 16 << 20;
 const MAX_ARTIFACT: u64 = 256 << 20;
 const MAX_FRAME: usize = 64 * 1024;
+const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+/// Host scheduling allowance on top of the wait a replay log accounts for.
+const STALL_MARGIN: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum Error {
@@ -496,6 +499,8 @@ struct Qmp {
     id: u64,
     events: Vec<Value>,
     truncated: bool,
+    /// Time over which QEMU kept answering while its replay count stood still.
+    stalled: Duration,
 }
 
 impl Qmp {
@@ -577,9 +582,21 @@ impl Qmp {
             }
             Mode::Replay => {
                 self.call("replay-seek", json!({"icount":target}))?;
+                let mut last: Option<(u64, Instant)> = None;
                 while self.running()? {
+                    let count = self.count(mode)?;
+                    let now = Instant::now();
+                    self.stalled = match last {
+                        // Cap each step so a paused host is not a stall.
+                        Some((same, seen)) if same == count => {
+                            self.stalled + (now - seen).min(Duration::from_millis(100))
+                        }
+                        _ => Duration::ZERO,
+                    };
+                    last = Some((count, now));
                     deadline.pause()?;
                 }
+                self.stalled = Duration::ZERO;
             }
         }
         if self.running()? {
@@ -1054,8 +1071,14 @@ fn replay_format(qemu_version: &str) -> Option<(u32, u8)> {
 
 // replay_finish() appends EVENT_END, then seeks back to write REPLAY_VERSION.
 // QEMU can exit successfully after a write error. Check both markers on the
-// pinned file without moving its cursor or decoding the intervening events.
-fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Result<()> {
+// pinned file, then walk the intervening events. Returns the longest time a
+// healthy replay of this log can go without advancing its instruction count.
+fn check_replay_log(
+    file: &File,
+    qemu_version: &str,
+    checkpoints: &[Checkpoint],
+    deadline: Deadline,
+) -> Result<Duration> {
     deadline.remaining()?;
     let size = artifact_size(file, MAX_ARTIFACT)?;
     let mut header = [0; 12];
@@ -1084,7 +1107,110 @@ fn check_replay_log(file: &File, qemu_version: &str, deadline: Deadline) -> Resu
     if !compatible {
         return Err(Error::InvalidImage);
     }
-    Ok(())
+    let mut events = file;
+    events.seek(io::SeekFrom::Start(header.len() as u64))?;
+    let events = BufReader::with_capacity(64 * 1024, events.take(size - header.len() as u64));
+    check_events(events, last[0], checkpoints, deadline)
+}
+
+// Decode every event the fixed machine can record. Numbering is identical
+// across the accepted formats when counted back from EVENT_END: 9 checkpoints,
+// 2 clocks, then 6 random/audio/character kinds. Formats ending in 0x20 hold
+// async events in one code followed by a checkpoint and kind byte, and later
+// formats give each kind its own code. Shutdown causes follow async events.
+fn check_events(
+    mut log: impl BufRead,
+    end: u8,
+    checkpoints: &[Checkpoint],
+    deadline: Deadline,
+) -> Result<Duration> {
+    fn read<const N: usize>(log: &mut impl BufRead) -> Result<[u8; N]> {
+        let mut bytes = [0; N];
+        log.read_exact(&mut bytes).map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => Error::InvalidImage,
+            _ => e.into(),
+        })?;
+        Ok(bytes)
+    }
+    let legacy = end == 0x20;
+    let shutdown = if legacy { 4 } else { 10 };
+    let mut pending = checkpoints.iter().map(|c| c.icount).peekable();
+    let (mut icount, mut longest_run) = (0u64, 0u64);
+    // Running time now, and when the instruction count last advanced.
+    let mut clock: Option<u64> = None;
+    let mut advanced: Option<u64> = None;
+    let mut longest_wait = 0;
+    for index in 0u64.. {
+        if index.is_multiple_of(4096) {
+            deadline.remaining()?;
+        }
+        let [event] = read(&mut log)?;
+        match event {
+            0 => {
+                // QEMU stores a positive int. Every stop ends an instruction
+                // run, so a checkpoint cannot fall inside one.
+                let run = u32::from_be_bytes(read(&mut log)?);
+                if run == 0 || run > i32::MAX as u32 {
+                    return Err(Error::InvalidImage);
+                }
+                icount += u64::from(run);
+                advanced = clock;
+                longest_run = longest_run.max(run.into());
+                if pending.next_if_eq(&icount).is_none()
+                    && pending.peek().is_some_and(|&next| next < icount)
+                {
+                    return Err(Error::InvalidImage);
+                }
+            }
+            1 | 2 => (), // interrupt, exception
+            3..=9 if !legacy || event == 3 => {
+                let kind = if legacy {
+                    let [checkpoint, kind] = read(&mut log)?;
+                    if checkpoint >= 9 {
+                        return Err(Error::InvalidImage);
+                    }
+                    kind
+                } else {
+                    event - 3
+                };
+                // Only bottom halves can run without input, character, block
+                // replay or network devices. Their ID is the icount at which
+                // they were scheduled.
+                if kind > 1 || u64::from_be_bytes(read(&mut log)?) > icount {
+                    return Err(Error::InvalidImage);
+                }
+            }
+            _ => match end.checked_sub(event) {
+                Some(0) => break,
+                Some(1..=9) => (), // checkpoint
+                Some(10) => {
+                    // Monotonic nanoseconds of running time, bounded by the
+                    // recording operation's own timeout.
+                    let now = u64::from_be_bytes(read(&mut log)?);
+                    if clock.is_some_and(|before| now < before)
+                        || u128::from(now) > MAX_TIMEOUT.as_nanos()
+                    {
+                        return Err(Error::InvalidImage);
+                    }
+                    clock = Some(now);
+                    longest_wait = longest_wait.max(now - *advanced.get_or_insert(now));
+                }
+                Some(11) => {
+                    read::<8>(&mut log)?; // host clock, which may step back
+                }
+                // Guest (7) and subsystem (9) resets keep the machine running.
+                // Any other cause ends QEMU, so no checkpoint can follow it.
+                Some(19..) if matches!(event - shutdown, 7 | 9) || pending.peek().is_none() => {}
+                _ => return Err(Error::InvalidImage),
+            },
+        }
+    }
+    if pending.next().is_some() || !log.fill_buf()?.is_empty() {
+        return Err(Error::InvalidImage);
+    }
+    // An idle guest sleeps as long as it did when recorded. A busy one reports
+    // its count between runs, and 10 MIPS is far below TCG's usual speed.
+    Ok(Duration::from_nanos(longest_wait) + Duration::from_nanos(longest_run * 100))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1316,7 +1442,7 @@ impl Controller {
         if !home.is_absolute() || home == Path::new("/") {
             return Err(Error::UnsafePath);
         }
-        if timeout.is_zero() || timeout > Duration::from_secs(600) {
+        if timeout.is_zero() || timeout > MAX_TIMEOUT {
             return Err(Error::InvalidConfig);
         }
         let home = cow::directory(home, false).map_err(|_| Error::UnsafePath)?;
@@ -1446,7 +1572,7 @@ impl Controller {
             return Err(Error::InputChanged);
         }
         QcowReader::new(&snapshot.file, deadline)?.validate(true)?;
-        check_replay_log(&log.file, &capabilities.version, deadline)?;
+        check_replay_log(&log.file, &capabilities.version, &checkpoints, deadline)?;
         let replay = ReplayConfig {
             bundle: config.bundle.clone(),
             capabilities,
@@ -1487,6 +1613,7 @@ impl Controller {
         let bundle = cow::subdir(&self.home, segment(&config.bundle)?)?;
         let (_guard, stage) = stage(&self.home, deadline)?;
         let mut artifacts = Vec::with_capacity(3);
+        let mut quiet = Duration::ZERO;
         for (name, digest, max) in [
             (BOOT, config.firmware, MAX_BOOT),
             (SNAPSHOT, config.snapshot, MAX_ARTIFACT),
@@ -1503,7 +1630,14 @@ impl Controller {
             match name {
                 BOOT => check_image(&artifact.file)?,
                 SNAPSHOT => QcowReader::new(&artifact.file, deadline)?.validate(true)?,
-                LOG => check_replay_log(&artifact.file, &config.capabilities.version, deadline)?,
+                LOG => {
+                    quiet = check_replay_log(
+                        &artifact.file,
+                        &config.capabilities.version,
+                        &config.checkpoints,
+                        deadline,
+                    )?;
+                }
                 _ => (),
             }
             artifacts.push(artifact);
@@ -1513,7 +1647,7 @@ impl Controller {
             args,
             config.shift,
             config.checkpoints.len(),
-            Some((config, &artifacts)),
+            Some((config, &artifacts, quiet)),
             deadline,
         )?;
         config.compare(&observed)
@@ -1525,7 +1659,7 @@ impl Controller {
         args: Vec<String>,
         shift: u8,
         steps: usize,
-        replay: Option<(&ReplayConfig, &[StagedArtifact])>,
+        replay: Option<(&ReplayConfig, &[StagedArtifact], Duration)>,
         deadline: Deadline,
     ) -> Result<Vec<Checkpoint>> {
         use std::os::fd::OwnedFd;
@@ -1536,14 +1670,16 @@ impl Controller {
         cmd.args(args)
             .stdin(OwnedFd::from(socket.try_clone()?))
             .stdout(OwnedFd::from(socket));
-        let inputs = replay.map_or(&[][..], |(_, inputs)| inputs);
+        let inputs = replay.map_or(&[][..], |(_, inputs, _)| inputs);
+        let quiet = replay.map(|(_, _, quiet)| quiet);
         let process = spawn_checked(cmd, dir, inputs, deadline)?;
-        let replay = replay.map(|(plan, _)| plan);
+        let replay = replay.map(|(plan, _, _)| plan);
         let mut qmp = Qmp {
             reader: BufReader::new(channel),
             id: 0,
             events: vec![],
             truncated: false,
+            stalled: Duration::ZERO,
         };
         let is_disconnect = |error: &Error| {
             matches!(
@@ -1601,6 +1737,14 @@ impl Controller {
             Ok(())
         })();
         if let Err(error) = session {
+            // QEMU waits forever when the next logged event cannot occur. A
+            // slow replay keeps counting, and a valid idle one stays within
+            // the wait its own log accounts for.
+            if matches!(error, Error::Timeout)
+                && quiet.is_some_and(|quiet| qmp.stalled > quiet + STALL_MARGIN)
+            {
+                return Err(Error::InvalidImage);
+            }
             return Err(map_disconnect(error, qmp.truncated));
         }
         let shutdown = match qmp.call("quit", json!({})) {
@@ -1763,7 +1907,7 @@ mod tests {
                 (0x00e0_200f, false),
             ] {
                 file.write_all_at(&version.to_be_bytes(), 0).unwrap();
-                let result = check_replay_log(&file, &qemu, deadline);
+                let result = check_replay_log(&file, &qemu, &[], deadline);
                 if accepted {
                     result.unwrap();
                 } else {
@@ -1795,34 +1939,53 @@ mod tests {
             let qemu = format!("QEMU emulator version {release}");
             file.write_all_at(&version.to_be_bytes(), 0).unwrap();
             file.write_all_at(&[end], 12).unwrap();
-            check_replay_log(&file, &qemu, deadline).unwrap();
-            check_replay_log(&file, "QEMU emulator version fixture", deadline).unwrap();
+            check_replay_log(&file, &qemu, &[], deadline).unwrap();
+            check_replay_log(&file, "QEMU emulator version fixture", &[], deadline).unwrap();
             let incompatible = if version == 0x00e0_200e {
                 "QEMU emulator version 11.0.0"
             } else {
                 "QEMU emulator version 11.1.3"
             };
             assert!(matches!(
-                check_replay_log(&file, incompatible, deadline),
+                check_replay_log(&file, incompatible, &[], deadline),
                 Err(Error::InvalidImage)
             ));
             file.write_all_at(&[end ^ 1], 12).unwrap();
             assert!(matches!(
-                check_replay_log(&file, &qemu, deadline),
+                check_replay_log(&file, &qemu, &[], deadline),
                 Err(Error::InvalidImage)
             ));
         }
         let qemu = "QEMU emulator version 11.1.3";
         file.write_all_at(&[0x27], 12).unwrap();
         assert!(matches!(
-            check_replay_log(&file, qemu, Deadline(Instant::now())),
+            check_replay_log(&file, qemu, &[], Deadline(Instant::now())),
             Err(Error::Timeout)
         ));
         file.write_all_at(&[0x27], MAX_ARTIFACT).unwrap();
         assert!(matches!(
-            check_replay_log(&file, qemu, deadline),
+            check_replay_log(&file, qemu, &[], deadline),
             Err(Error::InvalidImage)
         ));
+    }
+
+    #[test]
+    fn replay_log_allows_the_whole_recorded_idle_wait_in_both_async_layouts() {
+        let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+        // Seven instructions, a bottom half they scheduled, then clock reads
+        // after one, three and six seconds before the guest wakes again.
+        for (end, bottom_half) in [(0x20u8, &[3u8, 1, 0][..]), (0x27, &[3])] {
+            let mut log = vec![0, 0, 0, 0, 7];
+            log.extend(bottom_half);
+            log.extend(7u64.to_be_bytes());
+            for seconds in [1u64, 3, 6] {
+                log.push(end - 10);
+                log.extend((seconds * 1_000_000_000).to_be_bytes());
+            }
+            log.extend([0, 0, 0, 0, 7, end]);
+            let quiet = check_events(&log[..], end, &[], deadline).unwrap();
+            assert_eq!(quiet, Duration::from_secs(5) + Duration::from_nanos(700));
+        }
     }
 
     #[test]

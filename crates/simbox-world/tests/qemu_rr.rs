@@ -147,8 +147,11 @@ fn qcow2(include_init: bool) -> Vec<u8> {
     bytes
 }
 
-// QEMU 11.1.3 header, init, reset, QMP quit, host signal and EVENT_END.
-const FINALIZED_LOG: &[u8] = b"\x00\xe0\x20\x0e\0\0\0\0\0\0\0\0\x25\x26\x0c\x0e\x27";
+// QEMU 11.1.3 header, init, reset, a clock read and seven instructions before
+// each of the monitor's two stops, QMP quit, host signal and EVENT_END.
+const FINALIZED_LOG: &[u8] = b"\x00\xe0\x20\x0e\0\0\0\0\0\0\0\0\x25\x26\
+    \x1d\0\0\0\0\0\x07\x2e\x92\0\0\0\0\x07\x1f\x22\
+    \x1d\0\0\0\0\0\x07\x2e\x93\0\0\0\0\x07\x1f\x22\x0c\x0e\x27";
 
 fn fixture() -> (TempDir, Controller) {
     let tmp = private_home();
@@ -316,7 +319,19 @@ fn invalid_logs_are_never_published_or_launched_even_with_matching_digests() {
     // QEMU 11.0 has the same EVENT_END as 11.1, but a different header.
     put_u32(&mut incompatible_version, 0, 0x00e0_200d);
     reserved[11] = 1;
+    // Interior damage behind intact markers: an undefined event, a changed
+    // instruction count, a clock that runs backwards and an early quit.
+    let interior = |offset: usize, value: u8| {
+        let mut log = FINALIZED_LOG.to_vec();
+        assert_ne!(log[offset], value);
+        log[offset] = value;
+        log
+    };
     let bad_logs: &[&[u8]] = &[
+        &interior(12, 0xda),
+        &interior(27, 8),
+        &interior(21, 0x2f),
+        &interior(28, 0x0c),
         b"rr\n",
         &FINALIZED_LOG[..12],
         &zero_version,
@@ -353,6 +368,43 @@ fn invalid_logs_are_never_published_or_launched_even_with_matching_digests() {
         assert!(!tool.with_extension("launched").exists());
         assert_no_stage(tmp.path());
     }
+}
+
+// A well-formed log can still name an event the guest never produces. QEMU
+// then answers QMP forever without executing another instruction.
+#[test]
+fn replay_that_stops_counting_is_an_invalid_log_but_a_slow_one_times_out() {
+    std::thread::scope(|scope| {
+        for (step, stalled) in [(0, true), (1, false)] {
+            scope.spawn(move || {
+                let (tmp, vm) = fixture();
+                let plan = vm.record(&config()).unwrap();
+                let tool = tmp.path().canonicalize().unwrap().join("qemu-system-x86_64");
+                let monitor = MONITOR
+                    .replace("mode=play;", "mode=play; seeking=false;")
+                    .replace("replay-seek\"'*)", "replay-seek\"'*) seeking=true")
+                    .replace(
+                        r#"reply='{"running":false}'"#,
+                        &format!(
+                            r#"reply="{{\"running\":$seeking}}"; if $seeking; then count=$((count+{step})); fi"#
+                        ),
+                    );
+                script(&tool, &monitor);
+                let vm = Controller::new(tool.parent().unwrap(), &tool, Duration::from_secs(4))
+                    .unwrap();
+                let result = vm.replay(&plan);
+                assert!(
+                    if stalled {
+                        matches!(result, Err(Error::InvalidImage))
+                    } else {
+                        matches!(result, Err(Error::Timeout))
+                    },
+                    "stalled={stalled}: {result:?}"
+                );
+                assert_no_stage(tmp.path());
+            });
+        }
+    });
 }
 
 #[test]
@@ -1208,4 +1260,27 @@ fn live_tiny_guest() {
     assert_eq!(diff.step, 1);
     assert_eq!(diff.observed, replay.checkpoints[1]);
     assert_eq!(diff.replay, negative_control);
+
+    // Damage the log and its receipt together. The first event becomes an
+    // unknown kind. Swapping a checkpoint stays well formed but stalls QEMU.
+    let path = tmp.path().join("run-1/events.rr");
+    let log = fs::read(&path).unwrap();
+    let end = log[log.len() - 1];
+    let swapped = log.iter().rposition(|&event| event == end - 5).unwrap();
+    let swapped = log[..swapped]
+        .iter()
+        .rposition(|&event| event == end - 5)
+        .unwrap();
+    for (offset, value) in [(12, 0xda), (swapped, end - 4)] {
+        let mut damaged = log.clone();
+        damaged[offset] = value;
+        fs::write(&path, &damaged).unwrap();
+        let mut plan = replay.clone();
+        plan.rrfile = Sha256Digest::of(&damaged);
+        let result = vm.replay(&plan);
+        assert!(
+            matches!(result, Err(Error::InvalidImage)),
+            "offset {offset}: {result:?}"
+        );
+    }
 }
