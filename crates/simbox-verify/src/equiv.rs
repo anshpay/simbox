@@ -38,8 +38,23 @@ pub fn equiv(
         initial.copy_to(dest)?;
         check_pin("copy", &checkpoint_sha256, &World::open(dest)?.digest()?)?;
     }
-    let baseline_sha256 = runner::identity(old, &left)?;
-    let candidate_sha256 = runner::identity(new, &right)?;
+    let identity = |args: &[String], cwd: &Path, flag: &str| {
+        runner::identity(args, cwd).map_err(|err| {
+            let missing = matches!(&err, Error::Command(_))
+                || matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if let [name] = args
+                && missing
+                && name.contains(char::is_whitespace)
+            {
+                return Error::Command(format!(
+                    "executable {name:?} not found. Pass arguments separately, e.g. {flag} python3 x.py add"
+                ));
+            }
+            err
+        })
+    };
+    let baseline_sha256 = identity(old, &left, "--old")?;
+    let candidate_sha256 = identity(new, &right, "--new")?;
     let (status, _) = runner::run(old, &left, seed, None)?;
     if status != 0 {
         return Err(Error::Command(format!("baseline exited {status}")));

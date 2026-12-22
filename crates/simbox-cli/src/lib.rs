@@ -150,8 +150,10 @@ enum Action {
     Equiv {
         #[arg(long)]
         from: PathBuf,
+        /// Baseline executable and separate arguments, e.g. --old python3 x.py add
         #[arg(long, required = true, value_name = "ARGV")]
         old: Vec<String>,
+        /// Candidate executable and separate arguments, e.g. --new python3 x.py add
         #[arg(long, required = true, value_name = "ARGV")]
         new: Vec<String>,
         #[arg(long)]

@@ -349,6 +349,10 @@ fn serde_diagnostics_never_publish_keys_or_values() -> TestResult {
     let root = tempfile::tempdir()?;
     for (source, category) in [
         ("PRIVATE_CANARY = 1", "unknown field"),
+        (
+            "invariants = [{kind = 'PRIVATE_CANARY'}]",
+            "world_converged",
+        ),
         ("version = 'PRIVATE_CANARY'", "invalid type"),
     ] {
         let spec = root.path().join("bad");

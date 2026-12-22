@@ -27,7 +27,15 @@ pub(crate) fn toml_error(text: &str, err: &toml::de::Error) -> String {
     } else {
         "invalid syntax or value"
     };
-    let Some(prefix) = err.span().and_then(|span| text.get(..span.start)) else {
+    toml_error_at(text, err.span(), category)
+}
+
+pub(crate) fn toml_error_at(
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    category: &str,
+) -> String {
+    let Some(prefix) = span.and_then(|span| text.get(..span.start)) else {
         return format!("TOML parse error: {category}");
     };
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;

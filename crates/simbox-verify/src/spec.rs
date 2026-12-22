@@ -140,9 +140,33 @@ impl PinnedSpec {
             .map(|v| v.get_mut())
         {
             for (index, rule) in rules.iter_mut().enumerate() {
-                if let DeValue::Table(fields) = rule.get_mut()
-                    && fields.get("kind").and_then(|v| v.get_ref().as_str())
-                        == Some("json_field_equals")
+                let DeValue::Table(fields) = rule.get_mut() else {
+                    continue;
+                };
+                let Some(kind) = fields.get("kind") else {
+                    continue;
+                };
+                let Some(name) = kind.get_ref().as_str() else {
+                    continue;
+                };
+                const KINDS: &[&str] = &[
+                    "sqlite_row_count",
+                    "sqlite_query_assert",
+                    "sqlite_rows_preserved",
+                    "json_field_equals",
+                    "prefs_preserved",
+                    "http_at_most_once",
+                    "world_converged",
+                ];
+                if !KINDS.contains(&name) {
+                    let category = format!(
+                        "unknown invariant kind. Expected one of: {}",
+                        KINDS.join(", ")
+                    );
+                    let detail = crate::config::toml_error_at(text, Some(kind.span()), &category);
+                    return Err(invalid(format!("invalid simspec: {detail}")));
+                }
+                if name == "json_field_equals"
                     && fields
                         .get("path")
                         .and_then(|v| v.get_ref().as_str())
