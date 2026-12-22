@@ -39,6 +39,7 @@ runs:
         SPEC_SHA256: ${{ inputs.spec-sha256 }}
       run: |
         set -euo pipefail
+        : "${WORLD:?world is required with spec}"
         args=(--spec "$SPEC" --world "$WORLD")
         if [[ -n "$SPEC_SHA256" ]]; then args+=(--spec-sha256 "$SPEC_SHA256"); fi
         simbox-v2 verify "${args[@]}"

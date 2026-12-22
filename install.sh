@@ -34,7 +34,7 @@ main() {
   base=${SIMBOX_BASE_URL:-https://github.com/anshpay/simbox/releases/$path}
   case "$base" in https://*) ;; *) die "SIMBOX_BASE_URL must use https" ;; esac
 
-  dir=${SIMBOX_INSTALL_DIR:-$HOME/.local/bin}
+  dir=${SIMBOX_INSTALL_DIR:-${HOME:?set HOME or SIMBOX_INSTALL_DIR}/.local/bin}
   mkdir -p "$dir"
   [ ! -d "$dir/simbox-v2" ] || die "destination is a directory"
   # Stage in the destination so that the final rename is atomic.
