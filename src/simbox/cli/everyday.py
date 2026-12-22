@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import re
 import shlex
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,14 +25,20 @@ from simbox.cli.common import (
     resolve_native_device_arg,
     resolve_timeout_arg,
 )
-from simbox.cli.formatting import format_native_boot, format_native_devices, format_setup_plan
+from simbox.cli.formatting import (
+    format_native_boot,
+    format_native_devices,
+    format_setup_disclosure,
+    format_setup_plan,
+)
 from simbox.errors import SimboxError
 from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.native import NativeSimulatorClient, X86SimDevice
-    from simbox.quickstart import SetupStep
+    from simbox.quickstart import SetupOptions, SetupPlan, SetupStep
+    from simbox.turbo import NativeTurboClient
 
 EVERYDAY_COMMANDS: tuple[str, ...] = (
     "setup",
@@ -45,6 +52,8 @@ EVERYDAY_COMMANDS: tuple[str, ...] = (
 )
 
 _BUILD_TIMEOUT = 1800.0
+_DEFAULT_BROWSER_LISTEN = "127.0.0.1:7380"
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _DEVICE_HELP = "Simulator name or kind (iphone, ipad, watch, tv). Optional if you have only one."
 
 
@@ -169,10 +178,39 @@ def register_everyday_parsers(
         json_parent,
         "run",
         "Build an app, install it on a simulator, and launch it.",
-        examples=("simbox run", "simbox run MyApp --device ipad"),
+        examples=(
+            "simbox run",
+            "simbox run MyApp --device ipad",
+            "simbox run --dry-run",
+            "simbox run --yes --no-browser",
+        ),
     )
     run.add_argument("project", nargs="?", default=".", help="Project folder (default: here).")
     run.add_argument("--device", default=None, help=_DEVICE_HELP)
+    run.add_argument(
+        "--xcode",
+        metavar="PATH",
+        default=None,
+        help="Your Xcode.xip or Xcode.app if setup is incomplete.",
+    )
+    run.add_argument(
+        "-y", "--yes", action="store_true", help="Do not ask for confirmation before downloading."
+    )
+    run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show missing setup steps and downloads without changing anything.",
+    )
+    run.add_argument(
+        "--listen",
+        default=_DEFAULT_BROWSER_LISTEN,
+        help=f"Address for the live browser viewer (default: {_DEFAULT_BROWSER_LISTEN}).",
+    )
+    run.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Launch on the simulator without starting the live browser viewer.",
+    )
     run.add_argument("--release", action="store_true", help="Build in release mode.")
     run.add_argument(
         "--timeout", type=float, default=None, help="Seconds to allow (default: 1800)."
@@ -223,11 +261,88 @@ def _default_gpu(config: SimboxConfig | None) -> str | None:
     )
 
 
+def _default_engine_tag(config: SimboxConfig | None) -> str | None:
+    from simbox.config import resolve_option
+
+    return resolve_option(
+        None,
+        env_var="SIMBOX_X86SIM_TAG",
+        config_value=config.x86sim_tag if config is not None else None,
+        default=None,
+    )
+
+
+def _make_download_progress(label: str) -> Callable[[int, int | None], None]:
+    def _report(done: int, total: int | None) -> None:
+        done_mb = done / (1024 * 1024)
+        if total is not None and total > 0:
+            total_mb = total / (1024 * 1024)
+            pct = min(100.0, (done / total) * 100.0)
+            line = f"\r    {label}: {done_mb:.1f} / {total_mb:.1f} MB ({pct:.0f}%)"
+        else:
+            line = f"\r    {label}: {done_mb:.1f} MB"
+        with contextlib.suppress(OSError):
+            print(line, end="", file=sys.stderr, flush=True)
+
+    return _report
+
+
+def _ensure_setup_ready(
+    paths: SimboxPaths,
+    options: SetupOptions,
+    *,
+    args: argparse.Namespace,
+    native: NativeSimulatorClient,
+    turbo: NativeTurboClient | None,
+) -> tuple[SetupPlan, int | None]:
+    """Inspect setup, show upfront disclosure, confirm downloads, and run remaining steps."""
+    from simbox import quickstart
+
+    plan = quickstart.inspect_setup(paths, options, native=native, turbo=turbo)
+    if args.dry_run:
+        if args.json:
+            print_json({"ok": True, **plan.to_dict()})
+        else:
+            print(format_setup_disclosure(plan))
+        return plan, 0
+
+    if plan.ready:
+        return plan, None
+
+    if not args.json:
+        print(format_setup_disclosure(plan), end="\n\n", flush=True)
+    if args.json:
+        quickstart.raise_if_blocked(plan)
+    elif plan.blocker is not None:  # the disclosure above already says how to fix it
+        print(f"Setup is waiting for you: {plan.blocker.title}", file=sys.stderr)
+        return plan, 1
+    if not args.yes:
+        if args.json or not sys.stdin.isatty():
+            raise SimboxError(
+                "Setup needs confirmation before downloading",
+                hint="Pass --yes to run without prompts, or --dry-run to only look.",
+            )
+        if not _confirm():
+            print("Nothing was changed.", file=sys.stderr)
+            return plan, 1
+    live_tty = not args.json and sys.stderr.isatty()
+    plan = quickstart.run_setup(
+        paths,
+        options,
+        native=native,
+        turbo=turbo,
+        plan=plan,
+        progress=_step_progress,
+        download_progress=_make_download_progress("Downloading") if live_tty else None,
+        stream_runtime_progress=live_tty,
+    )
+    return plan, None
+
+
 def _handle_setup(
     paths: SimboxPaths, args: argparse.Namespace, *, config: SimboxConfig | None
 ) -> int:
     from simbox import quickstart
-    from simbox.config import resolve_option
 
     xcode_source = (
         quickstart.validate_xcode_source(require_cli_path(args.xcode, "--xcode"))
@@ -239,44 +354,13 @@ def _handle_setup(
         xcode_source=xcode_source,
         dev_tools=args.dev,
         gpu=_default_gpu(config),
-        engine_tag=resolve_option(
-            None,
-            env_var="SIMBOX_X86SIM_TAG",
-            config_value=config.x86sim_tag if config is not None else None,
-            default=None,
-        ),
+        engine_tag=_default_engine_tag(config),
     )
     native = resolve_attr("NativeSimulatorClient")(paths=paths)
     turbo = resolve_attr("NativeTurboClient")(paths=paths) if args.dev else None
-    plan = quickstart.inspect_setup(paths, options, native=native, turbo=turbo)
-
-    if args.dry_run:
-        if args.json:
-            print_json({"ok": True, **plan.to_dict()})
-        else:
-            print(format_setup_plan(plan))
-        return 0
-
-    if not plan.ready:
-        if not args.json:
-            print(format_setup_plan(plan), end="\n\n", flush=True)
-        if args.json:
-            quickstart.raise_if_blocked(plan)
-        elif plan.blocker is not None:  # the plan above already says how to fix it
-            print(f"Setup is waiting for you: {plan.blocker.title}", file=sys.stderr)
-            return 1
-        if not args.yes:
-            if args.json or not sys.stdin.isatty():
-                raise SimboxError(
-                    "Setup needs confirmation before downloading",
-                    hint="Pass --yes to run without prompts, or --dry-run to only look.",
-                )
-            if not _confirm():
-                print("Nothing was changed.", file=sys.stderr)
-                return 1
-        plan = quickstart.run_setup(
-            paths, options, native=native, turbo=turbo, plan=plan, progress=_step_progress
-        )
+    plan, early_rc = _ensure_setup_ready(paths, options, args=args, native=native, turbo=turbo)
+    if early_rc is not None:
+        return early_rc
 
     if args.json:
         print_json({"ok": True, **plan.to_dict()})
@@ -331,26 +415,46 @@ def _pick_device(
     return select_device(native.list_devices(), requested, running_only=running_only)
 
 
+def _extract_browser_url(output: str, listen: str) -> str:
+    match = _URL_RE.search(output)
+    if match is not None:
+        return match.group(0).rstrip(".,;)")
+    return f"http://{listen}"
+
+
 def _handle_run(
     paths: SimboxPaths, args: argparse.Namespace, *, config: SimboxConfig | None
 ) -> int:
-    from simbox.quickstart import require_bootable
+    from simbox import quickstart
 
+    started_at = time.monotonic()
     project = require_cli_path(args.project, "project")
     if not project.is_dir() or project.suffix.lower() == ".app":
         raise SimboxError(
             f"Not a project folder: {project}",
             hint="To install an app that is already built, use 'simbox native install'.",
         )
+    xcode_source = (
+        quickstart.validate_xcode_source(require_cli_path(args.xcode, "--xcode"))
+        if args.xcode is not None
+        else quickstart.find_xcode_archive()
+    )
+    requested_device = resolve_native_device_arg(args.device, config=config)
+    options = quickstart.SetupOptions(
+        device=requested_device,
+        xcode_source=xcode_source,
+        dev_tools=True,
+        gpu=_default_gpu(config),
+        engine_tag=_default_engine_tag(config),
+    )
     native = resolve_attr("NativeSimulatorClient")(paths=paths)
-    device = _pick_device(native, args.device, config=config)
-    require_bootable(native)
     turbo = resolve_attr("NativeTurboClient")(paths=paths)
-    if turbo.dev_status().get("ready_sim") is not True:
-        raise SimboxError(
-            "The app build tools are not installed",
-            hint="Run 'simbox setup --dev' first.",
-        )
+    _plan, early_rc = _ensure_setup_ready(paths, options, args=args, native=native, turbo=turbo)
+    if early_rc is not None:
+        return early_rc
+
+    device = _pick_device(native, args.device, config=config)
+    quickstart.require_bootable(native)
     output = turbo.dev_run(
         project,
         device=device.name,
@@ -358,14 +462,40 @@ def _handle_run(
         release=args.release,
         timeout=resolve_timeout_arg(args.timeout, config=config, default=_BUILD_TIMEOUT),
     )
+    browser_url: str | None = None
+    browser_error: str | None = None
+    listen = args.listen or _DEFAULT_BROWSER_LISTEN
+    if not args.no_browser:
+        try:
+            serve_res = native.serve("start", background=True, listen=listen, phone=device.name)
+            serve_out = str(serve_res.get("output") or "") if isinstance(serve_res, dict) else ""
+            browser_url = _extract_browser_url(serve_out, listen)
+        except SimboxError as exc:
+            browser_error = exc.message
+    elapsed_seconds = round(max(0.0, time.monotonic() - started_at), 2)
     if args.json:
-        print_json({"ok": True, "device": device.name, "output": output})
+        payload: dict[str, Any] = {
+            "ok": True,
+            "device": device.name,
+            "output": output,
+            "elapsed_seconds": elapsed_seconds,
+            "browser_url": browser_url,
+        }
+        if browser_error is not None:
+            payload["browser_error"] = browser_error
+        print_json(payload)
     else:
         print_output(output or f"Running on {device.name}")
-        print(
-            "View in a browser: simbox native serve start --listen 127.0.0.1:7380 "
-            f"--phone {shlex.quote(device.name)}"
-        )
+        if browser_url is not None:
+            print(f"Live browser viewer: {browser_url}")
+        elif browser_error is not None:
+            print(
+                f"Warning: could not start live browser viewer: {browser_error}\n"
+                f"Start manually: simbox native serve start --listen {shlex.quote(listen)} "
+                f"--phone {shlex.quote(device.name)}",
+                file=sys.stderr,
+            )
+        print(f"First screen ready in {elapsed_seconds:.1f}s")
     return 0
 
 
@@ -399,10 +529,10 @@ def handle_everyday_command(
         return _handle_setup(paths, args, config=config)
     if args.command == "status":
         return _handle_status(paths, args)
-
-    require_engine(paths)
     if args.command == "run":
         return _handle_run(paths, args, config=config)
+
+    require_engine(paths)
 
     if args.command == "new":
         output = resolve_attr("NativeTurboClient")(paths=paths).dev_new(

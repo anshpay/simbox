@@ -1045,3 +1045,95 @@ class TestCoreSubprocAndHost:
                 opener_factory=lambda _hosts: _BoomOpener(),
             )
         assert existing.read_bytes() == b"keep-me"
+
+    def test_download_https_file_range_resume_and_progress(self, tmp_path: Path) -> None:
+        import urllib.error
+
+        url = "https://github.com/x86sim/x86sim/releases/download/v0.12.6/a.AppImage"
+
+        class _Resp:
+            def __init__(
+                self, chunks: list[bytes], headers: dict[str, str], status: int = 200
+            ) -> None:
+                self._chunks = list(chunks)
+                self.headers = headers
+                self.status = status
+
+            def read(self, _size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self) -> _Resp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _QueueOpener:
+            def __init__(self, responses: list[object]) -> None:
+                self._responses = list(responses)
+                self.ranges: list[str | None] = []
+
+            def open(self, req: Any, **_kwargs: object) -> Any:
+                self.ranges.append(req.get_header("Range"))
+                item = self._responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        # 1. Truncated stream keeps .part, next call sends Range and appends on 206 with progress.
+        dest = tmp_path / "resume.bin"
+        ticks: list[tuple[int, int | None]] = []
+        opener = _QueueOpener(
+            [
+                _Resp([b"hello"], {"Content-Length": "11"}, status=200),
+                _Resp(
+                    [b" ", b"world"],
+                    {"Content-Length": "6", "Content-Range": "bytes 5-10/11"},
+                    status=206,
+                ),
+            ]
+        )
+        with pytest.raises(EngineInstallError, match="truncated"):
+            download_https_file(url, dest, max_bytes=1024, opener_factory=lambda _h: opener)
+        assert not dest.exists()
+        assert dest.with_name(".resume.bin.part").read_bytes() == b"hello"
+        download_https_file(
+            url,
+            dest,
+            max_bytes=1024,
+            opener_factory=lambda _h: opener,
+            progress=lambda done, total: ticks.append((done, total)),
+        )
+        assert opener.ranges == [None, "bytes=5-"]
+        assert dest.read_bytes() == b"hello world"
+        assert ticks == [(6, 11), (11, 11)]
+        assert not dest.with_name(".resume.bin.part").exists()
+
+        # 2. Server replying 200 OK to Range safely truncates .part and writes fresh body.
+        dest2 = tmp_path / "restart.bin"
+        dest2.with_name(".restart.bin.part").write_bytes(b"stale-prefix")
+        opener2 = _QueueOpener([_Resp([b"fresh"], {"Content-Length": "5"}, status=200)])
+        download_https_file(url, dest2, max_bytes=1024, opener_factory=lambda _h: opener2)
+        assert opener2.ranges == ["bytes=12-"]
+        assert dest2.read_bytes() == b"fresh"
+
+        # 3. Mismatched Content-Range and 416 fail closed and discard invalid .part.
+        dest3 = tmp_path / "bad-range.bin"
+        part3 = dest3.with_name(".bad-range.bin.part")
+        part3.write_bytes(b"abcde")
+        bad_opener = _QueueOpener(
+            [_Resp([b"xyz"], {"Content-Length": "3", "Content-Range": "bytes 0-2/8"}, status=206)]
+        )
+        with pytest.raises(EngineInstallError, match="Mismatched Content-Range"):
+            download_https_file(url, dest3, max_bytes=1024, opener_factory=lambda _h: bad_opener)
+        assert not dest3.exists() and not part3.exists()
+
+        part3.write_bytes(b"abcde")
+        err_416 = urllib.error.HTTPError(
+            url, 416, "Range Not Satisfiable", http.client.HTTPMessage(), None
+        )
+        with pytest.raises(EngineInstallError, match="416"):
+            download_https_file(
+                url, dest3, max_bytes=1024, opener_factory=lambda _h: _QueueOpener([err_416])
+            )
+        assert not dest3.exists() and not part3.exists()

@@ -13,7 +13,7 @@ import stat
 import struct
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from simbox.core.net import (
     MAX_RELEASES_JSON_BYTES,
     USER_AGENT,
     build_url_opener,
+    download_https_file,
     read_bounded_stream,
     validate_https_url,
 )
@@ -358,55 +359,18 @@ def _download_x86sim_file(
     *,
     max_bytes: int,
     timeout: float,
+    progress: Callable[[int, int | None], None] | None = None,
 ) -> Path:
-    import http.client
-    import urllib.error
-    import urllib.request
-
     clean_timeout = _validate_timeout(timeout)
-    _validate_https_url(url, allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS)
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to prepare download directory {dest.parent}: {exc}"
-        ) from exc
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310  # HTTPS URL/host validated above
-    opener = _build_url_opener(_ALLOWED_DOWNLOAD_HOSTS)
-    deadline = time.monotonic() + clean_timeout
-    completed = False
-    try:
-        with opener.open(req, timeout=min(clean_timeout, 60.0)) as resp, dest.open("wb") as sink:
-            _read_bounded_stream(
-                resp,
-                max_bytes=max_bytes,
-                deadline=deadline,
-                url=url,
-                sink=sink,
-            )
-            sink.flush()
-            os.fsync(sink.fileno())
-        completed = True
-        return dest
-    except EngineInstallError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise EngineInstallError(
-            f"Failed to download {url} (HTTP {exc.code}: {exc.reason})"
-        ) from exc
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-    ) as exc:
-        raise EngineInstallError(f"Failed to download {url}: {exc}") from exc
-    finally:
-        if not completed:
-            with contextlib.suppress(OSError):
-                dest.unlink(missing_ok=True)
+    return download_https_file(
+        url,
+        dest,
+        timeout=clean_timeout,
+        max_bytes=max_bytes,
+        allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS,
+        opener_factory=_build_url_opener,
+        progress=progress,
+    )
 
 
 def _read_bounded_manifest_json_optional(path: Path) -> dict[str, Any] | None:
@@ -659,6 +623,7 @@ def install_x86sim(
     force: bool = False,
     include_prerelease: bool = False,
     timeout: float = 600.0,
+    progress: Callable[[int, int | None], None] | None = None,
 ) -> X86SimInstallStatus:
     """Download, SHA-256 verify, and atomically activate a pinned x86sim AppImage release."""
 
@@ -800,12 +765,21 @@ def install_x86sim(
                 )
 
             staged_appimage = stage_dir / "x86sim.AppImage"
-            _download_x86sim_file(
-                selected.appimage_asset.download_url,
-                staged_appimage,
-                max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
-                timeout=clean_timeout,
-            )
+            if progress is not None:
+                _download_x86sim_file(
+                    selected.appimage_asset.download_url,
+                    staged_appimage,
+                    max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
+                    timeout=clean_timeout,
+                    progress=progress,
+                )
+            else:
+                _download_x86sim_file(
+                    selected.appimage_asset.download_url,
+                    staged_appimage,
+                    max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
+                    timeout=clean_timeout,
+                )
             actual_sha = verify_sha256(staged_appimage, expected_sha)
             _verify_elf64_x86_64(staged_appimage)
             try:

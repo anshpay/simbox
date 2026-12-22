@@ -320,6 +320,27 @@ def format_setup_plan(plan: SetupPlan) -> str:
     return "\n".join(lines)
 
 
+def format_setup_disclosure(plan: SetupPlan) -> str:
+    """Render a setup plan with upfront download sizes, reasons, and Apple licensing notice."""
+    from simbox.quickstart import APPLE_LICENSING_SUMMARY, APPLE_LICENSING_URL, plan_downloads
+
+    lines = [format_setup_plan(plan)]
+    downloads = plan_downloads(plan)
+    if downloads:
+        lines.extend(["", "Downloads required:"])
+        for item in downloads:
+            lines.append(f"  - {item.component} ({item.size}): {item.reason}")
+        if any(item.involves_apple for item in downloads):
+            lines.extend(
+                [
+                    "",
+                    f"Apple licensing: {APPLE_LICENSING_SUMMARY}",
+                    f"Details: {APPLE_LICENSING_URL}",
+                ]
+            )
+    return "\n".join(lines)
+
+
 def format_dev_status(doc: Mapping[str, Any]) -> str:
     """Render the engine's ``dev status`` document as a checklist."""
     badges = {"ok": "[OK]  ", "warn": "[WARN]", "missing": "[MISS]"}

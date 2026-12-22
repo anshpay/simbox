@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
+import stat
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -32,6 +34,7 @@ MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_REDIRECTS = 5
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _ASCII_UINT_RE = re.compile(r"[0-9]+")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+)$")
 _MAX_CONTENT_LENGTH_RAW_CHARS = 256
 _MAX_CONTENT_LENGTH_DIGITS = 64
 _MAX_CONTENT_LENGTH_BITS = 212  # ~6.5e63, safely below CPython's 4300-digit int-to-str limit
@@ -241,6 +244,43 @@ def _extract_response_socket(resp: Any) -> Any:
     return None
 
 
+def _parse_content_range(
+    resp: Any,
+    *,
+    expected_start: int,
+    max_bytes: int,
+    url: str,
+) -> tuple[int, int, int]:
+    """Validate RFC 9110 Content-Range for a 206 suffix resume response."""
+    headers = getattr(resp, "headers", None)
+    raw_values = _get_header_values(headers, "Content-Range")
+    if len(raw_values) != 1 or not isinstance(raw_values[0], str):
+        raise EngineInstallError(f"Missing or invalid Content-Range header received from {url}")
+    match = _CONTENT_RANGE_RE.fullmatch(raw_values[0].strip())
+    if match is None:
+        raise EngineInstallError(f"Malformed Content-Range header received from {url}")
+    raw_start, raw_end, raw_total = match.groups()
+    for token in (raw_start, raw_end, raw_total):
+        normalized = token.lstrip("0") or "0"
+        if (
+            len(normalized) > _MAX_CONTENT_LENGTH_DIGITS
+            or len(token) > _MAX_CONTENT_LENGTH_RAW_CHARS
+        ):
+            raise EngineInstallError(f"Oversized Content-Range header received from {url}")
+    start, end, total = int(raw_start), int(raw_end), int(raw_total)
+    if start != expected_start or start > end or end != total - 1:
+        raise EngineInstallError(
+            f"Mismatched Content-Range ({start}-{end}/{total}) for resume offset "
+            f"{expected_start} from {url}"
+        )
+    if total > max_bytes:
+        raise EngineInstallError(
+            f"Response from {url} declared Content-Range total of {total} bytes, "
+            f"exceeding size limit of {max_bytes} bytes"
+        )
+    return start, end, total
+
+
 def read_bounded_stream(
     resp: Any,
     *,
@@ -249,9 +289,17 @@ def read_bounded_stream(
     url: str,
     sink: BinaryIO | None = None,
     sock: Any = None,
+    progress: Callable[[int, int | None], None] | None = None,
+    initial_bytes: int = 0,
+    total_bytes_override: int | None = None,
 ) -> bytes:
     """Stream from an HTTP response with strict byte limit, deadline, and Content-Length checks."""
     declared = _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
+    expected_total = (
+        total_bytes_override
+        if total_bytes_override is not None
+        else (initial_bytes + declared if declared is not None else None)
+    )
     # When a server sends repeated identical Content-Length values (e.g. "9, 9"),
     # CPython's HTTPResponse leaves resp.length = None and would read until connection EOF.
     # Bound non-chunked HTTPResponse reads to the validated length before the first read.
@@ -315,6 +363,8 @@ def read_bounded_stream(
                 sink.write(chunk)
             else:
                 chunks.append(chunk)
+            if progress is not None:
+                progress(initial_bytes + total_bytes, expected_total)
     finally:
         if active_sock is not None:
             with contextlib.suppress(OSError):
@@ -415,33 +465,131 @@ def download_https_file(
     max_bytes: int = MAX_ARCHIVE_DOWNLOAD_BYTES,
     allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
     opener_factory: Callable[[frozenset[str]], Any] | None = None,
+    resume: bool = True,
+    progress: Callable[[int, int | None], None] | None = None,
 ) -> Path:
-    """Download an HTTPS file with redirect allowlisting, byte caps, and incomplete cleanup."""
+    """Download an HTTPS file with Range resume, redirect allowlisting, and atomic rename."""
     import http.client
     import urllib.error
     import urllib.request
 
     validate_https_url(url, allowed_hosts=allowed_hosts)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310  # validated above
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to prepare download directory {dest_path.parent}: {exc}"
+        ) from exc
+
+    part_path = dest_path.with_name(f".{dest_path.name}.part")
+    resume_offset = 0
+    try:
+        part_stat = os.lstat(part_path)
+    except FileNotFoundError:
+        part_stat = None
+    except OSError as exc:
+        raise EngineInstallError(f"Failed to inspect partial file {part_path}: {exc}") from exc
+    if part_stat is not None:
+        if not stat.S_ISREG(part_stat.st_mode):
+            raise EngineInstallError(f"Refusing non-regular partial download file: {part_path}")
+        if resume and 0 < part_stat.st_size < max_bytes:
+            resume_offset = part_stat.st_size
+
+    req_headers: dict[str, str] = {"User-Agent": USER_AGENT}
+    if resume_offset > 0:
+        req_headers["Range"] = f"bytes={resume_offset}-"
+    req = urllib.request.Request(url, headers=req_headers)  # noqa: S310  # validated above
     opener = (opener_factory or build_url_opener)(allowed_hosts)
     deadline = time.monotonic() + timeout
-    dest_opened = False
-    completed = False
+    discard_part = False
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
-            with dest_path.open("wb") as out:
-                dest_opened = True
-                read_bounded_stream(
-                    resp,
-                    max_bytes=max_bytes,
-                    deadline=deadline,
-                    url=url,
-                    sink=out,
-                )
-        completed = True
-    except EngineInstallError:
+        with opener.open(req, timeout=min(timeout, 60.0)) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = getattr(resp, "code", None)
+            if status == 206:
+                if resume_offset <= 0:
+                    discard_part = True
+                    raise EngineInstallError(
+                        f"Unexpected HTTP 206 Partial Content from {url} without Range request"
+                    )
+                try:
+                    start, end, total = _parse_content_range(
+                        resp, expected_start=resume_offset, max_bytes=max_bytes, url=url
+                    )
+                    expected_chunk = end - start + 1
+                    declared = _validate_declared_content_length(
+                        resp, max_bytes=max_bytes - resume_offset, url=url
+                    )
+                    if declared is not None and declared != expected_chunk:
+                        raise EngineInstallError(
+                            f"Mismatched Content-Length ({declared}) and Content-Range "
+                            f"({expected_chunk}) from {url}"
+                        )
+                except EngineInstallError:
+                    discard_part = True
+                    raise
+                flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(part_path, flags)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != resume_offset:
+                        raise EngineInstallError(
+                            f"Partial download file changed unexpectedly: {part_path}"
+                        )
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with os.fdopen(fd, "ab") as out:
+                    read_bounded_stream(
+                        resp,
+                        max_bytes=expected_chunk,
+                        deadline=deadline,
+                        url=url,
+                        sink=out,
+                        progress=progress,
+                        initial_bytes=resume_offset,
+                        total_bytes_override=total,
+                    )
+                    out.flush()
+                    if out.tell() != total:
+                        raise EngineInstallError(
+                            f"Download from {url} was truncated: received {out.tell()} of "
+                            f"{total} bytes"
+                        )
+                    os.fsync(out.fileno())
+            elif status in (None, 200):
+                _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(part_path, flags, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    read_bounded_stream(
+                        resp,
+                        max_bytes=max_bytes,
+                        deadline=deadline,
+                        url=url,
+                        sink=out,
+                        progress=progress,
+                    )
+                    out.flush()
+                    os.fsync(out.fileno())
+            else:
+                raise EngineInstallError(f"Unexpected HTTP status {status} downloading {url}")
+        os.replace(part_path, dest_path)
+    except EngineInstallError as exc:
+        msg = str(exc)
+        if "exceeded size limit" in msg or "exceeded declared Content-Length" in msg:
+            discard_part = True
         raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416:
+            discard_part = True
+            raise EngineInstallError(
+                f"Failed to resume download from {url} (HTTP 416 Range Not Satisfiable)"
+            ) from exc
+        raise EngineInstallError(
+            f"Failed to download {url} (HTTP {exc.code}: {exc.reason})"
+        ) from exc
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -452,7 +600,7 @@ def download_https_file(
     ) as exc:
         raise EngineInstallError(f"Failed to download {url}: {exc}") from exc
     finally:
-        if dest_opened and not completed:
+        if discard_part:
             with contextlib.suppress(OSError):
-                dest_path.unlink(missing_ok=True)
+                part_path.unlink(missing_ok=True)
     return dest_path

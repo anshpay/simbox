@@ -9,7 +9,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO
 
@@ -197,6 +197,7 @@ def run_bounded(
     timeout: float,
     max_bytes: int,
     stage_out: list[str] | None = None,
+    on_stderr_chunk: Callable[[bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Drain both pipes on one thread, retaining a bounded tail of each stream.
 
@@ -247,6 +248,8 @@ def run_bounded(
                             continue
                         buf = buffers[key.data]
                         buf.extend(chunk)
+                        if key.data == 1 and on_stderr_chunk is not None:
+                            on_stderr_chunk(chunk)
                         if len(buf) > max_bytes:
                             truncated[key.data] = True
                             del buf[:-max_bytes]

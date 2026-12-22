@@ -3904,3 +3904,32 @@ def test_no_frame_hint_survives_unrelated_stderr(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(SubprocessError) as error:
         client.start_device("phone", wait_home=True)
     assert "simbox native devices" in (error.value.hint or "")
+
+
+def test_fetch_runtime_streams_progress_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_bin = bin_dir / "x86sim"
+    fake_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.write('downloading 50%\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.write('/tmp/runtime-24B8117\\n')\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    client = NativeSimulatorClient(
+        binary_path=fake_bin,
+        env_overrides={"XDG_DATA_HOME": str(tmp_path)},
+    )
+    monkeypatch.setattr(client, "list_runtimes", lambda *_a, **_k: [])
+    result = client.fetch_runtime("24B8117", min_free_gb=0.001, stream_progress=True)
+    captured = capsys.readouterr()
+    assert result == Path("/tmp/runtime-24B8117")
+    assert "downloading 50%" in captured.err
+    assert captured.out == ""

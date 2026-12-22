@@ -60,6 +60,7 @@ class FakeMachine:
     dev_ready: bool = False
     host_fail: bool = False
     catalog_offline: bool = False
+    serve_error: str | None = None
     calls: list[str] = field(default_factory=list)
 
     # NativeSimulatorClient
@@ -119,6 +120,21 @@ class FakeMachine:
     def screenshot(self, name: str, out: Path) -> Path:
         self.calls.append(f"shot {name} {out}")
         return out
+
+    def serve(
+        self,
+        action: str = "status",
+        *,
+        listen: str | None = None,
+        phone: str | None = None,
+        background: bool = True,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        self.calls.append(f"serve {action} listen={listen} phone={phone} bg={background}")
+        if self.serve_error is not None:
+            raise SimboxError(self.serve_error)
+        addr = listen or "127.0.0.1:7380"
+        return {"action": action, "output": f"Live viewer ready at http://{addr}/?phone={phone}"}
 
     # NativeTurboClient
     def dev_status(self) -> dict[str, Any]:
@@ -470,7 +486,7 @@ class TestEverydayCommands:
         self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
     ) -> None:
         machine.engine = False
-        for argv in (["start"], ["stop"], ["open"], ["screenshot"], ["new", "App"], ["run"]):
+        for argv in (["start"], ["stop"], ["open"], ["screenshot"], ["new", "App"]):
             assert main(argv) == 1
             assert "simbox setup" in capsys.readouterr().err
         assert main(["status"]) == 0
@@ -483,12 +499,74 @@ class TestEverydayCommands:
         assert main(["new", "App"]) == 0
         assert machine.calls == [f"new App {Path.cwd()}"]
         assert main(["run"]) == 1
-        assert "simbox setup --dev" in capsys.readouterr().err
+        captured = capsys.readouterr()
+        assert "App build tools" in captured.err
+        assert "NOTICE.md#apple-licensing-risks" in captured.out
         machine.dev_ready = True
         assert main(["run", "--json"]) == 0
-        assert machine.calls[-1] == "run . mine start=True"
-        assert json.loads(capsys.readouterr().out)["device"] == "mine"
+        assert machine.calls[-2] == "run . mine start=True"
+        assert machine.calls[-1] == "serve start listen=127.0.0.1:7380 phone=mine bg=True"
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["device"] == "mine"
+        assert payload["browser_url"] == "http://127.0.0.1:7380/?phone=mine"
+        assert isinstance(payload["elapsed_seconds"], float) and payload["elapsed_seconds"] >= 0.0
         assert main(["run", "nowhere"]) == 1
+
+    def test_run_disclosure_dry_run_and_non_tty_refusal(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        machine.engine = machine.parts = False
+        machine.runtimes.clear()
+        assert main(["run", "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "Downloads required:" in out
+        assert "x86sim simulator engine" in out
+        assert "Apple runtime (24B8117)" in out
+        assert "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks" in out
+        assert machine.calls == []
+
+        assert main(["setup", "--dry-run"]) == 0
+        setup_out = capsys.readouterr().out
+        assert "Downloads required:" in setup_out
+        assert "NOTICE.md#apple-licensing-risks" in setup_out
+
+        monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+        assert main(["run"]) == 1
+        captured = capsys.readouterr()
+        assert "Downloads required:" in captured.out
+        assert "--yes" in captured.err
+        assert machine.calls == []
+
+    def test_run_auto_setup_browser_and_fallback(
+        self,
+        machine: FakeMachine,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        machine.engine = machine.parts = False
+        machine.runtimes.clear()
+        xip = _xip(tmp_path)
+        assert main(["run", "--yes", "--xcode", str(xip), "--listen", "127.0.0.1:7399"]) == 0
+        out = capsys.readouterr().out
+        assert "Live browser viewer: http://127.0.0.1:7399/?phone=iphone" in out
+        assert "First screen ready in " in out
+        assert "engine None" in machine.calls
+        assert "fetch 24B8117" in machine.calls
+        assert "run . iphone start=True" in machine.calls
+
+        assert main(["run", "--no-browser", "--json"]) == 0
+        no_browser_payload = json.loads(capsys.readouterr().out)
+        assert no_browser_payload["browser_url"] is None
+
+        machine.serve_error = "port 7380 already in use"
+        assert main(["run"]) == 0
+        captured = capsys.readouterr()
+        assert "port 7380 already in use" in captured.err
+        assert "simbox native serve start" in captured.err
+        assert "First screen ready in " in captured.out
 
     def test_status_suggests_the_next_command(
         self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]

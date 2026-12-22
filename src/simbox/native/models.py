@@ -12,7 +12,7 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -1604,6 +1604,7 @@ def _run_x86sim(
     env_overrides: Mapping[str, str] | None = None,
     allowed_returncodes: frozenset[int] = frozenset({0}),
     cwd: Path | str | None = None,
+    on_stderr_chunk: Callable[[bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # The tunnel command adds a minute of setup/teardown to the maximum 24h hold.
     limit = _MAX_TIMEOUT_SECONDS + (60 if list(args[:3]) == ["dev", "device", "tailnet"] else 0)
@@ -1646,6 +1647,7 @@ def _run_x86sim(
                 cwd=clean_cwd,
                 timeout=remaining,
                 max_bytes=_MAX_CAPTURE_BYTES,
+                on_stderr_chunk=on_stderr_chunk,
             )
         except subprocess.TimeoutExpired as exc:
             raise SubprocessError(

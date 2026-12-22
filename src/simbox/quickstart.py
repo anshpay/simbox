@@ -40,9 +40,15 @@ if TYPE_CHECKING:
 
 DEFAULT_DEVICE = "iphone"
 XCODE_SOURCE_SUFFIXES: tuple[str, ...] = (".xip", ".app", ".pkg")
+APPLE_LICENSING_URL = "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks"
+APPLE_LICENSING_SUMMARY = (
+    "Apple restricts Xcode, SDKs, and simulator runtimes to Apple-branded hardware running "
+    "macOS. Running extracted Apple components on Linux falls outside Apple's standard terms."
+)
 
 _APPLE_PARTS_CHECK = "Apple's simulator parts"
 _DEVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+_RUNTIME_SIZE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*GB\s+download")
 _XCODE_EXTRACT_TIMEOUT = 3600.0
 _DEV_TOOLS_TIMEOUT = 7200.0
 _XCODE_DOWNLOAD_HINT = (
@@ -101,6 +107,82 @@ class SetupTarget:
 
 
 @dataclass(frozen=True)
+class DownloadItem:
+    """One component that setup will download or extract before running."""
+
+    step_key: str
+    component: str
+    size: str
+    reason: str
+    involves_apple: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_key": self.step_key,
+            "component": self.component,
+            "size": self.size,
+            "reason": self.reason,
+            "involves_apple": self.involves_apple,
+        }
+
+
+def plan_downloads(plan: SetupPlan) -> tuple[DownloadItem, ...]:
+    """Return unfinished download/extraction items with approximate sizes and reasons."""
+    items: list[DownloadItem] = []
+    for step in plan.steps:
+        if step.state is StepState.DONE:
+            continue
+        if step.key == "engine":
+            items.append(
+                DownloadItem(
+                    step_key="engine",
+                    component="x86sim simulator engine",
+                    size="~150-250 MB",
+                    reason="Runs Apple simulators natively on Linux without a macOS VM",
+                    involves_apple=False,
+                )
+            )
+        elif step.key == "apple-parts":
+            size = (
+                "~1-2 GB unpacked from local Xcode"
+                if step.state is StepState.TODO
+                else "~7-12 GB Xcode.xip from Apple"
+            )
+            items.append(
+                DownloadItem(
+                    step_key="apple-parts",
+                    component="Apple simulator parts",
+                    size=size,
+                    reason="Provides CoreSimulator frameworks and simulator system assets",
+                    involves_apple=True,
+                )
+            )
+        elif step.key == "dev-tools":
+            items.append(
+                DownloadItem(
+                    step_key="dev-tools",
+                    component="Swift, xtool, and iOS SDK",
+                    size="~1.5-2.5 GB",
+                    reason="Compiles Swift/SwiftUI iOS apps on Linux for the simulator",
+                    involves_apple=True,
+                )
+            )
+        elif step.key == "runtime":
+            match = _RUNTIME_SIZE_RE.search(step.detail)
+            size = f"{match.group(1)} GB" if match is not None else "~7-9 GB"
+            items.append(
+                DownloadItem(
+                    step_key="runtime",
+                    component=f"Apple runtime ({plan.target.runtime_build})",
+                    size=size,
+                    reason=f"OS image required to boot {plan.target.model}",
+                    involves_apple=True,
+                )
+            )
+    return tuple(items)
+
+
+@dataclass(frozen=True)
 class SetupPlan:
     """Snapshot of every setup step for one target simulator."""
 
@@ -125,6 +207,8 @@ class SetupPlan:
             "ready": self.ready,
             "target": self.target.to_dict(),
             "steps": [step.to_dict() for step in self.steps],
+            "downloads": [item.to_dict() for item in plan_downloads(self)],
+            "apple_licensing_url": APPLE_LICENSING_URL,
         }
 
 
@@ -397,10 +481,15 @@ def _execute_step(
     *,
     native: NativeSimulatorClient,
     turbo: NativeTurboClient | None,
+    download_progress: Callable[[int, int | None], None] | None = None,
+    stream_runtime_progress: bool = False,
 ) -> str | None:
     """Carry out one step and return an optional note to show if it did not take effect."""
     if step.key == "engine":
-        install_x86sim(paths, tag=options.engine_tag)
+        if download_progress is not None:
+            install_x86sim(paths, tag=options.engine_tag, progress=download_progress)
+        else:
+            install_x86sim(paths, tag=options.engine_tag)
     elif step.key == "apple-parts" and options.xcode_source is not None:
         result = setup_x86sim_xcode_parts(
             options.xcode_source,
@@ -415,7 +504,10 @@ def _execute_step(
         xip = source if source is not None and source.suffix.lower() == ".xip" else None
         turbo.dev_setup("all", xip_path=xip, timeout=_DEV_TOOLS_TIMEOUT)
     elif step.key == "runtime":
-        native.fetch_runtime(plan.target.runtime_build)
+        if stream_runtime_progress:
+            native.fetch_runtime(plan.target.runtime_build, stream_progress=True)
+        else:
+            native.fetch_runtime(plan.target.runtime_build)
     elif step.key == "device":
         native.create_device(plan.target.name, plan.target.model, gpu=options.gpu)
     else:
@@ -438,6 +530,8 @@ def run_setup(
     turbo: NativeTurboClient | None = None,
     plan: SetupPlan | None = None,
     progress: Callable[[SetupStep], AbstractContextManager[None]] | None = None,
+    download_progress: Callable[[int, int | None], None] | None = None,
+    stream_runtime_progress: bool = False,
 ) -> SetupPlan:
     """Run the remaining setup steps in order and return the finished plan."""
     attempted: dict[str, str | None] = {}
@@ -452,7 +546,14 @@ def run_setup(
             )
         with progress(step) if progress is not None else nullcontext():
             attempted[step.key] = _execute_step(
-                step, current, paths, options, native=native, turbo=turbo
+                step,
+                current,
+                paths,
+                options,
+                native=native,
+                turbo=turbo,
+                download_progress=download_progress,
+                stream_runtime_progress=stream_runtime_progress,
             )
         current = inspect_setup(paths, options, native=native, turbo=turbo)
     return current
@@ -519,7 +620,10 @@ def select_device(
 
 
 __all__ = [
+    "APPLE_LICENSING_SUMMARY",
+    "APPLE_LICENSING_URL",
     "DEFAULT_DEVICE",
+    "DownloadItem",
     "SetupOptions",
     "SetupPlan",
     "SetupStep",
@@ -527,6 +631,7 @@ __all__ = [
     "StepState",
     "find_xcode_archive",
     "inspect_setup",
+    "plan_downloads",
     "raise_if_blocked",
     "require_bootable",
     "require_engine",
