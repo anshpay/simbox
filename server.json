@@ -4,12 +4,12 @@
   "title": "Simbox",
   "description": "Snapshot and fork app state, inject HTTP faults, diff SQLite/JSON and verify pinned rules",
   "repository": { "url": "https://github.com/anshpay/simbox", "source": "github" },
-  "version": "0.4.1",
+  "version": "0.4.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "simbox",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "mcp" }]

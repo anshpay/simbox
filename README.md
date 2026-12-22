@@ -13,21 +13,19 @@
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.4.1 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The install commands below target v0.4.2 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
 
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
 ```text
-Set up Simbox v0.4.1 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.4.2 on my machine so you can use it to test and verify my code:
 
-1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
+1. Check my OS, CPU architecture, libc and its version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.4.1` (run `uv tool update-shell`
-   if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
-   macOS (Apple Silicon or Intel), this installs both the Python CLI and the
-   native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
-   or older glibc distros (such as Ubuntu 22.04 / Debian 12), it installs the
-   Python CLI only.
+2. Install Simbox with `uv tool install simbox==0.4.2` (run `uv tool update-shell`
+   if needed). On Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS
+   (Apple Silicon or Intel), the wheel includes the Python CLI, native Rust
+   verification engine and MCP server. Other hosts get the Python CLI only.
 3. Check whether `simbox help` lists native commands:
    - If native commands are available, register Simbox's stdio MCP server
      (`simbox mcp`) in my agent's MCP config (for Codex, run
@@ -97,7 +95,7 @@ codex mcp add simbox -- simbox mcp
 
 **Python-only wheel with a source-built or standalone binary**
 
-On Linux ARM64, musl, or older glibc, `simbox` still runs the Python CLI after you build `simbox-v2`. Use the native executable for MCP. If your agent can't find it on `PATH`, replace `simbox-v2` with its absolute path.
+Installing `simbox-v2` separately leaves the Python-only `simbox` command unchanged. Use the native executable for MCP. If your agent can't find it on `PATH`, replace `simbox-v2` with its absolute path.
 
 ```json
 {
@@ -122,7 +120,7 @@ codex mcp add simbox -- simbox-v2 mcp
 
 Simbox combines two things in one tool:
 
-1. **An AI-agent verification engine (works locally on Linux x86-64 glibc 2.39+ and macOS — no VMs, no cloud account, no Apple downloads):**
+1. **An AI-agent verification engine (works locally on Linux x86-64, Linux ARM64 and macOS — no VMs, no cloud account, no Apple downloads):**
    - **Built-in MCP server (`simbox mcp`):** Exposes 19 native tools over stdio so coding agents can snapshot paused app directories, fork isolated copies, inject loopback HTTP faults, diff databases, and check fixes against pinned rules.
    - **Test → Break → Replay → Prove:** Snapshot a paused directory + SQLite database (`snap`), branch an isolated writable copy (`fork`), drop a matching HTTP reply through `SIMBOX_PROXY` (`chaos` / `fault_arm`), compare old vs. new code in scratch copies (`diff` & `equiv`), verify `.simspec` rules against a trusted SHA-256 digest (`verify`), reduce failing traces to a 1-minimal reproducer (`shrink`), and binary-search ordered snapshot histories (`bisect`).
 2. **A single CLI for mobile simulators, macOS VMs, Android, and team Macs:**
@@ -136,17 +134,17 @@ Simbox combines two things in one tool:
 >
 > Apple restricts Xcode and SDK use to Apple hardware running macOS and prohibits running macOS on non-Apple hosts. These limits apply even to local testing. Violations can put your app and your team's Apple Developer Program membership at risk, including app rejection or removal, certificate revocation and membership termination. [Read the risks and Apple terms](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks).
 
-## New in v0.4.1
+## New in v0.4.2
 
-After restoring an Android Quick Boot checkpoint, you can capture another one.
-Native verification accepts snapshot digests and sealed `.simworld` paths, and
-`simbox recover-staging` cleans up interrupted captures and forks.
-See the [release notes](CHANGELOG.md#041---2026-12-21) for SQLite, HTTP, MCP
-and [snapshot and replay](docs/PARITY.md#coordinated-snapshots-and-qemu-replay) fixes.
+Static Linux builds bring native verification and MCP to x86-64 and ARM64
+wheels for glibc 2.17+ or musl 1.1+. You can also install the native engine
+without Python using `install.sh` or the GitHub Action.
+See the [release notes](CHANGELOG.md#042---2026-12-22) for Android Quick Boot,
+SQLite comparison and CLI fixes.
 
 ## Install
 
-Starting with the next release, you can also install just the native engine on Linux or macOS. Download `install.sh` from the release's source tree, inspect it and run `sh install.sh`. It requires curl, checks the release SHA-256 checksum and writes `~/.local/bin/simbox-v2`. Set `SIMBOX_VERSION` to pin a release or `SIMBOX_INSTALL_DIR` to change the destination. Remove that executable to uninstall.
+To install just the native engine on Linux or macOS, download `install.sh` from the release's source tree, inspect it and run `sh install.sh`. It requires curl, checks the release SHA-256 checksum and writes `~/.local/bin/simbox-v2`. Set `SIMBOX_VERSION` to pin a release or `SIMBOX_INSTALL_DIR` to change the destination. Remove that executable to uninstall.
 
 For GitHub Actions, use the same release tag in place of `<tag>`. Omit the inputs to install only.
 
@@ -157,16 +155,14 @@ For GitHub Actions, use the same release tag in place of `<tag>`. Omit the input
     world: example.simspec.world
 ```
 
-The next release adds native wheels for Linux x86-64 and ARM64 with glibc 2.17+ or musl 1.1+. The commands below describe the published 0.4.1 release.
-
-Install Simbox `0.4.1` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
+Install Simbox `0.4.2` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash
-uv tool install simbox==0.4.1
+uv tool install simbox==0.4.2
 ```
 
-- **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel):** Installs the `0.4.1` platform wheel containing both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
-- **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12):** Receives the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
+- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.4.2` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On hosts without a matching platform wheel, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash
   git clone https://github.com/anshpay/simbox.git
@@ -182,7 +178,7 @@ uv tool install simbox==0.4.1
 uv tool install .
 ```
 
-If you installed `0.4.1` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.4.1` to switch to the platform wheel with native commands included.
+If you installed `0.4.2` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.4.2` to switch to the platform wheel with native commands included.
 
 ## Why AI agents love Simbox
 
@@ -218,7 +214,7 @@ Neither check below needs a cloud account, real phone, VM, or Apple download.
 
 ### Option A: Native verification check (5 seconds — requires native commands)
 
-Available on Linux x86-64 (glibc 2.39+) and macOS where `simbox help` lists the native commands. On Python-only installs (such as Linux ARM64, musl, or Ubuntu 22.04 / Debian 12), use Option B below instead.
+Run `simbox help` to check for native commands. On Python-only installs, use Option B below.
 
 ```bash
 mkdir simbox-verify-demo
@@ -246,7 +242,7 @@ simbox workflow run verify-pr
 
 | Goal | Guide |
 | --- | --- |
-| **Catch a real SQLite + HTTP retry bug with MCP & CLI** | [Offline expense demo](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) (works offline on Linux x86-64 glibc 2.39+ & macOS) |
+| **Catch a real SQLite + HTTP retry bug with MCP & CLI** | [Offline expense demo](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) (works offline on Linux x86-64, Linux ARM64 and macOS) |
 | **Set up a Linux iPhone/iPad/Watch/TV simulator** | [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) |
 | **Build once on a Mac, compare on Linux, and replay** | [Linux + Mac example](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) (includes a 1-machine fixture test) |
 | **Keep all Apple tools & XCTest on a private company Mac** | [Private iOS QA from Linux](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) |

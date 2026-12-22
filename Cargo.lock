@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "simbox-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "clap",
  "libc",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "simbox-kernel"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "hex",
  "proptest",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "simbox-verify"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "hex",
  "plist",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "simbox-world"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "flate2",
  "form_urlencoded",

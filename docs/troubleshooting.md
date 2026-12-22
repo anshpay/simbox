@@ -16,15 +16,15 @@ Run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
 
 ### `simbox mcp` or `simbox snap` says unknown command
 
-The native Rust commands are shipped in the `0.4.1` platform wheel for **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon / Intel)**.
+The native Rust commands are shipped in the `0.4.2` platform wheel for **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**.
 
 - If you are on a supported host but previously installed from a local checkout (`uv tool install .`) or the universal wheel, reinstall from PyPI:
 
   ```bash
-  uv tool install --reinstall simbox==0.4.1
+  uv tool install --reinstall simbox==0.4.2
   ```
 
-- If you are on **Linux ARM64, musl, or an older glibc distro** (such as Ubuntu 22.04 or Debian 12 — check `ldd --version`), PyPI supplies the Python-only universal wheel and reinstalling will not add the native commands. Clone the repo and build the separate `simbox-v2` executable from source with Cargo (`git clone https://github.com/anshpay/simbox.git && cd simbox && cargo install --path crates/simbox-cli --locked --bin simbox-v2`), then run `simbox-v2 help` and register `simbox-v2 mcp` (because `simbox` still runs the Python CLI) — or use the offline Python workflow commands (`simbox fabric init` / `simbox workflow run verify-pr`).
+- If no platform wheel matches your host (check `uname -m` and, on Linux, `ldd --version`), PyPI supplies the Python-only universal wheel and reinstalling will not add the native commands. Clone the repo and build the separate `simbox-v2` executable from source with Cargo (`git clone https://github.com/anshpay/simbox.git && cd simbox && cargo install --path crates/simbox-cli --locked --bin simbox-v2`), then run `simbox-v2 help` and register `simbox-v2 mcp` (because `simbox` still runs the Python CLI) — or use the offline Python workflow commands (`simbox fabric init` / `simbox workflow run verify-pr`).
 
 On platform wheels, run `simbox help` to confirm native commands are active (on source builds, run `simbox-v2 help`).
 
@@ -33,14 +33,14 @@ On platform wheels, run `simbox help` to confirm native commands are active (on 
 Simbox needs Python 3.12 or newer:
 
 ```bash
-uv tool install --python 3.12 simbox==0.4.1
+uv tool install --python 3.12 simbox==0.4.2
 ```
 
 (Or `uv tool install --python 3.12 .` from a local checkout.)
 
 ### `pip install simbox` says the environment is externally managed
 
-Your Linux distro protects its system Python. Use `uv tool install simbox==0.4.1` or `pipx install simbox==0.4.1` instead.
+Your Linux distro protects its system Python. Use `uv tool install simbox==0.4.2` or `pipx install simbox==0.4.2` instead.
 
 ### MCP `clock_advance` returns `stale clock value`
 

@@ -5,14 +5,20 @@ All notable changes to `simbox` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-22
 
 ### Added
 
-- Static Linux builds for x86-64 and ARM64. PyPI wheels with native commands now install on older glibc (Ubuntu 20.04 and 22.04, Debian 11 and 12), musl and ARM64 hosts. Hosts with glibc 2.39 or newer keep the existing x86-64 wheel.
-- `install.sh` downloads the native engine from GitHub Releases, checks its SHA-256 digest and installs it as `simbox-v2`. No Python needed.
-- A GitHub Action (`uses: anshpay/simbox@<tag>`) installs `simbox-v2` and can check a world against a `.simspec`.
-- MCP registry metadata for the Python package.
+- **Static Linux builds (#235).** Static Linux builds for x86-64 and ARM64. PyPI wheels with native commands now install on older glibc (Ubuntu 20.04 and 22.04, Debian 11 and 12), musl and ARM64 hosts. Hosts with glibc 2.39 or newer keep the existing x86-64 wheel.
+- **Standalone installer and GitHub Action (#240).** `install.sh` downloads the native engine from GitHub Releases, checks its SHA-256 digest and installs it as `simbox-v2` with no Python needed. A GitHub Action (`uses: anshpay/simbox@<tag>`) installs `simbox-v2` and can check a world against a `.simspec`.
+- **MCP registry metadata (#241).** Added `server.json` describing the stdio MCP server for registry clients.
+
+### Fixed
+
+- **Journal locking (#232).** `FileJournal` explicitly releases its `flock` on drop so parallel processes no longer keep the journal locked.
+- **CLI (#239).** `setup` explains when Xcode is required, `run` shows how to view the app in a browser, and errors give examples of valid `equiv` arguments and invariant kinds.
+- **Android Quick Boot (#242).** Checkpoint digests ignore the QCOW2 L1 `COPIED` bit. Restore still accepts digests saved by v0.4.1 through a legacy fallback.
+- **SQLite (#243).** Schema comparisons now detect changes to partial index `WHERE` predicates, expression index formulas, `GENERATED ALWAYS AS` columns and `ON CONFLICT` clauses.
 
 ## [0.4.1] - 2026-12-21
 
@@ -226,6 +232,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.4.2]: https://github.com/anshpay/simbox/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/anshpay/simbox/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/anshpay/simbox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/anshpay/simbox/compare/v0.2.2...v0.3.0

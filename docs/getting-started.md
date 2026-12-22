@@ -4,21 +4,19 @@ You can start using Simbox in under a minute — no Mac, no VM, no cloud account
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.4.1 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The install commands below target v0.4.2 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
 
 If you use **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent, paste this prompt:
 
 ```text
-Set up Simbox v0.4.1 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.4.2 on my machine so you can use it to test and verify my code:
 
-1. Check my OS, CPU architecture, glibc version (on Linux), and whether `uv` and
+1. Check my OS, CPU architecture, libc and its version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.4.1` (run `uv tool update-shell`
-   if needed). On Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`) and
-   macOS (Apple Silicon or Intel), this installs both the Python CLI and the
-   native Rust verification engine + built-in MCP server. On Linux ARM64, musl,
-   or older glibc distros (such as Ubuntu 22.04 / Debian 12), it installs the
-   Python CLI only.
+2. Install Simbox with `uv tool install simbox==0.4.2` (run `uv tool update-shell`
+   if needed). On Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS
+   (Apple Silicon or Intel), the wheel includes the Python CLI, native Rust
+   verification engine and MCP server. Other hosts get the Python CLI only.
 3. Check whether `simbox help` lists native commands:
    - If native commands are available, register Simbox's stdio MCP server
      (`simbox mcp`) in my agent's MCP config (for Codex, run
@@ -88,7 +86,7 @@ codex mcp add simbox -- simbox mcp
 
 **Python-only wheel with a source-built or standalone binary**
 
-On Linux ARM64, musl, or older glibc, `simbox` still runs the Python CLI after you build `simbox-v2`. Use the native executable for MCP. If your agent can't find it on `PATH`, replace `simbox-v2` with its absolute path.
+Installing `simbox-v2` separately leaves the Python-only `simbox` command unchanged. Use the native executable for MCP. If your agent can't find it on `PATH`, replace `simbox-v2` with its absolute path.
 
 ```json
 {
@@ -112,11 +110,11 @@ codex mcp add simbox -- simbox-v2 mcp
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer:
 
 ```bash
-uv tool install simbox==0.4.1
+uv tool install simbox==0.4.2
 ```
 
-- On **Linux x86-64 with glibc 2.39+ (`manylinux_2_39_x86_64`, e.g., Ubuntu 24.04+) and macOS (Apple Silicon or Intel)**, this installs the `0.4.1` platform wheel with both the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
-- On **Linux ARM64, musl, or older glibc distros (such as Ubuntu 22.04 / Debian 12)**, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
+- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.4.2` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On hosts without a matching platform wheel, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash
   git clone https://github.com/anshpay/simbox.git
@@ -129,7 +127,7 @@ uv tool install simbox==0.4.1
 
 ## Try the AI-agent verification loop (offline, 5 seconds)
 
-Requires native commands (`simbox help` succeeds — included in the platform wheel on Linux x86-64 glibc 2.39+ and macOS). On Python-only installs, skip to [Run an offline multi-device workflow check](#run-an-offline-multi-device-workflow-check) below.
+Requires native commands (run `simbox help` to check). On Python-only installs, skip to [Run an offline multi-device workflow check](#run-an-offline-multi-device-workflow-check) below.
 
 Generate a starter spec and sample world, then verify it:
 
