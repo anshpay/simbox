@@ -1231,6 +1231,28 @@ fn sigkill_kills_qemu_child_and_next_operation_reaps_stage() {
     assert_no_stage(&home);
 }
 
+// Offsets of the event codes in a log recorded on the fixed machine. Payload
+// bytes can hold any value, so the codes cannot be found by searching.
+fn event_offsets(log: &[u8]) -> Vec<usize> {
+    let end = log[log.len() - 1];
+    let legacy = end == 0x20;
+    let mut offsets = Vec::new();
+    let mut at = 12;
+    while at < log.len() {
+        offsets.push(at);
+        at += 1 + match log[at] {
+            0 => 4,                                               // instruction run
+            3 if legacy => 10,                                    // checkpoint, kind and ID
+            3 | 4 if !legacy => 8,                                // bottom-half ID
+            event if event == end - 10 || event == end - 11 => 8, // clock
+            _ => 0,
+        };
+    }
+    assert_eq!(at, log.len());
+    assert_eq!(offsets.last(), Some(&(log.len() - 1)));
+    offsets
+}
+
 /// Set SIMBOX_QEMU to a real, absolute qemu-system-x86_64 with sibling qemu-img.
 #[test]
 #[ignore = "requires a local x86 QEMU TCG/rr installation"]
@@ -1266,10 +1288,13 @@ fn live_tiny_guest() {
     let path = tmp.path().join("run-1/events.rr");
     let log = fs::read(&path).unwrap();
     let end = log[log.len() - 1];
-    let swapped = log.iter().rposition(|&event| event == end - 5).unwrap();
-    let swapped = log[..swapped]
+    let events = event_offsets(&log);
+    // Choose a virtual-clock checkpoint that replay must pass before its final
+    // instruction run, so the swap cannot land after the last observation.
+    let last_run = events.iter().rposition(|&at| log[at] == 0).unwrap();
+    let swapped = *events[..last_run]
         .iter()
-        .rposition(|&event| event == end - 5)
+        .rfind(|&&at| log[at] == end - 5)
         .unwrap();
     for (offset, value) in [(12, 0xda), (swapped, end - 4)] {
         let mut damaged = log.clone();
