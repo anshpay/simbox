@@ -310,7 +310,16 @@ def inspect_setup(
     engine = get_x86sim_status(paths)
     if not engine.installed:
         later = "checked once the engine is installed"
-        target = resolve_setup_target(options.device, ())
+        requested = options.device
+        if (
+            requested is None
+            or requested.strip().lower() == "android"
+            or resolve_native_device_preset(requested) is not None
+        ):
+            target = resolve_setup_target(requested, ())
+        else:
+            # May name a device left from an earlier install; only the engine can list those.
+            target = SetupTarget(requested, requested, None, exists=False)
         free_gb = estimate_runtime_min_free_gb(target.runtime_build, conservative=True)
         if options.xcode_source:
             parts = f"will check whether {options.xcode_source} is needed"

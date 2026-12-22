@@ -147,7 +147,8 @@ the driver can confirm that all effects have cleared.
 
 For Claude Code with the platform wheel, run `claude mcp add simbox -- simbox mcp`.
 If the client lacks `~/.local/bin` on `PATH` (exit 127), use the absolute path
-after `--`, for example `claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
+printed by `command -v simbox` after `--`, for example
+`claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
 
 Launch `simbox-v2 mcp` over stdio. Send newline-delimited JSON-RPC 2.0 messages. Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The server exposes `simbox_discover`, `simbox_diff`, `simbox_verify`, `simbox_equiv`, `simbox_shrink` and `simbox_bisect`. Use `world_snap` and `world_fork` for snapshot storage. Arguments use snake_case names and command arrays.
 

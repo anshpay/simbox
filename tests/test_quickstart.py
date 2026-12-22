@@ -282,17 +282,27 @@ class TestSetup:
             assert main(["setup"]) == expected_rc
             assert bool(machine.calls) is (expected_rc == 0)
 
-    @pytest.mark.parametrize("target", ["android", "toaster"])
-    def test_unknown_target_refused_before_install(
-        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], target: str
+    def test_android_refused_before_install(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
     ) -> None:
         machine.engine = False
-        assert main(["setup", target, "--yes"]) == 1
+        assert main(["setup", "android", "--yes"]) == 1
         assert machine.calls == []
-        error = capsys.readouterr().err
-        assert "simbox native presets" in error
-        if target == "android":
-            assert "simbox verify --platform android" in error
+        assert "simbox verify --platform android" in capsys.readouterr().err
+
+    def test_custom_name_is_looked_up_once_the_engine_can_list_devices(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.engine = False
+        machine.runtimes = set()
+        assert main(["setup", "toaster", "--yes"]) == 1
+        assert machine.calls == ["engine None"]
+        assert "simbox native presets" in capsys.readouterr().err
+
+        machine.engine = False
+        machine.runtimes = {"24B8117"}
+        machine.devices = [_device("toaster", "iPhone 17")]
+        assert main(["setup", "toaster", "--yes"]) == 0
 
     def test_dry_run_changes_nothing(
         self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
