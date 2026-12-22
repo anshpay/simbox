@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -568,7 +569,8 @@ def download_https_file(
         ) from exc
 
     part_path = dest_path.with_name(f".{dest_path.name}.part")
-    part_meta_path = dest_path.with_name(f".{dest_path.name}.part.meta")
+    meta_digest = hashlib.sha256(dest_path.name.encode("utf-8")).hexdigest()[:24]
+    part_meta_path = dest_path.with_name(f".simbox-dl-{meta_digest}.meta")
     resume_offset = 0
     resume_validator: str | None = None
     try:
@@ -659,10 +661,7 @@ def download_https_file(
                     os.fsync(out.fileno())
             elif status in (None, 200):
                 _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
-                if resume:
-                    _write_part_validator(part_meta_path, _extract_if_range_validator(resp))
-                else:
-                    _write_part_validator(part_meta_path, None)
+                _write_part_validator(part_meta_path, None)
                 flags = (
                     os.O_WRONLY
                     | os.O_CREAT
@@ -682,6 +681,8 @@ def download_https_file(
                     os.close(fd)
                     raise
                 with os.fdopen(fd, "wb") as out:
+                    if resume:
+                        _write_part_validator(part_meta_path, _extract_if_range_validator(resp))
                     read_bounded_stream(
                         resp,
                         max_bytes=max_bytes,

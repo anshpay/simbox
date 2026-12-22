@@ -1082,7 +1082,11 @@ class TestCoreSubprocAndHost:
                     raise item
                 return item
 
-        # 1. Truncated stream keeps .part + .part.meta; next call sends Range + If-Range.
+        def _meta(path: Path) -> Path:
+            digest = hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:24]
+            return path.with_name(f".simbox-dl-{digest}.meta")
+
+        # 1. Truncated stream keeps .part + meta; next call sends Range + If-Range.
         dest = tmp_path / "resume.bin"
         ticks: list[tuple[int, int | None]] = []
         opener = _QueueOpener(
@@ -1099,7 +1103,7 @@ class TestCoreSubprocAndHost:
             download_https_file(url, dest, max_bytes=1024, opener_factory=lambda _h: opener)
         assert not dest.exists()
         assert dest.with_name(".resume.bin.part").read_bytes() == b"hello"
-        assert dest.with_name(".resume.bin.part.meta").read_text(encoding="utf-8") == '"v1"'
+        assert _meta(dest).read_text(encoding="utf-8") == '"v1"'
         download_https_file(
             url,
             dest,
@@ -1112,18 +1116,18 @@ class TestCoreSubprocAndHost:
         assert dest.read_bytes() == b"hello world"
         assert ticks == [(6, 11), (11, 11)]
         assert not dest.with_name(".resume.bin.part").exists()
-        assert not dest.with_name(".resume.bin.part.meta").exists()
+        assert not _meta(dest).exists()
 
         # 2. Server replying 200 OK to Range+If-Range safely truncates .part and writes fresh body.
         dest2 = tmp_path / "restart.bin"
         dest2.with_name(".restart.bin.part").write_bytes(b"stale-prefix")
-        dest2.with_name(".restart.bin.part.meta").write_text('"old"', encoding="utf-8")
+        _meta(dest2).write_text('"old"', encoding="utf-8")
         opener2 = _QueueOpener([_Resp([b"fresh"], {"Content-Length": "5"}, status=200)])
         download_https_file(url, dest2, max_bytes=1024, opener_factory=lambda _h: opener2)
         assert opener2.ranges == ["bytes=12-"]
         assert opener2.if_ranges == ['"old"']
         assert dest2.read_bytes() == b"fresh"
-        assert not dest2.with_name(".restart.bin.part.meta").exists()
+        assert not _meta(dest2).exists()
 
         # 3. Existing .part without validator (or weak ETag) restarts cleanly without Range.
         dest_no_meta = tmp_path / "no-meta.bin"
@@ -1142,7 +1146,7 @@ class TestCoreSubprocAndHost:
             download_https_file(
                 url, dest_no_meta, max_bytes=1024, opener_factory=lambda _h: opener_no_meta
             )
-        assert not dest_no_meta.with_name(".no-meta.bin.part.meta").exists()
+        assert not _meta(dest_no_meta).exists()
         download_https_file(
             url, dest_no_meta, max_bytes=1024, opener_factory=lambda _h: opener_no_meta
         )
@@ -1150,10 +1154,10 @@ class TestCoreSubprocAndHost:
         assert opener_no_meta.if_ranges == [None, None]
         assert dest_no_meta.read_bytes() == b"fresh-body"
 
-        # 4. Mismatched Content-Range and 416 fail closed and discard .part and .part.meta.
+        # 4. Mismatched Content-Range and 416 fail closed and discard .part and meta.
         dest3 = tmp_path / "bad-range.bin"
         part3 = dest3.with_name(".bad-range.bin.part")
-        meta3 = dest3.with_name(".bad-range.bin.part.meta")
+        meta3 = _meta(dest3)
         part3.write_bytes(b"abcde")
         meta3.write_text('"v1"', encoding="utf-8")
         bad_opener = _QueueOpener(
@@ -1174,10 +1178,10 @@ class TestCoreSubprocAndHost:
             )
         assert not dest3.exists() and not part3.exists() and not meta3.exists()
 
-        # 5. resume=False removes .part and .part.meta on failure.
-        dest4 = tmp_path / "no-resume.bin"
-        part4 = dest4.with_name(".no-resume.bin.part")
-        meta4 = dest4.with_name(".no-resume.bin.part.meta")
+        # 5. resume=False removes .part and meta on failure; long basename stays bounded.
+        dest4 = tmp_path / ("a" * 245)
+        part4 = dest4.with_name(f".{dest4.name}.part")
+        meta4 = _meta(dest4)
         opener4 = _QueueOpener(
             [_Resp([b"half"], {"Content-Length": "8", "ETag": '"v4"'}, status=200)]
         )
