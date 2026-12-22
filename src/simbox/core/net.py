@@ -457,6 +457,92 @@ def fetch_github_releases(
     return payload
 
 
+def _is_valid_if_range_value(value: str) -> bool:
+    return bool(value) and len(value) <= 512 and all(32 <= ord(ch) <= 126 for ch in value)
+
+
+def _extract_if_range_validator(resp: Any) -> str | None:
+    """Extract a strong ETag or Last-Modified validator suitable for RFC 9110 If-Range."""
+    headers = getattr(resp, "headers", None)
+    etag_values = _get_header_values(headers, "ETag")
+    if len(etag_values) == 1 and isinstance(etag_values[0], str):
+        etag = etag_values[0].strip()
+        if (
+            len(etag) >= 2
+            and etag.startswith('"')
+            and etag.endswith('"')
+            and _is_valid_if_range_value(etag)
+        ):
+            return etag
+    lm_values = _get_header_values(headers, "Last-Modified")
+    if len(lm_values) == 1 and isinstance(lm_values[0], str):
+        lm = lm_values[0].strip()
+        if len(lm) <= 128 and _is_valid_if_range_value(lm):
+            return lm
+    return None
+
+
+def _read_part_validator(meta_path: Path) -> str | None:
+    """Read a previously persisted If-Range validator without following symlinks."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(meta_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > 1024:
+            return None
+        raw = os.read(fd, 1024)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    try:
+        validator = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if not _is_valid_if_range_value(validator) or validator.startswith(("W/", "w/")):
+        return None
+    return validator
+
+
+def _write_part_validator(meta_path: Path, validator: str | None) -> None:
+    """Persist or remove the If-Range validator sidecar for a partial download."""
+    if validator is None:
+        with contextlib.suppress(OSError):
+            meta_path.unlink(missing_ok=True)
+        return
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(meta_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EngineInstallError(f"Refusing non-regular partial metadata file: {meta_path}")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "wb") as out:
+            fd = -1
+            out.write(validator.encode("utf-8"))
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+
+
 def download_https_file(
     url: str,
     dest_path: Path,
@@ -482,7 +568,9 @@ def download_https_file(
         ) from exc
 
     part_path = dest_path.with_name(f".{dest_path.name}.part")
+    part_meta_path = dest_path.with_name(f".{dest_path.name}.part.meta")
     resume_offset = 0
+    resume_validator: str | None = None
     try:
         part_stat = os.lstat(part_path)
     except FileNotFoundError:
@@ -493,15 +581,20 @@ def download_https_file(
         if not stat.S_ISREG(part_stat.st_mode):
             raise EngineInstallError(f"Refusing non-regular partial download file: {part_path}")
         if resume and 0 < part_stat.st_size < max_bytes:
-            resume_offset = part_stat.st_size
+            saved_validator = _read_part_validator(part_meta_path)
+            if saved_validator is not None:
+                resume_offset = part_stat.st_size
+                resume_validator = saved_validator
 
     req_headers: dict[str, str] = {"User-Agent": USER_AGENT}
-    if resume_offset > 0:
+    if resume_offset > 0 and resume_validator is not None:
         req_headers["Range"] = f"bytes={resume_offset}-"
+        req_headers["If-Range"] = resume_validator
     req = urllib.request.Request(url, headers=req_headers)  # noqa: S310  # validated above
     opener = (opener_factory or build_url_opener)(allowed_hosts)
     deadline = time.monotonic() + timeout
     discard_part = False
+    succeeded = False
     try:
         with opener.open(req, timeout=min(timeout, 60.0)) as resp:
             status = getattr(resp, "status", None)
@@ -529,7 +622,13 @@ def download_https_file(
                 except EngineInstallError:
                     discard_part = True
                     raise
-                flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                flags = (
+                    os.O_WRONLY
+                    | os.O_APPEND
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
                 fd = os.open(part_path, flags)
                 try:
                     st = os.fstat(fd)
@@ -560,8 +659,28 @@ def download_https_file(
                     os.fsync(out.fileno())
             elif status in (None, 200):
                 _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                if resume:
+                    _write_part_validator(part_meta_path, _extract_if_range_validator(resp))
+                else:
+                    _write_part_validator(part_meta_path, None)
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
                 fd = os.open(part_path, flags, 0o600)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise EngineInstallError(
+                            f"Refusing non-regular partial download file: {part_path}"
+                        )
+                    os.ftruncate(fd, 0)
+                except BaseException:
+                    os.close(fd)
+                    raise
                 with os.fdopen(fd, "wb") as out:
                     read_bounded_stream(
                         resp,
@@ -576,6 +695,9 @@ def download_https_file(
             else:
                 raise EngineInstallError(f"Unexpected HTTP status {status} downloading {url}")
         os.replace(part_path, dest_path)
+        succeeded = True
+        with contextlib.suppress(OSError):
+            part_meta_path.unlink(missing_ok=True)
     except EngineInstallError as exc:
         msg = str(exc)
         if "exceeded size limit" in msg or "exceeded declared Content-Length" in msg:
@@ -600,7 +722,9 @@ def download_https_file(
     ) as exc:
         raise EngineInstallError(f"Failed to download {url}: {exc}") from exc
     finally:
-        if discard_part:
+        if discard_part or (not resume and not succeeded):
             with contextlib.suppress(OSError):
                 part_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                part_meta_path.unlink(missing_ok=True)
     return dest_path

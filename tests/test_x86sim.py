@@ -3933,3 +3933,92 @@ def test_fetch_runtime_streams_progress_to_stderr(
     assert result == Path("/tmp/runtime-24B8117")
     assert "downloading 50%" in captured.err
     assert captured.out == ""
+
+
+def test_install_x86sim_resumes_persistent_download_across_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        "shutil.disk_usage",
+        lambda _p: type(
+            "U", (), {"total": 100 * 1024**3, "used": 10 * 1024**3, "free": 90 * 1024**3}
+        )(),
+    )
+    payload = _fake_elf64_x86_64_bytes() + b"appimage-tail-bytes"
+    split = len(_fake_elf64_x86_64_bytes())
+    digest = hashlib.sha256(payload).hexdigest()
+    sums_body = f"{digest}  x86sim-0.12.6-x86_64.AppImage\n".encode()
+    releases = [
+        {
+            "tag_name": "v0.12.6",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "x86sim-0.12.6-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/x86sim/x86sim/releases/download/v0.12.6/x86sim-0.12.6-x86_64.AppImage",
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://github.com/x86sim/x86sim/releases/download/v0.12.6/SHA256SUMS",
+                },
+            ],
+        }
+    ]
+
+    class _Resp:
+        def __init__(self, data: bytes, headers: dict[str, str], status: int = 200) -> None:
+            self._chunks = [data]
+            self.headers = headers
+            self.status = status
+
+        def read(self, _size: int = -1) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    seen_appimage_headers: list[tuple[str | None, str | None]] = []
+    appimage_responses = [
+        _Resp(payload[:split], {"Content-Length": str(len(payload)), "ETag": '"etag-1"'}, 200),
+        _Resp(
+            payload[split:],
+            {
+                "Content-Length": str(len(payload) - split),
+                "Content-Range": f"bytes {split}-{len(payload) - 1}/{len(payload)}",
+            },
+            206,
+        ),
+    ]
+
+    class _Opener:
+        def open(self, req: object, **_kw: object) -> _Resp:
+            assert hasattr(req, "full_url") and hasattr(req, "get_header")
+            if req.full_url.endswith("SHA256SUMS"):
+                return _Resp(sums_body, {"Content-Length": str(len(sums_body))}, 200)
+            seen_appimage_headers.append((req.get_header("Range"), req.get_header("If-range")))
+            return appimage_responses.pop(0)
+
+    monkeypatch.setattr("simbox.native.installer._fetch_x86sim_releases", lambda **_kw: releases)
+    monkeypatch.setattr("simbox.native.installer._build_url_opener", lambda _hosts: _Opener())
+
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    with pytest.raises(EngineInstallError, match="truncated"):
+        install_x86sim(paths)
+
+    downloads_dir = paths.x86sim_dir / ".downloads"
+    part = downloads_dir / ".x86sim-0.12.6-x86_64.AppImage.part"
+    assert part.read_bytes() == payload[:split]
+
+    status = install_x86sim(paths)
+    assert status.installed is True
+    assert status.sha256 == digest
+    assert seen_appimage_headers == [(None, None), (f"bytes={split}-", '"etag-1"')]
+    assert not part.exists()
+    assert not (downloads_dir / "x86sim-0.12.6-x86_64.AppImage").exists()

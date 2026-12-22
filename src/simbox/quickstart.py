@@ -143,17 +143,30 @@ def plan_downloads(plan: SetupPlan) -> tuple[DownloadItem, ...]:
                 )
             )
         elif step.key == "apple-parts":
-            size = (
-                "~1-2 GB unpacked from local Xcode"
-                if step.state is StepState.TODO
-                else "~7-12 GB Xcode.xip from Apple"
-            )
+            if step.state is StepState.TODO:
+                size = "~1-2 GB unpacked from local Xcode"
+                reason = "Provides CoreSimulator frameworks and simulator system assets"
+            elif step.state is StepState.PENDING:
+                if step.detail.startswith("will check whether "):
+                    size = "checked after engine install (local --xcode provided)"
+                    reason = (
+                        "Checked after engine install; skips Apple download using local --xcode"
+                    )
+                else:
+                    size = "checked after engine install (only if needed)"
+                    reason = (
+                        "Checked after engine install; only requires Xcode.xip if assets are "
+                        "missing"
+                    )
+            else:
+                size = "~7-12 GB Xcode.xip from Apple"
+                reason = "Provides CoreSimulator frameworks and simulator system assets"
             items.append(
                 DownloadItem(
                     step_key="apple-parts",
                     component="Apple simulator parts",
                     size=size,
-                    reason="Provides CoreSimulator frameworks and simulator system assets",
+                    reason=reason,
                     involves_apple=True,
                 )
             )

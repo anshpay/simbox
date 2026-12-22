@@ -61,6 +61,7 @@ class FakeMachine:
     host_fail: bool = False
     catalog_offline: bool = False
     serve_error: str | None = None
+    serve_output: str | None = None
     calls: list[str] = field(default_factory=list)
 
     # NativeSimulatorClient
@@ -133,6 +134,8 @@ class FakeMachine:
         self.calls.append(f"serve {action} listen={listen} phone={phone} bg={background}")
         if self.serve_error is not None:
             raise SimboxError(self.serve_error)
+        if self.serve_output is not None:
+            return {"action": action, "output": self.serve_output}
         addr = listen or "127.0.0.1:7380"
         return {"action": action, "output": f"Live viewer ready at http://{addr}/?phone={phone}"}
 
@@ -525,8 +528,17 @@ class TestEverydayCommands:
         assert "Downloads required:" in out
         assert "x86sim simulator engine" in out
         assert "Apple runtime (24B8117)" in out
+        assert "checked after engine install" in out
+        assert "~7-12 GB Xcode.xip" not in out
         assert "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks" in out
         assert machine.calls == []
+
+        # When engine is installed and apple-parts is BLOCKED, disclosure reports Xcode.xip size.
+        machine.engine = True
+        assert main(["setup", "--dry-run"]) == 0
+        blocked_out = capsys.readouterr().out
+        assert "~7-12 GB Xcode.xip from Apple" in blocked_out
+        machine.engine = False
 
         assert main(["setup", "--dry-run"]) == 0
         setup_out = capsys.readouterr().out
@@ -560,6 +572,17 @@ class TestEverydayCommands:
         assert main(["run", "--no-browser", "--json"]) == 0
         no_browser_payload = json.loads(capsys.readouterr().out)
         assert no_browser_payload["browser_url"] is None
+
+        machine.serve_error = None
+        machine.serve_output = "started viewer daemon in background"
+        assert main(["run", "--json"]) == 0
+        no_url_payload = json.loads(capsys.readouterr().out)
+        assert no_url_payload["browser_url"] is None
+        assert main(["run"]) == 0
+        no_url_out = capsys.readouterr().out
+        assert "simbox native serve status" in no_url_out
+        assert "http://127.0.0.1:7380" not in no_url_out
+        machine.serve_output = None
 
         machine.serve_error = "port 7380 already in use"
         assert main(["run"]) == 0

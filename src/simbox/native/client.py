@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import errno
 import inspect
@@ -409,17 +410,27 @@ class NativeSimulatorClient:
                 f"Failed to prepare x86sim data directory {data_dir}: {exc}"
             ) from exc
         if stream_progress:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
             def _mirror_stderr(chunk: bytes) -> None:
-                with contextlib.suppress(OSError):
-                    sys.stderr.write(chunk.decode("utf-8", errors="replace"))
-                    sys.stderr.flush()
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    with contextlib.suppress(OSError):
+                        sys.stderr.write(text)
+                        sys.stderr.flush()
 
-            proc = self._run(
-                ["runtime", "fetch", clean_build],
-                timeout=clean_timeout,
-                on_stderr_chunk=_mirror_stderr,
-            )
+            try:
+                proc = self._run(
+                    ["runtime", "fetch", clean_build],
+                    timeout=clean_timeout,
+                    on_stderr_chunk=_mirror_stderr,
+                )
+            finally:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    with contextlib.suppress(OSError):
+                        sys.stderr.write(tail)
+                        sys.stderr.flush()
         else:
             proc = self._run(["runtime", "fetch", clean_build], timeout=clean_timeout)
         last_line = next(

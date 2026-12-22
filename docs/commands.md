@@ -747,6 +747,11 @@ Build an app, install it on a simulator, and launch it.
 
 - `project` (optional): Project folder (default: here).
 - `--device` `DEVICE`: Simulator name or kind (iphone, ipad, watch, tv). Optional if you have only one.
+- `--xcode` `PATH`: Your Xcode.xip or Xcode.app if setup is incomplete.
+- `-y`, `--yes`: Do not ask for confirmation before downloading.
+- `--dry-run`: Show missing setup steps and downloads without changing anything.
+- `--listen` `LISTEN`: Address for the live browser viewer (default: 127.0.0.1:7380).
+- `--no-browser`: Launch on the simulator without starting the live browser viewer.
 - `--release`: Build in release mode.
 - `--timeout` `TIMEOUT`: Seconds to allow (default: 1800).
 

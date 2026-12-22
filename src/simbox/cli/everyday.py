@@ -218,7 +218,7 @@ def register_everyday_parsers(
 
 
 @contextlib.contextmanager
-def _step_progress(step: SetupStep) -> Iterator[None]:
+def _step_progress(step: SetupStep, *, live_ticker: bool = True) -> Iterator[None]:
     """Announce a setup step on stderr, with a live timer when attached to a terminal."""
     print(f"==> {step.title}: {step.detail}", file=sys.stderr, flush=True)
     start = time.monotonic()
@@ -229,7 +229,9 @@ def _step_progress(step: SetupStep) -> Iterator[None]:
             minutes, seconds = divmod(int(time.monotonic() - start), 60)
             print(f"\r    working... {minutes}:{seconds:02d}", end="", file=sys.stderr, flush=True)
 
-    ticker = threading.Thread(target=_tick, daemon=True) if sys.stderr.isatty() else None
+    ticker = (
+        threading.Thread(target=_tick, daemon=True) if live_ticker and sys.stderr.isatty() else None
+    )
     if ticker is not None:
         ticker.start()
     try:
@@ -326,15 +328,28 @@ def _ensure_setup_ready(
             print("Nothing was changed.", file=sys.stderr)
             return plan, 1
     live_tty = not args.json and sys.stderr.isatty()
+    download_progress = _make_download_progress("Downloading") if live_tty else None
+    stream_runtime_progress = live_tty
+
+    @contextlib.contextmanager
+    def _progress_for_step(step: SetupStep) -> Iterator[None]:
+        streams_own = (step.key == "engine" and download_progress is not None) or (
+            step.key == "runtime" and stream_runtime_progress
+        )
+        with _step_progress(step, live_ticker=not streams_own):
+            yield
+            if step.key == "engine" and download_progress is not None:
+                print("", file=sys.stderr, flush=True)
+
     plan = quickstart.run_setup(
         paths,
         options,
         native=native,
         turbo=turbo,
         plan=plan,
-        progress=_step_progress,
-        download_progress=_make_download_progress("Downloading") if live_tty else None,
-        stream_runtime_progress=live_tty,
+        progress=_progress_for_step,
+        download_progress=download_progress,
+        stream_runtime_progress=stream_runtime_progress,
     )
     return plan, None
 
@@ -415,11 +430,11 @@ def _pick_device(
     return select_device(native.list_devices(), requested, running_only=running_only)
 
 
-def _extract_browser_url(output: str, listen: str) -> str:
+def _extract_browser_url(output: str) -> str | None:
     match = _URL_RE.search(output)
     if match is not None:
         return match.group(0).rstrip(".,;)")
-    return f"http://{listen}"
+    return None
 
 
 def _handle_run(
@@ -469,7 +484,7 @@ def _handle_run(
         try:
             serve_res = native.serve("start", background=True, listen=listen, phone=device.name)
             serve_out = str(serve_res.get("output") or "") if isinstance(serve_res, dict) else ""
-            browser_url = _extract_browser_url(serve_out, listen)
+            browser_url = _extract_browser_url(serve_out)
         except SimboxError as exc:
             browser_error = exc.message
     elapsed_seconds = round(max(0.0, time.monotonic() - started_at), 2)
@@ -495,6 +510,8 @@ def _handle_run(
                 f"--phone {shlex.quote(device.name)}",
                 file=sys.stderr,
             )
+        elif not args.no_browser:
+            print("Live browser viewer started; check URL with: simbox native serve status")
         print(f"First screen ready in {elapsed_seconds:.1f}s")
     return 0
 

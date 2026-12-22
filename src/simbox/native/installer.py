@@ -764,11 +764,24 @@ def install_x86sim(
                     f"SHA256SUMS does not contain checksum for {selected.appimage_asset.name!r}"
                 )
 
+            downloads_dir = paths.x86sim_dir / ".downloads"
+            try:
+                downloads_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise EngineInstallError(
+                    f"Failed to prepare x86sim download directory {downloads_dir}: {exc}"
+                ) from exc
+            cached_appimage = downloads_dir / selected.appimage_asset.name
+            if cached_appimage.parent != downloads_dir:
+                raise EngineInstallError(
+                    f"Refusing x86sim download path outside {downloads_dir}: {cached_appimage}"
+                )
+
             staged_appimage = stage_dir / "x86sim.AppImage"
             if progress is not None:
                 _download_x86sim_file(
                     selected.appimage_asset.download_url,
-                    staged_appimage,
+                    cached_appimage,
                     max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
                     timeout=clean_timeout,
                     progress=progress,
@@ -776,10 +789,18 @@ def install_x86sim(
             else:
                 _download_x86sim_file(
                     selected.appimage_asset.download_url,
-                    staged_appimage,
+                    cached_appimage,
                     max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
                     timeout=clean_timeout,
                 )
+            try:
+                os.replace(cached_appimage, staged_appimage)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    cached_appimage.unlink(missing_ok=True)
+                raise EngineInstallError(
+                    f"Failed to stage downloaded x86sim binary into {staged_appimage}: {exc}"
+                ) from exc
             actual_sha = verify_sha256(staged_appimage, expected_sha)
             _verify_elf64_x86_64(staged_appimage)
             try:
