@@ -3,11 +3,19 @@
 use super::{MAX_CONSTRAINT_ENTRIES, ident};
 use crate::{Result, invalid};
 use serde::Serialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlite3_parser::lexer::{
     Scanner,
     sql::{TokenType, TokenType::*, Tokenizer},
 };
+
+enum Fragment {
+    Statement,
+    Parenthesized,
+    Generated,
+    Index,
+}
 
 struct Tokens<'a> {
     sql: &'a str,
@@ -115,7 +123,8 @@ impl<'a> Tokens<'a> {
 
     // Fingerprint length-delimited tokens so formatting and comments disappear
     // without merging tokens or exposing SQL literals in a receipt.
-    fn fingerprint(&mut self, check: bool) -> Result<String> {
+    fn fingerprint(&mut self, fragment: Fragment) -> Result<String> {
+        let parenthesized = matches!(fragment, Fragment::Parenthesized | Fragment::Generated);
         let mut digest = Sha256::new();
         let mut depth = 0usize;
         let mut previous = (TK_EOF, TK_EOF);
@@ -124,15 +133,15 @@ impl<'a> Tokens<'a> {
         while let Some((kind, text)) = self.next()? {
             match kind {
                 TK_LP => depth += 1,
-                TK_RP if check && depth == 1 => return Ok(hex::encode(digest.finalize())),
+                TK_RP if parenthesized && depth == 1 => return Ok(hex::encode(digest.finalize())),
                 TK_RP if depth > 0 => {
                     if frame_depths.last() == Some(&depth) {
                         frame_depths.pop();
                     }
                     depth -= 1;
                 }
-                _ if check && depth == 0 => {
-                    return Err(invalid("expected SQLite CHECK expression"));
+                _ if parenthesized && depth == 0 => {
+                    return Err(invalid("expected SQLite parenthesized expression"));
                 }
                 TK_BETWEEN if matches!(previous.1, TK_ROWS | TK_RANGE | TK_GROUPS) => {
                     frame_depths.push(depth);
@@ -141,7 +150,7 @@ impl<'a> Tokens<'a> {
             }
             let kind = self.role(previous, kind, frame_depths.last() == Some(&depth))?;
             previous = (previous.1, kind);
-            let canonical = match kind {
+            let mut canonical = match kind {
                 TK_STRING => text.to_owned(),
                 // SQLite also accepts these unquoted identifiers as constants.
                 TK_ID
@@ -157,18 +166,26 @@ impl<'a> Tokens<'a> {
                 },
                 _ => text.to_ascii_uppercase(),
             };
+            // Function names are case-insensitive. Preserve case inside
+            // quoted operands, which SQLite can interpret as string literals.
+            if matches!(fragment, Fragment::Generated | Fragment::Index)
+                && kind == TK_ID
+                && self.peek()? == TK_LP
+            {
+                canonical.make_ascii_uppercase();
+            }
             digest.update((canonical.len() as u64).to_be_bytes());
             digest.update(canonical);
         }
-        if check {
-            return Err(invalid("unterminated SQLite CHECK expression"));
+        if parenthesized {
+            return Err(invalid("unterminated SQLite parenthesized expression"));
         }
         Ok(hex::encode(digest.finalize()))
     }
 }
 
 // SQLite's %fallback ID applies when the grammar expects a name instead
-// of the token's keyword meaning. Only CHECK expressions, views and triggers
+// of the token's keyword meaning. Only expressions, index terms, views and triggers
 // reach this path. Keep operators (in particular LIKE_KW) and constants
 // distinct from quoted names, and leave CASE/trigger terminators as END.
 fn fallback_identifier(previous: (TokenType, TokenType), kind: TokenType) -> bool {
@@ -238,10 +255,24 @@ pub(super) struct Timing {
     initially_deferred: bool,
 }
 
-pub(super) fn constraints(sql: &str) -> Result<(Vec<String>, Vec<Timing>)> {
+#[derive(Default)]
+pub(super) struct Constraints {
+    pub checks: Vec<String>,
+    pub timing: Vec<Timing>,
+    pub extra: Vec<Value>,
+}
+
+pub(super) fn constraints(sql: &str) -> Result<Constraints> {
     let mut tokens = Tokens::new(sql);
-    let mut checks = Vec::new();
-    let mut timing = Vec::new();
+    let mut result = Constraints::default();
+    let Constraints {
+        checks,
+        timing,
+        extra,
+    } = &mut result;
+    let mut column = 0usize;
+    let mut target = "column";
+    let mut key = None;
     let mut depth = 0usize;
     let mut previous = (TK_EOF, TK_EOF);
     while let Some((kind, _)) = tokens.next()? {
@@ -255,7 +286,46 @@ pub(super) fn constraints(sql: &str) -> Result<(Vec<String>, Vec<Timing>)> {
                     .ok_or_else(|| invalid("unbalanced SQLite DDL"))?
             }
             _ if depth != 1 => {}
-            TK_CHECK => checks.push(tokens.fingerprint(true)?),
+            TK_COMMA => {
+                column += 1;
+                key = None;
+                target = "column";
+            }
+            TK_AS if tokens.peek()? == TK_LP => {
+                extra.push(json!({
+                    "generated_column": column,
+                    "expression_sha256": tokens.fingerprint(Fragment::Generated)?,
+                }));
+            }
+            TK_CHECK => {
+                target = "check";
+                checks.push(tokens.fingerprint(Fragment::Parenthesized)?);
+            }
+            TK_UNIQUE | TK_PRIMARY => {
+                target = if kind == TK_UNIQUE {
+                    "unique"
+                } else {
+                    "primary_key"
+                };
+                if kind == TK_PRIMARY && tokens.peek()? == TK_KEY {
+                    tokens.next_kind()?;
+                }
+                if tokens.peek()? == TK_LP {
+                    key = Some(tokens.fingerprint(Fragment::Parenthesized)?);
+                }
+            }
+            TK_NULL => target = "null",
+            TK_CONFLICT if previous.1 == TK_ON => {
+                let (_, policy) = tokens
+                    .next()?
+                    .ok_or_else(|| invalid("missing conflict policy"))?;
+                // A policy belongs to a particular constraint, even if several
+                // columns share the same set of policies.
+                extra.push(json!({
+                    "on_conflict":policy.to_ascii_uppercase(), "constraint":target,
+                    "column":key.is_none().then_some(column), "key_sha256":key,
+                }));
+            }
             TK_REFERENCES => timing.push(Timing::default()),
             // SQLite applies a defer clause to the most recent REFERENCES.
             // INITIALLY and DEFERRED alone can also be a column name and type.
@@ -272,17 +342,28 @@ pub(super) fn constraints(sql: &str) -> Result<(Vec<String>, Vec<Timing>)> {
             }
             _ => {}
         }
-        if checks.len() + timing.len() > MAX_CONSTRAINT_ENTRIES {
+        if checks.len() + timing.len() + extra.len() > MAX_CONSTRAINT_ENTRIES {
             return Err(invalid("too many index or constraint entries"));
         }
         previous = (previous.1, kind);
     }
     checks.sort_unstable();
-    Ok((checks, timing))
+    Ok(result)
+}
+
+pub(super) fn index(sql: &str) -> Result<String> {
+    // Skip the header. SQLite already supplies the index and table names.
+    let mut tokens = Tokens::new(sql);
+    while tokens.peek()? != TK_LP {
+        if tokens.next()?.is_none() {
+            return Err(invalid("missing SQLite index terms"));
+        }
+    }
+    tokens.fingerprint(Fragment::Index)
 }
 
 pub(super) fn fingerprint(sql: &str) -> Result<String> {
-    Tokens::new(sql).fingerprint(false)
+    Tokens::new(sql).fingerprint(Fragment::Statement)
 }
 
 // sqlite_schema stores CREATE TRIGGER <name> without an IF NOT EXISTS or

@@ -462,11 +462,16 @@ fn constraints(c: &Connection, table: &str) -> Result<Value> {
             result.push(Value::Array(fields));
         }
     }
-    let (checks, timing) = objects::table_constraints(c, table)?;
-    if result.len() + checks.len() > MAX_CONSTRAINT_ENTRIES {
+    let ddl::Constraints {
+        checks,
+        timing,
+        extra,
+    } = objects::table_constraints(c, table)?;
+    if result.len() + checks.len() + extra.len() > MAX_CONSTRAINT_ENTRIES {
         return Err(invalid("too many index or constraint entries"));
     }
     result.extend(checks.into_iter().map(|hash| json!({"check_sha256": hash})));
+    result.extend(extra);
     for key in foreign_keys(c, table, MAX_CONSTRAINT_ENTRIES - result.len(), timing)? {
         result.push(serde_json::to_value(key)?);
     }

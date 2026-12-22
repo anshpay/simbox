@@ -44,15 +44,29 @@ impl Budget {
     }
 }
 
-pub(super) fn table_constraints(
-    c: &Connection,
-    table: &str,
-) -> Result<(Vec<String>, Vec<ddl::Timing>)> {
-    c.query_row_and_then(
+pub(super) fn table_constraints(c: &Connection, table: &str) -> Result<ddl::Constraints> {
+    let mut budget = Budget::new();
+    let mut result = c.query_row_and_then(
         "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?",
         [table],
-        |row| ddl::constraints(Budget::new().text(row, 0)?),
-    )
+        |row| ddl::constraints(budget.text(row, 0)?),
+    )?;
+    let mut stmt = c.prepare(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='index' AND name IN (
+           SELECT i.name FROM pragma_index_list(?) i WHERE i.origin='c' AND
+             (i.partial OR EXISTS (SELECT 1 FROM pragma_index_xinfo(i.name) WHERE cid=-2))
+         )",
+    )?;
+    let mut rows = stmt.query([table])?;
+    let mut indexes = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let hash = ddl::index(budget.text(row, 1)?)?;
+        indexes.insert(row.get::<_, String>(0)?, hash);
+    }
+    for (name, hash) in indexes {
+        result.extra.push(json!({"index":name, "ddl_sha256":hash}));
+    }
+    Ok(result)
 }
 
 #[derive(PartialEq, Serialize)]
