@@ -149,7 +149,12 @@ fn quick_boot_keeps_checkpoint_accepted_by_peer_before_sync_failure() {
     assert!(source.get_ref().unwrap().is::<cow::DurabilityUnconfirmed>());
     let tag = SafeSegment::new("retained").unwrap();
     driver
-        .quick_boot_pin(&avd, &tag, Instant::now() + req.timeout)
+        .quick_boot_pin(
+            &avd,
+            &tag,
+            L1Digest::Normalized,
+            Instant::now() + req.timeout,
+        )
         .unwrap();
 }
 
@@ -158,12 +163,13 @@ fn restore_with_writes(writes: &[(&'static str, &str, usize)], expect_load: bool
         .iter()
         .map(|&(disk, file, at)| ("paired", disk, file, at))
         .collect();
-    restore_chain_with_writes(&writes, false, expect_load);
+    restore_chain_with_writes(&writes, false, L1Digest::Normalized, expect_load);
 }
 
 fn restore_chain_with_writes(
     writes: &[(&'static str, &'static str, &str, usize)],
     chained: bool,
+    mode: L1Digest,
     expect_load: bool,
 ) {
     let tmp = tempfile::tempdir().unwrap();
@@ -230,9 +236,26 @@ fn restore_chain_with_writes(
         state: "device".into(),
     };
     let deadline = Instant::now() + Duration::from_secs(5);
+    if mode == L1Digest::Legacy {
+        let path = avd.join("cache.img.qcow2");
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(&[0x80], (5 * CLUSTER) as u64).unwrap();
+    }
     let pin = driver
-        .quick_boot_pin(&avd, &seg("paired"), deadline)
+        .quick_boot_pin(&avd, &seg("paired"), mode, deadline)
         .unwrap();
+    if mode == L1Digest::Legacy {
+        // v0.4.1 digest for this saved cache mapping with L1 COPIED set.
+        assert_eq!(
+            pin.payloads[&SafeRelPath::new("avd/cache.img.qcow2").unwrap()].to_string(),
+            "84d06f8952b04666aaa7f398798f206f997d4753b45959de6414f736116c925c"
+        );
+        let normalized = driver
+            .quick_boot_pin(&avd, &seg("paired"), L1Digest::Normalized, deadline)
+            .unwrap();
+        assert_ne!(normalized.payloads, pin.payloads);
+        assert_ne!(normalized.qb_payload_sha256, pin.qb_payload_sha256);
+    }
     WRITES.set(
         writes
             .iter()
@@ -262,6 +285,17 @@ fn restore_chain_with_writes(
         assert!(!error.requires_reconciliation());
     }
     assert_no_console_connection(listener);
+}
+
+#[test]
+fn quick_boot_restores_legacy_l1_pin() {
+    restore_chain_with_writes(&[], false, L1Digest::Legacy, true);
+}
+
+#[test]
+fn quick_boot_rejects_changed_legacy_payload() {
+    let saved = ("paired", "cache.img", "cache.img.qcow2", 7 * CLUSTER);
+    restore_chain_with_writes(&[saved], false, L1Digest::Legacy, false);
 }
 
 #[test]
@@ -393,6 +427,6 @@ fn child_rehash_rechecks_parent_mappings_across_the_entire_chain() {
             cluster * CLUSTER,
         )
     };
-    restore_chain_with_writes(&[live, parent_write(9)], true, true);
-    restore_chain_with_writes(&[live, parent_write(12)], true, false);
+    restore_chain_with_writes(&[live, parent_write(9)], true, L1Digest::Normalized, true);
+    restore_chain_with_writes(&[live, parent_write(12)], true, L1Digest::Normalized, false);
 }

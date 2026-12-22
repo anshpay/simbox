@@ -44,6 +44,7 @@ use super::*;
 use crate::cow;
 
 mod qcow2;
+use qcow2::L1Digest;
 #[cfg(test)]
 mod quick_boot_tests;
 
@@ -2164,6 +2165,7 @@ impl AndroidDriver {
         &self,
         avd_dir: &Path,
         tag: &SafeSegment,
+        mode: L1Digest,
         deadline: Instant,
     ) -> DriverResult<QuickBootPin> {
         let (image, avd, pairs) = self.checkpoint_image(avd_dir)?;
@@ -2238,6 +2240,7 @@ impl AndroidDriver {
                     base.try_clone()?,
                     before.clone(),
                     current,
+                    mode,
                     deadline,
                 )?;
                 let name = path
@@ -2263,7 +2266,7 @@ impl AndroidDriver {
             agg.update(digest.to_string().as_bytes());
             agg.update(b"\n");
         }
-        qcow2::verify_pairs(&avd, &mut retained, deadline)?;
+        qcow2::verify_pairs(&avd, &mut retained, mode, deadline)?;
         Ok(QuickBootPin {
             qb_tag: tag.clone(),
             qb_image_sha256,
@@ -2602,7 +2605,7 @@ impl AndroidDriver {
         let result = saved.and_then(|_| {
             check_owner()?;
             let pin = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
-                self.quick_boot_pin(&avd_dir, &tag, deadline)
+                self.quick_boot_pin(&avd_dir, &tag, L1Digest::Normalized, deadline)
             })?;
             check_owner()?;
             self.publish_quick_boot(store, req, dev, pin)
@@ -2740,13 +2743,24 @@ impl AndroidDriver {
             .bind_console(adb, dev, deadline)
             .map_err(Self::before_quick_boot_effect)?;
         let actual = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
-            self.quick_boot_pin(&avd_dir, &pin.qb_tag, deadline)
-                .map_err(|mut e| {
-                    if e.code != DriverErrorCode::Timeout {
-                        e.code = DriverErrorCode::InvalidArtifact;
-                    }
-                    e
-                })
+            let read = |mode| {
+                self.quick_boot_pin(&avd_dir, &pin.qb_tag, mode, deadline)
+                    .map_err(|mut e| {
+                        if e.code != DriverErrorCode::Timeout {
+                            e.code = DriverErrorCode::InvalidArtifact;
+                        }
+                        e
+                    })
+            };
+            let actual = read(L1Digest::Normalized)?;
+            // v0.4.1 pinned raw L1 entries. Retry the entire pin while still paused.
+            if actual.qb_image_sha256 == pin.qb_image_sha256
+                && (actual.qb_payload_sha256 != pin.qb_payload_sha256
+                    || actual.payloads != pin.payloads)
+            {
+                return read(L1Digest::Legacy);
+            }
+            Ok(actual)
         })?;
         if actual.qb_image_sha256 != pin.qb_image_sha256 {
             return Err(err(

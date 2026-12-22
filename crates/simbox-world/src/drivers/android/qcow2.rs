@@ -284,8 +284,20 @@ fn clear_copied(table: &mut [u8]) -> DriverResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum L1Digest {
+    Normalized,
+    Legacy,
+}
+
 impl Snapshot {
-    fn hash(&self, r: &Reader<'_>, h: &Header, hash: &mut Sha256) -> DriverResult<()> {
+    fn hash(
+        &self,
+        r: &Reader<'_>,
+        h: &Header,
+        hash: &mut Sha256,
+        mode: L1Digest,
+    ) -> DriverResult<()> {
         h.check_cluster(self.l1)?;
         let coverage = h.cluster * (h.cluster / 8);
         // VM state may occupy mappings beyond the guest disk (Android stores
@@ -309,13 +321,16 @@ impl Snapshot {
         for at in (0..bytes).step_by(l1.len()) {
             let n = (bytes - at).min(h.cluster) as usize;
             r.read(self.l1 + at, &mut l1[..n])?;
-            clear_copied(&mut l1[..n])?;
+            if mode == L1Digest::Normalized {
+                clear_copied(&mut l1[..n])?;
+            }
             hash.update(&l1[..n]);
             for &entry in l1[..n].as_chunks::<8>().0 {
-                let off = u64::from_be_bytes(entry);
-                if off == 0 {
+                let pointer = u64::from_be_bytes(entry);
+                if pointer == 0 {
                     continue;
                 }
+                let off = pointer & !COPIED;
                 h.check_cluster(off)?;
                 r.read(off, &mut l2)?;
                 clear_copied(&mut l2)?;
@@ -356,6 +371,7 @@ impl PinnedPair {
         base: File,
         base_meta: Metadata,
         tag: &SafeSegment,
+        mode: L1Digest,
         deadline: Instant,
     ) -> DriverResult<Self> {
         let name = path
@@ -366,7 +382,7 @@ impl PinnedPair {
         let overlay = cow::regular(avd, overlay_name.as_ref())?;
         let backing = Reader::new(&base, deadline)?;
         let (digest, overlay_meta) = stable_digest(&overlay, deadline, |reader| {
-            snapshot_digest(reader, &backing, path, tag)
+            snapshot_digest(reader, &backing, path, tag, mode)
         })?;
         Ok(Self {
             path: path.to_owned(),
@@ -407,6 +423,7 @@ fn changed(file: &File, before: &Metadata) -> DriverResult<bool> {
 pub(super) fn verify_pairs(
     avd: &File,
     pairs: &mut [(&SafeSegment, PinnedPair)],
+    mode: L1Digest,
     deadline: Instant,
 ) -> DriverResult<()> {
     for pass in 0..=MAX_PIN_PASSES {
@@ -427,7 +444,7 @@ pub(super) fn verify_pairs(
         for (tag, pair) in dirty {
             let backing = Reader::new(&pair.base, deadline)?;
             let overlay = Reader::new(&pair.overlay, deadline)?;
-            if snapshot_digest(&overlay, &backing, &pair.path, tag)? != pair.digest {
+            if snapshot_digest(&overlay, &backing, &pair.path, tag, mode)? != pair.digest {
                 return Err(invalid());
             }
             // A write during this read must trigger another pass too.
@@ -471,6 +488,7 @@ fn snapshot_digest(
     backing: &Reader<'_>,
     path: &Path,
     tag: &SafeSegment,
+    mode: L1Digest,
 ) -> DriverResult<Sha256Digest> {
     let h = r.header(Some(path))?;
     let mut magic = [0; 4];
@@ -499,7 +517,7 @@ fn snapshot_digest(
         BackingFormat::Raw => 0,
         BackingFormat::Qcow2 => 1,
     }]);
-    snapshot.hash(r, &h, &mut hash)?;
+    snapshot.hash(r, &h, &mut hash, mode)?;
     #[cfg(test)]
     super::quick_boot_tests::after_saved_read(tag, path);
     Ok(Sha256Digest::from_bytes(hash.finalize().into()))
@@ -535,7 +553,7 @@ mod tests {
             vm_size: 0,
         };
         let mut hash = Sha256::new();
-        snapshot.hash(&reader, &header, &mut hash)?;
+        snapshot.hash(&reader, &header, &mut hash, L1Digest::Normalized)?;
         Ok(Sha256Digest::from_bytes(hash.finalize().into()))
     }
 
