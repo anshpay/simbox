@@ -312,11 +312,12 @@ def inspect_setup(
         later = "checked once the engine is installed"
         target = resolve_setup_target(options.device, ())
         free_gb = estimate_runtime_min_free_gb(target.runtime_build, conservative=True)
-        parts = (
-            f"will check whether {options.xcode_source} is needed"
-            if options.xcode_source
-            else "older x86sim versions may need Xcode.xip (free Apple account)"
-        )
+        if options.xcode_source:
+            parts = f"will check whether {options.xcode_source} is needed"
+        elif target.preset and target.preset.requires_3d_model:
+            parts = "this device needs Xcode.xip (free Apple account)"
+        else:
+            parts = "older x86sim versions may need Xcode.xip (free Apple account)"
         steps = [
             SetupStep("host", "Linux host", StepState.DONE, host_note),
             SetupStep("engine", "Simulator engine", StepState.TODO, "x86sim from GitHub"),
