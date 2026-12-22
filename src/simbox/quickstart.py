@@ -204,10 +204,13 @@ def resolve_setup_target(requested: str | None, devices: Sequence[X86SimDevice])
 
     preset = resolve_native_device_preset(requested)
     if preset is None:
-        raise HostCheckError(
-            f"Unknown device {requested!r}",
-            hint="Try iphone, ipad, watch, tv, vision, or any name from 'simbox native presets'.",
-        )
+        hint = "Try iphone, ipad, watch, tv, vision, or any name from 'simbox native presets'."
+        if requested.strip().lower() == "android":
+            hint += (
+                " For Android, use 'simbox verify --platform android --backend android "
+                "--app ./app.apk' with two eligible nodes."
+            )
+        raise HostCheckError(f"Unknown device {requested!r}", hint=hint)
     same_model = next((d for d in devices if d.model == preset.model), None)
     if same_model is not None:
         return _existing(same_model)
@@ -235,7 +238,7 @@ def _apple_parts_step(
     if _APPLE_PARTS_CHECK not in readiness.missing_assets:
         needs_model = target.preset is not None and target.preset.requires_3d_model is not None
         if not needs_model or native.duo_readiness(resolve_url=False).v68_usdz_present:
-            return SetupStep(key, title, StepState.DONE, "extracted from your Xcode")
+            return SetupStep(key, title, StepState.DONE, "no extraction needed")
         missing = f"{target.model} also needs its 3D hinge model"
     if xcode_source is not None:
         return SetupStep(key, title, StepState.TODO, f"{missing}; will use {xcode_source}")
@@ -282,7 +285,7 @@ def _runtime_step(
             return SetupStep(key, title, StepState.DONE, f"{build} installed")
         size_gb = entry.size_gb
     free_gb = estimate_runtime_min_free_gb(build, size_gb=size_gb, conservative=size_gb is None)
-    download = f"{size_gb:g} GB download, " if size_gb else ""
+    download = f"{size_gb:g} GB download, " if size_gb else "multi-GB download, "
     return SetupStep(
         key, title, StepState.TODO, f"{build}: {download}{free_gb:g} GB free disk while unpacking"
     )
@@ -307,21 +310,28 @@ def inspect_setup(
     engine = get_x86sim_status(paths)
     if not engine.installed:
         later = "checked once the engine is installed"
-        # An existing device name cannot be looked up yet, so only validate friendly names.
-        requested = options.device
-        if requested is not None and resolve_native_device_preset(requested) is None:
-            target = SetupTarget(requested, requested, None, exists=False)
-        else:
-            target = resolve_setup_target(requested, ())
+        target = resolve_setup_target(options.device, ())
+        free_gb = estimate_runtime_min_free_gb(target.runtime_build, conservative=True)
+        parts = (
+            f"will check whether {options.xcode_source} is needed"
+            if options.xcode_source
+            else "older x86sim versions may need Xcode.xip (free Apple account)"
+        )
         steps = [
             SetupStep("host", "Linux host", StepState.DONE, host_note),
             SetupStep("engine", "Simulator engine", StepState.TODO, "x86sim from GitHub"),
-            SetupStep("apple-parts", "Apple simulator parts", StepState.PENDING, later),
-            SetupStep("runtime", "Apple runtime", StepState.PENDING, later),
+            SetupStep("apple-parts", "Apple simulator parts", StepState.PENDING, parts),
+            SetupStep(
+                "runtime",
+                "Apple runtime",
+                StepState.PENDING,
+                f"multi-GB download, allow {free_gb:g} GB free while unpacking",
+            ),
             SetupStep("device", "Simulator", StepState.PENDING, later),
         ]
         if options.dev_tools:
-            steps.insert(3, SetupStep("dev-tools", "App build tools", StepState.PENDING, later))
+            sdk = "a new iOS SDK needs Xcode.xip from Apple (free Apple account)"
+            steps.insert(3, SetupStep("dev-tools", "App build tools", StepState.PENDING, sdk))
         return SetupPlan(target, tuple(steps))
 
     readiness = native.status(no_aot=True)

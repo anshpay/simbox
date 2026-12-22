@@ -282,6 +282,18 @@ class TestSetup:
             assert main(["setup"]) == expected_rc
             assert bool(machine.calls) is (expected_rc == 0)
 
+    @pytest.mark.parametrize("target", ["android", "toaster"])
+    def test_unknown_target_refused_before_install(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], target: str
+    ) -> None:
+        machine.engine = False
+        assert main(["setup", target, "--yes"]) == 1
+        assert machine.calls == []
+        error = capsys.readouterr().err
+        assert "simbox native presets" in error
+        if target == "android":
+            assert "simbox verify --platform android" in error
+
     def test_dry_run_changes_nothing(
         self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
     ) -> None:

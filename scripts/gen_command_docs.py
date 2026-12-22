@@ -45,6 +45,10 @@ boundary, `2` invalid input or execution error.
 
 ### simbox mcp
 
+For Claude Code with the platform wheel, run `claude mcp add simbox -- simbox mcp`.
+If the client lacks `~/.local/bin` on `PATH` (exit 127), use the absolute path
+after `--`, for example `claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
+
 Start the built-in stdio MCP server (newline-delimited JSON-RPC 2.0) for Claude Code, Codex,
 Cursor, Windsurf, Gemini, or any local MCP client. Only connect trusted local clients — tools
 execute trusted local commands with your user permissions.

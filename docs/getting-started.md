@@ -72,6 +72,14 @@ Use the following examples if the platform wheel provides `simbox mcp`. For a Py
 }
 ```
 
+**For Claude Code**
+
+```bash
+claude mcp add simbox -- simbox mcp
+```
+
+If your MCP client lacks `~/.local/bin` on `PATH` (exit 127), use the absolute path printed by `command -v simbox` as the JSON `command` or after `--`. For example, run `claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
+
 **For Codex CLI (uses TOML config):**
 
 ```bash
@@ -155,20 +163,20 @@ Ready for a real cross-machine comparison? Follow [Build once on a Mac and compa
 
 ## Optional Linux simulator setup
 
-Follow these steps if you want a local iPhone simulator on a Linux desktop. Plan for two large downloads: Xcode and Apple's iOS runtime.
+Follow these steps if you want a local iPhone simulator on a Linux desktop. Allow for a large iOS runtime download and, if needed, a separate Xcode download.
 
 > **Read this first.** Apple's terms limit Xcode, its SDKs, and its simulators to Apple computers running macOS, even for local testing. Breaking them can put your app and your team's developer membership at risk. See [Apple licensing risks](../NOTICE.md#apple-licensing-risks).
 
 ### 1. Check what you need
 
 - **CPU:** 64-bit Intel or AMD Linux machine (ARM64 Linux cannot run `x86sim`; use a [macOS VM](macos-vms.md) instead).
-- **Disk:** About 40 GB free for iOS (~13 GB each for Apple Watch or Apple TV).
+- **Disk:** Allow 45 GB free for iOS (~13 GB each for Apple Watch or Apple TV).
 - **Memory:** At least 3 GB free RAM per running simulator.
 - **GPU:** Any NVIDIA, AMD, or Intel GPU with Vulkan drivers is strongly recommended (otherwise rendering falls back to CPU).
 
-### 2. Download Xcode
+### 2. Download Xcode if needed
 
-Apple's simulator runtimes need a few files that only ship inside Xcode. Simbox does not bundle them, so you supply your own copy:
+Recent x86sim versions can boot without Xcode. Follow these steps if setup requests Apple simulator parts or you need the iOS SDK for `simbox setup --dev`.
 
 1. Sign in at <https://developer.apple.com/download/all/> (a free Apple ID works).
 2. Download **Xcode 27** as a `.xip` file. Leave it packed — Simbox extracts what it needs.
@@ -189,7 +197,7 @@ Then run setup for real:
 simbox setup
 ```
 
-Simbox shows the plan and asks before downloading. It checks your host, installs the SHA-256-verified [x86sim](https://github.com/x86sim/x86sim) engine, extracts the needed parts from your Xcode archive, fetches the iOS runtime, and creates a simulator named `iphone`.
+Simbox shows the plan and asks before downloading. It checks your host, installs the SHA-256-verified [x86sim](https://github.com/x86sim/x86sim) engine, extracts any required parts from your Xcode archive, fetches the iOS runtime, and creates a simulator named `iphone`.
 
 If setup stops halfway, fix the issue and run `simbox setup` again — finished steps are skipped automatically.
 

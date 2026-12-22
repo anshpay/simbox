@@ -81,6 +81,14 @@ Use the following examples if the platform wheel provides `simbox mcp`. For a Py
 }
 ```
 
+**For Claude Code**
+
+```bash
+claude mcp add simbox -- simbox mcp
+```
+
+If your MCP client lacks `~/.local/bin` on `PATH` (exit 127), use the absolute path printed by `command -v simbox` as the JSON `command` or after `--`. For example, run `claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
+
 **For Codex CLI (uses TOML config):**
 
 ```bash
@@ -242,15 +250,17 @@ Check [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PA
 
 ## Optional Linux simulator setup
 
-On a 64-bit Intel or AMD Linux machine (about 40 GB free disk for iOS, Vulkan GPU recommended with automatic CPU fallback, plus your own `Xcode.xip` from [Apple's downloads](https://developer.apple.com/download/all/)):
+On a 64-bit Intel or AMD Linux machine (allow 45 GB free disk for iOS, Vulkan GPU recommended with automatic CPU fallback):
 
 ```bash
-simbox setup --xcode ~/Downloads/Xcode.xip   # installs only what is missing; asks first
+simbox setup                                 # installs only what is missing; asks first
 simbox start                                 # starts your iPhone simulator
 simbox open                                  # opens the simulator window
 ```
 
 `simbox setup` is resumable — run it again anytime if it stops halfway. Run `simbox status` whenever you want to see what is installed and what to do next. On ARM64 Linux, use a [macOS VM](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) instead.
+
+Recent x86sim versions can boot without Xcode. If setup requests Apple simulator parts or you need the iOS SDK for `simbox setup --dev`, download `Xcode.xip` from [Apple](https://developer.apple.com/download/all/) with a free Apple account and leave it in `~/Downloads`.
 
 **Create and run a SwiftUI app on Linux:**
 

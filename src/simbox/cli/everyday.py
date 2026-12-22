@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import shlex
 import sys
 import threading
 import time
@@ -361,6 +362,10 @@ def _handle_run(
         print_json({"ok": True, "device": device.name, "output": output})
     else:
         print_output(output or f"Running on {device.name}")
+        print(
+            "View in a browser: simbox native serve start --listen 127.0.0.1:7380 "
+            f"--phone {shlex.quote(device.name)}"
+        )
     return 0
 
 

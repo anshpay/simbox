@@ -145,6 +145,10 @@ the driver can confirm that all effects have cleared.
 
 ## Agents and limits
 
+For Claude Code with the platform wheel, run `claude mcp add simbox -- simbox mcp`.
+If the client lacks `~/.local/bin` on `PATH` (exit 127), use the absolute path
+after `--`, for example `claude mcp add simbox -- "$HOME/.local/bin/simbox" mcp`.
+
 Launch `simbox-v2 mcp` over stdio. Send newline-delimited JSON-RPC 2.0 messages. Use `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The server exposes `simbox_discover`, `simbox_diff`, `simbox_verify`, `simbox_equiv`, `simbox_shrink` and `simbox_bisect`. Use `world_snap` and `world_fork` for snapshot storage. Arguments use snake_case names and command arrays.
 
 Each MCP connection can hold one recording proxy. Call `fault_arm` with `upstream` and any combination of `seed`, `epoch_ms`, `method`, `count` and `path_prefix`. Route the client to the returned `proxy`. Use `clock_advance` with the current `expected_ms` and positive `millis`. A stale request leaves the clock unchanged. Inspect `fault_events` after an optional `cursor`. Match response and fault events by request ID. After requests finish, `fault_replay` switches to a new offline endpoint backed by the recorded exchanges. Call `fault_stop` to release the proxy. Disconnecting also stops it.

@@ -631,9 +631,7 @@ class LinuxX86SimDriver:
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
-                warnings=(
-                    "x86sim binary is not installed; run 'simbox native setup' to enable it.",
-                ),
+                warnings=("x86sim binary is not installed; run 'simbox setup' to enable it.",),
                 probed_at=probed_at,
             )
 
@@ -718,7 +716,7 @@ class LinuxX86SimDriver:
             if not any("no runtimes" in w.lower() for w in warnings):
                 warnings.append(
                     "No x86sim runtimes are downloaded; run 'simbox native runtime fetch <build>' "
-                    "or 'simbox native setup'."
+                    "or 'simbox setup'."
                 )
 
         gpu_available = False

@@ -56,7 +56,7 @@ Pause background writers and close same-process SQLite handles before running `s
 
 ### Setup is waiting for "Apple simulator parts"
 
-Download `Xcode.xip` as shown in [Getting started](getting-started.md#2-download-xcode), then point setup at it:
+Download `Xcode.xip` as shown in [Getting started](getting-started.md#2-download-xcode-if-needed), then point setup at it:
 
 ```bash
 simbox setup --xcode /path/to/Xcode.xip
