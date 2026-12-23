@@ -187,14 +187,20 @@ fn at_line(index: usize, error: &Error) -> Error {
 }
 
 fn check_text(text: &str) -> Result<()> {
-    // Quotes and backslashes are printable but would be escaped, as would an accent that
-    // does not follow a letter.
-    let plain = format!("a{}", text.replace(['"', '\'', '\\'], ""));
-    let is_printable = plain.escape_debug().eq(plain.chars());
-    if text.is_empty() || text.chars().count() > MAX_TEXT || !is_printable {
+    if text.is_empty() || text.chars().count() > MAX_TEXT || !text.chars().all(is_printable) {
         return Err(invalid("a text value is empty, too long or not printable"));
     }
     Ok(())
+}
+
+/// Asks about one character at a time, because Rust versions differ on accents within a text.
+fn is_printable(c: char) -> bool {
+    match c {
+        '"' | '\'' | '\\' => true,
+        // Accents that join the letter before them. U+034F is among them but shows nothing.
+        '\u{300}'..='\u{36f}' => c != '\u{34f}',
+        _ => c.escape_debug().eq([c]),
+    }
 }
 
 fn check_id(id: &str, digits: usize) -> Result<()> {
@@ -422,6 +428,7 @@ mod tests {
             ("Example Phone", "", "text value"),
             ("Example Phone", "a\\nb", "text value"),
             ("Example Phone", "a\\u200bb", "text value"),
+            ("Example Phone", "a\\u034fb", "text value"),
             (
                 "{\"type\":\"lifecycle\",\"event\":\"pause\"}",
                 "{\"type\":\"fact\",\"name\":\"os_version\",\"value\":\"15\"}",
