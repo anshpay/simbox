@@ -7,8 +7,10 @@ import math
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,13 +39,14 @@ def _still(
     seconds: float = 10.0,
     gravity: float = 9.81,
     turning: float = 0.01,
+    steady: float = 0.0,
 ) -> list[dict[str, Any]]:
     """One held-still step. Readings alternate around the average, so the noise is exact."""
     samples = []
     for index in range(count):
         time = round(index * seconds * 1e9 / (count - 1))
         offset = noise if index % 2 else -noise
-        turn = turning if index % 2 else -turning
+        turn = steady + (turning if index % 2 else -turning)
         for sensor, z in (("accelerometer", gravity + offset), ("gyroscope", turn)):
             samples.append({"type": "sample", "sensor": sensor, "t": time, "v": [0.0, 0.0, z]})
     return samples
@@ -243,27 +246,38 @@ def test_held_still_readings(
 
 
 @pytest.mark.parametrize(
-    ("noise", "turning", "moved"),
+    ("noise", "turning", "steady", "moved"),
     [
         # A real phone left on a table, then the same phone touched during the step.
-        (0.027, 0.0028, False),
-        (0.296, 0.191, True),
-        (0.027, 0.191, True),
-        (0.296, 0.0028, True),
+        (0.027, 0.0028, 0.0, False),
+        (0.296, 0.191, 0.0, True),
+        (0.027, 0.191, 0.0, True),
+        (0.296, 0.0028, 0.0, True),
+        # A gyroscope at rest that reads a little off zero, then a phone that turns steadily.
+        (0.027, 0.0028, 0.05, False),
+        (0.027, 0.0028, 0.3, True),
     ],
 )
-def test_a_real_device_that_moved_is_not_compared(
-    noise: float, turning: float, moved: bool
+def test_a_real_device_that_moved_is_compared_only_on_speed(
+    noise: float, turning: float, steady: float, moved: bool
 ) -> None:
-    phone = _step("still", _still(noise=noise, turning=turning))
-    # The simulator's own faults must not turn this into a difference either.
-    for simulator in (_still(), _still(noise=0.0, turning=0.0), _still(count=3)):
+    phone = _step("still", _still(noise=noise, turning=turning, steady=steady))
+    speeds = {"Accelerometer speed, held still", "Gyroscope speed, held still"}
+    noises = {"Accelerometer noise, held still", "Gyroscope noise, held still"}
+    for simulator, speed, gravity, noisy in (
+        (_still(), "matched", "matched", "matched"),
+        (_still(noise=0.0, turning=0.0), "matched", "matched", "differed"),
+        ([], "differed", "not tested", "not tested"),
+    ):
         rows = _rows({"motion": phone}, {"motion": _step("still", simulator)})
-        found = [row for item, row in rows.items() if "held still" in item or "gravity" in item]
-        assert len(found) == 5
-        for row in found:
-            assert ("real device moved" in (row.note or "")) == moved
-            assert not moved or (row.result == "not tested" and "record again" in row.note)
+        assert {rows[item].result for item in speeds} == {speed}
+        if moved:
+            gravity = noisy = "not tested"
+        assert rows["Strength of gravity"].result == gravity
+        assert {rows[item].result for item in noises} == {noisy}
+        for item in noises | {"Strength of gravity"}:
+            told = "real device moved; leave it flat" in (rows[item].note or "")
+            assert told == (moved and bool(simulator))
 
 
 def test_a_speed_difference_says_what_was_asked_for() -> None:
@@ -430,18 +444,27 @@ printf '%s\n' "$*" >>"$FAKE/log"
 shift 2
 case "$*" in
     get-state) echo "${FAKE_STATE:-device}" ;;
-    "install -r "*) echo "Failure [${FAKE_INSTALL:-}]"; [ -z "${FAKE_INSTALL:-}" ] ;;
-    *"--es auto "*) for last; do :; done; echo "$last" >"$FAKE/opened" ;;
+    "install -r "*) echo "Failure [${FAKE_INSTALL:-}]"; [ -z "${FAKE_INSTALL:-}" ] || exit 1 ;;
+    *"am get-current-user") echo "${FAKE_USER-0}" ;;
+    *"am force-stop --user 0 org.example.simboxparity") rm -f "$FAKE/running" ;;
+    *"am start"*) [ -z "${FAKE_MISSING:-}" ] || {
+        printf 'Error type 3\nError: Activity class {x} does not exist.\n' >&2
+        exit "$FAKE_MISSING"; } ;;
+esac
+case "$*" in
+    *"--es auto "*) [ ! -e "$FAKE/running" ] || exit 0  # A running app ignores a new request.
+        for last; do :; done; echo "$last" >"$FAKE/opened" ;;
     *"keyevent KEYCODE_HOME") [ ! -e "$FAKE/opened" ] || mv "$FAKE/opened" "$FAKE/left" ;;
     *"am start"*) [ -z "${FAKE_REFUSED:-}" ] || { printf "$FAKE_REFUSED"; exit 1; }
         echo "${FAKE_START:-Status: ok}"
         # Like the app, record only after it was opened, left and opened again.
         [ ! -e "$FAKE/left" ] || [ ! -e "$FAKE/template" ] ||
             sed "s/TOKEN/$(cat "$FAKE/left")/" "$FAKE/template" >"$FAKE/auto.jsonl" ;;
-    *"run-as org.example.simboxparity dd if=files/"*)
-        name=${6#if=files/}
+    *"run-as org.example.simboxparity --user 0 dd if=files/"*)
+        [ -z "${FAKE_FETCH:-}" ] || { echo $$ >"$FAKE/pid"; eval "exec $FAKE_FETCH"; }
+        name=${8#if=files/}
         [ -e "$FAKE/$name" ] || { echo "dd: files/$name: No such file or directory" >&2; exit 1; }
-        dd if="$FAKE/$name" "$7" "$8" ;;
+        dd if="$FAKE/$name" "$9" "${10}" ;;
 esac
 """
 
@@ -463,11 +486,13 @@ def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_automatic_run_saves_its_own_recording(phone: Path, tmp_path: Path) -> None:
     (phone / "template").write_bytes(_encode(_lines(id="TOKEN")))
+    (phone / "running").touch()
     output = tmp_path / "phone.jsonl"
     assert main(["run", str(output), "--serial", "phone-1"]) == 0
     assert output.read_bytes() == (phone / "auto.jsonl").read_bytes()
     log = (phone / "log").read_text().splitlines()
-    assert "input keyevent KEYCODE_HOME" in log[3]
+    assert "input keyevent KEYCODE_HOME" in log[4]
+    assert all("--user 0" in line for line in log if "am start" in line or "run-as" in line)
     assert all(line.startswith("-s phone-1 ") for line in log)
     assert not list(tmp_path.glob(".parity-*"))
 
@@ -487,11 +512,11 @@ def test_waiting_for_a_recording_stops_on_time(
         nonlocal now
         now += seconds
 
-    def hang(_device: object, *args: str, timeout: float = 30) -> tuple[int, bytes, str]:
+    def hang(_device: object, *args: str, timeout: float = 30) -> tuple[int, bytes, bytes]:
         if "run-as" in args:
             pass_time(timeout)
             raise ParityError("no answer")
-        return 0, b"", ""
+        return 0, b"0" if "get-current-user" in args else b"", b""
 
     device = TOOL["Android"]("phone-1")
     monkeypatch.setattr(TOOL["time"], "monotonic", lambda: now)
@@ -574,6 +599,12 @@ def test_phone_problems_are_explained(
     monkeypatch.setattr(TOOL["Android"], "record", lambda self: self.open_app())
     assert main([*run, "phone-1"]) == 2
     assert "install it first" in capsys.readouterr().err
+    monkeypatch.delenv("FAKE_START")
+    for code in "01":
+        monkeypatch.setenv("FAKE_MISSING", code)
+        assert main([*run, "phone-1"]) == 2
+        assert "install it first" in capsys.readouterr().err
+    monkeypatch.delenv("FAKE_MISSING")
     # A phone printed only this first line while Android was restarting.
     request = "Starting: Intent { cmp=org.example.simboxparity/.Probe (has extras) }\\n"
     for reason, shown in (
@@ -591,6 +622,76 @@ def test_phone_problems_are_explained(
     assert main([*run, "phone-2"]) == 2
     assert "phone-2 is not connected" in capsys.readouterr().err
     assert main([*run, "id;x"]) == 2
+
+
+def test_only_the_main_user_is_used(
+    phone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (phone / "recording.jsonl").write_bytes(_encode(_lines()))
+    app, output = tmp_path / "app.apk", tmp_path / "out.jsonl"
+    app.touch()
+    for user, problem in (("10", "switch to the main user"), ("", "not ready: no reason given")):
+        monkeypatch.setenv("FAKE_USER", user)
+        for command in (["install", str(app)], ["run", str(output)], ["save", str(output)]):
+            assert main([*command, "--serial", "phone-1"]) == 2
+            assert problem in capsys.readouterr().err
+    assert not output.exists()
+    log = (phone / "log").read_text()
+    assert not any(command in log for command in ("install", "am start", "force-stop", "run-as"))
+
+
+@pytest.mark.parametrize("stream", ["", " >&2"])
+def test_adb_is_stopped_when_it_sends_too_much(
+    phone: Path, monkeypatch: pytest.MonkeyPatch, stream: str
+) -> None:
+    device = TOOL["Android"]("phone-1")
+    # It keeps the stream open after 20 MiB, so only the limit can end this early.
+    flood = "head -c 20971520 /dev/zero"
+    monkeypatch.setenv("FAKE_FETCH", f"sh -c 'echo $$ >$FAKE/pid; {flood}; exec sleep 30'{stream}")
+    started = time.monotonic()
+    with pytest.raises(ParityError, match="far more than expected"):
+        device.fetch("recording.jsonl", timeout=20)
+    assert time.monotonic() - started < 15
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((phone / "pid").read_text()), 0)
+
+
+def test_stopping_with_ctrl_c_is_quiet(phone: Path, tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    output.mkdir()
+    # A test run in the background ignores Ctrl-C, and its children would too.
+    code = "import runpy, signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); "
+    code += "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')"
+    command = [sys.executable, "-c", code, str(EXAMPLE / "parity.py"), "save"]
+    command += [str(output / "walk.jsonl"), "--serial", "phone-1"]
+    env = {**os.environ, "PATH": f"{phone}:/usr/bin:/bin", "FAKE_FETCH": "sleep 60"}
+    with subprocess.Popen(command, env=env, stdout=-1, stderr=-1) as tool:
+        pid = phone / "pid"
+        deadline = time.monotonic() + 30
+        while not (pid.exists() and pid.read_text().endswith("\n")):
+            assert tool.poll() is None and time.monotonic() < deadline
+            tool.poll()
+        tool.send_signal(signal.SIGINT)
+        assert tool.communicate(timeout=30) == (b"", b"")
+    assert tool.returncode == 130
+    assert not list(output.iterdir())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+def test_ctrl_c_while_saving_leaves_no_file(
+    phone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (phone / "recording.jsonl").write_bytes(_encode(_lines()))
+    folder = tmp_path / "out"
+    folder.mkdir()
+
+    def interrupt(_descriptor: int) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TOOL["os"], "fsync", interrupt)
+    assert main(["save", str(folder / "walk.jsonl"), "--serial", "phone-1"]) == 130
+    assert not list(folder.iterdir())
 
 
 def test_the_build_script_reads_its_settings(tmp_path: Path) -> None:

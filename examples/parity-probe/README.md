@@ -28,6 +28,7 @@ GNU coreutils.
 
 You need Python 3.12+, `adb`, Java, `zip` and an Android SDK with `platforms;android-35` and
 `build-tools;35.0.0`. The phone needs Android 8 or later, USB debugging on and its screen unlocked.
+If it has several users, switch to the main one.
 
 ```bash
 export ANDROID_HOME=~/Android/Sdk
