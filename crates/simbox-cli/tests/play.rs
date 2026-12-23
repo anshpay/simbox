@@ -78,5 +78,7 @@ fn ctrl_c_ends_the_command_itself_rather_than_killing_it() {
         .unwrap();
     // A command killed by the signal has no exit code.
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let shown = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(shown, "error: CommandFailed: stopped before it began\n");
     assert!(!root.join("finished").exists(), "it waited for the tool");
 }

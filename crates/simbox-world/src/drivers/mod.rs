@@ -671,6 +671,13 @@ impl DriverRegistry {
                     source: None,
                 });
             }
+            // The checks were cut short, so what they found missing may be there.
+            Err(RouteError::Unavailable) if crate::cancellation::is_cancelled() => {
+                return Err(DriverError::new(
+                    DriverErrorCode::CommandFailed,
+                    "stopped before it began",
+                ));
+            }
             Err(RouteError::Unavailable) => {
                 let restricted =
                     step.requires_apple() || policy.require_apple_hardware_for.contains(&step);
