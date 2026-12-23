@@ -1460,13 +1460,6 @@ class LinuxX86SimDriver:
                 guard_token = f"stat:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
             return True, False, expected_uuid, start_authorized, guard_token
 
-    def _read_fallback_refusal_guard(self, clean_name: str) -> tuple[bool, str | None, str | None]:
-        """Return ``(active, expected_uuid, guard_token)`` for a refused post-thaw fallback."""
-        active, _damaged, expected_uuid, _start_auth, guard_token = (
-            self._inspect_fallback_refusal_guard(clean_name)
-        )
-        return active, expected_uuid, guard_token
-
     def _record_fallback_refusal_guard(
         self,
         clean_name: str,

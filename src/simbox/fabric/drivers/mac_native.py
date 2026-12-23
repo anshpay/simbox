@@ -1140,12 +1140,6 @@ class MacNativeDriver:
             ),
         )
 
-    def _resolve_runtime_identifier(self, spec: DeviceSpec) -> str | None:
-        entry = self._resolve_runtime_entry(spec)
-        if entry is None:
-            return None
-        return str(entry["identifier"])
-
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure the declared CoreSimulator device exists, creating it if absent."""
         if isinstance(spec, DeviceSpec) and spec.platform.lower() == "macos":

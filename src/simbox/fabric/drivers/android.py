@@ -779,11 +779,6 @@ def _extract_api_version(runtime_token: str) -> tuple[int | None, int | None]:
     return major, minor
 
 
-def _extract_api_level(runtime_token: str) -> int | None:
-    major, _minor = _extract_api_version(runtime_token)
-    return major
-
-
 def _api_version_sort_key(api_level: int | None, api_minor: int | None) -> tuple[int, int]:
     """Sort newest API major and minor versions first (e.g. 36.1 > 36.0 > 36 > 35)."""
     major_rank = -(api_level if api_level is not None else -1)
@@ -2086,16 +2081,6 @@ def _prune_preexisting_unresolved(
             continue
         if not _is_preexisting_unresolved_match(live_dev, preexisting_unresolved):
             preexisting_unresolved.pop(pre_serial, None)
-
-
-def _read_avd_runtime_from_disk(
-    avd_name: str,
-    *,
-    env: Mapping[str, str],
-    sdk_roots: Sequence[Path] | None = None,
-) -> str | None:
-    """Read an existing AVD's target ``android-<api>`` runtime from its local INI metadata."""
-    return _read_avd_metadata_from_disk(avd_name, env=env, sdk_roots=sdk_roots).runtime
 
 
 def _detect_launch_failure(stdout: str, stderr: str) -> str | None:

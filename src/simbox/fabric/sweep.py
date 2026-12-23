@@ -66,7 +66,6 @@ from simbox.fabric.protocol import (
     extract_verified_result_device_path,
     extract_verified_result_uuid,
     reconcile_boot_cleanup,
-    reconcile_boot_ownership,
     resolve_boot_evidence,
     sanitize_detail,
     sanitize_json_data,
@@ -1143,13 +1142,6 @@ def _parse_element_frame(
     return coords, None
 
 
-def _extract_frame(
-    raw: Mapping[str, Any], *, scale: float | None = None
-) -> dict[str, float] | None:
-    coords, _err = _parse_element_frame(raw, scale=scale)
-    return coords
-
-
 def _flatten_a11y_elements(raw_tree: Any) -> tuple[list[dict[str, Any]], bool]:
     """Flatten either a list of elements or a nested UI tree with strict depth/count caps.
 
@@ -1485,22 +1477,6 @@ def audit_accessibility_tree(
         missing_baseline_labels=tuple(missing_baseline),
         warnings=tuple(audit_warnings),
         detail=detail,
-    )
-
-
-def _reconcile_sweep_boot_ownership(
-    driver: SimboxDriver,
-    *,
-    boot_res: DriverActionResult | None,
-    boot_exc: BaseException | None,
-    created_by_ensure: bool,
-) -> tuple[bool, bool, bool, bool]:
-    """Reconcile boot ownership using the shared authoritative driver transition ledger."""
-    return reconcile_boot_ownership(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
-        created_by_ensure=created_by_ensure,
     )
 
 

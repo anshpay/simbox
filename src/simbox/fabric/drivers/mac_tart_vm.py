@@ -1615,10 +1615,6 @@ class MacTartVmDriver:
         return self._vm_meta_dir_for_store(tart_home) / "staging"
 
     @property
-    def _vm_meta_dir(self) -> Path:
-        return self._vm_meta_dir_for_store(None)
-
-    @property
     def _vm_staging_dir(self) -> Path:
         return self._vm_staging_dir_for_store(None)
 
@@ -2449,19 +2445,6 @@ class MacTartVmDriver:
         return self._read_single_suspend_marker_file(
             marker_path, vm_name, allow_invoking=True, allow_dispatch=True
         )
-
-    def _read_vm_suspend_pending_state(
-        self,
-        tart_home: Path | None,
-        vm_name: str,
-        *,
-        store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
-    ) -> Literal["absent", "dispatch", "invoking", "accepted", "error"]:
-        """Read and validate per-VM pending-suspend marker state without following symlinks."""
-        state, _attempt_id = self._read_vm_suspend_pending_info(
-            tart_home, vm_name, store_fs_id=store_fs_id
-        )
-        return state
 
     def _write_vm_suspend_pending(
         self,

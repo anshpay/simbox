@@ -117,9 +117,6 @@ class FreezeRecordRefs:
             tracked_owners=pairs,
         )
 
-    def primary_basenames(self) -> tuple[str | None, str | None]:
-        return (f"{self.name}.json" if self.name is not None else None, self.basename)
-
 
 @dataclass(frozen=True)
 class X86SimFreezeCheckResult:

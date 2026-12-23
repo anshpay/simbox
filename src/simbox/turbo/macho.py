@@ -340,27 +340,6 @@ def _extract_bundle_id_from_plist(raw: bytes) -> str | None:
         return None
 
 
-def _hash_regular_file_bounded(file_path: Path, *, max_bytes: int) -> tuple[int, str]:
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
-    try:
-        fd = os.open(file_path, open_flags)
-        return _hash_fd_bounded(fd, file_path.name, max_bytes=max_bytes)
-    except IphoneBridgeError:
-        raise
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to hash {file_path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
 def _classify_macho_slice(rel_path: str) -> str:
     parts = Path(rel_path).parts
     if any(p.endswith(".framework") for p in parts):

@@ -203,19 +203,6 @@ def inspect_action_data_identity(
     return merge_aliases(collected, backend=backend, max_items=None), False
 
 
-def extract_aliases_from_action_data(
-    data: Mapping[str, Any],
-    *,
-    backend: BackendKind,
-    ambiguous_names: frozenset[str] = frozenset(),
-) -> tuple[str, ...]:
-    """Extract safe persistent aliases from a driver action's ``data`` dict."""
-    aliases, _conflict = inspect_action_data_identity(
-        data, backend=backend, ambiguous_names=ambiguous_names
-    )
-    return aliases
-
-
 @dataclass(frozen=True)
 class InventoryConflict:
     """An inconsistent observation can block its claimants but cannot prove readiness."""

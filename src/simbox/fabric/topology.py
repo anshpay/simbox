@@ -2054,30 +2054,6 @@ def _extract_result_udid(res: DriverActionResult | None) -> str | None:
     return found[0][1]
 
 
-def _extract_device_id(
-    ensure_res: DriverActionResult | None,
-    boot_res: DriverActionResult | None = None,
-    fallback_name: str = "",
-) -> str:
-    boot_id = _extract_result_udid(boot_res)
-    ensure_id = _extract_result_udid(ensure_res)
-    if (
-        boot_id is not None
-        and ensure_id is not None
-        and _normalize_physical_id(boot_id) != _normalize_physical_id(ensure_id)
-    ):
-        raise FabricError(
-            f"Driver device identity mismatch: ensure-device resolved {ensure_id!r}, "
-            f"but boot-device returned {boot_id!r}",
-            hint="Ensure ensure_device and boot_device operate on the same physical device.",
-        )
-    if boot_id is not None:
-        return boot_id
-    if ensure_id is not None:
-        return ensure_id
-    return fallback_name
-
-
 def _is_prior_running(data: Mapping[str, Any]) -> bool:
     raw_prior = data.get("prior_state")
     if isinstance(raw_prior, str) and raw_prior.strip().lower() == "running":

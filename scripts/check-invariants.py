@@ -14,11 +14,13 @@ import sys
 import tokenize
 from collections import ChainMap, Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from itertools import chain
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # One fingerprint per legacy occurrence. Delete the reported stale ID when fixing it.
+# Nothing but tests, or code outside this repository, can use an unused-definition entry.
 # Android driver test 0f95eb1cd2 polls for the grandchild lock and PID file via real_sleep.
 LEGACY = """
 crates/simbox-cli/src/lib.rs suppression c85e15acbf
@@ -39,19 +41,51 @@ crates/simbox-world/tests/drivers_core.rs sleep 8bddf5bf75 401620c440
 crates/simbox-world/tests/multi_participant.rs sleep a279f8fecd 935c41bce8 8a6e07ad8f 069c1fbd62
 crates/simbox-world/tests/qemu_rr.rs sleep 2161ae629b d513220f8c d513220f8c d513220f8c
 src/simbox/_png.py suppression da3e3584bc
+src/simbox/_png.py unused-definition validate_png_file
 src/simbox/cli/iphone.py missing-timeout de681c3c3f
 src/simbox/config.py suppression ade8871bf2
 src/simbox/deploy/onboarding.py suppression 193d9cf143
+src/simbox/deploy/onboarding.py unused-definition refresh_capabilities
+src/simbox/engine/prebuilt.py unused-definition select_linux_x86_64_release
 src/simbox/engine/source_build.py suppression a133d698ef
+src/simbox/engine/source_build.py unused-definition _source_install_lock
+src/simbox/fabric/artifacts.py unused-definition inspect_app_bundle_id
+src/simbox/fabric/darwin_host.py unused-definition probe_darwin_memory_gb
+src/simbox/fabric/drivers/android.py unused-definition _scan_system_images
 src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
+src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _tart_store_key _vm_staging_dir
+src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _read_tart_vm_instance_identity
+src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _terminate_verified_child_pid
+src/simbox/fabric/drivers/physical_ios.py unused-definition parse_devicectl_devices_json
+src/simbox/fabric/interop.py unused-definition is_simlock_cooling_barrier_held _read_lease_file
+src/simbox/fabric/protocol.py unused-definition extract_verified_boot_uuid reconcile_boot_ownership
+src/simbox/fabric/protocol.py unused-definition PairingCapableDriver all_drivers
+src/simbox/fabric/protocol.py unused-definition driver_boot_declares_expected_uuid
+src/simbox/fabric/protocol.py unused-definition driver_boot_declares_expected_device_path
+src/simbox/fabric/router.py unused-definition route_step
+src/simbox/fabric/sharding.py unused-definition reattach_request
+src/simbox/fabric/simtrace.py unused-definition inspect_simtrace
 src/simbox/fabric/sweep.py suppression 62a8591232
 src/simbox/fabric/verify.py suppression dbc606ae91
+src/simbox/fabric/visual_diff.py unused-definition compare_png_files
+src/simbox/fabric/warm_pool_index.py unused-definition inspect_x86sim_freeze_file
+src/simbox/fabric/warm_pool_models.py unused-definition get_slot_by_id
+src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_state_path
+src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_lock_path
+src/simbox/iphone.py unused-definition _pack_app_bundle_tar
 src/simbox/logging_setup.py suppression 9f8b3c7708
 src/simbox/native/client.py missing-timeout 60693a6c70
 src/simbox/native/client.py suppression 1ac2e002d6
 src/simbox/native/models.py missing-timeout 22966b5a2a
+src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
+src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
+src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
 src/simbox/smoke.py suppression e8c7b5ff9f
+src/simbox/smoke.py unused-definition _paeth_predictor
+src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
 src/simbox/turbo/pool.py suppression 0774d94295
+src/simbox/turbo/pool.py unused-definition freeze_lock
+src/simbox/vm.py unused-definition set_extra_args
 tests/test_benchmark.py suppression 053934e145 a693fc2bdd d753c3f183
 tests/test_cli.py suppression 19051f575b
 tests/test_cli_hardening_track6.py suppression b4482a4653 d3ad14399d
@@ -152,6 +186,13 @@ SUPPRESSION = re.compile(
     re.I,
 )
 
+
+DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+# Any other decorator may register the definition, so something can call it without naming it.
+PLAIN_DECORATORS = {
+    *("cache", "cached_property", "classmethod", "contextmanager", "dataclass", "lru_cache"),
+    *("overload", "property", "runtime_checkable", "setter", "staticmethod"),
+}
 
 type Bindings = dict[str, set[str]]
 type Exit = tuple[ast.Return | ast.Raise | ast.Break | ast.Continue, Bindings]
@@ -799,6 +840,75 @@ def rust_issues(path: Path, source: str) -> Iterator[tuple[int, str, str]]:
             yield line, "sleep", " ".join(call.split()) if "\n" in call else lines[line - 1].strip()
 
 
+def name_uses(node: ast.AST, own: dict[ast.AST, int]) -> Counter[str]:
+    """Count names used below node. Fill own with how often each definition names itself."""
+    if isinstance(node, ast.ImportFrom):
+        # Importing or re-exporting is not a use, but an alias hides the name used later.
+        return Counter(a.name for a in node.names if a.asname not in (None, a.name))
+    if isinstance(node, ast.Assign) and "__all__" in {getattr(t, "id", "") for t in node.targets}:
+        return Counter()
+    uses: Counter[str] = Counter()
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        uses[node.id] += 1
+    elif isinstance(node, ast.Attribute):
+        uses[node.attr] += 1
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        # Lazy loading and getattr refer to a definition by "name" or "module:name".
+        uses[node.value.rpartition(":")[2]] += 1
+    for child in ast.iter_child_nodes(node):
+        uses.update(name_uses(child, own))
+    if isinstance(node, DEFINITIONS):
+        own[node] = uses[node.name]
+    return uses
+
+
+def decorator_name(node: ast.expr) -> str:
+    target = node.func if isinstance(node, ast.Call) else node
+    return ast.unparse(target).rpartition(".")[2]
+
+
+def unused_definitions() -> Iterator[tuple[str, str, str, int]]:
+    """Report package functions, methods and classes that only tests, or nothing, refer to."""
+    trees = {
+        path: ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        for path in sources()
+        if path.suffix == ".py" and "tests" not in path.parts
+    }
+    own: dict[ast.AST, int] = {}
+    uses: Counter[str] = Counter()
+    for tree in trees.values():
+        uses.update(name_uses(tree, own))
+    bases: dict[str, set[str]] = {}
+    for node in own:
+        if isinstance(node, ast.ClassDef):
+            # A dotted base stays dotted: logging.Handler is not this repository's Handler.
+            names = {ast.unparse(b).partition("[")[0] for b in node.bases}
+            bases.setdefault(node.name, set()).update(names)
+    # A base class from outside the repository may call any method by name.
+    external: set[str] = set()
+    while found := {c for c, b in bases.items() if b - bases.keys() or b & external} - external:
+        external |= found
+
+    def visit(path: Path, node: ast.AST, cls: str = "") -> Iterator[tuple[str, str, str, int]]:
+        if isinstance(node, DEFINITIONS):
+            cls = node.name if isinstance(node, ast.ClassDef) else ""
+        for child in ast.iter_child_nodes(node):
+            if (
+                isinstance(child, DEFINITIONS)
+                and uses[child.name] == own[child]
+                and cls not in external
+                and PLAIN_DECORATORS.issuperset(map(decorator_name, child.decorator_list))
+                and not re.fullmatch(r"__\w+__", child.name)
+            ):
+                yield str(path), "unused-definition", child.name, child.lineno
+            else:
+                yield from visit(path, child, cls)
+
+    for path, tree in trees.items():
+        if path.is_relative_to("src/simbox"):
+            yield from visit(path, tree)
+
+
 def sources() -> Iterator[Path]:
     git = shutil.which("git")
     if not git:
@@ -851,11 +961,12 @@ def main() -> int:
         for path, rule, *keys in (row.split() for row in LEGACY.strip().splitlines())
         for key in keys
     )
-    for path, rule, key, line in findings():
+    for path, rule, key, line in chain(findings(), unused_definitions()):
         if allowed[path, rule, key]:
             allowed[path, rule, key] -= 1
         else:
-            errors.append(f"{path}:{line}: {rule}")
+            name = f" {key}" if rule == "unused-definition" else ""
+            errors.append(f"{path}:{line}: {rule}{name}")
     for path, rule, key in allowed.elements():
         errors.append(f"{path}: remove stale {rule} exception {key}")
     for error in errors:

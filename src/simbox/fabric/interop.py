@@ -2708,12 +2708,6 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
     )
 
 
-def _extract_external_simlock_lease_id(stdout: str) -> str | None:
-    """Extract a validated lease ID from external ``simlock lease`` JSON or text output."""
-    parsed = _parse_external_simlock_lease_output(stdout)
-    return parsed.lease_id if parsed is not None else None
-
-
 def acquire_simlock_lease(
     paths: SimboxPaths,
     resource: str,

@@ -48,7 +48,6 @@ from simbox.fabric.protocol import (
     extract_verified_result_device_path,
     extract_verified_result_uuid,
     reconcile_boot_cleanup,
-    reconcile_boot_ownership,
     resolve_boot_evidence,
     sanitize_detail,
     sanitize_json_data,
@@ -399,22 +398,6 @@ def _evaluate_verify_candidate(
             "env_mismatch",
         )
     return True, None, False, "ok"
-
-
-def _reconcile_boot_ownership(
-    driver: SimboxDriver,
-    *,
-    boot_res: DriverActionResult | None,
-    boot_exc: BaseException | None,
-    created_by_ensure: bool,
-) -> tuple[bool, bool, bool, bool]:
-    """Reconcile boot ownership via the shared authoritative protocol ledger."""
-    return reconcile_boot_ownership(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
-        created_by_ensure=created_by_ensure,
-    )
 
 
 def _baseline_sort_key(manifest: NodeCapabilityManifest) -> tuple[int, int, int, str]:
