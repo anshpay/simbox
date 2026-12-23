@@ -1,4 +1,5 @@
 include examples/linux-mac/README.md examples/linux-mac/simbox.toml examples/linux-mac/run.py
+include examples/parity-probe/README.md examples/parity-probe/FORMAT.md examples/parity-probe/parity.py
 include examples/physical-ios/README.md examples/physical-ios/Info.plist examples/physical-ios/Probe.swift
 include examples/physical-ios/SimboxProbe.xcodeproj/project.pbxproj
 include examples/physical-ios/SimboxProbe.xcodeproj/xcshareddata/xcschemes/SimboxProbe.xcscheme
