@@ -19,10 +19,10 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/check-invariants.py
       - run: git diff --check "$BASE_SHA" HEAD
-      - name: Summarize size and check PR headings
+      - name: Check the pull request's size
+        run: python3 scripts/check-pr-size.py
+      - name: Check PR headings
         run: |
-          git diff --numstat "$BASE_SHA" HEAD -- ':!*.lock' ':!*lock.json' ':!*lock.yaml' ':!*.snap' ':!**/__snapshots__/**' |
-            awk '{ total += $1 + $2 } END { print "Effective changed LOC (added + deleted, excluding lockfiles and snapshots):", total + 0, "(advisory)" }'
           python3 - <<'PY'
           import json
           import os
