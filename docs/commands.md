@@ -127,8 +127,9 @@ MCP takes identity and policy as JSON objects. Both interfaces return the same d
 Play recorded accelerometer and gyroscope readings into a running Android emulator or iPhone
 simulator. See the [example recording](../examples/motion/README.md) for the file format. This has
 been tried on an Android 15 emulator with the example and with a recording of a phone lying still.
-A real recording of a tilt or a walk has not been tried yet. On iPhone it has been tested against
-a stand-in only.
+On an iPhone simulator a made-up tilt works, but turning speed does not yet: with x86Sim 0.18, an
+app reads the gyroscope about 57 times too small. A real recording of a tilt or a walk has not been
+tried on either.
 
 ```sh
 simbox play examples/motion/made-up-tilt.jsonl tilt

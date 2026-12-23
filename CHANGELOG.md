@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Motion replay.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, or an iPhone or iPad simulator, then puts the earlier values back. A made-up Android tilt is included in `examples/motion`. On iPhone it has been tested against a stand-in only.
+- **Motion replay.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, or an iPhone or iPad simulator, then puts the earlier values back. A made-up Android tilt is included in `examples/motion`. On an iPhone simulator, a made-up tilt works but turning speed does not yet: with x86Sim 0.18, an app reads the gyroscope about 57 times too small. A real iPhone recording has not been played there yet.
 
 ### Changed
 
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Native iPhone simulator driver.** It looked for x86Sim simulators in a place x86Sim does not use, so it recognised none. It now finds them where x86Sim keeps them, and refuses to save, restore, freeze or delete one it cannot fully identify. It has been tested against a stand-in only, never a real x86Sim simulator. Saving and restoring app data is not supported yet.
+- **Native iPhone simulator driver.** It looked for x86Sim simulators in a place x86Sim does not use, so it recognised none. It now finds them where x86Sim keeps them, and refuses to save, restore, freeze or delete one it cannot fully identify. Finding a simulator, playing a made-up tilt, and refusing to save or delete one have been tried on a real x86Sim 0.18 iPhone. Saving and restoring app data is not supported yet.
 - **A running iPhone or iPad simulator can be used when there is no room for another.** On a computer with 16 GB of memory, one running simulator leaves less free than x86Sim wants before it starts a second. Simbox took that to mean x86Sim could not be used at all, and `simbox play` and `simbox driver` stopped with `no ready node is available`. They now use the running one. Starting another is still refused, and the error gives x86Sim's reason.
 - **`simbox play` and `simbox driver` find the x86Sim that `simbox setup` installed.** They looked only for a copy you had put on `PATH` or in Simbox's folder yourself, so after a normal install they said `x86sim binary not found`. Your own copy is still used first. On a computer without FUSE, the AppImage is unpacked for each command instead. If you keep x86Sim's files in another folder with `X86SIM_DATA`, they now use that folder too.
 - **Simulator commands no longer fail when an unrelated program exits.** While looking for a simulator's processes, Simbox could stop with `driver I/O failed` if any program on the computer closed at that moment. A program that has exited is now treated as gone.
