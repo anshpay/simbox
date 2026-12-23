@@ -679,6 +679,41 @@ def test_stopping_with_ctrl_c_is_quiet(phone: Path, tmp_path: Path) -> None:
         os.kill(int(pid.read_text()), 0)
 
 
+@pytest.mark.parametrize("moment", ["start", "stop"])
+def test_ctrl_c_never_leaves_adb_running(
+    phone: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    popen = subprocess.Popen
+
+    class Interrupted(popen):
+        def __init__(self, *args: Any, **options: Any) -> None:
+            super().__init__(*args, **options)
+            started.append(self)
+            if moment == "start":
+                signal.raise_signal(signal.SIGINT)
+
+        def kill(self) -> None:
+            if moment == "stop":
+                signal.raise_signal(signal.SIGINT)
+            super().kill()
+
+    device = TOOL["Android"]("phone-1")
+    monkeypatch.setenv("FAKE_FETCH", "sleep 60")
+    monkeypatch.setattr(subprocess, "Popen", Interrupted)
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            device.fetch("recording.jsonl", timeout=20 if moment == "start" else 0.1)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert [process.returncode for process in started] == [-signal.SIGKILL]
+    finally:
+        signal.signal(signal.SIGINT, before)
+        for process in started:
+            popen.kill(process)
+            process.wait()
+
+
 def test_ctrl_c_while_saving_leaves_no_file(
     phone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

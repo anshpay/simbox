@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -579,6 +580,25 @@ def compare_command(args: argparse.Namespace) -> int:
 # Android devices
 
 
+@contextlib.contextmanager
+def _ctrl_c_waits() -> Iterator[list[bool]]:
+    """Holds Ctrl-C back until the end, so that it cannot leave a started program running.
+
+    The list it gives is no longer empty once Ctrl-C was pressed.
+    """
+    pressed: list[bool] = []
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        yield pressed
+        return
+    signal.signal(signal.SIGINT, lambda *_: pressed.append(True))
+    try:
+        yield pressed
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        if pressed:
+            raise KeyboardInterrupt
+
+
 class Android:
     def __init__(self, serial: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", serial):
@@ -612,30 +632,33 @@ class Android:
     def _adb(self, *args: str, timeout: float = 30) -> tuple[int, bytes, bytes]:
         # Files instead of pipes: a leftover child of adb cannot keep this waiting.
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-            try:
-                process = subprocess.Popen(
-                    [self.program, "-s", self.serial, *args],
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=errors,
-                    env={**os.environ, "LC_ALL": "C"},
-                )
-            except OSError as error:
-                raise ParityError(f"adb could not start: {error.strerror}") from None
-            deadline = time.monotonic() + timeout
-            try:
-                code = None
-                while code is None:
-                    if time.monotonic() >= deadline:
-                        raise ParityError(f"adb did not answer within {timeout:.0f} seconds")
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        code = process.wait(timeout=0.02)
-                    for file, limit in ((output, MAX_BYTES + BLOCK), (errors, BLOCK)):
-                        if os.fstat(file.fileno()).st_size > limit:
-                            raise ParityError("adb sent far more than expected, so it was stopped")
-            finally:
-                process.kill()
-                process.wait()
+            with _ctrl_c_waits() as pressed:
+                try:
+                    process = subprocess.Popen(
+                        [self.program, "-s", self.serial, *args],
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=errors,
+                        env={**os.environ, "LC_ALL": "C"},
+                    )
+                except OSError as error:
+                    raise ParityError(f"adb could not start: {error.strerror}") from None
+                deadline = time.monotonic() + timeout
+                try:
+                    code = None
+                    while code is None and not pressed:
+                        if time.monotonic() >= deadline:
+                            raise ParityError(f"adb did not answer within {timeout:.0f} seconds")
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            code = process.wait(timeout=0.02)
+                        for file, limit in ((output, MAX_BYTES + BLOCK), (errors, BLOCK)):
+                            if os.fstat(file.fileno()).st_size > limit:
+                                raise ParityError(
+                                    "adb sent far more than expected, so it was stopped"
+                                )
+                finally:
+                    process.kill()
+                    process.wait()
             output.seek(0)
             errors.seek(0)
             return code, output.read(MAX_BYTES + 1), errors.read(MAX_LINE)
