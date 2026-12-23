@@ -365,7 +365,9 @@ def _engine_step(
         )
     elif (
         options.engine_tag is None
-        and assess_upstream_compatibility("x86sim", version).status == "newer"
+        and version is not None
+        # A version that cannot be ordered may be newer too.
+        and assess_upstream_compatibility("x86sim", version).status != "older"
     ):
         switch = "simbox engine install --backend x86sim"
         fix = (
@@ -553,6 +555,17 @@ def inspect_setup(
     return SetupPlan(target, tuple(steps), devices)
 
 
+def _check_engine_again(
+    paths: SimboxPaths, options: SetupOptions, native: NativeSimulatorClient
+) -> None:
+    """Stop if another terminal started a simulator or changed the engine meanwhile."""
+    engine = get_x86sim_status(paths)
+    if engine.installed:
+        step = _engine_step(engine, options, native, native.list_devices())
+        if step.state is StepState.BLOCKED:
+            raise HostCheckError(f"{step.title}: {step.detail}", hint=step.fix)
+
+
 def _execute_step(
     step: SetupStep,
     plan: SetupPlan,
@@ -566,10 +579,12 @@ def _execute_step(
 ) -> str | None:
     """Carry out one step and return an optional note to show if it did not take effect."""
     if step.key == "engine":
-        if download_progress is not None:
-            install_x86sim(paths, tag=options.engine_tag, progress=download_progress)
-        else:
-            install_x86sim(paths, tag=options.engine_tag)
+        install_x86sim(
+            paths,
+            tag=options.engine_tag,
+            progress=download_progress,
+            before_activate=lambda: _check_engine_again(paths, options, native),
+        )
     elif step.key == "apple-parts" and options.xcode_source is not None:
         result = setup_x86sim_xcode_parts(
             options.xcode_source,

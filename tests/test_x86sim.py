@@ -584,7 +584,22 @@ def test_install_x86sim_takes_the_supported_release_not_the_newest(
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     paths = SimboxPaths(tmp_path / "simbox-home")
     assert install_x86sim(paths).tag == supported
+
+    # The last check before the switch can still stop it.
+    def _stop() -> None:
+        raise HostCheckError("a simulator started")
+
+    with pytest.raises(HostCheckError, match="a simulator started"):
+        install_x86sim(paths, tag="v99.0.0", before_activate=_stop)
+    assert paths.x86sim_current_link.resolve().name == supported[1:]
+    assert not (paths.x86sim_releases_dir / "99.0.0").exists()
+
     assert install_x86sim(paths, include_prerelease=True, force=True).tag == "v99.0.0"
+
+    # A release that holds another version's file is not installed under its own name.
+    releases[1]["assets"] = releases[0]["assets"]
+    with pytest.raises(EngineInstallError, match=f"missing x86sim-{supported[1:]}-x86_64"):
+        install_x86sim(paths, force=True)
 
 
 @pytest.mark.parametrize(
@@ -601,6 +616,19 @@ def test_engine_version_asks_the_binary(tmp_path: Path, script: str, expected: s
     binary.chmod(0o755)
     client = NativeSimulatorClient(binary_path=binary, paths=SimboxPaths(tmp_path / "home"))
     assert client.engine_version() == expected
+
+
+@pytest.mark.parametrize("script", ["echo 'x86Sim'", 'echo \'{"version": "0.20.0"}\''])
+def test_an_unreadable_engine_version_is_not_taken_for_an_old_one(
+    tmp_path: Path, script: str
+) -> None:
+    binary = tmp_path / "x86sim"
+    binary.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    binary.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=binary, paths=SimboxPaths(tmp_path / "home"))
+    with pytest.raises(HostCheckError, match="cannot read") as caught:
+        client.engine_version()
+    assert "simbox engine install --backend x86sim" in (caught.value.hint or "")
 
 
 def test_parse_json_schemas_gpu_runtimes_devices() -> None:

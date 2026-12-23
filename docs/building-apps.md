@@ -239,7 +239,7 @@ simbox dev device deploy . --lldb   # attach the debugger
 Requires a paid Apple Developer account. Read [Apple licensing risks](../NOTICE.md#apple-licensing-risks) first: use an authorized Mac with supported Xcode for App Store and TestFlight builds.
 
 - **Authorized Mac workflow:** Archive, sign, validate, and upload directly with Xcode / `xcodebuild` on your Mac. To export a signed archive locally on a paired Mac for review without uploading, you can also use `simbox physical-ios export --method app-store-connect` (see [Export a signed iPhone app on a Mac](#export-a-signed-iphone-app-on-a-mac)).
-- **Note on `simbox dev ship`:** `simbox dev ship` delegates to the Linux `x86sim` toolchain (it runs on Linux `x86_64` only — not on macOS — and does not route to a Mac worker). Review [Apple licensing risks](../NOTICE.md#apple-licensing-risks) before using Linux packaging tools. Since x86Sim v0.18.0 a store or notarized build stops with a notice about those terms until you accept the risk yourself; its message says how. Simbox never accepts it for you.
+- **Note on `simbox dev ship`:** `simbox dev ship` delegates to the Linux `x86sim` toolchain (it runs on Linux `x86_64` only — not on macOS — and does not route to a Mac worker). Review [Apple licensing risks](../NOTICE.md#apple-licensing-risks) before using Linux packaging tools. With x86Sim v0.18.0, a store or notarized build stops with a notice about those terms until you accept the risk yourself; its message says how. Simbox never accepts it for you.
 
 ## Common questions
 

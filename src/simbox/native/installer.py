@@ -168,6 +168,7 @@ def _extract_x86sim_release_assets(
     raw_assets = release.get("assets")
     if not isinstance(raw_assets, list):
         return None, None
+    version = str(release.get("tag_name") or "").strip().lstrip("v")
     appimage_asset: X86SimReleaseAsset | None = None
     checksums_asset: X86SimReleaseAsset | None = None
     for asset in raw_assets:
@@ -179,7 +180,7 @@ def _extract_x86sim_release_assets(
         size = 0 if isinstance(raw_size, bool) or not isinstance(raw_size, int) else raw_size
         if not name or not url:
             continue
-        if name.startswith("x86sim-") and name.endswith("-x86_64.AppImage"):
+        if name == f"x86sim-{version}-x86_64.AppImage":
             appimage_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
         elif name == "SHA256SUMS":
             checksums_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
@@ -223,7 +224,8 @@ def select_x86sim_release(
                 app_asset, sums_asset = _extract_x86sim_release_assets(release)
                 if app_asset is None or sums_asset is None:
                     raise EngineInstallError(
-                        f"x86sim release {tag!r} is missing x86sim-*-x86_64.AppImage or SHA256SUMS"
+                        f"x86sim release {tag!r} is missing "
+                        f"x86sim-{tag.lstrip('v')}-x86_64.AppImage or SHA256SUMS"
                     )
                 return _build(release, tag, app_asset, sums_asset)
         raise EngineInstallError(f"x86sim release tag {tag!r} not found")
@@ -625,12 +627,14 @@ def install_x86sim(
     include_prerelease: bool = False,
     timeout: float = 600.0,
     progress: Callable[[int, int | None], None] | None = None,
+    before_activate: Callable[[], None] | None = None,
 ) -> X86SimInstallStatus:
     """Download, SHA-256 verify, and atomically activate one x86sim AppImage release.
 
     Without ``tag`` this installs the release simbox is built for, not the newest one, so an
     upstream release cannot change what a fresh install gets. ``include_prerelease`` without
-    ``tag`` picks the newest release of any kind.
+    ``tag`` picks the newest release of any kind. ``before_activate`` runs after the download,
+    while no other install can run, and stops the switch by raising.
     """
 
     if tag is None and not include_prerelease:
@@ -834,6 +838,9 @@ def install_x86sim(
                 raise EngineInstallError(
                     f"Failed to write staged x86sim release manifest: {exc}"
                 ) from exc
+
+            if before_activate is not None:
+                before_activate()
 
             prev_link_stat: os.stat_result | None = None
             prev_link_target: str | None = None

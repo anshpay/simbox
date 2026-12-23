@@ -16,7 +16,7 @@ profile = "macos26-x64" # default VM profile for doctor and vm create
 ssh_user = "yourname"   # fallback SSH username for macOS VMs
 
 [upstream]
-x86sim_tag = "v0.18.0"  # use another simulator engine version (see below)
+x86sim_tag = "v0.18.0"  # only to pin: replaces any other engine, even a newer one (see below)
 reims_tag = "2026-12-07.abc5591"  # VM engine version to install
 ```
 

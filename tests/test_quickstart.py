@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,7 @@ class FakeMachine:
     serve_error: str | None = None
     serve_output: str | None = None
     calls: list[str] = field(default_factory=list)
+    while_downloading: Callable[[], None] = lambda: None
 
     # NativeSimulatorClient
     def engine_version(self) -> str | None:
@@ -178,7 +180,9 @@ class FakeMachine:
 def machine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeMachine:
     fake = FakeMachine()
 
-    def _install(paths: SimboxPaths, *, tag: str | None = None) -> None:
+    def _install(paths: SimboxPaths, *, tag: str | None = None, **hooks: Any) -> None:
+        fake.while_downloading()
+        hooks["before_activate"]()
         fake.calls.append(f"engine {tag}")
         fake.engine = True
         fake.version = (tag or SUPPORTED).removeprefix("v")
@@ -410,9 +414,9 @@ class TestSetup:
         machine.version, machine.host_fail = old, True
         real_install = quickstart.install_x86sim
 
-        def _install(paths: SimboxPaths, *, tag: str | None = None) -> Any:
+        def _install(paths: SimboxPaths, **kwargs: Any) -> Any:
+            real_install(paths, **kwargs)
             machine.host_fail = False
-            return real_install(paths, tag=tag)
 
         monkeypatch.setattr(quickstart, "install_x86sim", _install)
         machine.devices = [_device("mine")]
@@ -421,26 +425,47 @@ class TestSetup:
         assert main(["setup", "--yes"]) == 0
         assert machine.calls == ["engine None"]
 
+    @pytest.mark.parametrize("change", ["simulator started", "newer engine installed"])
+    def test_a_change_during_the_download_stops_the_replacement(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], change: str
+    ) -> None:
+        machine.version, machine.devices = "0.12.9", [_device("mine")]
+
+        def _meanwhile() -> None:
+            if change == "simulator started":
+                machine.devices = [replace(machine.devices[0], state="running")]
+            else:
+                machine.version = "99.0.0"
+
+        machine.while_downloading = _meanwhile
+        assert main(["setup", "--yes"]) == 1
+        shown = "".join(capsys.readouterr())
+        expected = "native stop mine" if change == "simulator started" else "v99.0.0"
+        assert expected in shown
+        assert machine.calls == []
+
+    @pytest.mark.parametrize("version", ["99.0.0", "0.18.0+local.1"])
     def test_newer_engine_is_never_replaced_or_used_silently(
         self,
+        version: str,
         machine: FakeMachine,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        machine.version = "99.0.0"
+        machine.version = version
         machine.dev_ready = True
         machine.devices = [_device("mine")]
         assert main(["run", "--yes"]) == 1
         out = capsys.readouterr().out
         assert "simbox engine install --backend x86sim" in out
-        assert "export SIMBOX_X86SIM_TAG=v99.0.0" in out
+        assert f"export SIMBOX_X86SIM_TAG=v{version}" in out
         assert machine.calls == []
         # status must not send the user back to the command that just refused.
         assert main(["status"]) == 0
         assert "Next: simbox setup" not in capsys.readouterr().out
 
         # Following the second suggestion works, for status as well as run.
-        monkeypatch.setenv("SIMBOX_X86SIM_TAG", "v99.0.0")
+        monkeypatch.setenv("SIMBOX_X86SIM_TAG", f"v{version}")
         assert main(["status"]) == 0
         assert "Next: simbox start mine" in capsys.readouterr().out
         assert main(["run", "--yes"]) == 0
