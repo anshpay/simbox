@@ -20,7 +20,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
+from simbox.core.fs import (
+    atomic_write_bytes,
+    atomic_write_json,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
+from simbox.core.fs import fsync_dir_strict as _fsync_dir_strict
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError
 from simbox.fabric.cas_transfer import validate_cas_artifact_id
@@ -290,16 +296,6 @@ class _SessionReceipt:
 
 def _strip_local_labels(labels: Sequence[object]) -> tuple[str, ...]:
     return tuple(lbl for lbl in validate_mesh_labels(labels) if lbl.strip().lower() != "local")
-
-
-def _fsync_dir_strict(directory: Path) -> None:
-    """Strictly fsync a directory, surfacing OS errors instead of suppressing them."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(directory, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class _PostReplaceFsyncError(MeshOperationError):
@@ -763,11 +759,7 @@ class MeshBroker:
     def _release_broker_lock(self) -> None:
         fd = self._lock_fd
         self._lock_fd = None
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        unlock_and_close(fd)
 
     def _load_nodes(self) -> tuple[dict[str, _EnrolledNode], int]:
         self._verify_mesh_dir(create=False)

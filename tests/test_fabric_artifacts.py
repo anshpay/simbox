@@ -3044,7 +3044,7 @@ class TestArtifactStore:
     ) -> None:
         src = tmp_path / "src_dir"
         dst = tmp_path / "dst_dir"
-        monkeypatch.setattr(fabric_artifacts.sys, "platform", "darwin")
+        monkeypatch.setattr(sys, "platform", "darwin")
 
         calls: list[tuple[bytes, bytes, int]] = []
         cdll_args: list[tuple[object, bool]] = []

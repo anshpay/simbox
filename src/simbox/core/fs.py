@@ -40,28 +40,33 @@ _DARWIN_RENAME_EXCL = 0x00000004
 
 
 def fsync_dir(directory: Path) -> None:
-    """Fsync a directory fd for rename/unlink crash durability."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
+    """Fsync a directory for rename/unlink crash durability where the filesystem allows it."""
+    with contextlib.suppress(OSError):
+        fsync_dir_strict(directory)
 
 
-def fsync_dir_strict(directory: Path) -> None:
+def fsync_dir_strict(directory: Path, *, follow_symlinks: bool = True) -> None:
     """Strictly fsync a directory fd, propagating open or sync OSErrors."""
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     dir_fd = os.open(directory, flags)
     try:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def unlock_and_close(fd: int | None) -> None:
+    """Release a held ``flock`` descriptor, leaving its lock file in place."""
+    if fd is None or fd < 0:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def atomic_write_text(
@@ -71,39 +76,8 @@ def atomic_write_text(
     encoding: str = "utf-8",
     mode: int | None = None,
 ) -> None:
-    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    effective_mode = mode
-    if effective_mode is None:
-        try:
-            effective_mode = stat.S_IMODE(target.stat().st_mode)
-        except FileNotFoundError:
-            effective_mode = None
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            dir=target.parent,
-            prefix=".simbox-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if effective_mode is not None:
-            os.chmod(tmp_path, effective_mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-        fsync_dir(target.parent)
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+    """Atomically write text via a same-directory temp file and os.replace."""
+    atomic_write_bytes(path, content.encode(encoding), mode=mode)
 
 
 def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -> None:

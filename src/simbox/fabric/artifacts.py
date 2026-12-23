@@ -15,7 +15,6 @@ import secrets
 import shutil
 import stat
 import struct
-import sys
 import tempfile
 import xml.parsers.expat
 from collections.abc import Callable, Iterator, Sequence
@@ -25,10 +24,12 @@ from pathlib import Path
 from simbox.core.fs import (
     atomic_write_json,
     fsync_dir,
+    fsync_dir_strict,
     read_bounded_regular_bytes,
     remove_path_force,
     try_atomic_dir_exchange,
 )
+from simbox.core.fs import try_rename_noreplace as _try_rename_noreplace
 from simbox.core.validate import (
     has_control_chars,
     has_surrogates,
@@ -58,9 +59,6 @@ _MAX_INFO_PLIST_BYTES = 4 * 1024 * 1024
 _MAX_MANIFEST_JSON_BYTES = 32 * 1024 * 1024
 _MAX_SYMLINK_HOPS = 40
 _MAX_ARTIFACT_NAME_LEN = 255
-_AT_FDCWD = -100
-_RENAME_NOREPLACE = 1
-_DARWIN_RENAME_EXCL = 0x00000004
 _EPOCH_MIN_UTC = datetime.min.replace(tzinfo=UTC)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -963,22 +961,10 @@ def _copy_regular_file_safe(
 
 def _fsync_dir_strict(path: Path) -> None:
     """Sync a staged directory strictly, raising :class:`FabricError` on failure."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(path, flags)
-        os.fsync(fd)
+        fsync_dir_strict(path, follow_symlinks=False)
     except OSError as exc:
         raise FabricError(f"Failed syncing staged artifact directory {path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _stage_artifact_payload(
@@ -1178,80 +1164,6 @@ def _matches_blob_identity(
     if stat.S_ISDIR(st.st_mode):
         return False
     return (int(st.st_dev), int(st.st_ino)) == expected_id
-
-
-def _try_rename_noreplace(src: Path, dst: Path) -> bool | None:
-    """Atomically rename ``src`` to ``dst`` only when ``dst`` does not exist.
-
-    Uses Linux ``renameat2(RENAME_NOREPLACE)`` and macOS ``renamex_np(RENAME_EXCL)``.
-    Returns ``True`` on success, ``False`` if ``dst`` already exists (``EEXIST`` / ``ENOTEMPTY``),
-    or ``None`` if atomic no-clobber rename is unavailable on this host/FS.
-    Raises ``OSError`` for any other rename error.
-    """
-    if sys.platform == "darwin":
-        import ctypes
-
-        try:
-            libsystem = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
-            renamex_np = libsystem.renamex_np
-        except (OSError, AttributeError):
-            return None
-
-        renamex_np.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        renamex_np.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = renamex_np(
-            os.fsencode(src),
-            os.fsencode(dst),
-            _DARWIN_RENAME_EXCL,
-        )
-        if rc == 0:
-            return True
-        err = ctypes.get_errno()
-        if err in (errno.EEXIST, errno.ENOTEMPTY):
-            return False
-        if err in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
-            return None
-        raise OSError(err, os.strerror(err), str(src), None, str(dst))
-
-    if sys.platform != "linux":
-        return None
-    import ctypes
-
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-    except (OSError, AttributeError):
-        return None
-
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    rc = renameat2(
-        _AT_FDCWD,
-        os.fsencode(src),
-        _AT_FDCWD,
-        os.fsencode(dst),
-        _RENAME_NOREPLACE,
-    )
-    if rc == 0:
-        return True
-    err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        return False
-    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-        return None
-    raise OSError(err, os.strerror(err), str(src), None, str(dst))
 
 
 def _path_is_absent(path: Path) -> bool:

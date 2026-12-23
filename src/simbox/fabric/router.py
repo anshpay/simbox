@@ -17,6 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import fsync_dir
 from simbox.errors import FabricError, PolicyViolationError
 from simbox.fabric.models import (
     BackendKind,
@@ -1297,20 +1298,6 @@ def _audit_log_contains_line(fd: int, target_line: bytes) -> bool:
     return False
 
 
-def _fsync_dir_best_effort(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
 def append_provenance_audit(log_path: Path, record: ProvenanceRecord) -> None:
     """Safely append a :class:`ProvenanceRecord` as a strict JSON line.
 
@@ -1402,7 +1389,7 @@ def append_provenance_audit(log_path: Path, record: ProvenanceRecord) -> None:
         os.close(fd)
 
     if not existed_before or already_present:
-        _fsync_dir_best_effort(target.parent)
+        fsync_dir(target.parent)
 
 
 __all__ = [

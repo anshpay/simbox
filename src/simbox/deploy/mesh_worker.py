@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from simbox._png import parse_and_validate_png_bytes
-from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
+from simbox.core.fs import (
+    atomic_write_bytes,
+    atomic_write_json,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
+from simbox.core.fs import fsync_dir_strict as _fsync_dir_strict
 from simbox.core.net import read_bounded_stream
 from simbox.core.subproc import run_process_group_bounded
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
@@ -187,15 +193,6 @@ class MeshLeaseSuperseded(MeshOperationError):
         super().__init__(message, code="stale_lease", http_status=409, hint=hint)
 
 
-def _fsync_dir_strict(directory: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(directory, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _sanitize_worker_labels(labels: Sequence[object]) -> tuple[str, ...]:
     """Validate mesh labels and strip ``local`` so remote nodes never suppress ``remote``."""
     return tuple(lbl for lbl in validate_mesh_labels(labels) if lbl.strip().lower() != "local")
@@ -345,11 +342,7 @@ class WorkerOpJournal:
     def close(self) -> None:
         fd = self._lock_fd
         self._lock_fd = None
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        unlock_and_close(fd)
 
     def _frame_path(self, op_id: str) -> Path:
         return self.frames_dir / self.node_id / f"{validate_op_id(op_id)}.png"
