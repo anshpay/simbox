@@ -701,46 +701,49 @@ impl X86SimDriver {
         let mut warnings = Vec::new();
         let mut record = FreezeRecord::pending(device_name, uuid, device_dir);
         let deadline = Instant::now() + quiesce_timeout;
-        if let Some(cg_root) = self.resolve_cgroup_user_root() {
-            let cg_rel = format!("simbox-x86sim-{uuid}");
-            let cg_root_fd = cow::directory(&cg_root, false).map_err(|e| DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "delegated cgroup v2 root became unavailable",
-                )
-            })?;
-            match cow::subdir(&cg_root_fd, cg_rel.as_ref()) {
-                Ok(cg_dir) => {
-                    record.mode = FreezeBackend::CgroupV2;
-                    record.cgroup_rel = Some(cg_rel);
-                    self.freeze_via_cgroup_v2(&cg_dir, &mut record, deadline)?;
-                    return Ok((record, warnings));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    warnings.push(format!(
-                        "dedicated cgroup '{cg_rel}' not present; falling back to pidfd/SIGSTOP quiescence"
-                    ));
-                }
-                Err(e) => {
-                    return Err(DriverError {
-                        source: Some(Box::new(e)),
-                        ..DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            format!("unsafe or unreadable device cgroup '{cg_rel}'"),
-                        )
-                    });
-                }
+        match self.device_cgroup(uuid)? {
+            Ok(cg_dir) => {
+                record.mode = FreezeBackend::CgroupV2;
+                record.cgroup_rel = Some(device_cgroup_name(uuid));
+                self.freeze_via_cgroup_v2(&cg_dir, &mut record, deadline)?;
+                return Ok((record, warnings));
             }
-        } else {
-            warnings.push(
-                "delegated cgroup v2 freezer unavailable; using (pid, starttime_ticks) SIGSTOP fallback"
-                    .into(),
-            );
+            Err(warning) => warnings.push(warning),
         }
 
         self.freeze_signals_locked(&mut record, deadline)?;
         Ok((record, warnings))
+    }
+
+    /// The phone's own cgroup, or why its processes have to be paused one by one.
+    fn device_cgroup(&self, uuid: &str) -> DriverResult<Result<File, String>> {
+        let Some(cg_root) = self.resolve_cgroup_user_root() else {
+            return Ok(Err(
+                "delegated cgroup v2 freezer unavailable; using (pid, starttime_ticks) SIGSTOP fallback"
+                    .into(),
+            ));
+        };
+        let cg_rel = device_cgroup_name(uuid);
+        let cg_root_fd = cow::directory(&cg_root, false).map_err(|e| DriverError {
+            source: Some(Box::new(e)),
+            ..DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "delegated cgroup v2 root became unavailable",
+            )
+        })?;
+        match cow::subdir(&cg_root_fd, cg_rel.as_ref()) {
+            Ok(cg_dir) => Ok(Ok(cg_dir)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Err(format!(
+                "dedicated cgroup '{cg_rel}' not present; falling back to pidfd/SIGSTOP quiescence"
+            ))),
+            Err(e) => Err(DriverError {
+                source: Some(Box::new(e)),
+                ..DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    format!("unsafe or unreadable device cgroup '{cg_rel}'"),
+                )
+            }),
+        }
     }
 
     fn freeze_signals_locked(
@@ -796,17 +799,7 @@ impl X86SimDriver {
         let (uuid, device_dir) = (&record.uuid.clone(), &record.device_dir.clone());
         let meta = cg_dir.metadata()?;
         record.cgroup_id = Some((meta.dev(), meta.ino()));
-        refuse_frozen_group(cg_dir)?;
-        let initial_pids = self.verify_cgroup_procs(cg_dir, uuid, device_dir)?;
-        self.whole_phone(uuid, device_dir)?;
-        if initial_pids.is_empty() {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "device cgroup.procs contains no verified simulator processes",
-            ));
-        }
-
-        record.pids = initial_pids;
+        record.pids = self.check_group(cg_dir, uuid, device_dir)?;
         write_freeze_record(&self.freeze_dir(), record)?;
         // Members can change, and someone else can freeze the group, while the
         // journal is being synced. Nothing is undone until this call has frozen it.
@@ -851,6 +844,25 @@ impl X86SimDriver {
             return Err(self.after_rollback(record, err, rollback));
         }
         Ok(())
+    }
+
+    /// The processes in a group that Simbox may freeze. Changes nothing.
+    fn check_group(
+        &self,
+        cg_dir: &File,
+        uuid: &str,
+        device_dir: &Path,
+    ) -> DriverResult<Vec<BoundPid>> {
+        refuse_frozen_group(cg_dir)?;
+        let pids = self.verify_cgroup_procs(cg_dir, uuid, device_dir)?;
+        self.whole_phone(uuid, device_dir)?;
+        if pids.is_empty() {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "device cgroup.procs contains no verified simulator processes",
+            ));
+        }
+        Ok(pids)
     }
 
     fn wait_for_cgroup(&self, cg_dir: &File, frozen: bool, deadline: Instant) -> DriverResult<()> {
@@ -1607,6 +1619,24 @@ impl X86SimDriver {
         Ok(true)
     }
 
+    /// What a freeze refuses before it changes anything.
+    fn check_freeze(&self, device: &ResolvedDevice) -> DriverResult<()> {
+        match device.state.as_str() {
+            "stopped" => return Ok(()),
+            "frozen" => return self.confirm_still_frozen(device.require_freeze_record()?),
+            _ => {}
+        }
+        if let Ok(cg_dir) = self.device_cgroup(&device.uuid)? {
+            self.check_group(&cg_dir, &device.uuid, &device.device_dir)?;
+        } else if self
+            .whole_phone(&device.uuid, &device.device_dir)?
+            .is_empty()
+        {
+            return Err(no_verified_processes());
+        }
+        Ok(())
+    }
+
     /// What a stop or delete refuses before it changes anything.
     fn check_stop(&self, device: &ResolvedDevice, delete: bool) -> DriverResult<()> {
         let paused = device.frozen_record.is_some();
@@ -1821,15 +1851,7 @@ impl WorldDriver for X86SimDriver {
             Err(err) => return Err(err),
         };
         match req.mode {
-            TeardownMode::Freeze if device.state == "frozen" => Ok(()),
-            TeardownMode::Freeze if device.state == "stopped" => Ok(()),
-            TeardownMode::Freeze => {
-                let found = self.whole_phone(&device.uuid, &device.device_dir)?;
-                if found.is_empty() {
-                    return Err(no_verified_processes());
-                }
-                Ok(())
-            }
+            TeardownMode::Freeze => self.check_freeze(&device),
             TeardownMode::Stop => self.check_stop(&device, false),
             TeardownMode::DestroyDisposable => self.check_stop(&device, true),
         }
@@ -3513,15 +3535,24 @@ fn names_another_folder(
         let cwd = rfs::readlinkat(pid_dir, "cwd", Vec::new())?;
         path = Path::new(OsStr::from_bytes(cwd.as_bytes())).join(path);
     }
-    if device && !value.contains(&b'/') && !path.exists() {
-        // x86Sim then takes it for the name of a phone.
-        let named = std::str::from_utf8(value)
-            .ok()
-            .zip(device_dir.parent())
-            .and_then(|(name, var)| named_phone(var, name));
-        return Ok(!named.is_some_and(|dir| same_dir(&dir, device_dir)));
+    Ok(!if device {
+        names_phone(value, &path, device_dir)
+    } else {
+        same_dir(&path, device_dir)
+    })
+}
+
+/// Whether `X86SIM_DEVICE=value` means this phone. `path` is the value as a folder.
+fn names_phone(value: &[u8], path: &Path, device_dir: &Path) -> bool {
+    if value.contains(&b'/') || path.exists() {
+        return same_dir(path, device_dir);
     }
-    Ok(!same_dir(&path, device_dir))
+    // x86Sim then takes it for the name of a phone.
+    std::str::from_utf8(value)
+        .ok()
+        .zip(device_dir.parent())
+        .and_then(|(name, var)| named_phone(var, name))
+        .is_some_and(|dir| same_dir(&dir, device_dir))
 }
 
 fn has_conflicting_uuid(blob: &[u8], expected_lower: &str) -> bool {
@@ -3952,6 +3983,10 @@ fn write_cgroup_freeze(cg_dir: &File, freeze: bool) -> DriverResult<()> {
         )
     })?;
     Ok(())
+}
+
+fn device_cgroup_name(uuid: &str) -> String {
+    format!("simbox-x86sim-{uuid}")
 }
 
 /// Refuses a group that is frozen, or being frozen, before Simbox freezes it.

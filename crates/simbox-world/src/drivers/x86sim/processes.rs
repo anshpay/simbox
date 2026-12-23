@@ -318,9 +318,8 @@ impl<'a> PhoneMarks<'a> {
             b"SIMULATOR_UDID" | b"X86SIM_DEVICE_UUID" => {
                 value.eq_ignore_ascii_case(self.uuid.as_bytes())
             }
-            b"A64_DEVICE" | b"X86SIM_DEVICE" | b"X86SIM_DEVICE_DIR" => {
-                same_dir(&path, self.device_dir)
-            }
+            b"X86SIM_DEVICE" => !value.is_empty() && names_phone(value, &path, self.device_dir),
+            b"A64_DEVICE" | b"X86SIM_DEVICE_DIR" => same_dir(&path, self.device_dir),
             b"A64_STATE" | b"X86SIM_STATE" => self
                 .places
                 .iter()

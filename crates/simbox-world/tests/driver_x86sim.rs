@@ -2483,9 +2483,16 @@ fn a_group_that_someone_else_froze_is_never_written_to() {
         let untouched = std::time::SystemTime::UNIX_EPOCH;
         let file = fs::OpenOptions::new().write(true).open(&control).unwrap();
         file.set_modified(untouched).unwrap();
-        let err = driver
-            .teardown(&f.teardown(TeardownMode::Freeze))
-            .unwrap_err();
+        let freeze = f.teardown(TeardownMode::Freeze);
+        // Refused before the reservation is given up, unless it happens later.
+        let check = driver.check_teardown(&freeze);
+        let err = driver.teardown(&freeze).unwrap_err();
+        if case == "later" {
+            check.unwrap();
+        } else {
+            let check = check.unwrap_err();
+            assert_eq!((check.code, &check.message), (err.code, &err.message));
+        }
         assert!(!err.ownership_unconfirmed, "{case}: {err}");
         assert!(!f.record_path().exists(), "{case}");
         // A group that was frozen from the start is never recorded as Simbox's.
@@ -5277,7 +5284,7 @@ fn the_scratch_folder_is_found_as_x86sim_finds_it() {
         (false, moved, &[], "/x", true),
         (true, moved, &[], "/x", true),
         (false, "", &[("X86SIM_SCRATCH", "s")], "/x", true),
-        (false, "", &[("X86SIM_CONFIG", "/proc/self")], "/x", true),
+        (false, "", &[("X86SIM_CONFIG", "/")], "/x", true),
         (false, "", &[("X86SIM_CONFIG", "my.env")], "/x", true),
         (false, "", &[("HOME", "")], "/x", true),
         (true, "", &[("HOME", "")], "/x", true),
@@ -5420,4 +5427,28 @@ fn a_teardown_check_refuses_what_a_teardown_refuses_and_changes_nothing() {
         f.driver.check_teardown(&f.teardown(mode)).unwrap();
     }
     assert_eq!((f.record(), f.signaler.recorded()), before);
+    // A process that cannot be verified has joined the paused phone since.
+    add_guest(&f, 46009, "app", &format!("SIMULATOR_UDID={UUID_A}"));
+    let freeze = f.teardown(TeardownMode::Freeze);
+    let check = f.driver.check_teardown(&freeze).unwrap_err();
+    let act = f.driver.teardown(&freeze).unwrap_err();
+    assert_eq!((check.code, &check.message), (act.code, &act.message));
+    assert_eq!((f.record(), f.signaler.recorded()), before);
+}
+
+#[test]
+fn a_process_with_only_a_phones_name_is_noticed() {
+    for (value, ours) in [
+        ("phone", true),
+        ("My Phone", true),
+        ("other", false),
+        ("nothing", false),
+        ("", false),
+    ] {
+        let f = Fixture::new("stopped");
+        fs::write(f.env.device_dir("phone").join("name"), "My phone\n").unwrap();
+        f.env.device_dir("other");
+        add_guest(&f, 46009, "app", &format!("X86SIM_DEVICE={value}"));
+        assert_eq!(notices(&f, &[]), ours, "{value:?}");
+    }
 }
