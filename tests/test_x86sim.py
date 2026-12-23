@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.errors import (
     ChecksumMismatchError,
     DiskSpaceError,
@@ -489,7 +490,7 @@ def test_select_x86sim_release_and_install_lifecycle(
     monkeypatch.setattr("simbox.native.installer._fetch_x86sim_releases", lambda **_kw: releases)
     monkeypatch.setattr("simbox.native.installer._download_x86sim_file", fake_download)
 
-    status = install_x86sim(paths)
+    status = install_x86sim(paths, tag="v0.12.6")
     assert status.installed is True
     assert status.tag == "v0.12.6"
     assert status.sha256 == digest
@@ -500,7 +501,7 @@ def test_select_x86sim_release_and_install_lifecycle(
         "simbox.native.installer._download_x86sim_file",
         lambda *_a, **_kw: pytest.fail("should not re-download"),
     )
-    again = install_x86sim(paths)
+    again = install_x86sim(paths, tag="v0.12.6")
     assert again.tag == "v0.12.6"
 
     # Bad checksum raises ChecksumMismatchError and cleans up staging.
@@ -513,7 +514,7 @@ def test_select_x86sim_release_and_install_lifecycle(
 
     monkeypatch.setattr("simbox.native.installer._download_x86sim_file", bad_download)
     with pytest.raises(ChecksumMismatchError):
-        install_x86sim(paths, force=True)
+        install_x86sim(paths, tag="v0.12.6", force=True)
 
     # Non-ELF payload raises EngineInstallError.
     html = b"<html>not an elf</html>"
@@ -528,7 +529,7 @@ def test_select_x86sim_release_and_install_lifecycle(
 
     monkeypatch.setattr("simbox.native.installer._download_x86sim_file", html_download)
     with pytest.raises(EngineInstallError, match="not a valid ELF"):
-        install_x86sim(paths, force=True)
+        install_x86sim(paths, tag="v0.12.6", force=True)
 
     # Low disk space raises DiskSpaceError before fetching.
     monkeypatch.setattr(
@@ -536,12 +537,70 @@ def test_select_x86sim_release_and_install_lifecycle(
         lambda _p: type("U", (), {"total": 100, "used": 99, "free": 1})(),
     )
     with pytest.raises(DiskSpaceError):
-        install_x86sim(paths, force=True)
+        install_x86sim(paths, tag="v0.12.6", force=True)
 
     # ARM64 host fails closed before network/disk operations.
     monkeypatch.setattr("platform.machine", lambda: "aarch64")
     with pytest.raises(EngineInstallError, match="ARM64"):
-        install_x86sim(paths, force=True)
+        install_x86sim(paths, tag="v0.12.6", force=True)
+
+
+def test_install_x86sim_takes_the_supported_release_not_the_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supported = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
+    payload = _fake_elf64_x86_64_bytes(b"supported")
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def _release(tag: str, published: str) -> dict[str, object]:
+        base = f"https://github.com/x86sim/x86sim/releases/download/{tag}"
+        names = (f"x86sim-{tag[1:]}-x86_64.AppImage", "SHA256SUMS")
+        return {
+            "tag_name": tag,
+            "draft": False,
+            "prerelease": False,
+            "published_at": published,
+            "assets": [
+                {"name": name, "browser_download_url": f"{base}/{name}", "size": len(payload)}
+                for name in names
+            ],
+        }
+
+    def _download(url: str, dest: Path, **_kw: object) -> Path:
+        if url.endswith("SHA256SUMS"):
+            version = url.split("/")[-2][1:]
+            dest.write_text(f"{digest}  x86sim-{version}-x86_64.AppImage\n", encoding="utf-8")
+        else:
+            dest.write_bytes(payload)
+        return dest
+
+    releases = [
+        _release("v99.0.0", "2027-12-10T00:00:00Z"),
+        _release(supported, "2026-12-19T00:00:00Z"),
+    ]
+    monkeypatch.setattr("simbox.native.installer._fetch_x86sim_releases", lambda **_kw: releases)
+    monkeypatch.setattr("simbox.native.installer._download_x86sim_file", _download)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    assert install_x86sim(paths).tag == supported
+    assert install_x86sim(paths, include_prerelease=True, force=True).tag == "v99.0.0"
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("echo 'x86Sim 0.18.0 (Darling 1a2b, userns mode)'", "0.18.0"),
+        ("echo 'x86sim: note' >&2; echo 'x86Sim 0.19.0-pre1 (Darling 1a2b)'", "0.19.0-pre1"),
+        ("echo 'unknown command: --version' >&2; exit 2", None),
+    ],
+)
+def test_engine_version_asks_the_binary(tmp_path: Path, script: str, expected: str | None) -> None:
+    binary = tmp_path / "x86sim"
+    binary.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    binary.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=binary, paths=SimboxPaths(tmp_path / "home"))
+    assert client.engine_version() == expected
 
 
 def test_parse_json_schemas_gpu_runtimes_devices() -> None:
@@ -1208,7 +1267,7 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
         return dest
 
     monkeypatch.setattr("simbox.native.installer._download_x86sim_file", dl_v1)
-    st1 = install_x86sim(paths)
+    st1 = install_x86sim(paths, tag="v0.12.6")
     assert st1.tag == "v0.12.6"
 
     # Upgrade to v0.12.7 fails during manifest write -> current link rolls back to v0.12.6.
@@ -1242,7 +1301,7 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
     with monkeypatch.context() as mp:
         mp.setattr(os, "replace", interrupt_activation)
         with pytest.raises(KeyboardInterrupt):
-            install_x86sim(paths)
+            install_x86sim(paths, tag="v0.12.7")
     assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
     assert get_x86sim_status(paths).tag == "v0.12.6"
 
@@ -1253,7 +1312,7 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
 
     monkeypatch.setattr("simbox.native.installer.atomic_write_json", fail_top_manifest)
     with pytest.raises(EngineInstallError, match="simulated ENOSPC"):
-        install_x86sim(paths)
+        install_x86sim(paths, tag="v0.12.7")
 
     after_fail = get_x86sim_status(paths)
     assert after_fail.installed is True
@@ -1599,7 +1658,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
             dest,
         )[1],
     )
-    st_a = install_x86sim(rel_paths)
+    st_a = install_x86sim(rel_paths, tag="v0.12.5")
     assert st_a.tag == "v0.12.5"
     assert os.readlink(rel_paths.x86sim_current_link) == "releases/0.12.5"
     assert get_x86sim_status(rel_paths).installed is True
@@ -1620,7 +1679,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
             dest,
         )[1],
     )
-    st_b = install_x86sim(rel_paths)
+    st_b = install_x86sim(rel_paths, tag="v0.12.6")
     assert st_b.tag == "v0.12.6"
 
     bin_a = (rel_paths.x86sim_releases_dir / "0.12.5" / "x86sim.AppImage").resolve()
@@ -1630,7 +1689,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
     assert status_override.sha256 == sha_a
 
     # Re-installing B without --force reuses managed B (not overridden A)!
-    st_b_reused = install_x86sim(rel_paths)
+    st_b_reused = install_x86sim(rel_paths, tag="v0.12.6")
     assert st_b_reused.tag == "v0.12.6"
     assert st_b_reused.sha256 == sha_b
     monkeypatch.delenv("SIMBOX_X86SIM_BIN")
@@ -1675,7 +1734,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
         mp.setattr("simbox.native.installer.atomic_write_json", fail_top_manifest)
         mp.setattr("simbox.native.installer._atomic_swap_symlink", swap_fail_on_rollback)
         with pytest.raises(EngineInstallError, match="active link still points to"):
-            install_x86sim(rel_paths)
+            install_x86sim(rel_paths, tag="v0.12.7")
     # Release C is still intact because `current` still points to it!
     assert (rel_paths.x86sim_current_link / "x86sim.AppImage").is_file()
     assert (rel_paths.x86sim_releases_dir / "0.12.7" / "x86sim.AppImage").read_bytes() == payload_c
@@ -4010,13 +4069,13 @@ def test_install_x86sim_resumes_persistent_download_across_retries(
 
     paths = SimboxPaths(tmp_path / "simbox-home")
     with pytest.raises(EngineInstallError, match="truncated"):
-        install_x86sim(paths)
+        install_x86sim(paths, tag="v0.12.6")
 
     downloads_dir = paths.x86sim_dir / ".downloads"
     part = downloads_dir / ".x86sim-0.12.6-x86_64.AppImage.part"
     assert part.read_bytes() == payload[:split]
 
-    status = install_x86sim(paths)
+    status = install_x86sim(paths, tag="v0.12.6")
     assert status.installed is True
     assert status.sha256 == digest
     assert seen_appimage_headers == [(None, None), (f"bytes={split}-", '"etag-1"')]

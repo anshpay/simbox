@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.core.archive import parse_sha256sums, verify_sha256
 from simbox.core.fs import (
     atomic_write_json,
@@ -625,8 +626,15 @@ def install_x86sim(
     timeout: float = 600.0,
     progress: Callable[[int, int | None], None] | None = None,
 ) -> X86SimInstallStatus:
-    """Download, SHA-256 verify, and atomically activate a pinned x86sim AppImage release."""
+    """Download, SHA-256 verify, and atomically activate one x86sim AppImage release.
 
+    Without ``tag`` this installs the release simbox is built for, not the newest one, so an
+    upstream release cannot change what a fresh install gets. ``include_prerelease`` without
+    ``tag`` picks the newest release of any kind.
+    """
+
+    if tag is None and not include_prerelease:
+        tag = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
     clean_timeout = _validate_timeout(timeout)
     supported, reason, hint = check_x86sim_host_supported()
     if not supported:

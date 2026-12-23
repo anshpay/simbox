@@ -29,8 +29,8 @@ class TestUpstreamCompatibility:
         assert "reims-vgpu" in UPSTREAM_COMPAT_BASELINES
         assert "xtool" in UPSTREAM_COMPAT_BASELINES
 
-        assert UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag == "v0.12.9"
-        assert UPSTREAM_COMPAT_BASELINES["x86sim"].verified_version == "0.12.9"
+        assert UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag == "v0.18.0"
+        assert UPSTREAM_COMPAT_BASELINES["x86sim"].verified_version == "0.18.0"
 
         assert UPSTREAM_COMPAT_BASELINES["reims-vgpu"].verified_tag == "2026-12-07.abc5591"
         assert UPSTREAM_COMPAT_BASELINES["reims-vgpu"].verified_version == "2026-12-07.abc5591"
@@ -54,16 +54,15 @@ class TestUpstreamCompatibility:
     @pytest.mark.parametrize(
         ("release", "status", "aot"),
         [
-            ("v0.12.6", "older", False),
-            ("0.12.9-rc.1", "older", False),
-            (" V0.12.9 ", "matched", False),
-            ("0.12.9+local", "unknown", False),
-            ("0.12.10", "newer", False),
-            ("v0.13.1-rc.1", "newer", False),
-            ("v0.13.1", "newer", True),
-            ("0.13.1+build.42", "newer", True),
-            ("0.15.2-beta.1", "newer", True),
-            ("v0.15.2", "newer", True),
+            ("v0.12.9", "older", False),
+            ("v0.13.1-rc.1", "older", False),
+            ("v0.13.1", "older", True),
+            ("0.13.1+build.42", "older", True),
+            ("0.18.0-rc.1", "older", True),
+            (" V0.18.0 ", "matched", True),
+            ("0.18.0+local", "unknown", True),
+            ("0.18.1-beta.1", "newer", True),
+            ("0.18.10", "newer", True),
             ("v0.15.2oops", "unknown", False),
             ("vv0.15.2", "unknown", False),
             ("0.15.\uff12", "unknown", False),
@@ -75,8 +74,8 @@ class TestUpstreamCompatibility:
         result = assess_upstream_compatibility(" Native ", release)
         assert result.engine == "x86sim"
         assert result.observed == normalize_version_tag(release)
-        assert result.verified_tag == "v0.12.9"
-        assert result.verified_version == "0.12.9"
+        assert result.verified_tag == "v0.18.0"
+        assert result.verified_version == "0.18.0"
         assert result.status == status
         assert result.features == {"nonblocking_aot_install": aot}
         assert result.warning == check_upstream_compatibility("x86sim", release, emit_warning=False)
@@ -85,8 +84,8 @@ class TestUpstreamCompatibility:
             assert result.warning is None
         else:
             assert result.warning is not None
-            assert "differs from simbox's verified compatibility baseline" in result.warning
-            assert "--tag v0.12.9" in result.warning
+            assert "differs from simbox's compatibility baseline" in result.warning
+            assert "--tag v0.18.0" in result.warning
             if status in ("older", "newer"):
                 assert status in result.warning
 
@@ -146,7 +145,7 @@ class TestUpstreamCompatibility:
         with caplog.at_level(logging.WARNING, logger="simbox.compat"):
             assert check_upstream_compatibility("x86sim", x86_baseline.verified_tag) is None
             assert check_upstream_compatibility("x86sim", x86_baseline.verified_version) is None
-            assert check_upstream_compatibility("native", "V0.12.9 ") is None
+            assert check_upstream_compatibility("native", "V0.18.0 ") is None
             assert check_upstream_compatibility("x86sim", None) is None
             assert check_upstream_compatibility("reims-vgpu", reims_baseline.verified_tag) is None
             assert (
@@ -169,7 +168,7 @@ class TestUpstreamCompatibility:
             msg = check_upstream_compatibility("x86sim", "v99.0.0")
         assert msg is not None
         assert "v99.0.0" in msg
-        assert "--tag v0.12.9" in msg
+        assert "--tag v0.18.0" in msg
         assert "nightly-*" not in msg
         assert any("v99.0.0" in rec.getMessage() for rec in caplog.records)
 
@@ -247,8 +246,8 @@ class TestUpstreamCompatibility:
         matching_x86sim = X86SimInstallStatus(
             installed=True,
             binary_path=None,
-            tag="v0.12.9",
-            version="0.12.9",
+            tag="v0.18.0",
+            version="0.18.0",
             source="github-release",
         )
         with (

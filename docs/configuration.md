@@ -16,7 +16,7 @@ profile = "macos26-x64" # default VM profile for doctor and vm create
 ssh_user = "yourname"   # fallback SSH username for macOS VMs
 
 [upstream]
-x86sim_tag = "v0.12.9"  # simulator engine version to install
+x86sim_tag = "v0.18.0"  # use another simulator engine version (see below)
 reims_tag = "2026-12-07.abc5591"  # VM engine version to install
 ```
 
@@ -46,6 +46,17 @@ When the same setting is given in more than one place, higher priority wins:
 | `NO_COLOR` | Disable colored output |
 
 Both the Python CLI and the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `verify --world`) honor `SIMBOX_HOME` and `NO_COLOR`.
+
+## Simulator engine version
+
+Each Simbox release is built for one version of the [x86Sim](https://github.com/x86sim/x86sim) simulator engine and installs that one, even when a newer one is out. This release uses **v0.18.0**. We compared its commands and output formats with what Simbox expects, but have not run a simulator on it yet.
+
+`simbox setup` and `simbox run` check the version you have:
+
+- **Older:** they list the new engine under downloads and replace the old one once you agree. Stop running simulators first.
+- **Newer than Simbox needs, or chosen with `SIMBOX_X86SIM_BIN`:** they stop and show how to switch. Nothing is replaced.
+
+To use another version, set `x86sim_tag` or `SIMBOX_X86SIM_TAG`. Setup then installs exactly that one, even over a newer engine. Other commands, such as `simbox start` and `simbox stop`, don't check the version.
 
 ## Exit codes
 

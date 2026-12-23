@@ -346,7 +346,6 @@ def _ensure_setup_ready(
         options,
         native=native,
         turbo=turbo,
-        plan=plan,
         progress=_progress_for_step,
         download_progress=download_progress,
         stream_runtime_progress=stream_runtime_progress,
@@ -384,15 +383,21 @@ def _handle_setup(
     return 0
 
 
-def _handle_status(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def _handle_status(
+    paths: SimboxPaths, args: argparse.Namespace, *, config: SimboxConfig | None
+) -> int:
     from simbox import quickstart
 
     native = resolve_attr("NativeSimulatorClient")(paths=paths)
-    options = quickstart.SetupOptions(xcode_source=quickstart.find_xcode_archive())
+    options = quickstart.SetupOptions(
+        xcode_source=quickstart.find_xcode_archive(), engine_tag=_default_engine_tag(config)
+    )
     plan = quickstart.inspect_setup(paths, options, native=native)
     running = [d for d in plan.devices if d.state == "running"]
     if plan.blocker is not None and plan.blocker.key == "apple-parts":
         next_command = "simbox setup --xcode /path/to/Xcode.xip"
+    elif plan.blocker is not None and plan.blocker.fix:
+        next_command = plan.blocker.fix
     elif not plan.ready:
         next_command = "simbox setup"
     elif running:
@@ -545,7 +550,7 @@ def handle_everyday_command(
     if args.command == "setup":
         return _handle_setup(paths, args, config=config)
     if args.command == "status":
-        return _handle_status(paths, args)
+        return _handle_status(paths, args, config=config)
     if args.command == "run":
         return _handle_run(paths, args, config=config)
 

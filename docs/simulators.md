@@ -4,6 +4,8 @@ Run iPhone, iPad, Apple Watch, Apple TV, and foldable iPhone Duo simulators on L
 
 Finish [Getting started](getting-started.md) first if you haven't set up a simulator yet.
 
+Simbox runs simulators on one fixed version of the x86Sim engine. See [Simulator engine version](configuration.md#simulator-engine-version).
+
 ## Add another device
 
 ```bash

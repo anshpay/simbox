@@ -27,7 +27,7 @@ _VersionKey = tuple[_NumKey, _NumKey, _NumKey, int, tuple[_PreToken, ...]]
 
 @dataclass(frozen=True)
 class UpstreamBaseline:
-    """Verified upstream release baseline for an external engine."""
+    """The upstream release of an external engine that simbox is built for."""
 
     engine: str
     repo: str
@@ -49,11 +49,11 @@ UPSTREAM_COMPAT_BASELINES: dict[str, UpstreamBaseline] = {
     "x86sim": UpstreamBaseline(
         engine="x86sim",
         repo="x86sim/x86sim",
-        verified_tag="v0.12.9",
-        verified_version="0.12.9",
+        verified_tag="v0.18.0",
+        verified_version="0.18.0",
         notes=(
-            "Verified zero-VM Apple 27.2 Simulator CLI & JSON schema baseline "
-            "(x86sim >= 0.13.1 adds non-blocking AOT installs)."
+            "Commands and JSON schemas compared with 0.12.9 from public source and "
+            "release notes. No simulator has been run on this release yet."
         ),
     ),
     "reims-vgpu": UpstreamBaseline(
@@ -215,7 +215,7 @@ def _drift_warning(baseline: UpstreamBaseline, display_ref: str, status: _Compar
     direction = f"this release is {status}. " if status in ("older", "newer") else ""
     warning_msg = (
         f"Upstream {baseline.engine} release {display_ref!r} differs from simbox's "
-        f"verified compatibility baseline ({baseline.verified_tag}); "
+        f"compatibility baseline ({baseline.verified_tag}); "
         f"{direction}CLI flags or JSON schemas may differ. Pin with '--tag "
         f"{baseline.verified_tag}' if you hit regressions."
     )
@@ -231,7 +231,7 @@ def _drift_warning(baseline: UpstreamBaseline, display_ref: str, status: _Compar
 def assess_upstream_compatibility(engine: str, version_or_tag: str | None) -> UpstreamCompatStatus:
     """Compare a release without logging. Only normalized baseline refs count as matched.
 
-    The installer can select newer releases. Feature thresholds describe expected
+    A user can pin another release. Feature thresholds describe expected
     capabilities independently of verification of the full CLI and JSON schema.
     Unknown engines have no baseline. Unordered tags can still trigger drift warnings.
     """

@@ -7,15 +7,22 @@ a saved progress file, so an interrupted setup resumes simply by running it agai
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 import stat
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from simbox.compat import (
+    UPSTREAM_COMPAT_BASELINES,
+    assess_upstream_compatibility,
+    normalize_version_tag,
+)
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
 from simbox.native import (
     DEFAULT_IOS_RUNTIME_BUILD,
@@ -27,12 +34,14 @@ from simbox.native import (
     resolve_native_device_preset,
     setup_x86sim_xcode_parts,
 )
+from simbox.paths import SIMBOX_X86SIM_BIN_ENV
 
 if TYPE_CHECKING:
     from simbox.native import (
         NativeDevicePreset,
         NativeSimulatorClient,
         X86SimDevice,
+        X86SimInstallStatus,
         X86SimReadiness,
     )
     from simbox.paths import SimboxPaths
@@ -133,6 +142,8 @@ def plan_downloads(plan: SetupPlan) -> tuple[DownloadItem, ...]:
         if step.state is StepState.DONE:
             continue
         if step.key == "engine":
+            if step.state is StepState.BLOCKED:
+                continue  # the user has to act first
             items.append(
                 DownloadItem(
                     step_key="engine",
@@ -209,7 +220,8 @@ class SetupPlan:
 
     @property
     def next_step(self) -> SetupStep | None:
-        return next((step for step in self.steps if step.state is not StepState.DONE), None)
+        actionable = (StepState.TODO, StepState.BLOCKED)
+        return next((step for step in self.steps if step.state in actionable), None)
 
     @property
     def blocker(self) -> SetupStep | None:
@@ -324,6 +336,49 @@ def _runtime_in_readiness(readiness: X86SimReadiness, build: str) -> bool:
     )
 
 
+def _engine_step(
+    engine: X86SimInstallStatus,
+    options: SetupOptions,
+    native: NativeSimulatorClient,
+    devices: Sequence[X86SimDevice],
+) -> SetupStep:
+    """Check the installed x86sim against the user's pinned release, or simbox's own."""
+    key, title = "engine", "Simulator engine"
+    wanted = options.engine_tag or UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
+    version = normalize_version_tag(engine.version or native.engine_version())
+    if version is not None and version == normalize_version_tag(wanted):
+        return SetupStep(key, title, StepState.DONE, f"x86sim {version}")
+
+    found = f"x86sim {version}" if version else "an x86sim too old to report its version"
+    detail = f"found {found}, but {'you pinned' if options.engine_tag else 'Simbox needs'} {wanted}"
+    fix = ""
+    # Any state but "off" has engine processes, for example "starting" or "unresponsive".
+    stops = " && ".join(
+        f"simbox native stop {shlex.quote(device.name)}"
+        for device in devices
+        if device.state != "off"
+    )
+    if os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip():
+        fix = (
+            f"{SIMBOX_X86SIM_BIN_ENV} chooses this copy. Unset it to let Simbox install {wanted}, "
+            f"or point it at an x86sim {wanted} binary."
+        )
+    elif (
+        options.engine_tag is None
+        and assess_upstream_compatibility("x86sim", version).status == "newer"
+    ):
+        switch = "simbox engine install --backend x86sim"
+        fix = (
+            f"To switch to the version Simbox needs: {f'{stops} && ' if stops else ''}{switch}. "
+            f"To keep yours, untested with Simbox: export SIMBOX_X86SIM_TAG=v{version}"
+        )
+    elif stops:
+        fix = f"Stop your simulators before the engine is replaced: {stops}"
+    if fix:
+        return SetupStep(key, title, StepState.BLOCKED, detail, fix=fix)
+    return SetupStep(key, title, StepState.TODO, detail)
+
+
 def _apple_parts_step(
     native: NativeSimulatorClient,
     readiness: X86SimReadiness,
@@ -406,6 +461,14 @@ def inspect_setup(
 
     engine = get_x86sim_status(paths)
     if not engine.installed:
+        engine_step = SetupStep("engine", "Simulator engine", StepState.TODO, "x86sim from GitHub")
+        if chosen := os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip():
+            engine_step = replace(
+                engine_step,
+                state=StepState.BLOCKED,
+                detail=f"{SIMBOX_X86SIM_BIN_ENV} is {chosen}, which is not a program that can run",
+                fix=f"Correct it, or let Simbox install the engine: unset {SIMBOX_X86SIM_BIN_ENV}",
+            )
         later = "checked once the engine is installed"
         requested = options.device
         if (
@@ -426,7 +489,7 @@ def inspect_setup(
             parts = "older x86sim versions may need Xcode.xip (free Apple account)"
         steps = [
             SetupStep("host", "Linux host", StepState.DONE, host_note),
-            SetupStep("engine", "Simulator engine", StepState.TODO, "x86sim from GitHub"),
+            engine_step,
             SetupStep("apple-parts", "Apple simulator parts", StepState.PENDING, parts),
             SetupStep(
                 "runtime",
@@ -444,6 +507,7 @@ def inspect_setup(
     readiness = native.status(no_aot=True)
     devices = tuple(native.list_devices())
     target = resolve_setup_target(options.device, devices)
+    engine_step = _engine_step(engine, options, native, devices)
 
     if readiness.host_capable:
         host = SetupStep("host", "Linux host", StepState.DONE, readiness.gpu_summary or host_note)
@@ -464,12 +528,7 @@ def inspect_setup(
 
     steps = [
         host,
-        SetupStep(
-            "engine",
-            "Simulator engine",
-            StepState.DONE,
-            f"x86sim {engine.version}" if engine.version else f"x86sim at {engine.binary_path}",
-        ),
+        engine_step,
         _apple_parts_step(native, readiness, target, options.xcode_source),
     ]
     if options.dev_tools and turbo is not None:
@@ -483,6 +542,14 @@ def inspect_setup(
             f"{target.name} ({target.model})",
         )
     )
+    if engine_step.state is StepState.TODO:
+        # The engine about to be replaced may ask for things the new one does not.
+        steps = [
+            replace(step, state=StepState.PENDING, detail="checked again after the engine", fix="")
+            if step.state is StepState.BLOCKED
+            else step
+            for step in steps
+        ]
     return SetupPlan(target, tuple(steps), devices)
 
 
@@ -541,14 +608,13 @@ def run_setup(
     *,
     native: NativeSimulatorClient,
     turbo: NativeTurboClient | None = None,
-    plan: SetupPlan | None = None,
     progress: Callable[[SetupStep], AbstractContextManager[None]] | None = None,
     download_progress: Callable[[int, int | None], None] | None = None,
     stream_runtime_progress: bool = False,
 ) -> SetupPlan:
     """Run the remaining setup steps in order and return the finished plan."""
     attempted: dict[str, str | None] = {}
-    current = plan or inspect_setup(paths, options, native=native, turbo=turbo)
+    current = inspect_setup(paths, options, native=native, turbo=turbo)
     while (step := current.next_step) is not None:
         raise_if_blocked(current)
         if step.key in attempted:
