@@ -181,6 +181,7 @@ impl AndroidDriver {
                 readings: req.motion.readings().len(),
                 duration_ms: duration.as_millis() as u64,
                 worst_delay_ms: Some(worst_delay.as_millis() as u64),
+                warning: None,
             }),
             (Err(mut error), Ok(())) => {
                 error.message += ", the sensors have their earlier values";

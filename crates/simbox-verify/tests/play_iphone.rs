@@ -325,6 +325,10 @@ fn an_iphone_gets_the_whole_recording_and_then_its_earlier_state() {
     assert_eq!(outcome.readings, 3);
     assert!(outcome.duration_ms >= 500);
     assert_eq!(outcome.worst_delay_ms, None);
+    // An app reads the turn too small, so "played" alone would mislead.
+    let shown = serde_json::to_value(&outcome).unwrap();
+    let warning = shown["warning"].as_str().unwrap();
+    assert!(warning.contains("57 times too low"), "{warning}");
     let again = Phone::new("iOS 27.2").play();
     assert_ne!(again.recording, played.recording);
 }

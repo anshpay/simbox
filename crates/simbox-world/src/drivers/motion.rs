@@ -120,6 +120,9 @@ pub struct PlayOutcome {
     /// How far behind the recorded timing the latest reading was sent.
     /// Absent when the device keeps the time itself.
     pub worst_delay_ms: Option<u64>,
+    /// What an app does not read as it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 pub(super) fn sleep_until(due: Instant) -> DriverResult<()> {

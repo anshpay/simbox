@@ -1,15 +1,15 @@
 //! Tier 1 is opt-in. Only explicit discovery and mobile requests create a registry.
 use serde::Serialize;
 pub use simbox_world::drivers::{
-    BackendKind, CapabilityReport, DeviceIdentity, DriverError, DriverErrorCode, PolicyConfig,
-    Sha256Digest, StepKind, mac_native::PartialRestore,
+    BackendKind, CapabilityReport, DeviceIdentity, DriverError, DriverErrorCode, PlayOutcome,
+    PolicyConfig, Sha256Digest, StepKind, mac_native::PartialRestore,
 };
 use simbox_world::{
     CopyMode, WorldStore,
     drivers::{
         CaptureOutcome, CaptureRequest, DeviceRecord, DriverRegistry, DriverResult,
-        LeaseCoordinator, Motion, Platform, PlayOutcome, PlayRequest, RestoreOutcome,
-        RestoreRequest, RunId, TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
+        LeaseCoordinator, Motion, Platform, PlayRequest, RestoreOutcome, RestoreRequest, RunId,
+        TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
     },
 };
 use std::{

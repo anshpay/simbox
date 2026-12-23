@@ -256,6 +256,8 @@ fn every_recorded_reading_reaches_the_phone_and_the_earlier_values_return() {
     let Outcome::Play(played) = result.unwrap() else {
         panic!("not a playback")
     };
+    let shown = serde_json::to_value(&played).unwrap();
+    assert!(shown.get("warning").is_none(), "{shown}");
 
     let recorded: Vec<Value> = fs::read_to_string(example())
         .unwrap()
