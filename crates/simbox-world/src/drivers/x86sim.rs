@@ -46,6 +46,7 @@ use identity::{
 use processes::same_dir;
 
 mod identity;
+mod motion;
 mod processes;
 
 const DEFAULT_NODE_ID: &str = "local-x86sim";
@@ -300,6 +301,16 @@ impl X86SimDriver {
         args: Vec<String>,
         timeout: Duration,
     ) -> DriverResult<CommandOutput> {
+        self.run_x86sim_with_input(binary, args, Vec::new(), timeout)
+    }
+
+    fn run_x86sim_with_input(
+        &self,
+        binary: &Path,
+        args: Vec<String>,
+        input: Vec<u8>,
+        timeout: Duration,
+    ) -> DriverResult<CommandOutput> {
         if timeout.is_zero() {
             return Err(DriverError::new(
                 DriverErrorCode::Timeout,
@@ -318,8 +329,8 @@ impl X86SimDriver {
             program: binary.to_path_buf(),
             args,
             env_overrides,
-            stdin: None,
-            max_stdin_bytes: 0,
+            max_stdin_bytes: input.len(),
+            stdin: (!input.is_empty()).then_some(input),
             timeout,
             max_stdout_bytes: MAX_CMD_STDOUT_BYTES,
             max_stderr_bytes: MAX_CMD_STDERR_BYTES,
@@ -2388,6 +2399,10 @@ impl WorldDriver for X86SimDriver {
         Ok(resolved.identity)
     }
 
+    fn play(&self, req: &PlayRequest) -> DriverResult<PlayOutcome> {
+        self.play_motion(req)
+    }
+
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         let binary = self.require_binary()?;
         validate_bundle_id(&req.bundle_id)?;
@@ -3086,7 +3101,6 @@ struct ResolvedDevice {
     uuid: String,
     device_dir: PathBuf,
     state: String,
-    #[allow(dead_code)]
     runtime: Option<String>,
     frozen_record: Option<FreezeRecord>,
 }

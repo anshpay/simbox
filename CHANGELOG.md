@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Motion replay for Android.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, then puts the earlier values back. A made-up tilt is included in `examples/motion`.
+- **Motion replay.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, or an iPhone or iPad simulator, then puts the earlier values back. A made-up Android tilt is included in `examples/motion`. On iPhone it has been tested against a stand-in only.
 
 ### Changed
 

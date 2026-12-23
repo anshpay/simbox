@@ -196,7 +196,7 @@ enum Action {
     /// Probe, route and manage explicitly selected mobile devices.
     #[command(subcommand)]
     Driver(driver::Driver),
-    /// Play recorded movement into a running Android emulator's motion sensors.
+    /// Play recorded movement into the motion sensors of a running virtual phone.
     #[serde(skip)]
     Play {
         /// Recording file, one JSON object per line.

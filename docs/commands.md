@@ -124,10 +124,11 @@ MCP takes identity and policy as JSON objects. Both interfaces return the same d
 
 ### simbox play
 
-Play recorded accelerometer and gyroscope readings into a running Android emulator. See the
-[example recording](../examples/motion/README.md) for the file format. This has been tried on an
-Android 15 emulator with the example and with a recording of a phone lying still. A real recording
-of a tilt or a walk has not been tried yet.
+Play recorded accelerometer and gyroscope readings into a running Android emulator or iPhone
+simulator. See the [example recording](../examples/motion/README.md) for the file format. This has
+been tried on an Android 15 emulator with the example and with a recording of a phone lying still.
+A real recording of a tilt or a walk has not been tried yet. On iPhone it has been tested against
+a stand-in only.
 
 ```sh
 simbox play examples/motion/made-up-tilt.jsonl tilt
@@ -137,11 +138,17 @@ simbox play examples/motion/made-up-tilt.jsonl tilt
 - `step`: Recorded movement to play. One of: `still`, `tilt`, `walk`.
 - `--device NAME`: Virtual device name. Only needed when several are running.
 
-Simbox reads the sensor values first and puts them back at the end or on Ctrl-C. They then stay
-fixed until you move the virtual phone, even after a Quick Boot. Android passes readings to apps at
-its own pace, so an app can miss or repeat some. iPhone recordings are not supported yet. If the
-emulator connection drops midway, Simbox exits 1. Follow the printed steps to stop the emulator and
-free it.
+An Android recording plays on Android and an iPhone recording on an iPhone or iPad. Simbox reads the
+sensor values first and puts them back at the end or on Ctrl-C.
+
+On Android the values then stay fixed until you move the virtual phone, even after a Quick Boot.
+Android passes readings to apps at its own pace, so an app can miss or repeat some. If the emulator
+connection drops midway, Simbox exits 1. Follow the printed steps to stop the emulator and free it.
+
+On an iPhone or iPad this needs x86Sim 0.18 or later and a recording with both sensors. Only apps
+you install can read the movement, not the ones that come with iOS. x86Sim works out which way the
+phone points from the accelerometer alone, so shaking also looks like tilting. If the simulator
+started without motion sensors, Simbox prints the commands that turn them on.
 
 ### simbox init-spec
 

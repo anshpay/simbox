@@ -25,13 +25,17 @@ pub(super) fn play(path: &Path, step: Step, device: Option<&str>) -> Result<Repo
     }
     let result = with_cancellation(stop, || Drivers::local().play(motion, device))?;
     let summary = match &result.outcome {
-        Outcome::Play(played) => format!(
-            "Played {} readings in {:.1} s on {}, at most {} ms late. {origin}",
-            played.readings,
-            played.duration_ms as f64 / 1000.0,
-            played.identity.selector().name,
-            played.worst_delay_ms,
-        ),
+        Outcome::Play(played) => {
+            let late = played
+                .worst_delay_ms
+                .map_or(String::new(), |ms| format!(", at most {ms} ms late"));
+            format!(
+                "Played {} readings in {:.1} s on {}{late}. {origin}",
+                played.readings,
+                played.duration_ms as f64 / 1000.0,
+                played.identity.selector().name,
+            )
+        }
         _ => String::new(),
     };
     let mut data = serde_json::to_value(&result)?;

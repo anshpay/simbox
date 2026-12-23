@@ -7,9 +7,9 @@
 use serde_json::json;
 
 use super::*;
+use crate::drivers::motion::sleep_until;
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-const CANCELLATION_CHECK: Duration = Duration::from_millis(100);
 /// Android's slowest standard sensor rate. An app must be able to see the last reading.
 const HOLD_LAST_READING: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -95,7 +95,7 @@ impl SensorConsole<'_> {
         let start = Instant::now();
         let mut worst = Duration::ZERO;
         for (sent, reading) in motion.readings().iter().enumerate() {
-            wait_until(start + reading.at).map_err(|mut error| {
+            sleep_until(start + reading.at).map_err(|mut error| {
                 error.message = format!(
                     "{} after {sent} of {} readings",
                     error.message,
@@ -121,7 +121,7 @@ impl SensorConsole<'_> {
                 self.moved.push(reading.sensor);
             }
         }
-        wait_until(Instant::now() + HOLD_LAST_READING)?;
+        sleep_until(Instant::now() + HOLD_LAST_READING)?;
         Ok(worst)
     }
 
@@ -143,37 +143,14 @@ impl SensorConsole<'_> {
     }
 }
 
-fn wait_until(due: Instant) -> DriverResult<()> {
-    loop {
-        if crate::cancellation::is_cancelled() {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                "playback was stopped early",
-                None,
-            ));
-        }
-        let left = due.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Ok(());
-        }
-        thread::sleep(left.min(CANCELLATION_CHECK));
-    }
-}
-
 impl AndroidDriver {
     pub(super) fn play_motion(&self, req: &PlayRequest) -> DriverResult<PlayOutcome> {
-        let deadline = Instant::now().checked_add(req.timeout).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidInput,
-                "the time limit is too long",
-                None,
-            )
-        })?;
+        let deadline = req.deadline()?;
         let sensors = [Sensor::Accelerometer, Sensor::Gyroscope]
             .into_iter()
             .filter(|sensor| req.motion.readings().iter().any(|r| r.sensor == *sensor));
         let prepare = || {
-            req.motion.require_android()?;
+            req.motion.require(Platform::Android)?;
             let adb = self.require_adb()?;
             let device = self.resolve_running_device(&adb, &req.selector, deadline)?;
             let console = self.bind_console(&adb, &device, deadline)?;
@@ -203,7 +180,7 @@ impl AndroidDriver {
                 identity: device.identity(),
                 readings: req.motion.readings().len(),
                 duration_ms: duration.as_millis() as u64,
-                worst_delay_ms: worst_delay.as_millis() as u64,
+                worst_delay_ms: Some(worst_delay.as_millis() as u64),
             }),
             (Err(mut error), Ok(())) => {
                 error.message += ", the sensors have their earlier values";

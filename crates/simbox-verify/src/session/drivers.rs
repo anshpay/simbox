@@ -8,8 +8,8 @@ use simbox_world::{
     CopyMode, WorldStore,
     drivers::{
         CaptureOutcome, CaptureRequest, DeviceRecord, DriverRegistry, DriverResult,
-        LeaseCoordinator, Motion, PlayOutcome, PlayRequest, RestoreOutcome, RestoreRequest, RunId,
-        TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
+        LeaseCoordinator, Motion, Platform, PlayOutcome, PlayRequest, RestoreOutcome,
+        RestoreRequest, RunId, TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
     },
 };
 use std::{
@@ -116,10 +116,34 @@ fn remaining(deadline: Instant) -> DriverResult<Duration> {
         .ok_or_else(|| DriverError::new(DriverErrorCode::Timeout, "driver deadline expired"))
 }
 
-fn pick(rows: Vec<DeviceRecord>, wanted: Option<&str>) -> DriverResult<DeviceIdentity> {
-    // One that is still starting, or whose console is locked, has no name to choose by.
-    let (rows, unnamed): (Vec<_>, Vec<_>) =
-        rows.into_iter().partition(|row| !row.ownership_unconfirmed);
+fn pick(
+    mut rows: Vec<DeviceRecord>,
+    platform: Platform,
+    wanted: Option<&str>,
+) -> DriverResult<DeviceIdentity> {
+    if platform == Platform::Ios {
+        // Stopped ones are listed too, and a paused one is "frozen".
+        rows.retain(|row| row.state == "running" || row.state == "frozen");
+        // A watch or TV cannot play movement, so it does not compete with a phone, not even a paused one.
+        let is_phone = |row: &DeviceRecord| {
+            let os = row.runtime.as_deref();
+            os.is_some_and(|os| os.starts_with("iOS "))
+        };
+        if wanted.is_none() && rows.iter().any(is_phone) {
+            rows.retain(is_phone);
+        }
+    }
+    let (kind, (rows, unnamed)): (_, (Vec<_>, Vec<_>)) = match platform {
+        // One that is still starting, or whose console is locked, has no name to choose by.
+        Platform::Android => (
+            "Android emulator",
+            rows.into_iter().partition(|row| !row.ownership_unconfirmed),
+        ),
+        Platform::Ios => (
+            "Apple simulator",
+            rows.into_iter().partition(|row| row.state == "running"),
+        ),
+    };
     let name = |row: &DeviceRecord| row.identity.selector().name;
     let mut matches = rows
         .iter()
@@ -132,30 +156,42 @@ fn pick(rows: Vec<DeviceRecord>, wanted: Option<&str>) -> DriverResult<DeviceIde
         )
     };
     let Some(row) = matches.next() else {
+        let paused = unnamed.iter().find(|row| {
+            row.state == "frozen" && wanted.is_none_or(|wanted| name(row).as_str() == wanted)
+        });
+        if let Some(row) = paused {
+            let mut error = DriverError::new(
+                DriverErrorCode::DeviceNotFound,
+                format!("{} is paused", name(row)),
+            );
+            error.hint = Some("Resume it where it was paused and try again.".into());
+            return Err(error);
+        }
         unnamed
             .iter()
             .try_for_each(DeviceRecord::check_console_access)?;
         let mut error = DriverError::new(
             DriverErrorCode::DeviceNotFound,
-            wanted.map_or("no Android emulator is running".into(), |wanted| {
-                format!("no running Android emulator is named {wanted}")
+            wanted.map_or(format!("no {kind} is running"), |wanted| {
+                format!("no running {kind} is named {wanted}")
             }),
         );
         error.hint = Some(if !rows.is_empty() {
             running()
-        } else if unnamed.is_empty() {
-            "Start an Android emulator and try again.".into()
+        } else if unnamed.is_empty() || platform == Platform::Ios {
+            format!("Start an {kind} and try again.")
         } else {
             "An emulator is starting or not responding. Wait for it and try again.".into()
         });
         return Err(error);
     };
-    // Another one that has no name yet could be the one that was meant.
-    if matches.next().is_some() || (wanted.is_none() && !unnamed.is_empty()) {
+    // Another emulator that has no name yet could be the one that was meant.
+    let unclear = platform == Platform::Android && wanted.is_none() && !unnamed.is_empty();
+    if matches.next().is_some() || unclear {
         let mut error = DriverError::new(
             DriverErrorCode::IdentityAmbiguous,
-            wanted.map_or("several Android emulators are running".into(), |wanted| {
-                format!("several running Android emulators are named {wanted}")
+            wanted.map_or(format!("several {kind}s are running"), |wanted| {
+                format!("several running {kind}s are named {wanted}")
             }),
         );
         error.hint = Some(if wanted.is_some() {
@@ -217,12 +253,15 @@ impl Drivers {
 
     /// Play recorded movement into the named running emulator, or the only one running.
     pub fn play(self, motion: Motion, device: Option<&str>) -> DriverResult<DeviceResult> {
-        motion.require_android()?;
-        let registry = self.registry.only(BackendKind::Android);
+        let platform = motion.platform();
+        let registry = self.registry.only(match platform {
+            Platform::Android => BackendKind::Android,
+            Platform::Ios => BackendKind::LinuxX86Sim,
+        });
         let policy = PolicyConfig::default();
         let deadline = Instant::now() + BUDGET;
         let (driver, _) = registry.route_device(&policy, deadline)?;
-        let identity = pick(driver.list_devices(deadline)?, device)?;
+        let identity = pick(driver.list_devices(deadline)?, platform, device)?;
         Self { registry, ..self }.run(identity, &policy, Operation::Play(motion))
     }
 

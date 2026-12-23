@@ -1,10 +1,15 @@
 //! Recorded movement and the request to play it into a device's virtual sensors.
 
-use std::time::Duration;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 
 use super::{DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode, DriverResult};
+
+const CANCELLATION_CHECK: Duration = Duration::from_millis(100);
 
 /// Whose units and sign convention the readings follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -64,17 +69,25 @@ impl Motion {
         Err(DriverError::new(DriverErrorCode::InvalidInput, problem))
     }
 
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    pub(super) fn length(&self) -> Duration {
+        self.readings
+            .last()
+            .map_or(Duration::ZERO, |reading| reading.at)
+    }
+
     /// The two systems measure in different units and with opposite signs.
-    pub fn require_android(&self) -> DriverResult<()> {
-        if self.platform == Platform::Android {
+    pub(super) fn require(&self, platform: Platform) -> DriverResult<()> {
+        if self.platform == platform {
             return Ok(());
         }
-        let mut error = DriverError::new(
+        Err(DriverError::new(
             DriverErrorCode::CapabilityUnsupported,
-            "this is an iPhone recording, and Simbox can only play movement into an Android emulator so far",
-        );
-        error.hint = Some("Record the movement on an Android phone instead.".into());
-        Err(error)
+            "the recording comes from the other kind of phone",
+        ))
     }
 
     pub fn readings(&self) -> &[Reading] {
@@ -90,6 +103,14 @@ pub struct PlayRequest {
     pub timeout: Duration,
 }
 
+impl PlayRequest {
+    pub(super) fn deadline(&self) -> DriverResult<Instant> {
+        Instant::now().checked_add(self.timeout).ok_or_else(|| {
+            DriverError::new(DriverErrorCode::InvalidInput, "the time limit is too long")
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayOutcome {
@@ -97,5 +118,22 @@ pub struct PlayOutcome {
     pub readings: usize,
     pub duration_ms: u64,
     /// How far behind the recorded timing the latest reading was sent.
-    pub worst_delay_ms: u64,
+    /// Absent when the device keeps the time itself.
+    pub worst_delay_ms: Option<u64>,
+}
+
+pub(super) fn sleep_until(due: Instant) -> DriverResult<()> {
+    loop {
+        if crate::cancellation::is_cancelled() {
+            return Err(DriverError::new(
+                DriverErrorCode::CommandFailed,
+                "playback was stopped early",
+            ));
+        }
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(left.min(CANCELLATION_CHECK));
+    }
 }

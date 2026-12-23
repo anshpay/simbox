@@ -25,6 +25,9 @@ fn command(root: &Path, platform: &str, unit: &str, options: &[&str]) -> Command
     fs::write(&file, rows.map(|row| format!("{row}\n")).concat()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_simbox"));
     command
+        // Never reach the emulators and simulators of the person running the tests.
+        .env_clear()
+        .env("HOME", root)
         .env("SIMBOX_HOME", root.join("home"))
         .arg("play")
         .arg(&file)
@@ -34,13 +37,12 @@ fn command(root: &Path, platform: &str, unit: &str, options: &[&str]) -> Command
 }
 
 #[test]
-fn an_iphone_recording_is_refused_rather_than_converted() {
+fn an_iphone_recording_never_goes_to_an_android_emulator() {
     let root = tempfile::tempdir().unwrap();
     let out = play(root.path(), "ios", "g", &["--json"]);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
     let error: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(error["code"], "capability_unsupported");
-    assert!(!root.path().join("home").exists());
+    assert_eq!(out.status.code(), Some(2), "{error}");
+    assert!(error.to_string().contains("x86sim"), "{error}");
 }
 
 #[test]
