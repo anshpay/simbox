@@ -106,14 +106,18 @@ already used a questionable workflow, pause distribution and ask your team
 account holder, [Apple Developer Support](https://developer.apple.com/contact/)
 or qualified counsel about your specific circumstances.
 
-**Simbox's Mac and Linux signing routes are experimental.** Apple has not
-reviewed or approved either one.
+**Simbox's Mac and Linux signing routes are experimental.** Simbox makes no
+claim that Apple has reviewed or approved either one.
 
-- **Mac:** `simbox physical-ios export` runs Xcode on your own authorized Mac.
-- **Linux:** `simbox dev device deploy` and `simbox dev ship` do not use a
-  Mac. **Warning: these Linux routes go against the advice above to use an
-  authorized Mac. You use them at your own risk.** The risks to your app,
-  certificates and developer account are listed under
+- **Mac:** signing runs on your own authorized Mac, for example with
+  `simbox physical-ios export`, `simbox build --step sign` or
+  `simbox interop xtool run sign`.
+- **Linux:** signing does not use a Mac. **Warning: all signing on Linux goes
+  against the advice above to use an authorized Mac. You do it at your own
+  risk.** This covers every Simbox command that signs on Linux, for example
+  `simbox dev device deploy`, `simbox dev ship`, `simbox dev flutter ship`,
+  `simbox dev flutter build --install` and `simbox dev nosdk ship`. The risks
+  to your app, certificates and developer account are listed under
   [What could happen to an app or team?](#what-could-happen-to-an-app-or-team)
 
 This summary is informational, not legal advice. Your agreements, any
