@@ -26,24 +26,26 @@ A simulator on an Intel or AMD computer always differs from a phone in processor
 The build has only been tested on Linux. It needs a Java development kit (JDK), not just Java, and
 GNU coreutils.
 
-You need Java, `zip` and an Android SDK with `platforms;android-35` and
-`build-tools;35.0.0`. The app needs Android 8 or later.
+You need Python 3.12+, `adb`, Java, `zip` and an Android SDK with `platforms;android-35` and
+`build-tools;35.0.0`. The phone needs Android 8 or later, USB debugging on and its screen unlocked.
 
 ```bash
 export ANDROID_HOME=~/Android/Sdk
+export PATH="$PATH:$ANDROID_HOME/platform-tools"
 bash examples/parity-probe/android/build.sh
+adb devices
+python3 examples/parity-probe/parity.py install --serial PHONE
+python3 examples/parity-probe/parity.py run phone.jsonl --serial PHONE
+python3 examples/parity-probe/parity.py install --serial EMULATOR
+python3 examples/parity-probe/parity.py run emulator.jsonl --serial EMULATOR
+python3 examples/parity-probe/parity.py compare phone.jsonl emulator.jsonl
 ```
 
-This prints where the app was saved. The commands that install it and fetch its recording come
-next.
+Replace `PHONE` and `EMULATOR` with the names that `adb devices` shows. Put the phone flat on a
+table before `run`, and leave it alone for about 25 seconds. To record a tilt or a walk, use the
+buttons in the app, tap **5. Save**, then use `save` instead of `run`.
 
-## Compare two recordings
-
-You need Python 3.12+. [The format](FORMAT.md) says what a recording holds.
-
-```bash
-python3 examples/parity-probe/parity.py compare phone.jsonl simulator.jsonl
-```
+Xiaomi phones may also need "Install via USB" and "USB debugging (Security settings)" turned on.
 
 `compare` returns 0 if nothing it tested differed, 1 if something did and 2 if it could not
 compare. Add `--json` for output that other programs can read. Not tested never counts as matched.
