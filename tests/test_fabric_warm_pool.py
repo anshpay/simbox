@@ -15876,7 +15876,7 @@ class TestWarmPoolRound27Regressions:
         assert res.data["guard_exclusivity_lost"] is True
         # No orphan guard G2 was minted by heartbeat or final verification, and barrier is freed!
         assert list_simlock_leases(paths) == ()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths, uuid_a) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths, (uuid_a,))
         # Separate process control: after cleanup, another process CAN acquire the same UUID!
         after_subproc = subprocess.run(
             [sys.executable, "-c", subproc_code, str(paths.home), uuid_a],

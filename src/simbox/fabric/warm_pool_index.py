@@ -160,14 +160,6 @@ def inspect_x86sim_freeze_file_with_digest(
     return True, True, rec.device_uuid, False, raw_sha256, freeze_record_fingerprint(rec), False
 
 
-def inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
-    """Return ``(exists, valid, verified_device_uuid, read_error)`` for a freeze JSON file."""
-    exists, valid, rec_uuid, read_error, _sha, _fp, _cleared = (
-        inspect_x86sim_freeze_file_with_digest(freeze_path)
-    )
-    return exists, valid, (rec_uuid if valid else None), read_error
-
-
 def read_x86sim_thaw_intent_file(intent_path: Path) -> tuple[dict[str, Any] | None, bool]:
     """Read and parse one thaw-intent journal file; return ``(parsed_or_none, error)``."""
     open_flags = (

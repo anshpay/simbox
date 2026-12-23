@@ -175,7 +175,6 @@ from simbox.fabric.warm_pool_persistence import (
     warm_pool_lock_path,
     warm_pool_state_path,
 )
-from simbox.fabric.warm_pool_persistence import pool_directory as _fabric_dir
 from simbox.fabric.warm_pool_persistence import validate_paths as _validate_paths
 from simbox.fabric.warm_pool_probe import InventoryIndex
 from simbox.fabric.warm_pool_probe import (
@@ -8314,10 +8313,7 @@ def reconcile_warm_pool(
                 changed
                 or inventory_generation_bumped
                 or final_warnings != current.warnings
-                or (
-                    is_final_pass
-                    and os.path.lexists(_fabric_dir(clean_paths) / WARM_POOL_STATE_FILENAME)
-                )
+                or (is_final_pass and os.path.lexists(warm_pool_state_path(clean_paths)))
             ):
                 _save_snapshot_locked(clean_paths, result_snapshot)
 

@@ -427,15 +427,3 @@ def validate_png_file_with_identity(
     if parsed is None:
         return False, err, None
     return True, dict(parsed.meta), identity
-
-
-def validate_png_file(
-    path: Path | str,
-    *,
-    dir_fd: int | None = None,
-) -> tuple[bool, dict[str, Any]]:
-    """Return (is_valid, meta_or_error) after full RFC 2083 structural + CRC validation."""
-    parsed, err = parse_and_validate_png_file(path, dir_fd=dir_fd)
-    if parsed is None:
-        return False, err
-    return True, dict(parsed.meta)

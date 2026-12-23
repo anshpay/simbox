@@ -83,7 +83,7 @@ def warm_pool_lock(paths: SimboxPaths) -> Iterator[None]:
     """Acquire an exclusive advisory flock guarding ``warm_pool.json`` mutations."""
     clean_paths = validate_paths(paths)
     fabric_dir = pool_directory(clean_paths)
-    lock_path = fabric_dir / WARM_POOL_LOCK_FILENAME
+    lock_path = warm_pool_lock_path(clean_paths)
     flags = (
         os.O_CREAT
         | os.O_RDWR
@@ -139,7 +139,7 @@ def warm_pool_lock(paths: SimboxPaths) -> Iterator[None]:
 
 
 def load_snapshot_locked(paths: SimboxPaths, *, max_bytes: int) -> WarmPoolSnapshot:
-    state_path = pool_directory(paths) / WARM_POOL_STATE_FILENAME
+    state_path = warm_pool_state_path(paths)
     if not os.path.lexists(state_path):
         return WarmPoolSnapshot(
             schema_version=WARM_POOL_SCHEMA_VERSION,
@@ -176,7 +176,7 @@ def load_snapshot_locked(paths: SimboxPaths, *, max_bytes: int) -> WarmPoolSnaps
 def save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot, *, max_bytes: int) -> None:
     fabric_dir = pool_directory(paths)
     ensure_fabric_dir(fabric_dir)
-    state_path = fabric_dir / WARM_POOL_STATE_FILENAME
+    state_path = warm_pool_state_path(paths)
     if os.path.lexists(state_path) and (state_path.is_symlink() or not state_path.is_file()):
         raise FabricError(
             f"Refusing to overwrite non-regular warm pool state path: {state_path}",

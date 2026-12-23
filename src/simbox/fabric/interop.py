@@ -1837,18 +1837,6 @@ def find_held_simlock_cooling_barriers(
     return held
 
 
-def is_simlock_cooling_barrier_held(
-    paths: SimboxPaths,
-    resource: str,
-    *,
-    timeout_seconds: float = 10.0,
-) -> bool:
-    """Return True if ``resource`` currently has an unbroken in-flight cooling barrier held."""
-    return bool(
-        find_held_simlock_cooling_barriers(paths, (resource,), timeout_seconds=timeout_seconds)
-    )
-
-
 class _TombstoneWriteError(OSError):
     """Structured error raised when writing/syncing a released-lease tombstone fails."""
 
@@ -2238,11 +2226,6 @@ def _read_lease_file_status(
         detail="Expired or stale lease." if is_expired else "Active lease.",
     )
     return ("ok", lease, None)
-
-
-def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
-    _status, lease, _err = _read_lease_file_status(lease_path, now)
-    return lease
 
 
 @dataclass(frozen=True)

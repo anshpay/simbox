@@ -3206,7 +3206,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
     assert any("incompatible" in w.lower() and "x86_64" in w for w in manifest_arm_only.warnings)
 
     # _select_system_image and ensure_device also reject arm64-v8a at API >= 28 on x86_64
-    scanned = android_mod._scan_system_images([sdk_arm_only])
+    scanned = android_mod._scan_system_images_with_status([sdk_arm_only]).images
     assert (
         android_mod._select_system_image(scanned, requested_runtime=None, host_arch="x86_64")
         is None

@@ -359,7 +359,7 @@ class TestSshConfigRenderAndGuestScripts:
     ) -> None:
         import tarfile as _tarfile
 
-        from simbox.iphone import _pack_app_bundle_tar, _validate_app_bundle_tree
+        from simbox.iphone import _validate_app_bundle_tree, _write_app_bundle_tar_stream
 
         # 1. Escape-and-reenter chain: Sub/hop -> .., Sub/sneaky -> hop/../Reenter.app/Info.plist
         reenter = tmp_path / "Reenter.app"
@@ -386,7 +386,8 @@ class TestSshConfigRenderAndGuestScripts:
         sub.chmod(0o555)
         tar_out = tmp_path / "ro.tar"
         try:
-            _pack_app_bundle_tar(ro_app, tar_out)
+            with tar_out.open("wb") as out:
+                _write_app_bundle_tar_stream(ro_app, out)
             with _tarfile.open(tar_out, "r") as tf:
                 res_member = tf.getmember("app.app/Resources")
                 assert (res_member.mode & 0o700) == 0o700

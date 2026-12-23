@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from simbox.errors import IphoneBridgeError
-from simbox.fabric.warm_pool_index import inspect_x86sim_freeze_file
+from simbox.fabric.warm_pool_index import inspect_x86sim_freeze_file_with_digest
 from simbox.turbo.freeze import (
     FrozenDeviceRecord,
     read_bounded_json_file,
@@ -31,9 +31,9 @@ def test_all_readers_share_the_same_depth_limit(tmp_path: Path, kind: str, level
     if levels <= 32:
         assert read_strict_freeze_json_file(path, max_bytes=65536) == record
         assert read_bounded_json_file(path, max_bytes=65536) == record
-        assert inspect_x86sim_freeze_file(path)[:2] == (True, True)
+        assert inspect_x86sim_freeze_file_with_digest(path)[:2] == (True, True)
     else:
         with pytest.raises(IphoneBridgeError, match=r"record\.json"):
             read_strict_freeze_json_file(path, max_bytes=65536)
         assert read_bounded_json_file(path, max_bytes=65536) == {}
-        assert inspect_x86sim_freeze_file(path)[:2] == (True, False)
+        assert inspect_x86sim_freeze_file_with_digest(path)[:2] == (True, False)

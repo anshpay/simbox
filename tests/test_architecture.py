@@ -368,7 +368,7 @@ class TestArchitectureGuardrails:
         good_src = (
             "from . import common\n"
             "from .common import __all__, print_json\n"
-            "from simbox._png import validate_png_file\n"
+            "from simbox._png import parse_and_validate_png_file\n"
             "from simbox import _png\n"
         )
         assert (

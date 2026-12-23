@@ -25,7 +25,6 @@ from simbox.iphone import (
 from simbox.smoke import (
     _ADAM7_PASSES,
     _MAX_UNIQUE_COLOR_WITNESSES,
-    _paeth_predictor,
     _resolve_app_bundle_id,
     _select_simulator_device,
     _unfilter_scanline,
@@ -37,6 +36,18 @@ from simbox.smoke import (
 def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
 
 
 def _filter_scanlines(rows: list[bytes], bpp: int, filter_type: int) -> bytes:

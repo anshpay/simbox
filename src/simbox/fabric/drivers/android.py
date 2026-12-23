@@ -1057,15 +1057,6 @@ def _scan_system_images_with_status(
     )
 
 
-def _scan_system_images(
-    sdk_roots: Sequence[Path],
-    *,
-    deadline: float | None = None,
-) -> list[AndroidSystemImage]:
-    """Scan ``<sdk_root>/system-images/android-<api>/<tag>/<abi>`` with bounded traversal."""
-    return _scan_system_images_with_status(sdk_roots, deadline=deadline).images
-
-
 def _is_abi_compatible_with_host(abi: str, host_arch: str) -> bool:
     """Return True if Android Emulator 35.3+ on ``host_arch`` has a target mapping for ``abi``.
 

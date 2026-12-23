@@ -907,30 +907,6 @@ def _write_app_bundle_tar_stream(
         raise IphoneBridgeError(f"Failed to package app bundle {resolved_root}: {exc}") from exc
 
 
-def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path, *, validated: bool = False) -> None:
-    """Package a validated .app directory into a tar archive rooted strictly at 'app.app/'."""
-    import tarfile
-
-    try:
-        resolved_root = bundle_root.resolve()
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
-
-    completed = False
-    try:
-        with tar_path.open("wb") as fh:
-            _write_app_bundle_tar_stream(resolved_root, fh)
-        completed = True
-    except IphoneBridgeError:
-        raise
-    except (OSError, tarfile.TarError) as exc:
-        raise IphoneBridgeError(f"Failed to package app bundle {bundle_root}: {exc}") from exc
-    finally:
-        if not completed:
-            with contextlib.suppress(OSError):
-                tar_path.unlink(missing_ok=True)
-
-
 _TUNNEL_PORT_SPEC_RE = re.compile(r"^([0-9]{1,5})(?::([0-9]{1,5}))?\Z")
 _DEVICE_NORM_RE = re.compile(r"[\s_-]+")
 _IPAD_SIZE_ALIASES: dict[str, str] = {

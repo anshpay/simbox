@@ -213,18 +213,6 @@ class SmokeTestResult:
         }
 
 
-def _paeth_predictor(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
-
-
 def _unfilter_scanline(
     filter_type: int,
     raw: bytes,

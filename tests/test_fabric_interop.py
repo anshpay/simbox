@@ -3061,9 +3061,9 @@ def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_
         acquire_simlock_lease(paths_exp, "iphone18", owner="job-3", ttl_seconds=60)
     assert released_expired == [["/usr/local/bin/simlock", "release", "cs-exp-lock"]]
 
-    # 4. OSError during coord_lease_file.unlink() falls back to tombstone, and _read_lease_file
+    # 4. OSError during coord_lease_file.unlink() falls back to tombstone, and the lease reader
     #    preserves the tombstone if removing lease_path raises OSError.
-    from simbox.fabric.interop import _read_lease_file, _released_tombstone_path
+    from simbox.fabric.interop import _read_lease_file_status, _released_tombstone_path
 
     paths_unlink_err = SimboxPaths(home=tmp_path / "unlink-err")
     monkeypatch.setattr("simbox.fabric.interop.datetime", datetime)
@@ -3085,15 +3085,15 @@ def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_
     assert rel_err["released"] is True
     assert tomb_path.is_file()
 
-    # While lease_json unlink still fails, _read_lease_file returns None AND preserves tomb_path!
-    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    # While lease_json unlink still fails, the lease reader returns None AND preserves tomb_path!
+    assert _read_lease_file_status(lease_json, datetime.now(UTC))[1] is None
     assert tomb_path.is_file()
-    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    assert _read_lease_file_status(lease_json, datetime.now(UTC))[1] is None
     assert tomb_path.is_file()
 
-    # Once unlink recovers, _read_lease_file removes both lease_json and tomb_path cleanly.
+    # Once unlink recovers, _read_lease_file_status removes both lease_json and tomb_path cleanly.
     monkeypatch.setattr(Path, "unlink", real_unlink)
-    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    assert _read_lease_file_status(lease_json, datetime.now(UTC))[1] is None
     assert not lease_json.exists()
     assert not tomb_path.exists()
 
@@ -3779,13 +3779,13 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     os.chmod(tomb_path, 0o600)
 
     # Reading dup_a unlinks dup_a while keeping tomb_path because dup_b still carries cs-dup-tomb-1!
-    assert interop_mod._read_lease_file(dup_a, now_real) is None
+    assert interop_mod._read_lease_file_status(dup_a, now_real)[1] is None
     assert not dup_a.exists()
     assert dup_b.is_file()
     assert tomb_path.is_file()
 
     # Reading dup_b unlinks dup_b (never returns active=True!) and NOW removes tomb_path!
-    assert interop_mod._read_lease_file(dup_b, now_real) is None
+    assert interop_mod._read_lease_file_status(dup_b, now_real)[1] is None
     assert not dup_b.exists()
     assert not tomb_path.exists()
 
@@ -3926,7 +3926,7 @@ def test_simlock_round30_null_ttl_deadline_post_write_expiry_and_surrogate_lease
     sur_file = sur_dir / "phone.json"
     sur_file.write_text(sur_raw, encoding="utf-8")
     os.chmod(sur_file, 0o600)
-    assert interop_mod._read_lease_file(sur_file, datetime.now(UTC)) is None
+    assert interop_mod._read_lease_file_status(sur_file, datetime.now(UTC))[1] is None
 
     sur_lease = acquire_simlock_lease(
         paths_sur, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
@@ -5398,7 +5398,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     )
     barrier = interop_mod.acquire_simlock_cooling_barrier(paths_bar, (bar_uuid,))
     try:
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_bar, bar_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_bar, (bar_uuid,))
         # Active strict renewal of the cooling guard itself is permitted while barrier is held.
         renewed_bar = acquire_simlock_lease(
             paths_bar,
@@ -5434,7 +5434,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
             )
     finally:
         barrier.release()
-    assert interop_mod.is_simlock_cooling_barrier_held(paths_bar, bar_uuid) is False
+    assert not interop_mod.find_held_simlock_cooling_barriers(paths_bar, (bar_uuid,))
     granted_after = acquire_simlock_lease(
         paths_bar, bar_uuid, owner="other-owner", ttl_seconds=60, prefer_builtin=True
     )
@@ -5617,7 +5617,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 prefer_builtin=True,
             )
         assert rel_nf["released"] is True
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_fb, (fb_uuid,))
     finally:
         fb_b1.release()
     fb_unrel.unlink(missing_ok=True)
@@ -5670,7 +5670,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                     force=True,
                     prefer_builtin=True,
                 )
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_fb, (fb_uuid,))
         # Failed tombstone retirement (dir-sync EIO after intent persisted) -> barrier remains held!
         real_strict_fb2 = interop_mod._fsync_dir_strict
         fb2_sync_calls = [0]
@@ -5701,7 +5701,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                     force=True,
                     prefer_builtin=True,
                 )
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_fb, (fb_uuid,))
         # Successful forced fallback retirement -> breaks cooling barrier!
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -5724,7 +5724,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         assert rel_f["released"] is True
         assert rel_f.get("cooling_barrier_overridden") is True
         fb_unrel.unlink(missing_ok=True)
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_fb, (fb_uuid,))
         takeover = acquire_simlock_lease(
             paths_fb, fb_uuid, owner="racer-after-force", ttl_seconds=60, prefer_builtin=True
         )
@@ -5775,7 +5775,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 )
         # Lease was released, but barrier STILL blocks acquisition!
         assert list_simlock_leases(paths_ov) == ()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_ov, (ov_uuid,))
         with pytest.raises(FabricError, match="in-flight cooling stop"):
             acquire_simlock_lease(
                 paths_ov, ov_uuid, owner="blocked-racer", ttl_seconds=60, prefer_builtin=True
@@ -5838,7 +5838,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         # Restore reads: lease is retired, barrier STILL blocks acquisition!
         fb_ov_unrel.unlink(missing_ok=True)
         assert list_simlock_leases(paths_ov) == ()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, fb_ov_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_ov, (fb_ov_uuid,))
         with pytest.raises(FabricError, match="in-flight cooling stop"):
             acquire_simlock_lease(
                 paths_ov,
@@ -5871,7 +5871,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         assert retried_fb["released"] is True
         assert retried_fb.get("cooling_barrier_overridden") is True
         fb_ov_unrel.unlink(missing_ok=True)
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, fb_ov_uuid) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_ov, (fb_ov_uuid,))
     finally:
         fb_ov_unrel.unlink(missing_ok=True)
         fb_ov_b.release()
@@ -5922,7 +5922,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                     prefer_builtin=True,
                 )
         assert not ov2_marker.exists()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov2_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_ov, (ov2_uuid,))
         with pytest.raises(FabricError, match="in-flight cooling stop"):
             acquire_simlock_lease(
                 paths_ov,
@@ -5980,7 +5980,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                     prefer_builtin=True,
                 )
         assert not ov3_marker.exists()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov3_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_ov, (ov3_uuid,))
     finally:
         ov3_b.release()
 
@@ -6119,7 +6119,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
                     prefer_builtin=True,
                 )
         assert list_simlock_leases(paths_retry) == ()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_retry, (retry_res,))
         # Non-force retry MUST NOT override the barrier.
         non_force = release_simlock_lease(
             paths_retry,
@@ -6130,7 +6130,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
             prefer_builtin=True,
         )
         assert non_force["released"] is False
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_retry, (retry_res,))
         # Disk-authoritative retry matches exact barrier instance and completes override!
         retried = release_simlock_lease(
             paths_retry,
@@ -6142,7 +6142,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
         )
         assert retried["released"] is True
         assert retried.get("cooling_barrier_overridden") is True
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_retry, (retry_res,))
         after = acquire_simlock_lease(
             paths_retry, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
         )
@@ -6198,7 +6198,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
         )
         assert stale_res["released"] is False
         assert not stale_res.get("cooling_barrier_overridden")
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_rep, retry_res) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_rep, (retry_res,))
 
     # 3. CR R40 #3: Unreadable / missing held-barrier metadata reports indeterminate override while
     #    readable nonmatching barrier metadata is left untouched without error.
@@ -6228,7 +6228,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
                     )
                     assert rel_ok["released"] is True
                     assert not rel_ok.get("cooling_barrier_overridden")
-                    assert interop_mod.is_simlock_cooling_barrier_held(paths_meta, retry_res)
+                    assert interop_mod.find_held_simlock_cooling_barriers(paths_meta, (retry_res,))
                     with pytest.raises(FabricError, match="in-flight cooling stop"):
                         acquire_simlock_lease(
                             paths_meta, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
@@ -6248,7 +6248,7 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
                     assert [le.lease_id for le in list_simlock_leases(paths_meta)] == [
                         meta_guard.lease_id
                     ]
-                    assert interop_mod.is_simlock_cooling_barrier_held(paths_meta, retry_res)
+                    assert interop_mod.find_held_simlock_cooling_barriers(paths_meta, (retry_res,))
                     with pytest.raises(FabricError, match="already leased by 'alice'"):
                         acquire_simlock_lease(
                             paths_meta, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
@@ -6502,7 +6502,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                 )
         # Guard lease MUST remain active and barrier held!
         assert [le.lease_id for le in list_simlock_leases(paths_pre)] == [g_pre.lease_id]
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_pre, (res_uuid,))
 
         # Now allow intent persist + guard removal, then simulate storage turning read-only for
         # BOTH marker opens AND any post-removal retry-file writes; recover from an isolated child!
@@ -6540,11 +6540,11 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                     prefer_builtin=True,
                 )
         assert list_simlock_leases(paths_pre) == ()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_pre, (res_uuid,))
         # Run retry in a real separate isolated Python process while parent holds the barrier!
         done_pre = _run_isolated_release_child(src_dir, paths_pre.home, res_uuid, g_pre.lease_id)
         assert done_pre["released"] is True and done_pre.get("cooling_barrier_overridden") is True
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_pre, (res_uuid,))
 
     # 3. CR R41 #3: When marker creation succeeds but sync AND rollback unlink both fail, the
     #    unsynced marker remains visible; retry MUST NOT discard the retry intent, MUST keep
@@ -6755,7 +6755,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                 prefer_builtin=True,
             )
             assert res_stale["released"] is False
-            assert interop_mod.is_simlock_cooling_barrier_held(paths_tok, res_uuid) is True
+            assert interop_mod.find_held_simlock_cooling_barriers(paths_tok, (res_uuid,))
 
     # 6. CR R42 #3: EIO fallback MUST NOT apply a pending override solely because canonical file is
     #    absent when a legacy file still holds the active guard and returns EIO (no tombstone)!
@@ -6828,7 +6828,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                     prefer_builtin=True,
                 )
         # Barrier MUST stay held and legacy guard MUST stay active!
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_leg, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_leg, (res_uuid,))
         assert [le.lease_id for le in list_simlock_leases(paths_leg)] == [g_leg.lease_id]
 
     # 7. CR R42 #4: Keep prepared override intents when retirement partially succeeded or was
@@ -6899,7 +6899,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
             prefer_builtin=True,
         )
         assert part_done["released"] is True and part_done.get("cooling_barrier_overridden") is True
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_part, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_part, (res_serial,))
         assert not interop_mod._pending_barrier_override_path(
             part_dir, "lease-guarda00000001"
         ).exists()
@@ -6979,7 +6979,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
             )
         assert fbi_done["released"] is True and fbi_done.get("cooling_barrier_overridden") is True
         fbi_unrel.unlink(missing_ok=True)
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb_indet, res_uuid) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_fb_indet, (res_uuid,))
 
     # 8. CR R43 #1, #2, #3:
     #    (8a) EIO reading the pending retry intent file raises retryable FabricError (never
@@ -7042,7 +7042,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                     prefer_builtin=True,
                 )
         assert r43_retry.exists()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_r43, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_r43, (res_uuid,))
         # (8b) Resource-wide forced release (no lease_id, no lease files left) finishes override!
         resumed_rw = release_simlock_lease(paths_r43, res_uuid, force=True, prefer_builtin=True)
         assert resumed_rw["released"] is True
@@ -7084,7 +7084,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         no_intent = release_simlock_lease(paths_r43, res_uuid, force=True, prefer_builtin=True)
         assert no_intent["released"] is False
         assert not no_intent.get("cooling_barrier_overridden")
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_r43, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_r43, (res_uuid,))
 
     # 9. CR R44 #1, #2, #3:
     #    (9a) Deeply nested corrupt retry file (triggering RecursionError) MUST NOT prevent
@@ -7105,7 +7105,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
     nested_retry.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
     os.chmod(nested_retry, 0o600)
     b_r44.release()
-    assert interop_mod.is_simlock_cooling_barrier_held(paths_r44, res_uuid) is False
+    assert not interop_mod.find_held_simlock_cooling_barriers(paths_r44, (res_uuid,))
     assert not nested_retry.exists()
     # A new barrier can be acquired immediately without hanging or hitting stale active entries!
     with interop_mod.acquire_simlock_cooling_barrier(
@@ -7115,7 +7115,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         lease_ids={res_uuid: g_r44.lease_id},
         expected_owner="alice",
     ):
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44, res_uuid) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_r44, (res_uuid,))
 
     #    (9b) Resource-wide forced release with NO lease files when another process holds a barrier
     #         with unreadable metadata MUST raise retryable FabricError (never released=False),
@@ -7223,7 +7223,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         os.chmod(ext_dir / f"{res_serial}.json", 0o600)
         with pytest.raises(FabricError, match="cannot release with --builtin"):
             release_simlock_lease(paths_r44_ext, res_serial, force=True, prefer_builtin=True)
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is True
+        assert interop_mod.find_held_simlock_cooling_barriers(paths_r44_ext, (res_serial,))
         # Restore expired external Z and retry with `prefer_builtin=False` (external routing!),
         # stubbing `interop_mod.run_argv` so no temporary script is executed on `noexec` mounts:
         (ext_dir / f"{res_serial}.json").write_text(
@@ -7273,7 +7273,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         assert ext_resumed["lease_id"] == "lease-externalz00002"
         assert ext_resumed["backend_mode"] == "external"
         assert ext_resumed.get("cooling_barrier_overridden") is True
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_r44_ext, (res_serial,))
 
 
 def test_simlock_round45_case_variant_and_external_override_reporting(
@@ -7372,7 +7372,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
             #      still holds guard L!
             res_wide = release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
             assert res_wide["released"] is False
-            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+            assert interop_mod.find_held_simlock_cooling_barriers(paths_ci, ("Pixel9",))
             assert interop_mod._pending_barrier_override_path(ci_dir, ci_guard.lease_id).exists()
             assert pixel_upper.exists()
 
@@ -7381,14 +7381,14 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
                 paths_ci, "pixel9", lease_id=ci_guard.lease_id, force=True, prefer_builtin=True
             )
             assert res_exact["released"] is False
-            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+            assert interop_mod.find_held_simlock_cooling_barriers(paths_ci, ("Pixel9",))
 
             # (1c) Even after guard L expires on the clock, Pixel9.json still exists on disk so
             #      the barrier MUST remain in force until L is actually retired!
             clock[0] = clock[0] + timedelta(seconds=600)
             res_exp = release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
             assert res_exp["released"] is False
-            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+            assert interop_mod.find_held_simlock_cooling_barriers(paths_ci, ("Pixel9",))
 
             # (1d) EIO reading Pixel9.json during case-variant retry MUST fail closed!
             with monkeypatch.context() as mp_eio:
@@ -7407,7 +7407,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
                 )
                 with pytest.raises(FabricError, match="simulated pixel9 EIO"):
                     release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
-                assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+                assert interop_mod.find_held_simlock_cooling_barriers(paths_ci, ("Pixel9",))
 
             # (1e) Once Pixel9.json IS unlinked (guard L retired), retrying `pixel9` succeeds!
             pixel_upper.unlink()
@@ -7415,7 +7415,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
             assert res_retired["released"] is True
             assert res_retired["lease_id"] == ci_guard.lease_id
             assert res_retired.get("cooling_barrier_overridden") is True
-            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is False
+            assert not interop_mod.find_held_simlock_cooling_barriers(paths_ci, ("Pixel9",))
 
     # Reset clock for parts 2 & 3.
     clock[0] = datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)
@@ -7498,7 +7498,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert res_p2["backend_mode"] == "external"
         assert res_p2.get("cooling_barrier_overridden") is True
         assert not (dir_p2 / f"{res_serial}.json").exists()
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p2, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p2, (res_serial,))
 
     # 3. CR R45 #3: When a resource-wide retry resumes guard A's override and external release of
     #    Z then fails, the error MUST distinguish BOTH outcomes (override completed + Z failed)!
@@ -7556,7 +7556,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "lease-externalz00045" in msg_p3a
         assert "exit 1" in msg_p3a
         assert "external daemon refused" in msg_p3a
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3a, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p3a, (res_serial,))
 
     # (3b) External CLI times out through the real `run_argv` (raising `SubprocessError` from
     #      `subprocess.TimeoutExpired`): MUST report both the completed override for A and the
@@ -7625,7 +7625,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "lease-externalz00045" in msg_p3b
         assert "timed out" in msg_p3b
         assert "outcome is unknown" in msg_p3b
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3b, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p3b, (res_serial,))
 
         # Control: once A's override intent is gone, a timeout on Z preserves the original
         # SubprocessError unchanged (without claiming a barrier override occurred).
@@ -7697,7 +7697,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "lease-builtina000045" in msg_p3c
         assert "cannot release active external simlock lease" in msg_p3c
         assert "lease-externalz00045" in msg_p3c
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3c, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p3c, (res_serial,))
 
     # (3d) CR R46 #2: Local cleanup (`prefer_builtin=True`) overrides A, unlinks Z, and then fails
     #      on the final barrier probe. MUST report A's completed override alongside the inner
@@ -7744,7 +7744,7 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "Released simlock lease(s) (lease-externalz00045)" in msg_p3d
         assert "post-unlink barrier probe EIO" in msg_p3d
         assert "was incomplete" not in msg_p3d
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3d, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p3d, (res_serial,))
 
     # (3e) CR R47 #1: In a multi-record local cleanup (active legacy B chosen as `rep` + expired
     #      canonical Z), after overriding A, unlinking B succeeds and unlinking Z fails. The error
@@ -7809,4 +7809,4 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "unlink Z eio" in msg_p3e
         assert f"{res_serial}.json" in msg_p3e
         assert "lease-builtinb000047" not in msg_p3e
-        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3e, res_serial) is False
+        assert not interop_mod.find_held_simlock_cooling_barriers(paths_p3e, (res_serial,))

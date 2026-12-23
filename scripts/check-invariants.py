@@ -40,7 +40,6 @@ crates/simbox-world/tests/drivers_core.rs sleep 8bddf5bf75 401620c440
 crates/simbox-world/tests/multi_participant.rs sleep a279f8fecd 935c41bce8 8a6e07ad8f 069c1fbd62
 crates/simbox-world/tests/qemu_rr.rs sleep 2161ae629b d513220f8c d513220f8c d513220f8c
 src/simbox/_png.py suppression da3e3584bc
-src/simbox/_png.py unused-definition validate_png_file
 src/simbox/cli/iphone.py missing-timeout de681c3c3f
 src/simbox/config.py suppression ade8871bf2
 src/simbox/deploy/onboarding.py suppression 193d9cf143
@@ -50,10 +49,8 @@ src/simbox/engine/source_build.py suppression a133d698ef
 src/simbox/engine/source_build.py unused-definition _source_install_lock
 src/simbox/fabric/artifacts.py unused-definition inspect_app_bundle_id
 src/simbox/fabric/darwin_host.py unused-definition probe_darwin_memory_gb
-src/simbox/fabric/drivers/android.py unused-definition _scan_system_images
 src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
 src/simbox/fabric/drivers/physical_ios.py unused-definition parse_devicectl_devices_json
-src/simbox/fabric/interop.py unused-definition is_simlock_cooling_barrier_held _read_lease_file
 src/simbox/fabric/protocol.py unused-definition extract_verified_boot_uuid reconcile_boot_ownership
 src/simbox/fabric/protocol.py unused-definition PairingCapableDriver all_drivers
 src/simbox/fabric/protocol.py unused-definition driver_boot_declares_expected_uuid
@@ -64,11 +61,7 @@ src/simbox/fabric/simtrace.py unused-definition inspect_simtrace
 src/simbox/fabric/sweep.py suppression 62a8591232
 src/simbox/fabric/verify.py suppression dbc606ae91
 src/simbox/fabric/visual_diff.py unused-definition compare_png_files
-src/simbox/fabric/warm_pool_index.py unused-definition inspect_x86sim_freeze_file
 src/simbox/fabric/warm_pool_models.py unused-definition get_slot_by_id
-src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_state_path
-src/simbox/fabric/warm_pool_persistence.py unused-definition warm_pool_lock_path
-src/simbox/iphone.py unused-definition _pack_app_bundle_tar
 src/simbox/logging_setup.py suppression 9f8b3c7708
 src/simbox/native/client.py missing-timeout 60693a6c70
 src/simbox/native/client.py suppression 1ac2e002d6
@@ -77,7 +70,6 @@ src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
 src/simbox/smoke.py suppression e8c7b5ff9f
-src/simbox/smoke.py unused-definition _paeth_predictor
 src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
 src/simbox/turbo/pool.py suppression 0774d94295
 src/simbox/turbo/pool.py unused-definition freeze_lock
