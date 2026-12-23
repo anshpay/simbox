@@ -189,6 +189,9 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Enforced mandatory Apple-hardware policy at the `PolicyRouter` boundary for signing, archiving, release, Kotlin/Native linking and Xcode assets (#83).
 - Rejected malformed and non-default HTTPS ports during URL validation (#28).
 
+### Added
+- `simbox native open DEVICE --viewer native|web` and `simbox native window DEVICE`: a device's screen in x86sim's native window (`x86sim open --native`, full size, every frame, no H.264 encoding) or the hub's browser page. Needs an x86sim with `x86sim window`.
+
 ## [0.1.1] - 2026-12-11
 
 ### Changed
