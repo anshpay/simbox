@@ -425,24 +425,45 @@ class TestSetup:
         assert main(["setup", "--yes"]) == 0
         assert machine.calls == ["engine None"]
 
-    @pytest.mark.parametrize("change", ["simulator started", "newer engine installed"])
+    @pytest.mark.parametrize("change", ["simulator started", "newer engine", "same engine"])
     def test_a_change_during_the_download_stops_the_replacement(
         self, machine: FakeMachine, capsys: pytest.CaptureFixture[str], change: str
     ) -> None:
         machine.version, machine.devices = "0.12.9", [_device("mine")]
 
         def _meanwhile() -> None:
-            if change == "simulator started":
+            if change != "newer engine":
                 machine.devices = [replace(machine.devices[0], state="running")]
-            else:
-                machine.version = "99.0.0"
+            if change != "simulator started":
+                machine.version = "99.0.0" if change == "newer engine" else SUPPORTED
 
         machine.while_downloading = _meanwhile
         assert main(["setup", "--yes"]) == 1
         shown = "".join(capsys.readouterr())
-        expected = "native stop mine" if change == "simulator started" else "v99.0.0"
-        assert expected in shown
+        expected = {"simulator started": "native stop mine", "newer engine": "v99.0.0"}
+        assert expected.get(change, "Run the command again") in shown
         assert machine.calls == []
+
+    @pytest.mark.parametrize("version", ["", "\x1b[32m0.20.0\x1b[0m"])
+    def test_unreadable_version_is_replaced_only_when_the_user_pins_one(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        version: str,
+    ) -> None:
+        machine.version = version
+        assert main(["setup", "--yes"]) == 1
+        out = capsys.readouterr().out
+        assert "whose version Simbox cannot read" in out
+        assert "simbox engine install --backend x86sim" in out
+        assert "SIMBOX_X86SIM_TAG" not in out
+        assert machine.calls == []
+        assert main(["status", "--json"]) == 0
+
+        monkeypatch.setenv("SIMBOX_X86SIM_TAG", SUPPORTED)
+        assert main(["setup", "--yes"]) == 0
+        assert machine.calls[0] == f"engine {SUPPORTED}"
 
     @pytest.mark.parametrize("version", ["99.0.0", "0.18.0+local.1"])
     def test_newer_engine_is_never_replaced_or_used_silently(

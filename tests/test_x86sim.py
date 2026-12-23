@@ -608,6 +608,7 @@ def test_install_x86sim_takes_the_supported_release_not_the_newest(
         ("echo 'x86Sim 0.18.0 (Darling 1a2b, userns mode)'", "0.18.0"),
         ("echo 'x86sim: note' >&2; echo 'x86Sim 0.19.0-pre1 (Darling 1a2b)'", "0.19.0-pre1"),
         ("echo 'unknown command: --version' >&2; exit 2", None),
+        ('echo \'{"version": "0.20.0"}\'', ""),
     ],
 )
 def test_engine_version_asks_the_binary(tmp_path: Path, script: str, expected: str | None) -> None:
@@ -616,19 +617,6 @@ def test_engine_version_asks_the_binary(tmp_path: Path, script: str, expected: s
     binary.chmod(0o755)
     client = NativeSimulatorClient(binary_path=binary, paths=SimboxPaths(tmp_path / "home"))
     assert client.engine_version() == expected
-
-
-@pytest.mark.parametrize("script", ["echo 'x86Sim'", 'echo \'{"version": "0.20.0"}\''])
-def test_an_unreadable_engine_version_is_not_taken_for_an_old_one(
-    tmp_path: Path, script: str
-) -> None:
-    binary = tmp_path / "x86sim"
-    binary.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
-    binary.chmod(0o755)
-    client = NativeSimulatorClient(binary_path=binary, paths=SimboxPaths(tmp_path / "home"))
-    with pytest.raises(HostCheckError, match="cannot read") as caught:
-        client.engine_version()
-    assert "simbox engine install --backend x86sim" in (caught.value.hint or "")
 
 
 def test_parse_json_schemas_gpu_runtimes_devices() -> None:

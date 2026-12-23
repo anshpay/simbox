@@ -230,19 +230,13 @@ class NativeSimulatorClient:
         )
 
     def engine_version(self, *, timeout: float = DEFAULT_X86SIM_TIMEOUT) -> str | None:
-        """Return the release x86sim says it is, or None when it is too old to say."""
+        """Return the release x86sim says it is: None if too old to say, "" if unreadable."""
         # Exit 2 is "unknown command": 0.12.x has no --version.
         proc = self._run(["--version"], timeout=timeout, allowed_returncodes=frozenset({0, 2}))
         if proc.returncode == 2:
             return None
         match = _ENGINE_VERSION_RE.search(proc.stdout)
-        if match is None:
-            # Not necessarily an old one, so setup must not replace it.
-            raise HostCheckError(
-                f"{self.binary} --version gave an answer Simbox cannot read",
-                hint="To install the version Simbox needs: simbox engine install --backend x86sim",
-            )
-        return match.group(1)
+        return match.group(1) if match is not None else ""
 
     def status(self, *, no_aot: bool = False, timeout: float = 45.0) -> X86SimReadiness:
         return probe_x86sim_readiness(

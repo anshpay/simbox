@@ -345,11 +345,17 @@ def _engine_step(
     """Check the installed x86sim against the user's pinned release, or simbox's own."""
     key, title = "engine", "Simulator engine"
     wanted = options.engine_tag or UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
-    version = normalize_version_tag(engine.version or native.engine_version())
+    reported = engine.version or native.engine_version()
+    version = normalize_version_tag(reported)
     if version is not None and version == normalize_version_tag(wanted):
         return SetupStep(key, title, StepState.DONE, f"x86sim {version}")
 
-    found = f"x86sim {version}" if version else "an x86sim too old to report its version"
+    if version:
+        found = f"x86sim {version}"
+    elif reported is None:
+        found = "an x86sim too old to report its version"
+    else:
+        found = "an x86sim whose version Simbox cannot read"
     detail = f"found {found}, but {'you pinned' if options.engine_tag else 'Simbox needs'} {wanted}"
     fix = ""
     # Any state but "off" has engine processes, for example "starting" or "unresponsive".
@@ -365,15 +371,14 @@ def _engine_step(
         )
     elif (
         options.engine_tag is None
-        and version is not None
-        # A version that cannot be ordered may be newer too.
+        and reported is not None
+        # A version that cannot be read or ordered may be newer too.
         and assess_upstream_compatibility("x86sim", version).status != "older"
     ):
         switch = "simbox engine install --backend x86sim"
-        fix = (
-            f"To switch to the version Simbox needs: {f'{stops} && ' if stops else ''}{switch}. "
-            f"To keep yours, untested with Simbox: export SIMBOX_X86SIM_TAG=v{version}"
-        )
+        fix = f"To switch to the version Simbox needs: {f'{stops} && ' if stops else ''}{switch}"
+        if version:
+            fix += f". To keep yours, untested with Simbox: export SIMBOX_X86SIM_TAG=v{version}"
     elif stops:
         fix = f"Stop your simulators before the engine is replaced: {stops}"
     if fix:
@@ -562,8 +567,10 @@ def _check_engine_again(
     engine = get_x86sim_status(paths)
     if engine.installed:
         step = _engine_step(engine, options, native, native.list_devices())
-        if step.state is StepState.BLOCKED:
-            raise HostCheckError(f"{step.title}: {step.detail}", hint=step.fix)
+        # Anything but "still to replace" means it changed since setup looked.
+        if step.state is not StepState.TODO:
+            hint = step.fix or "Another terminal installed it. Run the command again."
+            raise HostCheckError(f"{step.title}: {step.detail}", hint=hint)
 
 
 def _execute_step(
