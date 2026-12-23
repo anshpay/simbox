@@ -136,12 +136,14 @@ Simbox combines two things in one tool:
 
 ## New in v0.5.0
 
-- Replay recorded movement into a running Android emulator or iPhone simulator,
-  for example `simbox play examples/motion/made-up-tilt.jsonl tilt`. On an iPhone
+- Replay recorded movement into a running Android emulator or iPhone simulator.
+  The included Android example is
+  `simbox play examples/motion/made-up-tilt.jsonl tilt`. On an iPhone
   simulator, turning speed (the gyroscope) does not work yet, and a real iPhone
   recording has not been played there.
 - `simbox dev ship` now stops before a store or notarized build on a PC that is
-  not made by Apple. Ship from a Mac or a hosted Mac build service instead.
+  not made by Apple, unless you have accepted the risk yourself. Ship from a Mac
+  or a hosted Mac build service instead.
 - Simbox installs x86Sim v0.18.0, the version it is built for.
 
 See the [release notes](CHANGELOG.md#050---2026-12-24) for the full list.

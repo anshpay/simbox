@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Motion replay.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, or an iPhone or iPad simulator, then puts the earlier values back. A made-up Android tilt is included in `examples/motion`. On an iPhone simulator, a made-up tilt works but turning speed does not yet: with x86Sim 0.18, an app reads the gyroscope about 57 times too small, and `simbox play` says so in its result. A real iPhone recording has not been played there yet.
 - **Compare a simulator with a real phone.** `examples/parity-probe` has a small Android app that records how a phone handles files, a database, the app lifecycle and motion, and a tool that compares two such recordings: what matched, what differed and what was not tested. The iPhone version of the app comes later.
-- **`simbox run` shows what it needs first (#246).** It lists every missing setup step and download before it begins, continues an interrupted download, and prints a link for watching the simulator in your browser. `--dry-run` only shows the plan, and `--no-browser` skips the viewer.
+- **`simbox run` shows what it needs first (#246).** It lists every missing setup step and download before it begins, continues an interrupted download when the server supports it, and prints a link for watching the simulator in your browser. `--dry-run` only shows the plan, and `--no-browser` skips the viewer.
 
 ### Changed
 
 - **Simulator engine version.** Simbox now installs x86Sim v0.18.0, the version it is built for, instead of whichever release is newest. `simbox setup` and `simbox run` replace an older engine after you agree, and stop with instructions if yours is newer or set by `SIMBOX_X86SIM_BIN`. Set `SIMBOX_X86SIM_TAG` to use another version. v0.18.0 was checked against its public source and release notes, and has set up and started one iPhone 18 Pro on iOS 27.2 on one Linux laptop.
-- **`simbox dev ship` now stops before a store or notarized build.** x86Sim v0.18.0 first asks you to accept that building with Apple's SDK on a PC that is not made by Apple is outside Apple's terms. Simbox shows that notice and does not accept it for you. To stay within the terms, ship from a Mac or a hosted Mac build service. Builds with `--simulator` are not affected.
+- **`simbox dev ship` now stops before a store or notarized build unless you have accepted the risk yourself.** x86Sim v0.18.0 asks you to accept that building with Apple's SDK on a PC that is not made by Apple is outside Apple's terms. Simbox shows that notice and does not accept it for you. To stay within the terms, ship from a Mac or a hosted Mac build service. Builds with `--simulator` are not affected.
 - **Clearer warnings before you sign an app.** The notice and the app guide still tell you to use an authorized Mac. They now also say that the Mac and Linux signing routes are both experimental, and that signing on Linux is at your own risk.
 - **A running Android emulator needs only `adb`.** `simbox driver` refused to use one when `ANDROID_HOME` was not set or the `emulator` program was missing, and did not say why. It now uses it. When none is running, the error gives the reason.
 - **`adb` set to use another computer is refused.** Simbox reaches the emulator's console on this computer, so with `ADB_SERVER_SOCKET` or `ANDROID_ADB_SERVER_ADDRESS` pointing elsewhere it could mix up two emulators. It now says so and stops.
@@ -260,6 +260,7 @@ Live Mac, Tart and signing verification remain open for 0.2.0.
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
+[0.5.0]: https://github.com/anshpay/simbox/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/anshpay/simbox/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/anshpay/simbox/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/anshpay/simbox/compare/v0.3.0...v0.4.0
