@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -24,7 +25,11 @@ MAX_TEXT = 200
 MAX_VALUE = 1e6
 
 STANDARD_GRAVITY = 9.80665
-UNITS = {"accelerometer": {"m/s2": 1.0, "g": STANDARD_GRAVITY}, "gyroscope": {"rad/s": 1.0}}
+SENSORS = ("accelerometer", "gyroscope")
+UNITS = {
+    "android": {"accelerometer": "m/s2", "gyroscope": "rad/s"},
+    "ios": {"accelerometer": "g", "gyroscope": "rad/s"},
+}
 # Readings a second, as set in both apps.
 ASKED_RATE = 50
 STEPS = ("still", "tilt", "walk")
@@ -240,10 +245,10 @@ class _Parser:
         if name in recording.motions:
             raise ParityError(f"the {name} step is repeated")
         units = {
-            sensor: None if record[sensor] is None else _choice(record[sensor], allowed)
-            for sensor, allowed in UNITS.items()
+            sensor: None if record[sensor] is None else _choice(record[sensor], (unit,))
+            for sensor, unit in UNITS[recording.platform].items()
         }
-        self.step = Motion(units, {sensor: [] for sensor in UNITS})
+        self.step = Motion(units, {sensor: [] for sensor in SENSORS})
         recording.motions[name] = self.step
 
     def _end(self, _recording: Recording, record: dict[str, Any]) -> None:
@@ -262,14 +267,14 @@ class _Parser:
             raise ParityError(f"a {kind} record is out of place")
         if total >= MAX_SAMPLES:
             raise ParityError("there are too many sensor readings")
-        sensor = _choice(record["sensor"], UNITS)
+        sensor = _choice(record["sensor"], SENSORS)
         unit = step.units[sensor]
         if unit is None:
             raise ParityError(f"there is a reading from a missing {sensor}")
         values = record["v"]
         if not isinstance(values, list) or len(values) != 3:
             raise ParityError("a sensor reading does not have three values")
-        scale = UNITS[sensor][unit]
+        scale = STANDARD_GRAVITY if unit == "g" else 1.0
         x, y, z = (_axis(value) * scale for value in values)
         step.readings[sensor].append((_integer(record["t"]), x, y, z))
 
@@ -389,6 +394,10 @@ def _within(one: float, two: float, tolerance: float) -> str:
     return MATCHED if abs(one - two) <= tolerance * abs(one) else DIFFERED
 
 
+def _speed(rate: float) -> str:
+    return f"{rate:.0f} a second" if rate >= 10 else f"{rate:.2g} a second"
+
+
 def _compare_noise(item: str, unit: str, device: Stats, simulator: Stats) -> Row:
     shown = (f"{device.noise:.3g} {unit}", f"{simulator.noise:.3g} {unit}")
     if device.noise == 0:
@@ -421,7 +430,7 @@ def _compare_sensor(sensor: str, device: Motion | None, simulator: Motion | None
     if isinstance(one, str):
         yield from untested([rate, *others], f"real device: {one}")
         return
-    speed = f"{one.rate:.0f} a second"
+    speed = _speed(one.rate)
     if isinstance(two, str):
         # The step always runs to the end, so missing readings are the simulator's own behaviour.
         yield Row("close", rate, DIFFERED, speed, two)
@@ -429,7 +438,7 @@ def _compare_sensor(sensor: str, device: Motion | None, simulator: Motion | None
         return
     result = _within(one.rate, two.rate, RATE_TOLERANCE)
     asked = f"the app asked for {ASKED_RATE}; systems may send more" if result == DIFFERED else None
-    yield Row("close", rate, result, speed, f"{two.rate:.0f} a second", asked)
+    yield Row("close", rate, result, speed, _speed(two.rate), asked)
     movement = _measure(device.readings["accelerometer"])
     if isinstance(movement, Stats) and movement.noise > MOVING:
         yield from untested(others, "the real device was moving; put it on a table and try again")
@@ -443,7 +452,8 @@ def _compare_sensor(sensor: str, device: Motion | None, simulator: Motion | None
 
 def _untested(device: Recording) -> Iterator[Row]:
     for step, item in (("tilt", "Tilting"), ("walk", "Walking")):
-        ready = step in device.motions
+        motion = device.motions.get(step)
+        ready = motion is not None and any(motion.readings.values())
         yield Row(
             "replay",
             item,
@@ -483,7 +493,7 @@ def pair(one: Recording, two: Recording) -> tuple[Recording, Recording]:
 
 def compare(device: Recording, simulator: Recording) -> list[Row]:
     rows = [*_compare_facts(device, simulator), _compare_lifecycle(device, simulator)]
-    for sensor in UNITS:
+    for sensor in SENSORS:
         rows += _compare_sensor(sensor, device.motions.get("still"), simulator.motions.get("still"))
     rows += _untested(device)
     return sorted(rows, key=lambda row: list(KINDS).index(row.kind))
@@ -552,13 +562,24 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _printable(text: object) -> str:
+    """Escapes control characters, which a file name can carry to the terminal."""
+    return "".join(
+        letter if letter.isprintable() else letter.encode("unicode_escape").decode()
+        for letter in str(text)
+    )
+
+
 def main(arguments: list[str] | None = None) -> int:
     """Exit 0 when nothing tested differed, 1 when something did, 2 when it could not run."""
+    # A crash while printing would exit 1, which means that something differed.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
     args = _parser().parse_args(arguments)
     try:
         return int(args.action(args))
-    except ParityError as error:
-        sys.stderr.write(f"parity: {error}\n")
+    except (ParityError, OSError) as error:
+        sys.stderr.write(f"parity: {_printable(error)}\n")
         return 2
 
 

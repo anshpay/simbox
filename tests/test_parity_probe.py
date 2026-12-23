@@ -6,6 +6,8 @@ import json
 import math
 import os
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +69,7 @@ def _lines(source: str = "phone", **changes: Any) -> list[dict[str, Any]]:
             {"type": "lifecycle", "event": event}
             for event in changes.get("events", EVENTS[platform])
         ),
-        *changes.get("motion", _step("still", _still())),
+        *changes.get("motion", _step("still", _still(), "g" if platform == "ios" else "m/s2")),
     ]
     return [*records, {"type": "end", "records": len(records) + 1}]
 
@@ -101,6 +103,24 @@ def test_card_shows_matches_and_everything_untested(
     assert "not tested  Walking: not recorded on the real device" in card
     assert "not tested  Battery life and heat" in card
     assert "Total: 9 matched, 0 differed, 18 not tested. Not tested means unknown" in card
+
+
+def test_printing_problems_never_look_like_a_difference(tmp_path: Path) -> None:
+    command = [sys.executable, "-u", str(EXAMPLE / "parity.py"), "compare"]
+    command += [_save(tmp_path, "phone"), _save(tmp_path, "simulator")]
+    env = {**os.environ, "PYTHONIOENCODING": "ascii"}
+    result = subprocess.run(command, env=env, capture_output=True, timeout=60, check=False)
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert b"m/s\\xb2" in result.stdout
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "wb") as closed:
+        gone = subprocess.run(
+            command, stdout=closed, stderr=subprocess.PIPE, timeout=60, check=False
+        )
+    assert gone.returncode not in (0, 1)
+    assert b"parity: [Errno" in gone.stderr
 
 
 def test_real_difference_reaches_the_card_json_and_exit_code(
@@ -181,6 +201,15 @@ def test_readings_sent_twice_do_not_look_faster() -> None:
     assert (row.result, row.simulator) == ("matched", "50 a second")
 
 
+def test_slow_speeds_that_differ_look_different() -> None:
+    rows = _rows(
+        {"motion": _step("still", _still(count=51, seconds=40))},
+        {"motion": _step("still", _still(count=51, seconds=62.5))},
+    )
+    row = rows["Accelerometer speed, held still"]
+    assert (row.result, row.device, row.simulator) == ("differed", "1.2 a second", "0.8 a second")
+
+
 @pytest.mark.parametrize(
     ("phone", "simulator", "gravity", "speed", "noise"),
     [
@@ -225,6 +254,20 @@ def test_missing_and_disordered_sensors_are_not_tested() -> None:
 
     rows = _rows({"motion": _step("still", _still()[::-1])}, {})
     assert rows["Strength of gravity"].note == "real device: the readings are out of order"
+
+
+def test_a_step_without_readings_is_not_a_ready_recording() -> None:
+    empty = _step("tilt", [])
+    empty[0] |= {"accelerometer": None, "gyroscope": None}
+    rows = _rows({"motion": [*empty, *_step("walk", _still())]}, {})
+    assert rows["Tilting"].note == "not recorded on the real device"
+    assert rows["Walking"].note.startswith("the real recording is ready")
+
+
+@pytest.mark.parametrize(("platform", "unit"), [("android", "g"), ("ios", "m/s2")])
+def test_the_other_systems_unit_is_refused(platform: str, unit: str) -> None:
+    with pytest.raises(ParityError, match="unexpected value"):
+        parse(_encode(_lines(platform=platform, motion=_step("still", _still(), unit))))
 
 
 def test_iphone_events_and_units() -> None:
@@ -339,3 +382,13 @@ def test_only_regular_files_are_read(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert "not a regular file" in capsys.readouterr().err
     assert main(["compare", str(tmp_path / "none"), str(pipe)]) == 2
     assert "No such file" in capsys.readouterr().err
+
+
+def test_a_file_name_cannot_control_the_terminal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = str(tmp_path / "\x1b[2J\nnone")
+    assert main(["compare", name, name]) == 2
+    error = capsys.readouterr().err
+    assert "\\x1b[2J\\nnone: No such file" in error
+    assert error.count("\n") == 1
