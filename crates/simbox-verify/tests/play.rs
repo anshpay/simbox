@@ -8,7 +8,7 @@ use nix::sys::{
 use serde_json::Value;
 use simbox_verify::{
     recording::{Recording, Step},
-    session::drivers::{Drivers, Outcome},
+    session::drivers::{Drivers, Operation, Outcome},
     with_cancellation,
 };
 use simbox_world::{
@@ -25,6 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 const EARLIER: [(&str, &str); 2] = [
@@ -84,6 +85,8 @@ struct Phone {
     has_emulator: bool,
     /// Whether `ANDROID_HOME` is set.
     has_sdk: bool,
+    /// Whether `adb` is set to use another computer.
+    has_remote_adb: bool,
     console: TcpListener,
 }
 
@@ -105,11 +108,12 @@ impl Phone {
             root,
             has_emulator: true,
             has_sdk: true,
+            has_remote_adb: false,
             console,
         }
     }
 
-    fn run(&self, running: &[&'static str], wanted: Option<&str>) -> DriverResult<Outcome> {
+    fn drivers(&self, running: &[&'static str]) -> Drivers {
         let root = self.root.path();
         let adb = Adb {
             port: self.console.local_addr().unwrap().port(),
@@ -128,17 +132,32 @@ impl Phone {
                 console_auth_token_paths: Some(vec![]),
                 kvm_override: Some(true),
                 gpu_override: Some(None),
+                remote_adb_override: Some(self.has_remote_adb),
                 ..Default::default()
             },
         );
-        let motion = Recording::load(&example()).unwrap();
         Drivers::new(
             DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap(),
             Some(root.into()),
             CopyMode::ForceCopy,
         )
-        .play(motion.into_motion(Step::Tilt).unwrap(), wanted)
-        .map(|result| result.outcome)
+    }
+
+    fn run(&self, running: &[&'static str], wanted: Option<&str>) -> DriverResult<Outcome> {
+        self.drivers(running)
+            .play(tilt(), wanted)
+            .map(|result| result.outcome)
+    }
+
+    fn operate(
+        &self,
+        running: &[&'static str],
+        identity: &DeviceIdentity,
+        operation: Operation,
+    ) -> DriverResult<Outcome> {
+        self.drivers(running)
+            .run(identity.clone(), &PolicyConfig::default(), operation)
+            .map(|result| result.outcome)
     }
 
     /// Plays the example and returns the sensor commands the console received.
@@ -209,6 +228,11 @@ fn healthy(line: &str) -> Option<String> {
 
 fn put_back() -> [String; 2] {
     EARLIER.map(|(name, value)| format!("sensor set {name} {value}"))
+}
+
+fn tilt() -> Motion {
+    let recording = Recording::load(&example()).unwrap();
+    recording.into_motion(Step::Tilt).unwrap()
 }
 
 fn example() -> PathBuf {
@@ -398,6 +422,96 @@ fn a_lost_console_is_reported_as_unconfirmed() {
 }
 
 #[test]
+fn a_lost_console_can_be_recovered_without_the_tools_to_start_a_phone() {
+    for has_emulator in [true, false] {
+        let mut phone = Phone {
+            has_emulator,
+            has_sdk: false,
+            ..Phone::new()
+        };
+        let (lost, _) = phone.play(&["Pixel"], None, |line| match line {
+            line if line.starts_with("sensor set") => None,
+            line => healthy(line),
+        });
+        let hint = lost.unwrap_err().hint.unwrap();
+        let identity = hint.split('\'').nth(1).unwrap();
+        let identity = serde_json::from_str(identity).unwrap();
+        let reconcile =
+            |phone: &Phone, running: &[_]| phone.operate(running, &identity, Operation::Reconcile);
+
+        // It may still hold a recorded value while it runs, or while nobody can tell.
+        assert!(reconcile(&phone, &["Pixel"]).is_err());
+        assert!(reconcile(&phone, &[""]).is_err());
+        phone.has_remote_adb = true;
+        assert!(reconcile(&phone, &[]).is_err());
+        phone.has_remote_adb = false;
+        reconcile(&phone, &[]).unwrap();
+        phone.play(&["Pixel"], None, healthy).0.unwrap();
+    }
+}
+
+#[test]
+fn another_computers_adb_cannot_vouch_for_a_phone_here() {
+    for has_emulator in [true, false] {
+        let phone = Phone {
+            has_emulator,
+            has_remote_adb: true,
+            ..Phone::new()
+        };
+        let (result, sent) = phone.play(&["Pixel"], None, healthy);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
+        assert!(error.hint.unwrap().contains("ADB_SERVER_SOCKET"));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+}
+
+#[test]
+fn no_caller_can_play_what_the_phone_cannot_follow() {
+    let reading = |at, axis| Reading {
+        at,
+        sensor: Sensor::Accelerometer,
+        value: [0., axis, 0.],
+    };
+    let start = Duration::ZERO;
+    let bad = [
+        vec![],
+        vec![reading(start, 0.), reading(Duration::MAX, 0.)],
+        vec![reading(start, f64::NAN)],
+        vec![reading(start, f64::INFINITY)],
+        vec![reading(start, 1e7)],
+    ];
+    for readings in bad {
+        let error = Motion::new(Platform::Android, readings).unwrap_err();
+        assert_eq!(error.code, DriverErrorCode::InvalidInput);
+    }
+
+    let phone = Phone::new();
+    let identity = DeviceIdentity::Android {
+        avd_name: "Pixel".parse().unwrap(),
+        serial: format!("emulator-{}", phone.console.local_addr().unwrap().port()),
+        transport_id: Some("1".into()),
+    };
+    let play = |platform| {
+        let motion = Motion::new(platform, vec![reading(start, 1.)]).unwrap();
+        thread::scope(|scope| {
+            let console = scope.spawn(|| serve(&phone.console, healthy));
+            let last_call = LastCall(phone.console.local_addr().unwrap());
+            let result = phone.operate(&["Pixel"], &identity, Operation::Play(motion));
+            drop(last_call);
+            (result, console.join().unwrap())
+        })
+    };
+    let (refused, sent) = play(Platform::Ios);
+    assert_eq!(
+        refused.unwrap_err().code,
+        DriverErrorCode::CapabilityUnsupported
+    );
+    assert!(sent.is_empty(), "{sent:?}");
+    play(Platform::Android).0.unwrap();
+}
+
+#[test]
 fn nothing_is_sent_after_an_answer_is_lost_midway() {
     let mut last = None;
     let mut moved = Vec::new();
@@ -430,4 +544,9 @@ fn several_running_phones_need_a_choice() {
     assert_eq!(result.unwrap_err().code, DriverErrorCode::DeviceNotFound);
     assert!(sent.is_empty());
     phone.play(&running, Some("Pixel"), healthy).0.unwrap();
+
+    // The one that is still starting could be the one that was meant.
+    let (result, sent) = phone.play(&["Pixel", ""], None, healthy);
+    assert_eq!(result.unwrap_err().code, DriverErrorCode::IdentityAmbiguous);
+    assert!(sent.is_empty(), "{sent:?}");
 }

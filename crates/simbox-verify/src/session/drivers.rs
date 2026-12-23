@@ -8,8 +8,8 @@ use simbox_world::{
     CopyMode, WorldStore,
     drivers::{
         CaptureOutcome, CaptureRequest, DeviceRecord, DriverRegistry, DriverResult,
-        LeaseCoordinator, Motion, Platform, PlayOutcome, PlayRequest, RestoreOutcome,
-        RestoreRequest, RunId, TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
+        LeaseCoordinator, Motion, PlayOutcome, PlayRequest, RestoreOutcome, RestoreRequest, RunId,
+        TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
     },
 };
 use std::{
@@ -150,7 +150,8 @@ fn pick(rows: Vec<DeviceRecord>, wanted: Option<&str>) -> DriverResult<DeviceIde
         });
         return Err(error);
     };
-    if matches.next().is_some() {
+    // Another one that has no name yet could be the one that was meant.
+    if matches.next().is_some() || (wanted.is_none() && !unnamed.is_empty()) {
         let mut error = DriverError::new(
             DriverErrorCode::IdentityAmbiguous,
             wanted.map_or("several Android emulators are running".into(), |wanted| {
@@ -216,14 +217,7 @@ impl Drivers {
 
     /// Play recorded movement into the named running emulator, or the only one running.
     pub fn play(self, motion: Motion, device: Option<&str>) -> DriverResult<DeviceResult> {
-        if motion.platform() != Platform::Android {
-            let mut error = DriverError::new(
-                DriverErrorCode::CapabilityUnsupported,
-                "this is an iPhone recording, and Simbox can only play movement into an Android emulator so far",
-            );
-            error.hint = Some("Record the movement on an Android phone instead.".into());
-            return Err(error);
-        }
+        motion.require_android()?;
         let registry = self.registry.only(BackendKind::Android);
         let policy = PolicyConfig::default();
         let deadline = Instant::now() + BUDGET;
@@ -240,7 +234,10 @@ impl Drivers {
     ) -> DriverResult<DeviceResult> {
         let deadline = Instant::now() + BUDGET;
         let registry = self.registry.only(identity.backend());
-        let (driver, report) = registry.route_device(policy, deadline)?;
+        let (driver, report) = match op {
+            Operation::Reconcile => registry.route_recovery(policy, deadline)?,
+            _ => registry.route_device(policy, deadline)?,
+        };
         remaining(deadline)?;
         let home = self.home.ok_or_else(|| {
             DriverError::new(

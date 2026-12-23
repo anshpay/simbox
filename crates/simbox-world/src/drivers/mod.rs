@@ -530,6 +530,29 @@ impl DriverRegistry {
         self.route_checked(StepKind::Verify, policy, deadline)
     }
 
+    /// Recovery only looks at what still runs, so it must also work on a computer
+    /// that can use an Android emulator but not start one.
+    pub fn route_recovery(
+        &self,
+        policy: &PolicyConfig,
+        deadline: Instant,
+    ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
+        let step = StepKind::Verify;
+        match (self.route_device(policy, deadline), self.drivers.as_slice()) {
+            (Err(error), [driver])
+                if driver.backend() == BackendKind::Android
+                    && matches!(
+                        error.code,
+                        DriverErrorCode::MissingCapability | DriverErrorCode::MissingTool
+                    )
+                    && !policy.require_apple_hardware_for.contains(&step) =>
+            {
+                Ok((driver.as_ref(), driver.probe(deadline)))
+            }
+            (routed, _) => routed,
+        }
+    }
+
     /// Preserve admission decisions but report a selected driver's host/tool
     /// refusal when its probe could not advertise a ready node.
     pub fn route_checked(

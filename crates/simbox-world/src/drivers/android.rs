@@ -112,6 +112,8 @@ pub struct AndroidDriverConfig {
     pub gpu_override: Option<Option<String>>,
     /// Explicit paths searched for emulator console auth token (tests).
     pub console_auth_token_paths: Option<Vec<PathBuf>>,
+    /// Explicit override for whether `adb` talks to another computer (tests).
+    pub remote_adb_override: Option<bool>,
     /// Allow shutdown over a verified, bound loopback TCP console only.
     pub console_shutdown_enabled: bool,
     /// When `true`, launch `emulator` through the injected `ToolRunner` (used
@@ -133,6 +135,7 @@ impl Default for AndroidDriverConfig {
             kvm_override: None,
             gpu_override: None,
             console_auth_token_paths: None,
+            remote_adb_override: None,
             console_shutdown_enabled: true,
             launch_via_tool_runner: false,
             poll_interval: Duration::from_millis(250),
@@ -310,6 +313,19 @@ fn parse_emulator_port(serial: &str) -> Option<u16> {
     }
     let port = port_str.parse::<u16>().ok()?;
     (port > 0).then_some(port)
+}
+
+/// Whether the settings that `adb` reads keep it on this computer's server.
+fn is_local_adb_server(socket: &str, address: &str) -> bool {
+    let is_local_host =
+        |host: &str| matches!(host, "" | "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let is_port = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    let is_local_socket = match socket.strip_prefix("tcp:") {
+        Some(port) if is_port(port) => true,
+        Some(server) => is_local_host(server.rsplit_once(':').map_or(server, |(host, _)| host)),
+        None => socket.is_empty() || socket.starts_with("local"),
+    };
+    is_local_socket && is_local_host(address)
 }
 
 fn is_valid_transport_id(tid: &str) -> bool {
@@ -1364,7 +1380,28 @@ impl AndroidDriver {
         None
     }
 
+    /// The console is always reached on this computer. A server elsewhere would
+    /// list its own emulators under the same names and ports.
+    fn require_local_adb_server(&self) -> DriverResult<()> {
+        let is_remote = self.config.remote_adb_override.unwrap_or_else(|| {
+            let [socket, address] = ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS"]
+                .map(|name| std::env::var_os(name).unwrap_or_default());
+            !is_local_adb_server(&socket.to_string_lossy(), &address.to_string_lossy())
+        });
+        if is_remote {
+            return Err(err(
+                DriverErrorCode::CapabilityUnsupported,
+                "adb is set to use another computer, and Simbox can only use emulators on this one",
+                Some(
+                    "Unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS, or run Simbox on the computer that runs the emulator.",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn adb_devices(&self, adb: &Path, deadline: Instant) -> DriverResult<Vec<RawAdbDevice>> {
+        self.require_local_adb_server()?;
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
         let out = self.run_cmd(
             adb,
@@ -3438,15 +3475,19 @@ impl WorldDriver for AndroidDriver {
         &self.id
     }
 
-    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+    fn check_tools(&self, deadline: Instant) -> DriverResult<()> {
         if !is_supported_host(&self.config.host_os, &self.config.host_arch) {
             return Err(DriverError::new(
                 DriverErrorCode::UnsupportedHost,
                 "unsupported Android emulator host",
             ));
         }
-        self.require_adb()?;
-        self.require_emulator().map(|_| ())
+        let adb = self.require_adb()?;
+        // An emulator that is already there explains more than the missing program.
+        if self.find_emulator().is_none() && self.adb_devices(&adb, deadline)?.is_empty() {
+            self.require_emulator()?;
+        }
+        Ok(())
     }
 
     fn probe(&self, deadline: Instant) -> CapabilityReport {
@@ -3464,14 +3505,14 @@ impl WorldDriver for AndroidDriver {
         }
 
         // One that already runs is used through adb alone. The rest is for starting one.
-        let is_running = |adb: &Path| {
+        let none_running = |adb: &Path| {
             self.adb_devices(adb, deadline)
-                .is_ok_and(|devices| !devices.is_empty())
+                .is_ok_and(|devices| devices.is_empty())
         };
         let emulator = self.find_emulator();
         let adb = match self.find_adb() {
-            Some(adb) if emulator.is_some() || is_running(&adb) => Ok(adb),
-            Some(_) => Err("emulator"),
+            Some(adb) if emulator.is_none() && none_running(&adb) => Err("emulator"),
+            Some(adb) => Ok(adb),
             None if emulator.is_none() => Err("adb, emulator"),
             None => Err("adb"),
         };
@@ -3598,11 +3639,24 @@ impl WorldDriver for AndroidDriver {
                     StepKind::Sweep,
                 ],
             )
-        } else if is_running(&adb) {
-            (DriverReadiness::Degraded, true, vec![StepKind::Verify])
         } else {
-            warnings.push("No Android emulator is running.".to_owned());
-            (DriverReadiness::Degraded, false, vec![])
+            let reason = match self.adb_devices(&adb, deadline) {
+                Ok(devices) if devices.iter().any(|d| d.adb_state == "device") => None,
+                Ok(devices) if devices.is_empty() => Some("No Android emulator is running.".into()),
+                Ok(_) => Some(
+                    "An Android emulator is starting or not responding. Wait for it and try again."
+                        .into(),
+                ),
+                Err(error) => Some(error.message),
+            };
+            let is_running = reason.is_none();
+            warnings.extend(reason);
+            let steps = is_running.then_some(StepKind::Verify);
+            (
+                DriverReadiness::Degraded,
+                is_running,
+                steps.into_iter().collect(),
+            )
         };
         if !gpu_available {
             warnings.push(
@@ -5638,6 +5692,32 @@ mod tests {
             tags,
             BTreeSet::from(["gate".to_owned(), "other".to_owned()])
         );
+    }
+
+    #[test]
+    fn only_an_adb_server_on_this_computer_is_local() {
+        for (socket, address) in [
+            ("", ""),
+            ("tcp:5037", ""),
+            ("tcp:localhost:5038", ""),
+            ("tcp:127.0.0.1:5038", ""),
+            ("tcp:[::1]:5038", ""),
+            ("localfilesystem:/tmp/adb.sock", ""),
+            ("", "localhost"),
+        ] {
+            assert!(is_local_adb_server(socket, address), "{socket} {address}");
+        }
+        for (socket, address) in [
+            ("tcp:192.0.2.7:5037", ""),
+            ("tcp:build-host:5037", ""),
+            ("tcp:build-host", ""),
+            ("tcp:localhost.example.com:5037", ""),
+            ("vsock:2:5037", ""),
+            ("", "192.0.2.7"),
+            ("tcp:5037", "build-host"),
+        ] {
+            assert!(!is_local_adb_server(socket, address), "{socket} {address}");
+        }
     }
 
     #[test]

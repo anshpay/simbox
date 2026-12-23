@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DeviceIdentity, DeviceSelector};
+use super::{DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode, DriverResult};
 
 /// Whose units and sign convention the readings follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -30,7 +30,17 @@ pub struct Reading {
     pub value: [f64; 3],
 }
 
-/// Readings in playback order, whatever order the sensors delivered them in.
+impl Reading {
+    pub fn is_in_range(&self) -> bool {
+        // False for NaN too.
+        self.value
+            .iter()
+            .all(|axis| axis.abs() <= Motion::MAX_VALUE)
+    }
+}
+
+/// Readings that can be played, in playback order, whatever order the sensors
+/// delivered them in.
 #[derive(Clone, Debug)]
 pub struct Motion {
     platform: Platform,
@@ -38,21 +48,37 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub fn new(platform: Platform, mut readings: Vec<Reading>) -> Self {
+    pub const MAX_LENGTH: Duration = Duration::from_secs(600);
+    pub const MAX_VALUE: f64 = 1e6;
+
+    pub fn new(platform: Platform, mut readings: Vec<Reading>) -> DriverResult<Self> {
         readings.sort_by_key(|reading| reading.at);
-        Self { platform, readings }
+        let problem = match readings.last() {
+            None => "there are no sensor readings",
+            Some(last) if last.at > Self::MAX_LENGTH => "it is longer than 10 minutes",
+            _ if !readings.iter().all(Reading::is_in_range) => {
+                "a sensor value is outside -1000000 to 1000000"
+            }
+            _ => return Ok(Self { platform, readings }),
+        };
+        Err(DriverError::new(DriverErrorCode::InvalidInput, problem))
     }
 
-    pub fn platform(&self) -> Platform {
-        self.platform
+    /// The two systems measure in different units and with opposite signs.
+    pub fn require_android(&self) -> DriverResult<()> {
+        if self.platform == Platform::Android {
+            return Ok(());
+        }
+        let mut error = DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "this is an iPhone recording, and Simbox can only play movement into an Android emulator so far",
+        );
+        error.hint = Some("Record the movement on an Android phone instead.".into());
+        Err(error)
     }
 
     pub fn readings(&self) -> &[Reading] {
         &self.readings
-    }
-
-    pub fn length(&self) -> Duration {
-        self.readings.last().map_or(Duration::ZERO, |last| last.at)
     }
 }
 

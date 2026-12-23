@@ -167,6 +167,7 @@ impl AndroidDriver {
             .into_iter()
             .filter(|sensor| req.motion.readings().iter().any(|r| r.sensor == *sensor));
         let prepare = || {
+            req.motion.require_android()?;
             let adb = self.require_adb()?;
             let device = self.resolve_running_device(&adb, &req.selector, deadline)?;
             let console = self.bind_console(&adb, &device, deadline)?;

@@ -1,6 +1,7 @@
 //! Reads the movement in a parity recording (`examples/parity-probe/FORMAT.md`, format 1).
 //!
-//! Playback needs only the movement, so facts and lifecycle events are passed over here.
+//! Playback needs only the movement. Facts and lifecycle events must be well formed, but
+//! whether their names and results mean anything is left to `parity.py`.
 use crate::{Error, Result, invalid};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use simbox_world::drivers::{Motion, Platform, Reading, Sensor};
@@ -8,8 +9,8 @@ use std::{path::Path, time::Duration};
 
 const MAX_LINE: usize = 4096;
 const MAX_READINGS: usize = 50_000;
-const MAX_VALUE: f64 = 1e6;
-const MAX_LENGTH: Duration = Duration::from_secs(600);
+const MAX_LIFECYCLE_EVENTS: usize = 50;
+const MAX_TEXT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,11 +64,26 @@ struct Start {
     format: u32,
     platform: Platform,
     source: Source,
-    #[serde(rename = "build")]
-    _build: String,
-    #[serde(rename = "recording")]
-    _recording: String,
+    build: String,
+    recording: String,
     model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fact {
+    #[serde(rename = "type")]
+    _kind: IgnoredAny,
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lifecycle {
+    #[serde(rename = "type")]
+    _kind: IgnoredAny,
+    event: String,
 }
 
 #[derive(Deserialize)]
@@ -154,25 +170,34 @@ impl Recording {
             .into_iter()
             .find(|(recorded, _)| *recorded == step)
             .ok_or_else(|| invalid(missing))?;
-        let motion = Motion::new(self.platform, readings);
-        if motion.readings().is_empty() {
-            return Err(invalid(format!(
-                "the {} step has no sensor readings",
-                name(step)
-            )));
-        }
-        if motion.length() > MAX_LENGTH {
-            return Err(invalid(format!(
-                "the {} step is longer than 10 minutes",
-                name(step)
-            )));
-        }
-        Ok(motion)
+        Motion::new(self.platform, readings).map_err(|error| {
+            invalid(format!(
+                "the {} step cannot be played: {}",
+                name(step),
+                error.message
+            ))
+        })
     }
 }
 
+/// The error can quote the file, which must not add lines of its own.
 fn at_line(index: usize, error: &Error) -> Error {
+    let error = error.to_string().replace('\n', "\\n");
     invalid(format!("line {}: {error}", index + 1))
+}
+
+fn check_text(text: &str) -> Result<()> {
+    if text.is_empty() || text.chars().count() > MAX_TEXT || text.contains(char::is_control) {
+        return Err(invalid("a text value is empty, too long or not printable"));
+    }
+    Ok(())
+}
+
+fn check_id(id: &str, digits: usize) -> Result<()> {
+    if id.len() != digits || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(invalid("an id is not in the expected form"));
+    }
+    Ok(())
 }
 
 fn name(step: Step) -> &'static str {
@@ -193,6 +218,7 @@ fn kind(line: &str) -> Result<Kind> {
 struct Reader {
     recording: Recording,
     last: Kind,
+    lifecycle_events: usize,
     /// Sensors the current step may have readings from.
     sensors: Vec<Sensor>,
 }
@@ -209,6 +235,9 @@ impl Reader {
                 start.format
             )));
         }
+        check_id(&start.build, 64)?;
+        check_id(&start.recording, 32)?;
+        check_text(&start.model)?;
         Ok(Self {
             recording: Recording {
                 platform: start.platform,
@@ -217,6 +246,7 @@ impl Reader {
                 steps: Vec::new(),
             },
             last: Kind::Start,
+            lifecycle_events: 0,
             sensors: Vec::new(),
         })
     }
@@ -254,7 +284,21 @@ impl Reader {
                 let end: End = serde_json::from_str(line)?;
                 counted("the recording", "lines", end.records, index + 1)
             }
-            Kind::Start | Kind::Fact | Kind::Lifecycle => Ok(()),
+            Kind::Fact => {
+                let fact: Fact = serde_json::from_str(line)?;
+                check_text(&fact.name)?;
+                check_text(&fact.value)
+            }
+            Kind::Lifecycle => {
+                let lifecycle: Lifecycle = serde_json::from_str(line)?;
+                self.lifecycle_events += 1;
+                if self.lifecycle_events > MAX_LIFECYCLE_EVENTS {
+                    return Err(invalid("there are more than 50 lifecycle events"));
+                }
+                check_text(&lifecycle.event)
+            }
+            // Refused above.
+            Kind::Start => Ok(()),
         }
     }
 
@@ -290,18 +334,19 @@ impl Reader {
         if !self.sensors.contains(&sample.sensor) {
             return Err(invalid("a reading from a sensor this step does not have"));
         }
-        if sample.v.iter().any(|axis| axis.abs() > MAX_VALUE) {
+        let reading = Reading {
+            at: Duration::from_nanos(sample.t),
+            sensor: sample.sensor,
+            value: sample.v,
+        };
+        if !reading.is_in_range() {
             return Err(invalid("a sensor value is outside -1000000 to 1000000"));
         }
         if let Some((_, readings)) = self.recording.steps.last_mut() {
             if readings.len() == MAX_READINGS {
                 return Err(invalid("the step has more than 50000 readings"));
             }
-            readings.push(Reading {
-                at: Duration::from_nanos(sample.t),
-                sensor: sample.sensor,
-                value: sample.v,
-            });
+            readings.push(reading);
         }
         Ok(())
     }
@@ -320,7 +365,7 @@ fn counted(what: &str, unit: &str, claimed: usize, read: usize) -> Result<()> {
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"{"type":"start","format":1,"platform":"android","source":"phone","build":"b","recording":"r","model":"Example Phone"}
+    const GOOD: &str = r#"{"type":"start","format":1,"platform":"android","source":"phone","build":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","recording":"cccccccccccccccccccccccccccccccc","model":"Example Phone"}
 {"type":"fact","name":"os_version","value":"16 (API 36)"}
 {"type":"lifecycle","event":"pause"}
 {"type":"motion","step":"tilt","accelerometer":"m/s2","gyroscope":"rad/s"}
@@ -362,7 +407,15 @@ mod tests {
             ("\"records\":11", "\"records\":10", "line 11"),
             ("\"samples\":3", "\"samples\":4", "but has 3"),
             ("Example", "Ex\u{e4}mple", "ASCII"),
+            ("bbb", "b", "id is not"),
+            ("ccc", "ccC", "id is not"),
+            ("Example Phone", "", "text value"),
+            ("Example Phone", "a\\nb", "text value"),
+            ("\"name\":\"os_version\",", "", "missing field"),
+            ("16 (API 36)", "", "text value"),
+            ("\"event\":\"pause\"", "\"event\":7", "line 3"),
             ("m/s2", "g", "expected m/s2"),
+            ("m/s2", "g\\nerror: x", "not g\\nerror"),
             ("\"step\":\"still\"", "\"step\":\"tilt\"", "twice"),
             ("\"accelerometer\":null,", "", "missing field"),
             (
@@ -403,6 +456,27 @@ mod tests {
             let error = Recording::parse(bad.as_bytes()).map(|_| ()).unwrap_err();
             assert!(error.to_string().contains(expected), "{to}: {error}");
         }
+    }
+
+    #[test]
+    fn a_text_value_and_the_lifecycle_have_a_limit() {
+        let long = |length| GOOD.replacen("Example Phone", &"x".repeat(length), 1);
+        assert!(Recording::parse(long(200).as_bytes()).is_ok());
+        assert!(Recording::parse(long(201).as_bytes()).is_err());
+
+        let event = "{\"type\":\"lifecycle\",\"event\":\"pause\"}\n";
+        let events = |count: usize| {
+            GOOD.replacen(event, &event.repeat(count), 1).replacen(
+                "\"records\":11",
+                &format!("\"records\":{}", 10 + count),
+                1,
+            )
+        };
+        assert!(Recording::parse(events(50).as_bytes()).is_ok());
+        let error = Recording::parse(events(51).as_bytes())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("more than 50"), "{error}");
     }
 
     #[test]
