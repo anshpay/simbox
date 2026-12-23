@@ -7,6 +7,7 @@ pub mod equiv;
 mod http;
 mod json;
 pub mod oracle;
+pub mod recording;
 mod runner;
 pub mod shrink;
 pub mod spec;

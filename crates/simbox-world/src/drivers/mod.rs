@@ -29,6 +29,8 @@ pub mod android;
 mod leased;
 pub use leased::RestoreLease;
 pub mod mac_native;
+mod motion;
+pub use motion::{Motion, Platform, Reading, Sensor};
 pub mod x86sim;
 
 /// Stable machine-readable error codes emitted in CLI `--json` and MCP responses.
