@@ -829,13 +829,8 @@ impl TeardownLeaseError {
     }
 }
 
-/// Asks the driver whether it would refuse, and returns the request with the time left.
-fn checked_teardown(
-    driver: &dyn WorldDriver,
-    req: &TeardownRequest,
-) -> DriverResult<TeardownRequest> {
-    let started = Instant::now();
-    driver.check_teardown(req)?;
+/// The same request with the time left since `started`, when the caller handed it over.
+fn with_time_left(req: &TeardownRequest, started: Instant) -> DriverResult<TeardownRequest> {
     let timeout = req.timeout.saturating_sub(started.elapsed());
     if timeout.is_zero() {
         return Err(DriverError::new(
@@ -992,6 +987,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         grant: LeaseGrant,
         req: &TeardownRequest,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        let started = Instant::now();
         if let Err(error) = self.verify_binding(driver, &req.selector) {
             return Err(TeardownLeaseError::RetainedActive { grant, error });
         }
@@ -1009,16 +1005,17 @@ impl<J: Journal> LeaseCoordinator<J> {
                 },
             });
         }
-        let req = &match checked_teardown(driver, req) {
-            Ok(req) => req,
-            Err(error) => return Err(TeardownLeaseError::RetainedActive { grant, error }),
-        };
+        if let Err(error) = driver.check_teardown(req) {
+            return Err(TeardownLeaseError::RetainedActive { grant, error });
+        }
         let cooling_grant = {
             let mut guard = match self.lock_table() {
                 Ok(g) => g,
                 Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
             };
-            if let Err(error) = Self::verify_active_slot(&guard, &grant) {
+            if let Err(error) = Self::verify_active_slot(&guard, &grant)
+                .and_then(|()| with_time_left(req, started).map(drop))
+            {
                 return Err(TeardownLeaseError::RetainedActive { grant, error });
             }
             let released = match guard.release(grant) {
@@ -1046,7 +1043,7 @@ impl<J: Journal> LeaseCoordinator<J> {
                 }
             }
         };
-        self.finish_cooling_teardown(driver, cooling_grant, req)
+        self.finish_cooling(driver, cooling_grant, req, started)
     }
 
     /// Retries `Released -> Cooling` for a retained `LeaseGrant<Released>` returned by
@@ -1065,6 +1062,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         released_grant: LeaseGrant<Released>,
         req: &TeardownRequest,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        let started = Instant::now();
         if let Err(error) = self.verify_binding(driver, &req.selector) {
             return Err(TeardownLeaseError::RetainedReleased {
                 grant: released_grant,
@@ -1085,20 +1083,23 @@ impl<J: Journal> LeaseCoordinator<J> {
                 },
             });
         }
-        let req = &match checked_teardown(driver, req) {
-            Ok(req) => req,
-            Err(error) => {
-                return Err(TeardownLeaseError::RetainedReleased {
-                    grant: released_grant,
-                    error,
-                });
-            }
-        };
+        if let Err(error) = driver.check_teardown(req) {
+            return Err(TeardownLeaseError::RetainedReleased {
+                grant: released_grant,
+                error,
+            });
+        }
         let cooling_grant = {
             let mut guard = match self.lock_table() {
                 Ok(g) => g,
                 Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
             };
+            if let Err(error) = with_time_left(req, started) {
+                return Err(TeardownLeaseError::RetainedReleased {
+                    grant: released_grant,
+                    error,
+                });
+            }
             match guard.begin_cool(released_grant) {
                 Ok(c) => c,
                 Err(LeaseOpError::Retained { grant, error }) => {
@@ -1112,7 +1113,7 @@ impl<J: Journal> LeaseCoordinator<J> {
                 }
             }
         };
-        self.finish_cooling_teardown(driver, cooling_grant, req)
+        self.finish_cooling(driver, cooling_grant, req, started)
     }
 
     /// Completes teardown for a retained `LeaseGrant<Cooling>`: verifies slot↔(driver, device)
@@ -1130,6 +1131,20 @@ impl<J: Journal> LeaseCoordinator<J> {
         driver: &dyn WorldDriver,
         cooling_grant: LeaseGrant<Cooling>,
         req: &TeardownRequest,
+    ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        self.finish_cooling(driver, cooling_grant, req, Instant::now())
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "The public error returns the move-only grant inline for retry"
+    )]
+    fn finish_cooling(
+        &self,
+        driver: &dyn WorldDriver,
+        cooling_grant: LeaseGrant<Cooling>,
+        req: &TeardownRequest,
+        started: Instant,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
         if let Err(error) = self.verify_binding(driver, &req.selector) {
             return Err(TeardownLeaseError::RetainedCooling {
@@ -1172,7 +1187,8 @@ impl<J: Journal> LeaseCoordinator<J> {
             }
             (snap.slot.clone(), snap.revision)
         };
-        let outcome = match driver.teardown(req) {
+        // Waiting for the lease and writing its journal count against the time limit too.
+        let outcome = match with_time_left(req, started).and_then(|req| driver.teardown(&req)) {
             Ok(outcome) => outcome,
             Err(error) if error.ownership_unconfirmed => {
                 return Err(TeardownLeaseError::Uncertain(error));

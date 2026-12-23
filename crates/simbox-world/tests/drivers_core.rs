@@ -73,6 +73,7 @@ struct Mock {
     restore_identity: Option<DeviceIdentity>,
     calls: AtomicUsize,
     failure: Mutex<Option<DriverError>>,
+    time_given: Mutex<Duration>,
     check: Mutex<Option<Check>>,
     observation: Mutex<Observation>,
     scan: Option<Arc<Barrier>>,
@@ -91,6 +92,7 @@ impl Mock {
             restore_identity: None,
             calls: AtomicUsize::new(0),
             failure: Mutex::new(None),
+            time_given: Mutex::new(Duration::ZERO),
             check: Mutex::new(None),
             observation: Mutex::new(Observation::RunningAndUnfrozen),
             scan: None,
@@ -218,6 +220,7 @@ impl WorldDriver for Mock {
     }
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.time_given.lock().unwrap() = req.timeout;
         if let Some(error) = self.failure.lock().unwrap().take() {
             return Err(error);
         }
@@ -678,6 +681,64 @@ fn a_teardown_the_driver_refuses_never_starts_cooling() {
     assert_eq!(driver.calls(), 1);
 }
 
+/// A journal on a disk that is busy until the given moment.
+struct BusyLog(Log, Arc<Mutex<Instant>>);
+impl Journal for BusyLog {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        self.0.load()
+    }
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        let until = *self.1.lock().unwrap();
+        while Instant::now() < until {
+            std::thread::yield_now();
+        }
+        self.0.append(entry)
+    }
+}
+
+#[test]
+fn time_spent_on_the_lease_counts_against_a_teardown() {
+    let busy = Duration::from_millis(500);
+    for timeout in [TIMEOUT, busy] {
+        let driver = Mock::new("linux", LinuxX86Sim);
+        let until = Arc::new(Mutex::new(Instant::now()));
+        let c = LeaseCoordinator::new(
+            SlotBinding {
+                node_id: driver.node_id().clone(),
+                backend: driver.backend(),
+                device: selector("a").expected_identity.unwrap(),
+            },
+            LeaseFencingTable::open(id("a"), BusyLog(Log::default(), until.clone())).unwrap(),
+        );
+        let owner = RunId::new("owner").unwrap();
+        let grant = c
+            .acquire_leased(&driver, &selector("a"), owner, deadline())
+            .unwrap();
+        *driver.check.lock().unwrap() = Some(Box::new(move || {
+            *until.lock().unwrap() = Instant::now() + busy;
+            Ok(())
+        }));
+        let request = TeardownRequest {
+            timeout,
+            ..teardown("a")
+        };
+        let result = c.cool_and_teardown(&driver, grant, &request);
+        if timeout > busy {
+            result.unwrap();
+            assert!(*driver.time_given.lock().unwrap() <= timeout - busy);
+        } else {
+            let Err(TeardownLeaseError::RetainedCooling { grant, error }) = result else {
+                panic!()
+            };
+            assert_eq!(error.code, DriverErrorCode::Timeout);
+            assert_eq!(driver.calls(), 0);
+            c.finish_cooling_teardown(&driver, grant, &request).unwrap();
+        }
+        assert_eq!(driver.calls(), 1);
+        assert_eq!(c.snapshot().unwrap().state, SlotState::Idle);
+    }
+}
+
 #[test]
 fn cooling_grant_cannot_dispatch_to_another_slot_and_can_retry() {
     let a = Mock::new("first", LinuxX86Sim);
@@ -909,6 +970,16 @@ fn released_grant_retries_begin_cool_and_completes_teardown() {
     assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
     assert_eq!(a.calls(), 0);
     *a.check.lock().unwrap() = None;
+
+    let mut short = teardown("a");
+    short.timeout = Duration::from_nanos(1);
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_released_and_teardown(&a, grant, &short)
+    else {
+        panic!("expected RetainedReleased when no time is left");
+    };
+    assert_eq!(error.code, DriverErrorCode::Timeout);
+    assert_eq!(a.calls(), 0);
 
     ca.cool_released_and_teardown(&a, grant, &teardown("a"))
         .unwrap();
