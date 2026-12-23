@@ -15,7 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
@@ -112,8 +112,8 @@ pub struct AndroidDriverConfig {
     pub gpu_override: Option<Option<String>>,
     /// Explicit paths searched for emulator console auth token (tests).
     pub console_auth_token_paths: Option<Vec<PathBuf>>,
-    /// Explicit override for whether `adb` talks to another computer (tests).
-    pub remote_adb_override: Option<bool>,
+    /// Treat `adb` as set to use another computer, whatever the environment says (tests).
+    pub assume_remote_adb: bool,
     /// Allow shutdown over a verified, bound loopback TCP console only.
     pub console_shutdown_enabled: bool,
     /// When `true`, launch `emulator` through the injected `ToolRunner` (used
@@ -135,7 +135,7 @@ impl Default for AndroidDriverConfig {
             kvm_override: None,
             gpu_override: None,
             console_auth_token_paths: None,
-            remote_adb_override: None,
+            assume_remote_adb: false,
             console_shutdown_enabled: true,
             launch_via_tool_runner: false,
             poll_interval: Duration::from_millis(250),
@@ -315,10 +315,29 @@ fn parse_emulator_port(serial: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
+/// Whether nothing answers where this emulator's console would be. An empty list
+/// from `adb` is not enough, as the emulator may be known to another `adb` server.
+fn console_is_closed(serial: &str, deadline: Instant) -> bool {
+    let (Some(port), Ok(timeout)) = (
+        parse_emulator_port(serial),
+        remaining_budget(deadline, Duration::from_secs(2)),
+    ) else {
+        return false;
+    };
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)
+        .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
 /// Whether the settings that `adb` reads keep it on this computer's server.
 fn is_local_adb_server(socket: &str, address: &str) -> bool {
-    let is_local_host =
-        |host: &str| matches!(host, "" | "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let is_local_host = |host: &str| {
+        let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        matches!(host, "" | "localhost")
+            || address
+                .unwrap_or(host)
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
     let is_port = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
     let is_local_socket = match socket.strip_prefix("tcp:") {
         Some(port) if is_port(port) => true,
@@ -1383,12 +1402,11 @@ impl AndroidDriver {
     /// The console is always reached on this computer. A server elsewhere would
     /// list its own emulators under the same names and ports.
     fn require_local_adb_server(&self) -> DriverResult<()> {
-        let is_remote = self.config.remote_adb_override.unwrap_or_else(|| {
-            let [socket, address] = ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS"]
-                .map(|name| std::env::var_os(name).unwrap_or_default());
-            !is_local_adb_server(&socket.to_string_lossy(), &address.to_string_lossy())
-        });
-        if is_remote {
+        let [socket, address] = ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS"]
+            .map(|name| std::env::var_os(name).unwrap_or_default());
+        if self.config.assume_remote_adb
+            || !is_local_adb_server(&socket.to_string_lossy(), &address.to_string_lossy())
+        {
             return Err(err(
                 DriverErrorCode::CapabilityUnsupported,
                 "adb is set to use another computer, and Simbox can only use emulators on this one",
@@ -3483,6 +3501,7 @@ impl WorldDriver for AndroidDriver {
             ));
         }
         let adb = self.require_adb()?;
+        self.require_local_adb_server()?;
         // An emulator that is already there explains more than the missing program.
         if self.find_emulator().is_none() && self.adb_devices(&adb, deadline)?.is_empty() {
             self.require_emulator()?;
@@ -3627,7 +3646,8 @@ impl WorldDriver for AndroidDriver {
             }
             warnings.push(warning);
         }
-        let (readiness, ready, supported_steps) = if effective_accel && has_avd {
+        let can_start = effective_accel && has_avd && self.require_local_adb_server().is_ok();
+        let (readiness, ready, supported_steps) = if can_start {
             (
                 DriverReadiness::Ready,
                 true,
@@ -4393,10 +4413,10 @@ impl WorldDriver for AndroidDriver {
                 } else {
                     Observation::Unknown
                 }
-            } else if !inv.unresolved.is_empty() {
-                Observation::Unknown
-            } else {
+            } else if inv.unresolved.is_empty() && console_is_closed(&exp.serial, deadline) {
                 Observation::AllEffectsCleared
+            } else {
+                Observation::Unknown
             }
         } else if inv.resolved.iter().any(|d| d.avd_name == selector.name) {
             Observation::RunningAndUnfrozen
@@ -5701,9 +5721,11 @@ mod tests {
             ("tcp:5037", ""),
             ("tcp:localhost:5038", ""),
             ("tcp:127.0.0.1:5038", ""),
+            ("tcp:127.0.0.2:5037", ""),
             ("tcp:[::1]:5038", ""),
             ("localfilesystem:/tmp/adb.sock", ""),
             ("", "localhost"),
+            ("", "::1"),
         ] {
             assert!(is_local_adb_server(socket, address), "{socket} {address}");
         }
@@ -5712,6 +5734,7 @@ mod tests {
             ("tcp:build-host:5037", ""),
             ("tcp:build-host", ""),
             ("tcp:localhost.example.com:5037", ""),
+            ("tcp:127.0.0.1.example.com:5037", ""),
             ("vsock:2:5037", ""),
             ("", "192.0.2.7"),
             ("tcp:5037", "build-host"),

@@ -1203,6 +1203,8 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 #### Host & Tool Probing
 - **Platforms:** Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
 - **Lazy discovery:** Inspect `ANDROID_HOME`, `ANDROID_SDK_ROOT`, and `PATH` for `adb` and `emulator` (optional `avdmanager`). Missing `adb` or `emulator` -> `DriverReadiness::Unsupported`, `node.ready = false`, `DriverErrorCode::MissingTool` on mutating calls. The exception is an emulator that is already running: `adb` alone is enough to use it, so without `emulator`, acceleration or AVD boot files the node is `Degraded` and `ready` for `Verify` only. That covers playback, capture, restore and teardown. Starting an emulator still needs everything.
+- **Local `adb` server only:** The console is always reached on this computer, so refuse with `CapabilityUnsupported` when `ADB_SERVER_SOCKET` or `ANDROID_ADB_SERVER_ADDRESS` names another one. `probe()` then reports `ready = false` with the reason.
+- **Recovery:** `reconcile` needs only `adb`, even when no emulator runs. An emulator counts as gone only when `adb devices -l` does not list it, nothing listed is unresolved and `127.0.0.1:<port>` refuses a connection. Otherwise report `Observation::Unknown`.
 - **CPU acceleration & GPU fallback:**
   - Linux: check `/dev/kvm` read/write accessibility and `emulator -accel-check`.
   - macOS: check Hypervisor.framework via `emulator -accel-check`.

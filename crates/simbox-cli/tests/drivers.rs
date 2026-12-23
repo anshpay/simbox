@@ -226,6 +226,26 @@ fn no_sdk_errors_match_across_transports_and_stdio_recovers() {
 }
 
 #[test]
+fn adb_on_another_computer_is_never_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // `adb devices -l` runs the file `devices` below.
+    std::os::unix::fs::symlink("/bin/sh", root.join("adb")).unwrap();
+    fs::write(root.join("devices"), "echo List of devices attached").unwrap();
+    let (asked, refused) = ("missing_tool", "capability_unsupported");
+    for (name, value, code) in [
+        ("ADB_SERVER_SOCKET", "tcp:localhost:5038", asked),
+        ("ADB_SERVER_SOCKET", "tcp:192.0.2.7:5037", refused),
+        ("ANDROID_ADB_SERVER_ADDRESS", "192.0.2.7", refused),
+    ] {
+        let mut command = isolated(root);
+        command.env(name, value);
+        let error = cli_command(command, &["driver", "devices", "android"], 2);
+        assert_eq!(error["code"], code, "{error}");
+    }
+}
+
+#[test]
 fn tier_zero_and_mcp_handshake_never_invoke_mobile_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

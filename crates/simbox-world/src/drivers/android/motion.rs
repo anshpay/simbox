@@ -162,7 +162,13 @@ fn wait_until(due: Instant) -> DriverResult<()> {
 
 impl AndroidDriver {
     pub(super) fn play_motion(&self, req: &PlayRequest) -> DriverResult<PlayOutcome> {
-        let deadline = Instant::now() + req.timeout;
+        let deadline = Instant::now().checked_add(req.timeout).ok_or_else(|| {
+            err(
+                DriverErrorCode::InvalidInput,
+                "the time limit is too long",
+                None,
+            )
+        })?;
         let sensors = [Sensor::Accelerometer, Sensor::Gyroscope]
             .into_iter()
             .filter(|sensor| req.motion.readings().iter().any(|r| r.sensor == *sensor));

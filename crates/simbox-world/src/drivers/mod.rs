@@ -547,6 +547,8 @@ impl DriverRegistry {
                     )
                     && !policy.require_apple_hardware_for.contains(&step) =>
             {
+                // Without a list, nothing could tell what still runs.
+                driver.list_devices(deadline)?;
                 Ok((driver.as_ref(), driver.probe(deadline)))
             }
             (routed, _) => routed,

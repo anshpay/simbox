@@ -14,10 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A running Android emulator needs only `adb`.** `simbox driver` refused to use one when `ANDROID_HOME` was not set or the `emulator` program was missing, and did not say why. It now uses it. When none is running, the error gives the reason.
+- **`adb` set to use another computer is refused.** Simbox reaches the emulator's console on this computer, so with `ADB_SERVER_SOCKET` or `ANDROID_ADB_SERVER_ADDRESS` pointing elsewhere it could mix up two emulators. It now says so and stops.
 
 ### Fixed
 
 - **Simulator commands no longer fail when an unrelated program exits.** While looking for a simulator's processes, Simbox could stop with `driver I/O failed` if any program on the computer closed at that moment. A program that has exited is now treated as gone.
+- **`simbox driver reconcile` no longer calls a running Android emulator gone** because the current `adb` server does not list it. It also checks that the emulator's console is closed.
 
 ## [0.4.2] - 2026-12-22
 

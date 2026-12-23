@@ -18,6 +18,7 @@ use simbox_world::{
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    mem,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -25,7 +26,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const EARLIER: [(&str, &str); 2] = [
@@ -113,14 +114,14 @@ impl Phone {
         }
     }
 
-    fn drivers(&self, running: &[&'static str]) -> Drivers {
+    fn driver(&self, running: &[&'static str]) -> AndroidDriver {
         let root = self.root.path();
         let adb = Adb {
             port: self.console.local_addr().unwrap().port(),
             has_emulator: self.has_emulator,
             running: running.to_vec(),
         };
-        let driver = AndroidDriver::with_config(
+        AndroidDriver::with_config(
             "android".parse().unwrap(),
             Arc::new(adb),
             AndroidDriverConfig {
@@ -132,13 +133,17 @@ impl Phone {
                 console_auth_token_paths: Some(vec![]),
                 kvm_override: Some(true),
                 gpu_override: Some(None),
-                remote_adb_override: Some(self.has_remote_adb),
+                assume_remote_adb: self.has_remote_adb,
                 ..Default::default()
             },
-        );
+        )
+    }
+
+    fn drivers(&self, running: &[&'static str]) -> Drivers {
+        let driver = Box::new(self.driver(running));
         Drivers::new(
-            DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap(),
-            Some(root.into()),
+            DriverRegistry::from_drivers(vec![driver]).unwrap(),
+            Some(self.root.path().into()),
             CopyMode::ForceCopy,
         )
     }
@@ -445,7 +450,13 @@ fn a_lost_console_can_be_recovered_without_the_tools_to_start_a_phone() {
         phone.has_remote_adb = true;
         assert!(reconcile(&phone, &[]).is_err());
         phone.has_remote_adb = false;
+        // Its console still answers, so this adb server just does not know it.
+        assert!(reconcile(&phone, &[]).is_err());
+        let address = phone.console.local_addr().unwrap();
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        drop(mem::replace(&mut phone.console, elsewhere));
         reconcile(&phone, &[]).unwrap();
+        phone.console = TcpListener::bind(address).unwrap();
         phone.play(&["Pixel"], None, healthy).0.unwrap();
     }
 }
@@ -463,6 +474,12 @@ fn another_computers_adb_cannot_vouch_for_a_phone_here() {
         assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
         assert!(error.hint.unwrap().contains("ADB_SERVER_SOCKET"));
         assert!(sent.is_empty(), "{sent:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let report = phone.driver(&["Pixel"]).probe(deadline);
+        assert!(!report.node.ready && report.node.supported_steps.is_empty());
+        let warnings = report.warnings.join(" ");
+        assert!(warnings.contains("another computer"), "{warnings}");
     }
 }
 
@@ -509,6 +526,17 @@ fn no_caller_can_play_what_the_phone_cannot_follow() {
     );
     assert!(sent.is_empty(), "{sent:?}");
     play(Platform::Android).0.unwrap();
+
+    let forever = PlayRequest {
+        selector: DeviceSelector {
+            name: "Pixel".parse().unwrap(),
+            expected_identity: Some(identity.clone()),
+        },
+        motion: tilt(),
+        timeout: Duration::MAX,
+    };
+    let error = phone.driver(&["Pixel"]).play(&forever).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::InvalidInput);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use crate::{Error, Result, invalid};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use simbox_world::drivers::{Motion, Platform, Reading, Sensor};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 const MAX_LINE: usize = 4096;
 const MAX_READINGS: usize = 50_000;
@@ -187,7 +187,11 @@ fn at_line(index: usize, error: &Error) -> Error {
 }
 
 fn check_text(text: &str) -> Result<()> {
-    if text.is_empty() || text.chars().count() > MAX_TEXT || text.contains(char::is_control) {
+    // Quotes and backslashes are printable but would be escaped, as would an accent that
+    // does not follow a letter.
+    let plain = format!("a{}", text.replace(['"', '\'', '\\'], ""));
+    let is_printable = plain.escape_debug().eq(plain.chars());
+    if text.is_empty() || text.chars().count() > MAX_TEXT || !is_printable {
         return Err(invalid("a text value is empty, too long or not printable"));
     }
     Ok(())
@@ -218,6 +222,7 @@ fn kind(line: &str) -> Result<Kind> {
 struct Reader {
     recording: Recording,
     last: Kind,
+    facts: BTreeSet<String>,
     lifecycle_events: usize,
     /// Sensors the current step may have readings from.
     sensors: Vec<Sensor>,
@@ -246,6 +251,7 @@ impl Reader {
                 steps: Vec::new(),
             },
             last: Kind::Start,
+            facts: BTreeSet::new(),
             lifecycle_events: 0,
             sensors: Vec::new(),
         })
@@ -287,7 +293,11 @@ impl Reader {
             Kind::Fact => {
                 let fact: Fact = serde_json::from_str(line)?;
                 check_text(&fact.name)?;
-                check_text(&fact.value)
+                check_text(&fact.value)?;
+                if !self.facts.insert(fact.name.clone()) {
+                    return Err(invalid(format!("the {} fact is recorded twice", fact.name)));
+                }
+                Ok(())
             }
             Kind::Lifecycle => {
                 let lifecycle: Lifecycle = serde_json::from_str(line)?;
@@ -411,6 +421,12 @@ mod tests {
             ("ccc", "ccC", "id is not"),
             ("Example Phone", "", "text value"),
             ("Example Phone", "a\\nb", "text value"),
+            ("Example Phone", "a\\u200bb", "text value"),
+            (
+                "{\"type\":\"lifecycle\",\"event\":\"pause\"}",
+                "{\"type\":\"fact\",\"name\":\"os_version\",\"value\":\"15\"}",
+                "os_version fact is recorded twice",
+            ),
             ("\"name\":\"os_version\",", "", "missing field"),
             ("16 (API 36)", "", "text value"),
             ("\"event\":\"pause\"", "\"event\":7", "line 3"),
@@ -463,6 +479,9 @@ mod tests {
         let long = |length| GOOD.replacen("Example Phone", &"x".repeat(length), 1);
         assert!(Recording::parse(long(200).as_bytes()).is_ok());
         assert!(Recording::parse(long(201).as_bytes()).is_err());
+
+        let marks = GOOD.replacen("Example Phone", r#"\u0301e\u0301 \u65e5 \"5'\\"#, 1);
+        assert!(Recording::parse(marks.as_bytes()).is_ok());
 
         let event = "{\"type\":\"lifecycle\",\"event\":\"pause\"}\n";
         let events = |count: usize| {
