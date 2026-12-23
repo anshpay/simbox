@@ -6,6 +6,7 @@ import json
 import math
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -392,3 +393,65 @@ def test_a_file_name_cannot_control_the_terminal(
     error = capsys.readouterr().err
     assert "\\x1b[2J\\nnone: No such file" in error
     assert error.count("\n") == 1
+
+
+HARNESS = r"""package org.example.simboxparity;
+import java.io.File;
+final class Harness {
+    public static void main(String[] args) throws Exception {
+        Recording recording = new Recording(
+                "android", "phone", "a".repeat(64), "b".repeat(32),
+                "Say \"\u00e9\" \\ \ud83d\ude00");
+        recording.checkFiles(new File(args[1]));
+        recording.facts.put("database_round_trip", Recording.attempt(() -> {
+            throw new IllegalStateException();
+        }));
+        recording.lifecycle.add("pause");
+        Recording.Motion motion = new Recording.Motion("still", "m/s2", null);
+        check(motion.add(true, 5_000_000_100L, 0.1f, -1.0e-10f, 9.80665f));
+        check(motion.add(true, 5_000_000_000L, 1, 2, 3));
+        check(!motion.add(true, 0, Float.NaN, 0, 0));
+        recording.motions.put("still", motion);
+        recording.write(new File(args[0]));
+        Recording.Motion full = new Recording.Motion("walk", "m/s2", null);
+        for (int count = 0; count < Recording.MAX_SAMPLES; count++) {
+            check(full.add(true, count, 0, 0, 0));
+        }
+        check(!full.add(true, 0, 0, 0, 0));
+    }
+    private static void check(boolean fine) {
+        if (!fine) throw new AssertionError();
+    }
+}
+"""
+
+
+@pytest.mark.skipif(
+    not (shutil.which("javac") and shutil.which("java")), reason="needs a Java development kit"
+)
+def test_the_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
+    folder = tmp_path / "java"
+    folder.mkdir()
+    harness = folder / "Harness.java"
+    harness.write_text(HARNESS)
+    source = EXAMPLE / "android/Recording.java"
+    output = folder / "out.jsonl"
+    output.write_text("old")
+    for command in (
+        ["javac", "-encoding", "UTF-8", "-d", folder, harness, source],
+        ["java", "-cp", folder, "org.example.simboxparity.Harness", output, folder],
+    ):
+        subprocess.run(command, check=True, timeout=120)
+    recording = parse(output.read_bytes())
+    assert recording.model == 'Say "é" \\ 😀'
+    assert recording.facts["file_round_trip"] == "ok"
+    assert recording.facts["database_round_trip"] == "failed: IllegalStateException"
+    first, second = recording.motions["still"].readings["accelerometer"]
+    # The shortest form of each 32-bit reading, so a replay gets the same bits back.
+    assert first == (100, 0.1, -1.0e-10, 9.80665)
+    assert second == (0, 1.0, 2.0, 3.0)
+    assert sorted(path.name for path in folder.iterdir()) == [
+        "Harness.java",
+        "org",
+        "out.jsonl",
+    ]
