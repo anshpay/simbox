@@ -13,16 +13,16 @@
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.4.2 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The install commands below target v0.5.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
 
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
 ```text
-Set up Simbox v0.4.2 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.5.0 on my machine so you can use it to test and verify my code:
 
 1. Check my OS, CPU architecture, libc and its version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.4.2` (run `uv tool update-shell`
+2. Install Simbox with `uv tool install simbox==0.5.0` (run `uv tool update-shell`
    if needed). On Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS
    (Apple Silicon or Intel), the wheel includes the Python CLI, native Rust
    verification engine and MCP server. Other hosts get the Python CLI only.
@@ -134,13 +134,17 @@ Simbox combines two things in one tool:
 >
 > Apple restricts Xcode and SDK use to Apple hardware running macOS and prohibits running macOS on non-Apple hosts. These limits apply even to local testing. Violations can put your app and your team's Apple Developer Program membership at risk, including app rejection or removal, certificate revocation and membership termination. [Read the risks and Apple terms](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks).
 
-## New in v0.4.2
+## New in v0.5.0
 
-Static Linux builds bring native verification and MCP to x86-64 and ARM64
-wheels for glibc 2.17+ or musl 1.1+. You can also install the native engine
-without Python using `install.sh` or the GitHub Action.
-See the [release notes](CHANGELOG.md#042---2026-12-22) for Android Quick Boot,
-SQLite comparison and CLI fixes.
+- Replay recorded movement into a running Android emulator or iPhone simulator,
+  for example `simbox play examples/motion/made-up-tilt.jsonl tilt`. On an iPhone
+  simulator, turning speed (the gyroscope) does not work yet, and a real iPhone
+  recording has not been played there.
+- `simbox dev ship` now stops before a store or notarized build on a PC that is
+  not made by Apple. Ship from a Mac or a hosted Mac build service instead.
+- Simbox installs x86Sim v0.18.0, the version it is built for.
+
+See the [release notes](CHANGELOG.md#050---2026-12-24) for the full list.
 
 ## Install
 
@@ -155,13 +159,13 @@ For GitHub Actions, use the same release tag in place of `<tag>`. Omit the input
     world: example.simspec.world
 ```
 
-Install Simbox `0.4.2` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
+Install Simbox `0.5.0` with [uv](https://docs.astral.sh/uv/getting-started/installation/) (Python 3.12 or newer):
 
 ```bash
-uv tool install simbox==0.4.2
+uv tool install simbox==0.5.0
 ```
 
-- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.4.2` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.5.0` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
 - On hosts without a matching platform wheel, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash
@@ -178,7 +182,7 @@ uv tool install simbox==0.4.2
 uv tool install .
 ```
 
-If you installed `0.4.2` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.4.2` to switch to the platform wheel with native commands included.
+If you installed `0.5.0` from a local checkout earlier on a supported platform, run `uv tool install --reinstall simbox==0.5.0` to switch to the platform wheel with native commands included.
 
 ## Why AI agents love Simbox
 

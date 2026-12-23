@@ -4,16 +4,16 @@ You can start using Simbox in under a minute — no Mac, no VM, no cloud account
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.4.2 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The install commands below target v0.5.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
 
 If you use **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent, paste this prompt:
 
 ```text
-Set up Simbox v0.4.2 on my machine so you can use it to test and verify my code:
+Set up Simbox v0.5.0 on my machine so you can use it to test and verify my code:
 
 1. Check my OS, CPU architecture, libc and its version (on Linux), and whether `uv` and
    Python 3.12+ are installed.
-2. Install Simbox with `uv tool install simbox==0.4.2` (run `uv tool update-shell`
+2. Install Simbox with `uv tool install simbox==0.5.0` (run `uv tool update-shell`
    if needed). On Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS
    (Apple Silicon or Intel), the wheel includes the Python CLI, native Rust
    verification engine and MCP server. Other hosts get the Python CLI only.
@@ -110,10 +110,10 @@ codex mcp add simbox -- simbox-v2 mcp
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) with Python 3.12 or newer:
 
 ```bash
-uv tool install simbox==0.4.2
+uv tool install simbox==0.5.0
 ```
 
-- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.4.2` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
+- On **Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+) and macOS (Apple Silicon or Intel)**, the `0.5.0` platform wheel includes the native Rust verification engine (`simbox mcp`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `shrink`, `bisect`) and all Python mobile orchestration commands.
 - On hosts without a matching platform wheel, `uv` installs the Python-only universal wheel. To add native verification, build `simbox-v2` with Cargo and use it in place of `simbox` in the native examples below.
 
   ```bash

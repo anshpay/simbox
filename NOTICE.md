@@ -110,7 +110,7 @@ or qualified counsel about your specific circumstances.
 claim that Apple has reviewed or approved either one.
 
 - **Mac:** signing runs on your own authorized Mac, for example with
-  `simbox physical-ios export`, `simbox build --step sign` or
+  `simbox physical-ios export`, `simbox build --step sign -- <signing command>` or
   `simbox interop xtool run sign`.
 - **Linux:** signing does not use a Mac. **Warning: all signing on Linux goes
   against the advice above to use an authorized Mac. You do it at your own

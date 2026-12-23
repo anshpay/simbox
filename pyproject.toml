@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simbox"
-version = "0.4.2"
+version = "0.5.0"
 description = "Run mobile workflows across Linux, team-owned Macs and Android with policy routing, artifact verification and replay"
 readme = "README.md"
 license = "MIT"

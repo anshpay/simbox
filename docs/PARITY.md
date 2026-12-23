@@ -2,7 +2,7 @@
 
 Simbox ties together local verification, Linux simulators, macOS VMs, team Macs, Android emulators, and physical devices under one CLI and `simbox.toml`.
 
-Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.4.2`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
+Every backend has different technical limits — and different Apple licensing rules. This page gives you an honest, up-to-date picture of what works in `v0.5.0`, what is still in progress on the [roadmap](../ROADMAP.md), and when to use an upstream tool directly.
 
 > **Apple licensing reminder**
 >
@@ -12,7 +12,7 @@ Every backend has different technical limits — and different Apple licensing r
 
 ## Coordinated snapshots and QEMU replay
 
-Coordinated snapshots and replay remain Rust APIs in `simbox-world`. In v0.4.2,
+Coordinated snapshots and replay remain Rust APIs in `simbox-world`. In v0.5.0,
 independent writable forks can change during a snapshot. Participants still need
 to pause. On Linux, the replay child receives `SIGKILL` if its parent dies.
 
@@ -80,7 +80,7 @@ Introduced in `0.2.0`, Simbox's Rust verification engine (`snap`, `fork`, `chaos
 
 | Distribution | Supported hosts | What's included |
 | --- | --- | --- |
-| **Platform wheel** (`uv tool install simbox==0.4.2`) | Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
+| **Platform wheel** (`uv tool install simbox==0.5.0`) | Linux x86-64 or ARM64 (glibc 2.17+ or musl 1.1+), macOS Apple Silicon & Intel | Native verification + `simbox mcp` AND all Python mobile commands via `simbox` |
 | **Standalone binary** (GitHub Releases) | Linux x86-64 & ARM64 (static builds), macOS Apple Silicon & Intel | Native verification + MCP without Python |
 | **Universal wheel / local checkout** (`uv tool install .`) | Any Python 3.12+ host | Python mobile & fabric commands only |
 | **CPU & GPU container images** (GHCR) | Linux amd64 & arm64 | Python console & CLI (`simbox`) + native verification (`simbox-v2`) |
@@ -161,7 +161,7 @@ Teardown stops the device without deleting it.
 
 ### Android lifecycle and state
 
-In v0.4.2, the Rust driver supports capture after restore. Keep the parent
+In v0.5.0, the Rust driver supports capture after restore. Keep the parent
 checkpoints on the same emulator host. The driver checks the chain before
 restore and rejects chains longer than 16 checkpoints. The v0.3.0 results
 below cover the original lifecycle tests.

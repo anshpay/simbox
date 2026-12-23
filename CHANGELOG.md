@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 
 - **Motion replay.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, or an iPhone or iPad simulator, then puts the earlier values back. A made-up Android tilt is included in `examples/motion`. On an iPhone simulator, a made-up tilt works but turning speed does not yet: with x86Sim 0.18, an app reads the gyroscope about 57 times too small, and `simbox play` says so in its result. A real iPhone recording has not been played there yet.
+- **Compare a simulator with a real phone.** `examples/parity-probe` has a small Android app that records how a phone handles files, a database, the app lifecycle and motion, and a tool that compares two such recordings: what matched, what differed and what was not tested. The iPhone version of the app comes later.
+- **`simbox run` shows what it needs first (#246).** It lists every missing setup step and download before it begins, continues an interrupted download, and prints a link for watching the simulator in your browser. `--dry-run` only shows the plan, and `--no-browser` skips the viewer.
 
 ### Changed
 
@@ -26,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`simbox play` and `simbox driver` find the x86Sim that `simbox setup` installed.** They looked only for a copy you had put on `PATH` or in Simbox's folder yourself, so after a normal install they said `x86sim binary not found`. Your own copy is still used first. On a computer without FUSE, the AppImage is unpacked for each command instead. If you keep x86Sim's files in another folder with `X86SIM_DATA`, they now use that folder too.
 - **Simulator commands no longer fail when an unrelated program exits.** While looking for a simulator's processes, Simbox could stop with `driver I/O failed` if any program on the computer closed at that moment. A program that has exited is now treated as gone.
 - **`simbox driver reconcile` no longer calls a running Android emulator gone** because the current `adb` server does not list it. It also checks that the emulator's console is closed.
+- **`--json` works before the command too**, as in `simbox --json status`. An unknown command now gets an error that lists the native commands as well (#247).
+- **Damaged QEMU replay logs are reported as damaged.** Damage in the middle of a log used to end in a crash or a timeout. It is now found before the replay starts, or reported as `InvalidImage` at the deadline (#248).
 
 ## [0.4.2] - 2026-12-22
 
