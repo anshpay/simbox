@@ -3,8 +3,12 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::OsStr,
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt, symlink},
+    },
     panic::{AssertUnwindSafe, catch_unwind, panic_any},
     path::{Path, PathBuf},
     sync::{
@@ -432,6 +436,7 @@ impl TestEnv {
             host_os: "linux".into(),
             host_arch: "x86_64".into(),
             simbox_home: self.simbox_home.clone(),
+            setup_home: self.simbox_home.join("setup"),
             x86sim_data_dir: self.x86sim_data_dir.clone(),
             cgroup_user_root: with_cgroup.then(|| self.cg_root.clone()),
             proc_root: self.proc_root.clone(),
@@ -674,6 +679,126 @@ fn missing_x86sim_binary_degrades_cleanly_without_affecting_tier0() {
     fs::write(tier0_src.join("hello.txt"), b"tier0-ok").unwrap();
     let snap = store.snap_dir(&tier0_src, 1000).unwrap();
     assert!(!snap.digest.is_empty());
+}
+
+fn executable(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "fixture").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn the_x86sim_that_setup_installs_is_found_after_any_other_copy() {
+    let env = TestEnv::new();
+    let phone = env.device_dir("phone");
+    let on_path = PathBuf::from("/mock/x86sim");
+    let programs = Arc::new(Mutex::new(Vec::new()));
+    let used = |path: Option<PathBuf>| {
+        let (phone, seen) = (phone.clone(), programs.clone());
+        let data = env.x86sim_data_dir.to_str().unwrap().to_owned();
+        let runner = MockRunner::new(path, move |spec| {
+            // x86Sim uses the folder that Simbox reads, not its default one.
+            assert_eq!(spec.env_overrides.get("X86SIM_DATA"), Some(&data));
+            seen.lock().unwrap().push(spec.program.clone());
+            ok_json(inventory(&phone, "running"))
+        });
+        let signaler = MockSignaler::new(env.proc_root.clone(), true);
+        let mut config = env.base_config(runner.clone(), signaler, false);
+        config.x86sim_binary = None;
+        let devices = X86SimDriver::with_config(config).list_devices(deadline());
+        assert_eq!(devices.unwrap().len(), 1);
+        let program = programs.lock().unwrap().pop().unwrap();
+        (program, runner.calls()[0][0].clone())
+    };
+
+    let engine = env.simbox_home.join("setup/engine/x86sim");
+    executable(&engine.join("releases/v0.18.0/x86sim.AppImage"));
+    symlink("releases/v0.18.0", engine.join("current")).unwrap();
+    let installed = engine.join("current/x86sim.AppImage");
+    // An AppImage needs `x86sim` before the command. A plain program does not.
+    assert_eq!(used(None), (installed.clone(), "x86sim".into()));
+    // Nor does its name have to show it: a link counts as the file it points to.
+    let link = env.simbox_home.join("link/x86sim");
+    fs::create_dir(link.parent().unwrap()).unwrap();
+    symlink(installed, &link).unwrap();
+    assert_eq!(used(Some(link.clone())), (link, "x86sim".into()));
+    assert_eq!(
+        used(Some(on_path.clone())),
+        (on_path.clone(), "device".into())
+    );
+    for earlier in ["x86sim/x86sim", "bin/x86sim"] {
+        let copy = env.simbox_home.join(earlier);
+        executable(&copy);
+        assert_eq!(used(Some(on_path.clone())), (copy, "device".into()));
+    }
+}
+
+#[test]
+fn an_appimage_is_unpacked_when_the_host_has_no_fuse() {
+    const EXTRACT: &str = "APPIMAGE_EXTRACT_AND_RUN";
+    let env = TestEnv::new();
+    let phone = env.device_dir("phone");
+    let run = |name: &str, status: i32, stdout: &'static str, stderr: &'static str| {
+        let (phone, specs) = (phone.clone(), Arc::new(Mutex::new(Vec::new())));
+        let seen = specs.clone();
+        let runner = MockRunner::new(None, move |spec| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(spec.clone());
+            if seen.len() == 2 {
+                return ok_json(inventory(&phone, "running"));
+            }
+            Ok(CommandOutput {
+                status_code: Some(status),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        });
+        let signaler = MockSignaler::new(env.proc_root.clone(), true);
+        let mut config = env.base_config(runner, signaler, false);
+        config.x86sim_binary = Some(env.simbox_home.join(name));
+        let found = X86SimDriver::with_config(config).list_devices(deadline());
+        let specs = specs.lock().unwrap().clone();
+        assert_eq!(found.is_ok(), specs.len() == 2);
+        specs
+    };
+    let appimage = "x86sim.AppImage";
+    // What two versions of the AppImage runtime write.
+    let older = "dlopen(): error loading libfuse.so.2\n\nAppImages require FUSE to run. \n";
+    let newer = "\nCannot mount AppImage, please check your FUSE setup.\nYou might still\n";
+    for (stdout, stderr) in [("", older), (newer, "execv error: No such file\n")] {
+        let tries = run(appimage, 127, stdout, stderr);
+        assert_eq!(tries.len(), 2);
+        assert_eq!(tries[0].env_overrides.get(EXTRACT), None);
+        // The second try is the same command with one more setting and less time.
+        assert!(tries[1].timeout < tries[0].timeout);
+        let mut expected = tries[0].clone();
+        expected.env_overrides.insert(EXTRACT.into(), "1".into());
+        expected.timeout = tries[1].timeout;
+        assert_eq!(format!("{:?}", tries[1]), format!("{expected:?}"));
+        assert_eq!(run("x86sim", 127, stdout, stderr).len(), 1);
+        // x86Sim ends with 1 and can print a phone's name, so running it again
+        // could do the work twice.
+        assert_eq!(run(appimage, 1, stdout, stderr).len(), 1);
+    }
+    for error in ["not found", "libfuse.so.2 did not start"] {
+        assert_eq!(run(appimage, 127, error, error).len(), 1, "{error}");
+    }
+}
+
+#[test]
+fn a_data_folder_that_cannot_be_passed_to_x86sim_is_refused() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(None, |_| panic!("x86Sim must not start"));
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let mut config = env.base_config(runner, signaler, false);
+    config.x86sim_binary = Some("/mock/x86sim".into());
+    config.x86sim_data_dir = OsStr::from_bytes(b"/data-\xff").into();
+    let error = X86SimDriver::with_config(config)
+        .list_devices(deadline())
+        .unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::InvalidInput);
 }
 
 #[test]

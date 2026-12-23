@@ -277,7 +277,8 @@ impl X86SimDriver {
         let freeze_scan = scan_freeze_journal_locked(&self.freeze_dir(), deadline)?;
         let phone = self.resolve_target_device(&inventory, &req.selector, &freeze_scan)?;
         let folder = phone.phone_arg()?;
-        let command = format!("{} --phone '{folder}'", binary.display());
+        let entry = if is_appimage(&binary) { " x86sim" } else { "" };
+        let command = format!("{}{entry} --phone '{folder}'", binary.display());
         let unusable = |now: &str, next: &str| {
             failed(
                 format!("{} is {now}", phone.device_name),

@@ -148,7 +148,9 @@ connection drops midway, Simbox exits 1. Follow the printed steps to stop the em
 On an iPhone or iPad this needs x86Sim 0.18 or later and a recording with both sensors. Only apps
 you install can read the movement, not the ones that come with iOS. x86Sim works out which way the
 phone points from the accelerometer alone, so shaking also looks like tilting. If the simulator
-started without motion sensors, Simbox prints the commands that turn them on.
+started without motion sensors, Simbox prints the commands that turn them on. Do not set another
+movement with x86Sim meanwhile: Simbox leaves it alone if it notices, but could still replace one
+set at the very start or end.
 
 ### simbox init-spec
 

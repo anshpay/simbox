@@ -150,6 +150,8 @@ pub struct X86SimConfig {
     pub host_os: String,
     pub host_arch: String,
     pub simbox_home: PathBuf,
+    /// Where `simbox setup` keeps the programs it installs.
+    pub setup_home: PathBuf,
     pub x86sim_data_dir: PathBuf,
     pub x86sim_binary: Option<PathBuf>,
     /// Optional delegated user cgroup v2 directory (e.g.
@@ -172,7 +174,9 @@ impl X86SimConfig {
             unreachable!("fixed ASCII node ID is a valid segment")
         };
         let simbox_home = home.unwrap_or_else(|| PathBuf::from("/tmp/simbox"));
-        let x86sim_data_dir = default_x86sim_data_dir();
+        let setup_home =
+            setup_home(|name| env::var_os(name)).unwrap_or_else(|| simbox_home.clone());
+        let x86sim_data_dir = default_x86sim_data_dir(|name| env::var_os(name));
         Self {
             node_id,
             runner: Arc::new(DefaultToolRunner),
@@ -184,6 +188,7 @@ impl X86SimConfig {
             },
             host_arch: env::consts::ARCH.into(),
             simbox_home,
+            setup_home,
             x86sim_data_dir,
             x86sim_binary: None,
             cgroup_user_root: None,
@@ -276,7 +281,15 @@ impl X86SimDriver {
                 return Some(candidate);
             }
         }
-        self.cfg.runner.which("x86sim")
+        if let Some(found) = self.cfg.runner.which("x86sim") {
+            return Some(found);
+        }
+        // `simbox setup` installs here.
+        let installed = self.cfg.setup_home.join("engine/x86sim/current");
+        ["x86sim.AppImage", "x86sim"]
+            .map(|name| installed.join(name))
+            .into_iter()
+            .find(|path| is_executable_regular_file(path))
     }
 
     fn require_binary(&self) -> DriverResult<PathBuf> {
@@ -307,7 +320,7 @@ impl X86SimDriver {
     fn run_x86sim_with_input(
         &self,
         binary: &Path,
-        args: Vec<String>,
+        mut args: Vec<String>,
         input: Vec<u8>,
         timeout: Duration,
     ) -> DriverResult<CommandOutput> {
@@ -317,15 +330,22 @@ impl X86SimDriver {
                 "deadline expired before invoking x86sim",
             ));
         }
+        let deadline = Instant::now() + timeout;
+        let appimage = is_appimage(binary);
+        if appimage {
+            args.insert(0, "x86sim".into());
+        }
         let mut env_overrides = self.cfg.env_overrides.clone();
         env_overrides.insert("LC_ALL".into(), "C".into());
-        if !env_overrides.contains_key("X86SIM_DATA_DIR") {
-            env_overrides.insert(
-                "X86SIM_DATA_DIR".into(),
-                self.cfg.x86sim_data_dir.to_string_lossy().into_owned(),
-            );
-        }
-        self.cfg.runner.run(&CommandSpec {
+        // x86Sim must use the folder that this driver reads.
+        let Some(data) = self.cfg.x86sim_data_dir.to_str() else {
+            return Err(DriverError::new(
+                DriverErrorCode::InvalidInput,
+                "the path of x86Sim's data folder is not valid UTF-8",
+            ));
+        };
+        env_overrides.insert("X86SIM_DATA".into(), data.into());
+        let mut spec = CommandSpec {
             program: binary.to_path_buf(),
             args,
             env_overrides,
@@ -334,7 +354,16 @@ impl X86SimDriver {
             timeout,
             max_stdout_bytes: MAX_CMD_STDOUT_BYTES,
             max_stderr_bytes: MAX_CMD_STDERR_BYTES,
-        })
+        };
+        let out = self.cfg.runner.run(&spec)?;
+        // Without FUSE an AppImage stops before x86Sim starts, so running it again is safe.
+        if !appimage || !is_fuse_error(&out) {
+            return Ok(out);
+        }
+        spec.env_overrides
+            .insert("APPIMAGE_EXTRACT_AND_RUN".into(), "1".into());
+        spec.timeout = Self::remaining(deadline)?;
+        self.cfg.runner.run(&spec)
     }
 
     fn remaining(deadline: Instant) -> DriverResult<Duration> {
@@ -3238,14 +3267,30 @@ struct ProcStat {
     starttime_ticks: u64,
 }
 
-fn default_x86sim_data_dir() -> PathBuf {
-    if let Some(p) = env::var_os("X86SIM_DATA_DIR").filter(|v| !v.is_empty()) {
+/// The Python side, which runs `simbox setup`, follows `XDG_DATA_HOME` when `SIMBOX_HOME`
+/// is not set. [`crate::world::home`] does not.
+fn setup_home(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if variable("SIMBOX_HOME").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let xdg = variable("XDG_DATA_HOME")?;
+    let xdg = xdg
+        .to_str()
+        .map_or(Path::new(&xdg), |text| Path::new(text.trim()));
+    xdg.is_absolute().then(|| xdg.join("simbox"))
+}
+
+/// `X86SIM_DATA` is x86Sim's own setting. `X86SIM_DATA_DIR` is Simbox's older name
+/// for it, which x86Sim does not know, so it still comes first for those who set it.
+fn default_x86sim_data_dir(variable: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let set = |name| variable(name).filter(|value| !value.is_empty());
+    if let Some(p) = set("X86SIM_DATA_DIR").or_else(|| set("X86SIM_DATA")) {
         return PathBuf::from(p);
     }
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = set("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("x86sim");
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = set("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
@@ -3285,6 +3330,33 @@ fn container_violation_with_source(msg: &str, err: io::Error) -> DriverError {
         ownership_unconfirmed: false,
         source: Some(Box::new(err)),
     }
+}
+
+/// An AppImage takes page and phone names too. `x86sim` first makes it read a command.
+/// A link to it is often called just `x86sim`, so the file behind the link counts too.
+fn is_appimage(binary: &Path) -> bool {
+    let named = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+    };
+    named(binary) || binary.canonicalize().is_ok_and(|file| named(&file))
+}
+
+/// Whether the AppImage could not open itself because the host has no usable FUSE.
+/// The AppImage runtime then ends with 127. x86Sim's own errors can contain a phone's
+/// name with any text, but they end with another code.
+fn is_fuse_error(out: &CommandOutput) -> bool {
+    out.status_code == Some(127)
+        // Which stream has the message depends on the runtime's version.
+        && [&out.stderr, &out.stdout].into_iter().any(|stream| {
+            String::from_utf8_lossy(stream).lines().any(|line| {
+                [
+                    "dlopen(): error loading libfuse.so.2",
+                    "Cannot mount AppImage, please check your FUSE setup.",
+                ]
+                .contains(&line.trim_end())
+            })
+        })
 }
 
 fn is_executable_regular_file(path: &Path) -> bool {
@@ -5267,6 +5339,44 @@ mod tests {
 
         let denied = io::Error::from_raw_os_error(nix::libc::EACCES);
         assert!(unless_exited::<()>(Err(denied)).is_err());
+    }
+
+    #[test]
+    fn the_data_folder_is_the_one_x86sim_would_use() {
+        let folder = |set: &[(&str, &str)]| {
+            default_x86sim_data_dir(|name| {
+                let found = set.iter().find(|(known, _)| *known == name);
+                found.map(|(_, value)| value.into())
+            })
+        };
+        let home = ("HOME", "/home/me");
+        let xdg = ("XDG_DATA_HOME", "/xdg");
+        let own = ("X86SIM_DATA", "/own");
+        let older = ("X86SIM_DATA_DIR", "/older");
+        assert_eq!(folder(&[home]), Path::new("/home/me/.local/share/x86sim"));
+        assert_eq!(folder(&[home, xdg]), Path::new("/xdg/x86sim"));
+        assert_eq!(folder(&[home, xdg, own]), Path::new("/own"));
+        assert_eq!(folder(&[home, xdg, own, older]), Path::new("/older"));
+        let unset = [home, ("X86SIM_DATA", ""), ("X86SIM_DATA_DIR", "")];
+        assert_eq!(folder(&unset), folder(&[home]));
+    }
+
+    #[test]
+    fn the_setup_folder_is_the_one_simbox_setup_uses() {
+        let folder = |simbox: &str, xdg: &str| {
+            setup_home(|name| match name {
+                "SIMBOX_HOME" => Some(simbox.into()),
+                "XDG_DATA_HOME" => Some(xdg.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(folder("", "/xdg"), Some("/xdg/simbox".into()));
+        assert_eq!(folder("", " /xdg "), Some("/xdg/simbox".into()));
+        // None means Simbox's own folder.
+        assert_eq!(folder("/simbox", "/xdg"), None);
+        assert_eq!(folder("", ""), None);
+        assert_eq!(folder("", "relative"), None);
+        assert_eq!(setup_home(|_| None), None);
     }
 
     const PHONE: &str = "/phone";

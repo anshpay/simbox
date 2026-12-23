@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+const APPIMAGE: &str = "x86sim.AppImage";
 const BOOTED_WITHOUT_MOTION: &str =
     "HOME=/phone\nSIMULATOR_UDID=11111111-0000-4000-8000-000000000000\n";
 const MOTION: &str = "X86SIM_MOTION_DYLIB=/motion.dylib\n";
@@ -32,6 +33,8 @@ const MOTION_OFF: &str = r#"{"features":{"motion":false}}"#;
 type Interruption = Box<dyn Fn(&X86Sim) + Send + Sync>;
 
 struct X86Sim {
+    /// The host cannot open an AppImage without unpacking it.
+    program: &'static str,
     phones: Mutex<Value>,
     phone: PathBuf,
     /// The motion commands received, and what the last recording contained.
@@ -52,7 +55,19 @@ impl ToolRunner for X86Sim {
     }
 
     fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
-        let args: Vec<_> = spec.args.iter().map(String::as_str).collect();
+        let mut args: Vec<_> = spec.args.iter().map(String::as_str).collect();
+        if self.program == APPIMAGE {
+            assert_eq!(args.remove(0), "x86sim");
+            if !spec.env_overrides.contains_key("APPIMAGE_EXTRACT_AND_RUN") {
+                return Ok(CommandOutput {
+                    status_code: Some(127),
+                    stdout: b"Cannot mount AppImage, please check your FUSE setup.\n".into(),
+                    stderr: vec![],
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
+            }
+        }
         let stdout = match args.as_slice() {
             ["check", "--no-aot", "--json"] => json!({"schema":1,"ready":true,"checks":[]}),
             ["runtime", "list", "--json"] => json!({"schema":1,"runtimes":[
@@ -187,7 +202,6 @@ impl Phone {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         fs::create_dir(root.join("proc")).unwrap();
-        fs::write(root.join("x86sim-bin"), "stand-in").unwrap();
         let folder = |name: &str| root.join(format!("var/device-a64-{name}"));
         let phone = folder("phone");
         fs::create_dir_all(phone.join("data/x86sim-motion")).unwrap();
@@ -214,6 +228,7 @@ impl Phone {
             tmp,
             root,
             x86sim: X86Sim {
+                program: "x86sim-bin",
                 phones: Mutex::new(phones),
                 phone,
                 motion: Mutex::default(),
@@ -242,7 +257,7 @@ impl Phone {
             simbox_home: root.into(),
             x86sim_data_dir: root.into(),
             proc_root: root.join("proc"),
-            x86sim_binary: Some(root.join("x86sim-bin")),
+            x86sim_binary: Some(root.join(x86sim.program)),
             host_os: "linux".into(),
             host_arch: "x86_64".into(),
             ..X86SimConfig::default_host()
@@ -312,6 +327,16 @@ fn an_iphone_gets_the_whole_recording_and_then_its_earlier_state() {
     assert_eq!(outcome.worst_delay_ms, None);
     let again = Phone::new("iOS 27.2").play();
     assert_ne!(again.recording, played.recording);
+}
+
+#[test]
+fn a_host_without_fuse_still_hands_over_the_whole_recording() {
+    let mut phone = Phone::new("iOS 27.2");
+    phone.x86sim.program = APPIMAGE;
+    let played = phone.play();
+    played.result.unwrap();
+    assert_eq!(played.commands, ["play /dev/stdin", "stop"]);
+    assert_eq!(played.held, None);
 }
 
 #[test]
