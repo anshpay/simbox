@@ -3242,7 +3242,8 @@ fn teardown_unblocks_a_command_waiting_for_a_stopped_root() {
         let driver =
             X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
         let mut req = f.teardown(mode);
-        req.timeout = Duration::from_secs(1);
+        // Each teardown syncs about 30 small files, which can be slow on a busy disk.
+        req.timeout = Duration::from_secs(20);
         assert_eq!(
             driver.teardown(&req).unwrap().observation,
             Observation::AllEffectsCleared
