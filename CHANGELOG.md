@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Motion replay for Android.** `simbox play RECORDING STEP` plays recorded accelerometer and gyroscope readings into a running Android emulator, then puts the earlier values back. A made-up tilt is included in `examples/motion`.
+
+### Changed
+
+- **A running Android emulator needs only `adb`.** `simbox driver` refused to use one when `ANDROID_HOME` was not set or the `emulator` program was missing, and did not say why. It now uses it. When none is running, the error gives the reason.
+
 ### Fixed
 
 - **Simulator commands no longer fail when an unrelated program exits.** While looking for a simulator's processes, Simbox could stop with `driver I/O failed` if any program on the computer closed at that moment. A program that has exited is now treated as gone.

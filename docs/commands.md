@@ -124,8 +124,9 @@ MCP takes identity and policy as JSON objects. Both interfaces return the same d
 ### simbox play
 
 Play recorded accelerometer and gyroscope readings into a running Android emulator. See the
-[example recording](../examples/motion/README.md) for the file format. This has been tested
-against a stand-in emulator only.
+[example recording](../examples/motion/README.md) for the file format. This has been tried on an
+Android 15 emulator with the example and with a recording of a phone lying still. A real recording
+of a tilt or a walk has not been tried yet.
 
 ```sh
 simbox play examples/motion/made-up-tilt.jsonl tilt
