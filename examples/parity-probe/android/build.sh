@@ -3,11 +3,14 @@
 set -euo pipefail
 umask 077
 export LC_ALL=C
-cd -- "$(dirname -- "$0")"
 sdk=${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK folder}
+root="${SIMBOX_HOME:-"$HOME/.local/share/simbox"}/parity-probe"
+# A relative path means the folder this was started from, so settle both before leaving it.
+[[ "$sdk" == /* ]] || sdk="$PWD/$sdk"
+[[ "$root" == /* ]] || root="$PWD/$root"
+cd -- "$(dirname -- "$0")"
 tools="$sdk/build-tools/35.0.0"
 jar="$sdk/platforms/android-35/android.jar"
-root="${SIMBOX_HOME:-"$HOME/.local/share/simbox"}/parity-probe"
 key="$root/debug.p12"
 sources=(AndroidManifest.xml Probe.java Recording.java build.sh)
 
@@ -18,7 +21,7 @@ for file in "$jar" "$tools"/{aapt2,apksigner,core-lambda-stubs.jar,d8,zipalign};
     exit 1
   fi
 done
-for command in javac keytool zip; do
+for command in javac keytool zip sha256sum timeout; do
   if ! command -v "$command" >/dev/null; then
     echo "Install $command first." >&2
     exit 1

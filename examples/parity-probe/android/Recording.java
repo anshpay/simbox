@@ -110,9 +110,12 @@ final class Recording {
             line(out, "{\"type\":\"end\",\"records\":" + (records + 1) + "}");
             out.flush();
             file.getFD().sync();
+            Files.move(partial.toPath(), destination.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            // Still there only if saving failed, for example because the storage is full.
+            partial.delete();
         }
-        Files.move(partial.toPath(), destination.toPath(),
-                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private void writeMotion(Writer out, Motion motion) throws IOException {

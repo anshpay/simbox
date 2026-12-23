@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -102,6 +103,11 @@ public final class Probe extends Activity implements SensorEventListener {
         scroll.setFitsSystemWindows(true);
         scroll.addView(column);
         setContentView(scroll);
+        if (Build.VERSION.SDK_INT >= 35) {
+            // The app is drawn behind the clock and battery here, so they need to be dark.
+            int dark = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(dark, dark);
+        }
     }
 
     private void addButton(LinearLayout column, String label, Runnable action) {

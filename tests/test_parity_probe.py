@@ -395,8 +395,47 @@ def test_a_file_name_cannot_control_the_terminal(
     assert error.count("\n") == 1
 
 
+def test_the_build_script_reads_its_settings(tmp_path: Path) -> None:
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    for name in ("javac", "keytool", "zip", "sha256sum", "timeout"):
+        (programs / name).write_text("#!/bin/sh\nexit 1\n")
+        (programs / name).chmod(0o755)
+
+    def build(**settings: str) -> str:
+        env = {"HOME": str(tmp_path), "PATH": f"{programs}:/usr/bin:/bin", **settings}
+        command = ["/bin/bash", str(EXAMPLE / "android/build.sh")]
+        result = subprocess.run(
+            command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False
+        )
+        assert result.returncode != 0
+        return result.stderr
+
+    assert "Set ANDROID_HOME to the Android SDK folder" in build()
+    assert f"Missing from the Android SDK: {tmp_path}/sdk/" in build(ANDROID_HOME="sdk")
+    tools = tmp_path / "sdk/build-tools/35.0.0"
+    jar = tmp_path / "sdk/platforms/android-35/android.jar"
+    names = ("aapt2", "apksigner", "core-lambda-stubs.jar", "d8", "zipalign")
+    for file in (jar, *(tools / name for name in names)):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    # The fake programs stop the build just after it has made its folder.
+    build(ANDROID_HOME="sdk", SIMBOX_HOME="home")
+    assert (tmp_path / "home/parity-probe").is_dir()
+    assert not (EXAMPLE / "android/home").exists()
+
+    (programs / "dirname").symlink_to("/usr/bin/dirname")
+    for name in ("sha256sum", "timeout"):
+        (programs / name).rename(tmp_path / name)
+        assert f"Install {name} first." in build(ANDROID_HOME="sdk", PATH=str(programs))
+        (tmp_path / name).rename(programs / name)
+
+
 HARNESS = r"""package org.example.simboxparity;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 final class Harness {
     public static void main(String[] args) throws Exception {
         Recording recording = new Recording(
@@ -407,12 +446,20 @@ final class Harness {
             throw new IllegalStateException();
         }));
         recording.lifecycle.add("pause");
-        Recording.Motion motion = new Recording.Motion("still", "m/s2", null);
+        Recording.Motion motion = new Recording.Motion("still", "m/s2", "rad/s");
         check(motion.add(true, 5_000_000_100L, 0.1f, -1.0e-10f, 9.80665f));
         check(motion.add(true, 5_000_000_000L, 1, 2, 3));
+        check(motion.add(false, 5_000_000_050L, 4, 5, 6));
         check(!motion.add(true, 0, Float.NaN, 0, 0));
         recording.motions.put("still", motion);
         recording.write(new File(args[0]));
+        // Saving again onto full storage must fail and leave only the first recording.
+        Files.createSymbolicLink(Paths.get(args[0] + ".part"), Paths.get("/dev/full"));
+        try {
+            recording.write(new File(args[0]));
+            throw new AssertionError();
+        } catch (IOException expected) {
+        }
         Recording.Motion full = new Recording.Motion("walk", "m/s2", null);
         for (int count = 0; count < Recording.MAX_SAMPLES; count++) {
             check(full.add(true, count, 0, 0, 0));
@@ -446,10 +493,15 @@ def test_the_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
     assert recording.model == 'Say "é" \\ 😀'
     assert recording.facts["file_round_trip"] == "ok"
     assert recording.facts["database_round_trip"] == "failed: IllegalStateException"
+    (tmp_path / "\u00e9").touch()
+    for name, other in (("case_names", "JAVA"), ("accent_names", "e\u0301")):
+        same = (tmp_path / other).exists()
+        assert recording.facts[name] == ("same file" if same else "separate files")
     first, second = recording.motions["still"].readings["accelerometer"]
     # The shortest form of each 32-bit reading, so a replay gets the same bits back.
     assert first == (100, 0.1, -1.0e-10, 9.80665)
     assert second == (0, 1.0, 2.0, 3.0)
+    assert recording.motions["still"].readings["gyroscope"] == [(50, 4.0, 5.0, 6.0)]
     assert sorted(path.name for path in folder.iterdir()) == [
         "Harness.java",
         "org",

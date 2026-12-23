@@ -23,6 +23,9 @@ A simulator on an Intel or AMD computer always differs from a phone in processor
 
 ## Android
 
+The build has only been tested on Linux. It needs a Java development kit (JDK), not just Java, and
+GNU coreutils.
+
 You need Java, `zip` and an Android SDK with `platforms;android-35` and
 `build-tools;35.0.0`. The app needs Android 8 or later.
 
