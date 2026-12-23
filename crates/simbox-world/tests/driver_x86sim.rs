@@ -885,6 +885,8 @@ fn no_room_for_another_phone_only_refuses_to_start_one() {
                 .unwrap_err();
             assert_eq!(error.code, DriverErrorCode::MissingCapability);
             assert_eq!(error.message.contains(blocker), !blockers.is_empty());
+            // Freeing memory would not help without a runtime.
+            assert_eq!(error.message.contains("Simulator runtime"), !ready);
         }
     }
 }
@@ -2319,9 +2321,9 @@ fn probe_marks_offline_when_rootless_darling_check_fails() {
     assert!(!report.node.ready);
     assert!(
         report
-            .limitations
+            .warnings
             .iter()
-            .any(|l| l.contains("Darling check failed"))
+            .any(|w| w.contains("Darling check failed"))
     );
 }
 

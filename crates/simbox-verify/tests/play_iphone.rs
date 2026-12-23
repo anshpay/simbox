@@ -567,6 +567,7 @@ fn a_command_stopped_for_taking_too_long_may_still_have_worked() {
     phone.x86sim.holds(&earlier);
     let error = phone.play().result.unwrap_err();
     assert!(error.message.contains("something else changed"), "{error}");
+    assert!(error.message.contains("57 times too low"), "{error}");
 }
 
 #[test]
@@ -601,6 +602,8 @@ fn a_failure_says_whether_the_phone_still_holds_the_recording() {
     let played = phone.play();
     let error = played.result.unwrap_err();
     assert!(error.message.contains("could not be put back"), "{error:?}");
+    // It was played, so an app has read the turn too small.
+    assert!(error.message.contains("57 times too low"), "{error}");
     let clear = format!("--phone '{}' motion stop", folder.display());
     assert!(error.hint.unwrap().ends_with(&clear));
     assert_eq!(played.held.unwrap()["mode"], "play");

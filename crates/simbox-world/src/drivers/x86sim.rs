@@ -1974,10 +1974,14 @@ impl WorldDriver for X86SimDriver {
         };
 
         report.engine_version = check.version.clone();
-        for asset in &check.missing_assets {
+        // What stops use goes into `warnings`, which the routing error repeats.
+        if !check.ready {
             report
-                .limitations
-                .push(format!("missing x86sim asset: {asset}"));
+                .warnings
+                .push("x86Sim is not ready, see `x86sim check`.".into());
+        }
+        for asset in &check.missing_assets {
+            report.warnings.push(format!("x86Sim is missing: {asset}."));
         }
         for blocker in &check.boot_blockers {
             report
@@ -1986,8 +1990,8 @@ impl WorldDriver for X86SimDriver {
         }
         if check.darling_failed {
             report
-                .limitations
-                .push("rootless Darling check failed".into());
+                .warnings
+                .push("x86Sim's rootless Darling check failed.".into());
         } else if !check.rootless_darling {
             let darling_bin = self
                 .cfg
@@ -2021,8 +2025,8 @@ impl WorldDriver for X86SimDriver {
         }
         if downloaded_runtimes.is_empty() {
             report
-                .limitations
-                .push("no downloaded Apple Simulator runtimes found".into());
+                .warnings
+                .push("No downloaded Apple Simulator runtime was found.".into());
         }
         report.supported_runtimes = downloaded_runtimes;
         report.supported_platforms = platforms.into_iter().collect();

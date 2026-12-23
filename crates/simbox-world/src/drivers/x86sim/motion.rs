@@ -469,10 +469,13 @@ impl X86SimDriver {
                 .map_or_else(|| vec!["stop".into()], Held::arguments);
             self.motion(&binary, &folder, arguments, String::new(), COMMAND_TIMEOUT)
         });
-        let cause = played
-            .as_ref()
-            .err()
-            .map_or(String::new(), |error| format!("{}, and ", error.message));
+        let slow = turns(&req.motion).then_some(SLOW_GYROSCOPE);
+        let cause = match (&played, slow) {
+            (Err(error), _) => format!("{}, and ", error.message),
+            // The app has seen the recording, so its reader needs the warning too.
+            (Ok(()), Some(slow)) => format!("The recording was played. {slow}. Afterwards, "),
+            (Ok(()), None) => String::new(),
+        };
         if let Err(mut error) = put_back {
             error.message = format!(
                 "{cause}the earlier sensor values could not be put back: {}",
@@ -492,7 +495,11 @@ impl X86SimDriver {
                     error.hint = Some(clear);
                     return Err(error);
                 }
-                (Ok(_), _) => return Err(taken_over()),
+                (Ok(_), _) => {
+                    let mut error = taken_over();
+                    error.message.insert_str(0, &cause);
+                    return Err(error);
+                }
                 (Err(reason), _) => return Err(unreadable(Some(error), reason)),
             }
         }
@@ -514,7 +521,7 @@ impl X86SimDriver {
                 readings: req.motion.readings().len(),
                 duration_ms: duration.as_millis() as u64,
                 worst_delay_ms: None,
-                warning: turns(&req.motion).then(|| SLOW_GYROSCOPE.into()),
+                warning: slow.map(Into::into),
             }),
             Err(error) => {
                 let mut error = settled(error);
