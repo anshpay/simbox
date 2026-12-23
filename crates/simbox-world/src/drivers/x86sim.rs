@@ -1293,6 +1293,7 @@ impl X86SimDriver {
         let binary = rfs::stat(self.require_binary()?).map_err(io::Error::from)?;
         let mut children: BTreeMap<u32, Vec<BoundPid>> = BTreeMap::new();
         let mut pending = Vec::new();
+        let mut exited = Vec::new();
         for name in cow::names(&proc_fd)? {
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
@@ -1322,11 +1323,26 @@ impl X86SimDriver {
             {
                 continue;
             }
-            if process_claim(&dir, uuid, device_dir)? == DeviceClaim::Matches {
-                pending.push(task);
+            match unless_exited(process_claim(&dir, uuid, device_dir))? {
+                Some(DeviceClaim::Matches) => pending.push(task),
+                None | Some(DeviceClaim::Blank) => exited.push(pid),
+                Some(DeviceClaim::Conflicts | DeviceClaim::Unmarked) => {}
             }
         }
+        for pid in exited {
+            require_childless(&children, pid)?;
+        }
+        self.follow_children(&proc_fd, pending, children, uuid, device_dir)
+    }
 
+    fn follow_children(
+        &self,
+        proc_fd: &File,
+        mut pending: Vec<BoundPid>,
+        mut children: BTreeMap<u32, Vec<BoundPid>>,
+        uuid: &str,
+        device_dir: &Path,
+    ) -> DriverResult<Vec<BoundPid>> {
         // A worker can exec a different program and discard all device markers.
         // Follow parent edges only from authenticated roots, checking both generations.
         let mut found = BTreeSet::new();
@@ -1335,28 +1351,37 @@ impl X86SimDriver {
                 continue;
             }
             for child in children.remove(&task.pid).unwrap_or_default() {
-                if child.starttime_ticks >= task.starttime_ticks
-                    && self.read_proc_stat(child.pid)?.is_some_and(|s| {
-                        s.parent == task.pid && s.starttime_ticks == child.starttime_ticks
-                    })
-                {
-                    let dir = cow::subdir(&proc_fd, child.pid.to_string().as_ref())?;
-                    if process_claim(&dir, uuid, device_dir)? == DeviceClaim::Conflicts {
+                if child.starttime_ticks < task.starttime_ticks {
+                    continue;
+                }
+                let claim = match self.read_proc_stat(child.pid)? {
+                    Some(s) if s.starttime_ticks == child.starttime_ticks => {
+                        // It lost its parent, which the check of `task` below reports.
+                        if s.parent != task.pid {
+                            continue;
+                        }
+                        unless_exited(
+                            cow::subdir(proc_fd, child.pid.to_string().as_ref())
+                                .and_then(|dir| process_claim(&dir, uuid, device_dir)),
+                        )?
+                    }
+                    _ => None,
+                };
+                match claim {
+                    Some(DeviceClaim::Conflicts) => {
                         return Err(DriverError::new(
                             DriverErrorCode::IdentityAmbiguous,
                             "simulator descendant claims a different device",
                         ));
                     }
-                    pending.push(child);
+                    Some(_) => pending.push(child),
+                    None => require_childless(&children, child.pid)?,
                 }
             }
             if !self.read_proc_stat(task.pid)?.is_some_and(|s| {
                 s.starttime_ticks == task.starttime_ticks && !matches!(s.state, 'Z' | 'X')
             }) {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "simulator process changed during discovery",
-                ));
+                return Err(changed_during_discovery());
             }
         }
         Ok(found.into_iter().collect())
@@ -1462,16 +1487,10 @@ impl X86SimDriver {
 
     fn read_proc_stat(&self, pid: u32) -> DriverResult<Option<ProcStat>> {
         let proc_fd = cow::directory(&self.cfg.proc_root, false)?;
-        let pid_str = pid.to_string();
-        let pid_fd = match cow::subdir(&proc_fd, pid_str.as_ref()) {
-            Ok(fd) => fd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let bytes = match read_anchored_file(&pid_fd, OsStr::new("stat"), MAX_PROC_FILE_BYTES) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let stat = cow::subdir(&proc_fd, pid.to_string().as_ref())
+            .and_then(|dir| read_anchored_file(&dir, OsStr::new("stat"), MAX_PROC_FILE_BYTES));
+        let Some(bytes) = unless_exited(stat)? else {
+            return Ok(None);
         };
         // The comm field may contain arbitrary bytes. Only parse the ASCII suffix.
         parse_proc_stat(&String::from_utf8_lossy(&bytes))
@@ -3377,11 +3396,47 @@ enum DeviceClaim {
     Matches,
     Conflicts,
     Unmarked,
+    /// No arguments and no environment, as older kernels show a process that has exited.
+    Blank,
 }
 
-fn process_claim(pid_dir: &File, uuid: &str, device_dir: &Path) -> DriverResult<DeviceClaim> {
+/// An exited process counts as gone only if the scan saw nothing under it. Its
+/// children get a new parent, so no later scan can tell that they belong here.
+fn require_childless(children: &BTreeMap<u32, Vec<BoundPid>>, pid: u32) -> DriverResult<()> {
+    if children.contains_key(&pid) {
+        return Err(changed_during_discovery());
+    }
+    Ok(())
+}
+
+fn changed_during_discovery() -> DriverError {
+    DriverError::new(
+        DriverErrorCode::QuiescenceFailed,
+        "simulator process changed during discovery",
+    )
+}
+
+/// A `/proc` read, or `None` when the process has exited. A process that exits
+/// before its file is opened gives ENOENT; one that exits after gives ESRCH.
+fn unless_exited<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(nix::libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn process_claim(pid_dir: &File, uuid: &str, device_dir: &Path) -> io::Result<DeviceClaim> {
     let cmdline = read_anchored_file(pid_dir, OsStr::new("cmdline"), MAX_PROC_FILE_BYTES)?;
     let environ = read_anchored_file(pid_dir, OsStr::new("environ"), MAX_PROC_FILE_BYTES)?;
+    if cmdline.is_empty() && environ.is_empty() {
+        return Ok(DeviceClaim::Blank);
+    }
     let dir = device_dir.as_os_str().as_bytes();
     let mut matched = false;
     let mut args = cmdline.split(|b| *b == 0).skip(1);
@@ -5154,4 +5209,161 @@ fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
         ));
     }
     Ok((map, cursor.requires_raw))
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_process_that_exits_while_it_is_read_is_gone_not_an_error() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let path = PathBuf::from(format!("/proc/{}", child.id()));
+        let dir = File::open(&path).unwrap();
+        let open_stat = File::open(path.join("stat")).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        // Opened before the exit and read after it.
+        let late = io::read_to_string(open_stat);
+        assert_eq!(
+            late.as_ref().unwrap_err().raw_os_error(),
+            Some(nix::libc::ESRCH)
+        );
+        assert_eq!(unless_exited(late).unwrap(), None);
+        // The folder opened before the exit, its files after it.
+        let claim = process_claim(&dir, "uuid", Path::new("/phone"));
+        assert!(unless_exited(claim).unwrap().is_none());
+
+        // Nothing left to open. No process can have this number.
+        let missing = File::open(format!("/proc/{}", u32::MAX));
+        assert_eq!(
+            missing.as_ref().unwrap_err().raw_os_error(),
+            Some(nix::libc::ENOENT)
+        );
+        assert!(unless_exited(missing).unwrap().is_none());
+
+        let denied = io::Error::from_raw_os_error(nix::libc::EACCES);
+        assert!(unless_exited::<()>(Err(denied)).is_err());
+    }
+
+    const PHONE: &str = "/phone";
+    const UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// A made-up `/proc`. A process without `args` exits right after its status is read.
+    struct Proc(tempfile::TempDir);
+
+    impl Proc {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for program in ["x86sim", "unrelated"] {
+                fs::write(dir.path().join(program), "").unwrap();
+            }
+            Self(dir)
+        }
+
+        fn add(&self, pid: u32, parent: u32, program: &str, args: Option<&str>) {
+            let dir = self.0.path().join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            let stat = format!("{pid} (it) S {parent}{} 7 0\n", " 0".repeat(17));
+            fs::write(dir.join("stat"), stat).unwrap();
+            std::os::unix::fs::symlink(self.0.path().join(program), dir.join("exe")).unwrap();
+            if let Some(args) = args {
+                fs::write(dir.join("cmdline"), args).unwrap();
+                fs::write(dir.join("environ"), "").unwrap();
+            }
+        }
+
+        fn driver(&self) -> X86SimDriver {
+            X86SimDriver::with_config(X86SimConfig {
+                host_os: "linux".into(),
+                host_arch: "x86_64".into(),
+                x86sim_binary: Some(self.0.path().join("x86sim")),
+                proc_root: self.0.path().into(),
+                ..X86SimConfig::default_host()
+            })
+        }
+
+        fn discover(&self) -> Result<Vec<u32>, String> {
+            pids(self.driver().discover_bound_pids(UUID, Path::new(PHONE)))
+        }
+    }
+
+    fn pids(found: DriverResult<Vec<BoundPid>>) -> Result<Vec<u32>, String> {
+        found
+            .map(|tasks| tasks.iter().map(|task| task.pid).collect())
+            .map_err(|error| error.message)
+    }
+
+    fn changed() -> Result<Vec<u32>, String> {
+        Err("simulator process changed during discovery".into())
+    }
+
+    #[test]
+    fn a_child_that_exits_is_gone_only_if_nothing_ran_under_it() {
+        let root = format!("x86sim\0--uuid={UUID}\0");
+        let proc = Proc::new();
+        proc.add(100, 1, "x86sim", Some(&root));
+        proc.add(200, 100, "unrelated", None);
+        assert_eq!(proc.discover(), Ok(vec![100]));
+        proc.add(300, 200, "unrelated", Some("worker"));
+        assert_eq!(proc.discover(), changed());
+    }
+
+    #[test]
+    fn a_child_that_is_gone_before_it_is_checked_follows_the_same_rule() {
+        let root = format!("x86sim\0--uuid={UUID}\0");
+        let proc = Proc::new();
+        proc.add(100, 1, "x86sim", Some(&root));
+        // 200 was in the scan and has left `/proc`, or another process has its number.
+        let task = |pid| BoundPid {
+            pid,
+            starttime_ticks: 7,
+        };
+        let follow = |children: &[(u32, u32)]| {
+            let children = children
+                .iter()
+                .map(|&(parent, pid)| (parent, vec![task(pid)]));
+            pids(proc.driver().follow_children(
+                &File::open(proc.0.path()).unwrap(),
+                vec![task(100)],
+                children.collect(),
+                UUID,
+                Path::new(PHONE),
+            ))
+        };
+        let check = || {
+            assert_eq!(follow(&[(100, 200)]), Ok(vec![100]));
+            assert_eq!(follow(&[(100, 200), (200, 300)]), changed());
+        };
+        check();
+        proc.add(200, 100, "unrelated", Some("newcomer"));
+        let stat = proc.0.path().join("200/stat");
+        let newer = fs::read_to_string(&stat).unwrap().replace(" 7 0", " 8 0");
+        fs::write(stat, newer).unwrap();
+        check();
+    }
+
+    #[test]
+    fn a_simulator_that_exits_before_it_is_identified_follows_the_same_rule() {
+        for args in [None, Some("")] {
+            let proc = Proc::new();
+            proc.add(100, 1, "x86sim", args);
+            assert_eq!(proc.discover(), Ok(vec![]));
+            proc.add(200, 100, "unrelated", Some("worker"));
+            assert_eq!(proc.discover(), changed());
+        }
+
+        let proc = Proc::new();
+        proc.add(100, 1, "unrelated", None);
+        proc.add(200, 100, "unrelated", Some("worker"));
+        assert_eq!(proc.discover(), Ok(vec![]));
+    }
 }
