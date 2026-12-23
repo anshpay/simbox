@@ -26,9 +26,16 @@ fn config() -> RecordConfig {
     }
 }
 
+/// Another process writes the script. If this one did, a test that forks at that
+/// moment could hold it open, and running it would fail with "Text file busy".
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#])
+        .arg(path)
+        .arg(format!("#!/bin/sh\nset -eu\n{body}\n"))
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 fn controller(home: &Path, binary: &Path) -> Controller {

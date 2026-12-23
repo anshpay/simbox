@@ -41,7 +41,10 @@ use simbox_world::{
 const UUID_A: &str = "11111111-2222-4333-8444-555555555555";
 const UUID_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const BUNDLE_ID: &str = "com.example.demo";
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// For tests that wait for a limit to pass. Simbox first syncs up to 14 small
+/// files, which can take over a second on a busy disk.
+const SLOW_DISK: Duration = Duration::from_secs(2);
 
 fn seg(name: &str) -> SafeSegment {
     SafeSegment::new(name).unwrap()
@@ -1142,7 +1145,7 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 1_700_000_000_000,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_secs(2),
+                quiesce_timeout: TIMEOUT,
                 timeout: TIMEOUT,
             },
         )
@@ -1211,7 +1214,7 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
                 bundle_id: BUNDLE_ID.into(),
                 snapshot_digest: capture.snapshot_digest,
                 strict_permissions: false,
-                quiesce_timeout: Duration::from_secs(2),
+                quiesce_timeout: TIMEOUT,
                 timeout: TIMEOUT,
             },
         )
@@ -1297,7 +1300,7 @@ fn cgroup_freeze_timeout_rolls_back_and_refuses_capture() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 1,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_millis(150),
+                quiesce_timeout: SLOW_DISK,
                 timeout: TIMEOUT,
             },
         )
@@ -1449,7 +1452,7 @@ fn sigstop_fallback_pauses_only_bound_pids_and_leaves_host_pids_untouched() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 42,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_secs(1),
+                quiesce_timeout: TIMEOUT,
                 timeout: TIMEOUT,
             },
         )
@@ -2154,7 +2157,7 @@ fn sigstop_timeout_rolls_back_with_sigcont_and_refuses_capture() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 1,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_millis(150),
+                quiesce_timeout: SLOW_DISK,
                 timeout: TIMEOUT,
             },
         )
@@ -2340,7 +2343,7 @@ impl Fixture {
             bundle_id: BUNDLE_ID.into(),
             epoch_ms: 1,
             device_snapshot_tag: None,
-            quiesce_timeout: Duration::from_secs(2),
+            quiesce_timeout: TIMEOUT,
             timeout: TIMEOUT,
         };
         Self {
@@ -2638,7 +2641,7 @@ fn a_group_that_someone_else_froze_is_never_written_to() {
 #[test]
 fn failed_resume_after_stop_timeout_keeps_recovery_record() {
     let mut f = Fixture::new("running");
-    f.request.quiesce_timeout = Duration::from_millis(150);
+    f.request.quiesce_timeout = SLOW_DISK;
     f.add_process();
     f.signaler.honor_stop.store(false, Ordering::SeqCst);
     f.signaler.fail_resume.store(true, Ordering::SeqCst);
@@ -3246,7 +3249,7 @@ fn resume_continues_past_an_exited_or_reused_pid() {
 
 #[test]
 fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
-    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+    let check = |mode: TeardownMode| {
         for timeout in [false, true] {
             let f = Fixture::new("running");
             f.add_process();
@@ -3296,7 +3299,8 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
                 X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
             let mut req = f.teardown(mode);
             if timeout {
-                req.timeout = Duration::from_millis(400);
+                // The teardown first syncs about 36 small files.
+                req.timeout = Duration::from_secs(6);
             }
             let err = driver.teardown(&req).unwrap_err();
             assert!(err.ownership_unconfirmed);
@@ -3314,7 +3318,11 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
             assert!(!f.env.proc_root.join("46002").exists());
             assert!(!f.record_path().with_extension("stopping").exists());
         }
-    }
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| check(TeardownMode::Stop));
+        check(TeardownMode::DestroyDisposable);
+    });
 }
 
 #[test]
@@ -3700,7 +3708,7 @@ fn boot_marks_expired_deadline_and_failed_journal_scan_after_start_unconfirmed()
             X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
         let mut req = f.boot();
         if expire {
-            req.timeout = Duration::from_millis(200);
+            req.timeout = SLOW_DISK;
         }
         let err = driver.boot(&req).unwrap_err();
         assert_eq!(runner.calls()[1][0], "start");
@@ -4236,7 +4244,7 @@ fn teardown_does_not_dispatch_when_workers_cannot_be_stopped() {
     });
     let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
     let mut req = f.teardown(TeardownMode::Stop);
-    req.timeout = Duration::from_millis(200);
+    req.timeout = SLOW_DISK;
     let err = driver.teardown(&req).unwrap_err();
     assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
     assert_eq!(
