@@ -247,7 +247,12 @@ fn example() -> PathBuf {
 #[test]
 fn every_recorded_reading_reaches_the_phone_and_the_earlier_values_return() {
     let phone = Phone::new();
-    let (result, sent) = phone.play(&["Pixel"], None, healthy);
+    let started = Instant::now();
+    let mut arrived = Vec::new();
+    let (result, sent) = phone.play(&["Pixel"], None, |line| {
+        arrived.push(started.elapsed());
+        healthy(line)
+    });
     let Outcome::Play(played) = result.unwrap() else {
         panic!("not a playback")
     };
@@ -263,7 +268,9 @@ fn every_recorded_reading_reaches_the_phone_and_the_earlier_values_return() {
         ["sensor get acceleration", "sensor get gyroscope"]
     );
     assert_eq!(sent.len(), recorded.len() + 4);
-    for (line, row) in sent[2..].iter().zip(&recorded) {
+    for ((line, arrived), row) in sent.iter().zip(arrived).skip(2).zip(&recorded) {
+        let due = Duration::from_nanos(row["t"].as_u64().unwrap());
+        assert!(arrived >= due, "{line} came after {arrived:?}, not {due:?}");
         let name = match row["sensor"].as_str().unwrap() {
             "accelerometer" => "acceleration",
             other => other,
