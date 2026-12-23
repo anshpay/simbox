@@ -3463,31 +3463,46 @@ impl WorldDriver for AndroidDriver {
             return report;
         }
 
-        let adb = self.find_adb();
+        // One that already runs is used through adb alone. The rest is for starting one.
+        let is_running = |adb: &Path| {
+            self.adb_devices(adb, deadline)
+                .is_ok_and(|devices| !devices.is_empty())
+        };
         let emulator = self.find_emulator();
-        if adb.is_none() || emulator.is_none() {
-            let mut missing = Vec::new();
-            if adb.is_none() {
-                missing.push("adb");
+        let adb = match self.find_adb() {
+            Some(adb) if emulator.is_some() || is_running(&adb) => Ok(adb),
+            Some(_) => Err("emulator"),
+            None if emulator.is_none() => Err("adb, emulator"),
+            None => Err("adb"),
+        };
+        let adb = match adb {
+            Ok(adb) => adb,
+            Err(missing) => {
+                let mut report = CapabilityReport::unavailable(
+                    self,
+                    false,
+                    &format!(
+                        "Missing required Android SDK tools: {missing} (set ANDROID_HOME/ANDROID_SDK_ROOT or install to PATH)"
+                    ),
+                );
+                report.host_os = host_os;
+                report.host_arch = host_arch;
+                report.readiness = DriverReadiness::Unsupported;
+                return report;
             }
-            if emulator.is_none() {
-                missing.push("emulator");
-            }
-            let mut report = CapabilityReport::unavailable(
-                self,
-                false,
-                &format!(
-                    "Missing required Android SDK tools: {} (set ANDROID_HOME/ANDROID_SDK_ROOT or install to PATH)",
-                    missing.join(", ")
-                ),
-            );
-            report.host_os = host_os;
-            report.host_arch = host_arch;
-            report.readiness = DriverReadiness::Unsupported;
-            return report;
-        }
-        let (Some(adb), Some(emulator)) = (adb, emulator) else {
-            unreachable!("checked both adb and emulator are Some above");
+        };
+        let run_emulator = |argument: &str| {
+            let timeout = remaining_budget(deadline, Duration::from_secs(5)).ok()?;
+            let arguments = vec![argument.to_owned()];
+            self.run_cmd(
+                emulator.as_ref()?,
+                arguments,
+                None,
+                0,
+                timeout,
+                DEFAULT_STDIO_LIMIT,
+            )
+            .ok()
         };
 
         let engine_version = remaining_budget(deadline, Duration::from_secs(5))
@@ -3512,34 +3527,23 @@ impl WorldDriver for AndroidDriver {
             });
 
         let kvm_available = self.probe_kvm();
-        let (accel_ok, accel_msg) = remaining_budget(deadline, Duration::from_secs(5))
-            .ok()
-            .and_then(|t| {
-                self.run_cmd(
-                    &emulator,
-                    vec!["-accel-check".to_owned()],
-                    None,
-                    0,
-                    t,
-                    DEFAULT_STDIO_LIMIT,
+        let (accel_ok, accel_msg) = run_emulator("-accel-check").map_or_else(
+            || {
+                let reason = if emulator.is_some() {
+                    "emulator -accel-check timed out or failed"
+                } else {
+                    "The 'emulator' program was not found, so Simbox can use running emulators but not start one."
+                };
+                (false, Some(reason.to_owned()))
+            },
+            |o| {
+                parse_accel_check_output(
+                    o.status_code,
+                    &String::from_utf8_lossy(&o.stdout),
+                    &String::from_utf8_lossy(&o.stderr),
                 )
-                .ok()
-            })
-            .map_or_else(
-                || {
-                    (
-                        false,
-                        Some("emulator -accel-check timed out or failed".to_owned()),
-                    )
-                },
-                |o| {
-                    parse_accel_check_output(
-                        o.status_code,
-                        &String::from_utf8_lossy(&o.stdout),
-                        &String::from_utf8_lossy(&o.stderr),
-                    )
-                },
-            );
+            },
+        );
         let effective_accel = if host_os == "linux" {
             kvm_available && accel_ok
         } else {
@@ -3548,19 +3552,7 @@ impl WorldDriver for AndroidDriver {
 
         let (gpu_available, gpu_name) = self.probe_gpu(deadline);
 
-        let avds = remaining_budget(deadline, Duration::from_secs(5))
-            .ok()
-            .and_then(|t| {
-                self.run_cmd(
-                    &emulator,
-                    vec!["-list-avds".to_owned()],
-                    None,
-                    0,
-                    t,
-                    DEFAULT_STDIO_LIMIT,
-                )
-                .ok()
-            })
+        let avds = run_emulator("-list-avds")
             .filter(|o| o.status_code == Some(0) && !o.stdout_truncated)
             .map(|o| parse_list_avds_output(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or_default();
@@ -3576,12 +3568,6 @@ impl WorldDriver for AndroidDriver {
         }
 
         let mut warnings = Vec::new();
-        if !gpu_available {
-            warnings.push(
-                "cpu-only: no hardware Vulkan/GPU detected; defaulting to -gpu swiftshader_indirect (swiftshader)"
-                    .to_owned(),
-            );
-        }
         if host_os == "linux" && !kvm_available {
             warnings.push(
                 "/dev/kvm is not readable/writable; hardware acceleration unavailable".to_owned(),
@@ -3593,7 +3579,12 @@ impl WorldDriver for AndroidDriver {
 
         let has_avd = supported_runtimes.iter().any(|r| r.starts_with("avd:"));
         if !has_avd {
-            warnings.push("No compatible AVD with verified local boot files was found.".to_owned());
+            let mut warning =
+                "No compatible AVD with verified local boot files was found.".to_owned();
+            if self.configured_sdk_roots().is_empty() {
+                warning += " Set ANDROID_HOME to the Android SDK folder.";
+            }
+            warnings.push(warning);
         }
         let (readiness, ready, supported_steps) = if effective_accel && has_avd {
             (
@@ -3607,9 +3598,18 @@ impl WorldDriver for AndroidDriver {
                     StepKind::Sweep,
                 ],
             )
+        } else if is_running(&adb) {
+            (DriverReadiness::Degraded, true, vec![StepKind::Verify])
         } else {
+            warnings.push("No Android emulator is running.".to_owned());
             (DriverReadiness::Degraded, false, vec![])
         };
+        if !gpu_available {
+            warnings.push(
+                "cpu-only: no hardware Vulkan/GPU detected; defaulting to -gpu swiftshader_indirect (swiftshader)"
+                    .to_owned(),
+            );
+        }
 
         CapabilityReport {
             node: NodeCapabilities {

@@ -35,6 +35,7 @@ const EARLIER: [(&str, &str); 2] = [
 /// Lists one running emulator for each name. An empty name is one still starting.
 struct Adb {
     port: u16,
+    has_emulator: bool,
     running: Vec<&'static str>,
 }
 
@@ -48,7 +49,7 @@ impl Adb {
 
 impl ToolRunner for Adb {
     fn which(&self, name: &str) -> Option<PathBuf> {
-        Some(name.into())
+        (name == "adb" || self.has_emulator).then(|| name.into())
     }
 
     fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
@@ -80,6 +81,9 @@ impl ToolRunner for Adb {
 
 struct Phone {
     root: tempfile::TempDir,
+    has_emulator: bool,
+    /// Whether `ANDROID_HOME` is set.
+    has_sdk: bool,
     console: TcpListener,
 }
 
@@ -97,13 +101,19 @@ impl Phone {
         let config = format!("abi.type=x86_64\nimage.sysdir.1={image}/\n");
         fs::write(avd.join("config.ini"), config).unwrap();
         let console = TcpListener::bind("127.0.0.1:0").unwrap();
-        Self { root, console }
+        Self {
+            root,
+            has_emulator: true,
+            has_sdk: true,
+            console,
+        }
     }
 
     fn run(&self, running: &[&'static str], wanted: Option<&str>) -> DriverResult<Outcome> {
         let root = self.root.path();
         let adb = Adb {
             port: self.console.local_addr().unwrap().port(),
+            has_emulator: self.has_emulator,
             running: running.to_vec(),
         };
         let driver = AndroidDriver::with_config(
@@ -112,7 +122,7 @@ impl Phone {
             AndroidDriverConfig {
                 host_os: "linux".into(),
                 host_arch: "x86_64".into(),
-                sdk_roots: Some(vec![root.into()]),
+                sdk_roots: Some(self.has_sdk.then(|| root.into()).into_iter().collect()),
                 avd_home_dirs: Some(vec![root.into()]),
                 simbox_home: Some(root.into()),
                 console_auth_token_paths: Some(vec![]),
@@ -237,6 +247,39 @@ fn every_recorded_reading_reaches_the_phone_and_the_earlier_values_return() {
     assert_eq!(sent[sent.len() - 2..], put_back());
     assert_eq!(played.readings, recorded.len());
     assert!(played.duration_ms >= 3000);
+}
+
+#[test]
+fn a_running_phone_needs_only_adb() {
+    for has_emulator in [true, false] {
+        let phone = Phone {
+            has_emulator,
+            has_sdk: false,
+            ..Phone::new()
+        };
+        phone.play(&["Pixel"], None, healthy).0.unwrap();
+    }
+}
+
+#[test]
+fn with_no_running_phone_the_error_says_why() {
+    let phone = Phone {
+        has_sdk: false,
+        ..Phone::new()
+    };
+    let error = phone.run(&[], None).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::MissingCapability);
+    for reason in ["Set ANDROID_HOME", "No Android emulator is running."] {
+        assert!(error.message.contains(reason), "{error}");
+    }
+
+    let phone = Phone {
+        has_emulator: false,
+        ..phone
+    };
+    let error = phone.run(&[], None).unwrap_err();
+    assert_eq!(error.code, DriverErrorCode::MissingTool);
+    assert!(error.message.contains("'emulator'"), "{error}");
 }
 
 #[test]

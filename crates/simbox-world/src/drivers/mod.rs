@@ -668,9 +668,16 @@ impl DriverRegistry {
                         "Route restricted Apple steps to a verified genuine Apple hardware node.",
                     )
                 } else {
+                    // With several candidates the reasons would not say whose they are.
+                    let reason = match reports.as_slice() {
+                        [report] if !report.warnings.is_empty() => {
+                            format!(": {}", report.warnings.join(" "))
+                        }
+                        _ => String::new(),
+                    };
                     (
                         DriverErrorCode::MissingCapability,
-                        format!("no ready node is available with capability for {step:?}"),
+                        format!("no ready node is available with capability for {step:?}{reason}"),
                         "Install the required host toolchain/runtime or enroll a node supporting this step.",
                     )
                 };

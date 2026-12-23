@@ -1009,6 +1009,37 @@ fn probe_reports_android_capabilities_filters_abis_and_refuses_apple_steps() {
     assert_eq!(err.code, DriverErrorCode::ProvenanceRefused);
 }
 
+#[test]
+fn probe_offers_only_verify_when_a_running_emulator_is_all_there_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (has_emulator, adb_state) in [(true, "device"), (false, "device"), (false, "offline")] {
+        let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+            has_adb: true,
+            has_emulator,
+            devices: vec![FakeDevice {
+                serial: "emulator-5554".into(),
+                avd: "pixel".into(),
+                transport_id: Some("1".into()),
+                adb_state: adb_state.into(),
+                boot_completed: true,
+            }],
+            ..Default::default()
+        });
+        let driver =
+            AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+        let report = driver.probe(deadline());
+        assert_eq!(report.readiness, DriverReadiness::Degraded);
+        assert!(report.node.ready);
+        assert_eq!(report.node.supported_steps, vec![Verify]);
+
+        // A phone on a cable is not an emulator.
+        state.lock().unwrap().devices[0].serial = "R5CT000000".into();
+        let report = driver.probe(deadline());
+        assert!(!report.node.ready, "{report:?}");
+        assert!(report.node.supported_steps.is_empty());
+    }
+}
+
 // ============================================================================
 // 3. Boot, APK verification/install, capture -> WorldStore -> restore round trip
 // ============================================================================
@@ -3533,7 +3564,8 @@ fn avd_inventory_requires_matching_abi_and_complete_boot_files() {
     ] {
         fs::write(&config, invalid).unwrap();
         let report = driver.probe(deadline());
-        assert!(!report.node.ready);
+        // The emulator that already runs can be used, but none can be started.
+        assert_eq!(report.node.supported_steps, vec![Verify]);
         assert!(
             !report
                 .supported_runtimes
@@ -3552,7 +3584,8 @@ fn avd_inventory_requires_matching_abi_and_complete_boot_files() {
         fs::remove_file(&file).unwrap();
         write_boot_files(&sdk);
     }
-    assert!(driver.probe(deadline()).node.ready);
+    let report = driver.probe(deadline());
+    assert!(report.node.supported_steps.contains(&Boot));
 }
 
 #[test]
