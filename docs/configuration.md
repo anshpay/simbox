@@ -49,7 +49,7 @@ Both the Python CLI and the native Rust verification engine (`simbox mcp`, `snap
 
 ## Simulator engine version
 
-Each Simbox release is built for one version of the [x86Sim](https://github.com/x86sim/x86sim) simulator engine and installs that one, even when a newer one is out. This release uses **v0.18.0**. We compared its commands and output formats with what Simbox expects, but have not run a simulator on it yet.
+Each Simbox release is built for one version of the [x86Sim](https://github.com/x86sim/x86sim) simulator engine and installs that one, even when a newer one is out. This release uses **v0.18.0**. We compared its commands and output formats with what Simbox expects, and have started one iPhone simulator (iPhone 18 Pro, iOS 27.2) with it.
 
 `simbox setup` and `simbox run` check the version you have:
 
