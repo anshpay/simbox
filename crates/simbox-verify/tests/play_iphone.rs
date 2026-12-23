@@ -340,6 +340,32 @@ fn a_host_without_fuse_still_hands_over_the_whole_recording() {
 }
 
 #[test]
+fn the_suggested_command_starts_x86sim_as_the_driver_did() {
+    let plain = Phone::new("iOS 27.2");
+    let mut without_fuse = Phone::new("iOS 27.2");
+    without_fuse.x86sim.program = APPIMAGE;
+    for (phone, before, after) in [
+        (plain, "", ""),
+        (without_fuse, "APPIMAGE_EXTRACT_AND_RUN=1 ", " x86sim"),
+    ] {
+        let program = phone.root.join(phone.x86sim.program);
+        let folder = phone.x86sim.phone.clone();
+        phone
+            .x86sim
+            .holds(&json!({"mode":"play","file":"play-8-2.bin"}));
+        let error = phone.play().result.unwrap_err();
+        assert_eq!(
+            error.hint.unwrap(),
+            format!(
+                "Clear it and try again: {before}{}{after} --phone '{}' motion stop",
+                program.display(),
+                folder.display()
+            )
+        );
+    }
+}
+
+#[test]
 fn a_paused_iphone_does_not_compete_with_the_running_one() {
     let phone = Phone::new("iOS 27.2");
     {

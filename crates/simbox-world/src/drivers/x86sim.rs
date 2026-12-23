@@ -22,7 +22,11 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -203,6 +207,8 @@ impl X86SimConfig {
 pub struct X86SimDriver {
     cfg: X86SimConfig,
     container_io: Arc<dyn ContainerIo>,
+    /// This host has no FUSE, so the `AppImage` had to be unpacked to run.
+    unpacks_appimage: AtomicBool,
 }
 
 impl X86SimDriver {
@@ -216,6 +222,7 @@ impl X86SimDriver {
         Self {
             cfg,
             container_io: Arc::new(OsContainerIo),
+            unpacks_appimage: AtomicBool::new(false),
         }
     }
 
@@ -360,6 +367,7 @@ impl X86SimDriver {
         if !appimage || !is_fuse_error(&out) {
             return Ok(out);
         }
+        self.unpacks_appimage.store(true, Ordering::Relaxed);
         spec.env_overrides
             .insert("APPIMAGE_EXTRACT_AND_RUN".into(), "1".into());
         spec.timeout = Self::remaining(deadline)?;
