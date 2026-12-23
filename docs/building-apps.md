@@ -193,6 +193,8 @@ The revision check covers the Git checkout on the Mac — verify ignored build p
 
 ## Export a signed iPhone app on a Mac
 
+This route is experimental. Read [Before signing or submitting](../NOTICE.md#before-signing-or-submitting) first.
+
 Use an authorized Mac with Xcode, a signing identity, a manual provisioning profile, the same Simbox version at `~/.local/bin/simbox`, and a clean reviewed checkout at `~/simbox-source`. On Linux, pin the Mac's SSH host key in `~/.ssh/known_hosts` (port 22) and use key-based SSH.
 
 Plan offline first (`MAC=user@host`, `APP_REV`=full lowercase commit SHA, plus your bundle ID, team ID, and profile UUID):
@@ -225,6 +227,8 @@ simbox physical-ios probe --json
 The probe checks existing USB services and RSD advertisements only — it never installs, launches, captures screenshots, or reads app data. Add `--pin` only when authorized to save that phone's local fingerprint.
 
 ## Run on a real iPhone
+
+> **Warning: this route is experimental and at your own risk.** It signs on Linux, which goes against our advice to use an authorized Mac. Read [Before signing or submitting](../NOTICE.md#before-signing-or-submitting) first.
 
 Connect your iPhone over USB, sign in once, and deploy:
 

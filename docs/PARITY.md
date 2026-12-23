@@ -233,6 +233,7 @@ Live measurements cover the specific host and operation tested — they do not g
 - **Linux USB iPhone controller:** The [Linux USB flow](building-apps.md#inspect-an-authorized-iphone-from-linux) inspects existing `usbmuxd` trust without pairing, can request a debugging export from an authorized Mac, and verifies the transferred IPA. It does not capture screenshots, run XCTest, or stream logs.
 - **Flutter.** Stock Linux and Mac simulator builds use debug JIT. Experimental [Dart AOT builds](building-apps.md#compile-dart-ahead-of-time-for-x86sim) (`--release`, `--profile`, `--engine-dir`) require a custom simulator engine and matching snapshot compiler. Live execution remains unverified. Measure performance on a physical iPhone.
 - **[.NET MAUI](building-apps.md#build-and-run-a-net-maui-app).** On Linux, `simbox dev maui` sets up the SDK and builds NativeAOT apps for `iossimulator-arm64`. The test command checks that the app stays running. Run unit tests separately.
+- **Signing.** The Mac and Linux signing routes are experimental. The Linux route goes against our advice to use an authorized Mac and is at your own risk. See [Before signing or submitting](../NOTICE.md#before-signing-or-submitting).
 - **Signed IPAs.** `physical-ios` sends signed IPAs unchanged to Mac `devicectl`; Mac simulators require an unpacked simulator `.app`. For Mac-only CI, see [private iOS QA](building-apps.md#run-private-ios-qa-from-a-linux-controller).
 
 ---
