@@ -53,7 +53,8 @@ UPSTREAM_COMPAT_BASELINES: dict[str, UpstreamBaseline] = {
         verified_version="0.18.0",
         notes=(
             "Commands and JSON schemas compared with 0.12.9 from public source and "
-            "release notes. No simulator has been run on this release yet."
+            "release notes. It has set up and started one iPhone 18 Pro on iOS 27.2 on one "
+            "Linux laptop."
         ),
     ),
     "reims-vgpu": UpstreamBaseline(
