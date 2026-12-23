@@ -325,8 +325,24 @@ fn tier_zero_and_mcp_handshake_never_invoke_mobile_tools() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PHONE_UUID: &str = "11111111-2222-4333-8444-555555555555";
+
+/// A phone as x86Sim lays it out: its row has a folder, its UUID is in `sim.env`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn x86sim_phone(root: &Path, name: &str, uuids: &[&str], state: &str) -> Value {
+    let id = format!("device-a64-{}", name.to_lowercase());
+    let dir = root.join("sim/var").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    let env: String = uuids
+        .iter()
+        .map(|uuid| format!("SIMULATOR_UDID={uuid}\n"))
+        .collect();
+    fs::write(dir.join("sim.env"), env).unwrap();
+    json!({"id":id,"name":name,"model":"iPhone 17 Pro","os":"iOS 27.2","state":state,"path":dir})
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn x86sim_fixture(root: &Path) {
-    fs::create_dir_all(root.join("sim/devices/Phone")).unwrap();
     script(
         root,
         "x86sim",
@@ -339,10 +355,8 @@ esac"#,
     );
     fs::write(
         root.join("inventory"),
-        json!({"schema":1, "phones":[
-            {"name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","state":"stopped"}
-        ]})
-        .to_string(),
+        json!({"schema":1, "phones":[x86sim_phone(root, "Phone", &[PHONE_UUID], "off")]})
+            .to_string(),
     )
     .unwrap();
 }
@@ -470,10 +484,10 @@ fn duplicate_inventory_claims_are_identity_errors() {
     x86sim_fixture(root);
     let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
     let id = &listing["devices"][0]["identity"];
-    let phone = json!({"name":"Phone", "uuid":id["uuid"], "state":"stopped"});
+    let phones = ["Phone", "Copy"].map(|name| x86sim_phone(root, name, &[PHONE_UUID], "off"));
     fs::write(
         root.join("inventory"),
-        json!({"schema":1,"phones":[phone, phone]}).to_string(),
+        json!({"schema":1,"phones":phones}).to_string(),
     )
     .unwrap();
     let error = cli(
@@ -494,11 +508,12 @@ fn filtered_conflicting_uuid_claims_stay_identity_ambiguous_in_cli_and_mcp() {
     x86sim_fixture(root);
     let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
     let identity = listing["devices"][0]["identity"].to_string();
+    let sibling = ["aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", PHONE_UUID];
     fs::write(
         root.join("inventory"),
         json!({"schema":1, "phones":[
-            {"name":"Phone","uuid":"11111111-2222-4333-8444-555555555555","state":"stopped"},
-            {"name":"Sibling","uuid":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","udid":"11111111-2222-4333-8444-555555555555","path":"/tmp/not-an-x86sim-device","state":"stopped"}
+            x86sim_phone(root, "Phone", &[PHONE_UUID], "off"),
+            x86sim_phone(root, "Sibling", &sibling, "off")
         ]})
         .to_string(),
     )
@@ -597,6 +612,17 @@ fn exhausted_journal_after_release_exits_two_without_reconciliation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     x86sim_fixture(root);
+    // Other tests look through the same processes, so this phone needs an ID of its own.
+    let uuid = "99999999-2222-4333-8444-555555555555";
+    let inventory = |state| {
+        let phones = [x86sim_phone(root, "Phone", &[uuid], state)];
+        fs::write(
+            root.join("inventory"),
+            json!({"schema":1, "phones":phones}).to_string(),
+        )
+        .unwrap();
+    };
+    inventory("off");
     let listing = cli(root, &["driver", "devices", "linux-x86sim"], 0);
     let id = &listing["devices"][0]["identity"];
     let identity = id.to_string();
@@ -628,15 +654,26 @@ fn exhausted_journal_after_release_exits_two_without_reconciliation() {
     let padded = format!("{}{}", &first[64..], " ".repeat(padding));
     let checksum = Sha256Digest::of(padded.as_bytes());
     fs::write(&journal, format!("{checksum}{padded}\n{rest}")).unwrap();
-    fs::write(
-        root.join("inventory"),
-        json!({"schema":1, "phones":[
-            {"name":"Phone","uuid":id["uuid"],"state":"running"}
-        ]})
-        .to_string(),
-    )
-    .unwrap();
+    inventory("running");
+    // Only a phone with a verified process gets as far as the lease. That process has to run
+    // the same file as `x86sim`, so use a shell, which reads the command's name as a script.
+    let x86sim = root.join("x86sim");
+    for command in ["check", "runtime", "device"] {
+        let body = fs::read_to_string(&x86sim).unwrap();
+        fs::write(root.join(command), format!("set -- {command}\n{body}")).unwrap();
+    }
+    fs::remove_file(&x86sim).unwrap();
+    fs::copy("/bin/sh", &x86sim).unwrap();
+    let mut phone = Command::new(&x86sim)
+        .args(["-c", "read -r _"])
+        .env_clear()
+        .env("SIMULATOR_UDID", uuid)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     let error = cli(root, &["driver", "teardown", "--identity", &identity], 2);
+    drop(phone.stdin.take());
+    phone.wait().unwrap();
     assert_eq!(error["code"], "lease_fenced");
     assert!(error["error"].as_str().unwrap().contains("exhausted"));
     assert_eq!(error["ownership_unconfirmed"], false);

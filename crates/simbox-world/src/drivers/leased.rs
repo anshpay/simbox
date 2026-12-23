@@ -177,7 +177,7 @@ impl<J: Journal> LeaseCoordinator<J> {
             {
                 return Err(DriverError::new(
                     DriverErrorCode::QuiescenceFailed,
-                    "stop the x86sim device before restore",
+                    "restore needs a stopped x86sim device, and real x86Sim phones do not support it yet",
                 ));
             }
             self.lock_table()?

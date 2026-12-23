@@ -5,11 +5,15 @@ use serde_json::json;
 use simbox_verify::session::drivers::{Drivers, Operation, Outcome, ReleaseFailure};
 use simbox_world::{
     CopyMode, CopyStrategy, WorldStore,
-    drivers::{mac_native::MacNativeDriver, *},
+    drivers::{
+        mac_native::MacNativeDriver,
+        x86sim::{X86SimConfig, X86SimDriver},
+        *,
+    },
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -384,60 +388,141 @@ fn a_snapshot_pin_cannot_attest_to_hardware() {
     );
 }
 
+struct Inventory {
+    path: PathBuf,
+    stopped: AtomicBool,
+}
+impl ToolRunner for Inventory {
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+        let args: Vec<_> = spec.args.iter().map(String::as_str).collect();
+        let response = match args.as_slice() {
+            ["check", "--no-aot", "--json"] => json!({"schema":1,"ready":true,"checks":[]}),
+            ["runtime", "list", "--json"] => json!({"schema":1,"runtimes":[
+                {"name":"iOS 27.2","build":"24A","platform":"ios","downloaded":true}
+            ]}),
+            ["gpu", ..] => json!({}),
+            ["device", "list", "--json"] => {
+                let state = if self.stopped.load(Ordering::SeqCst) {
+                    "off"
+                } else {
+                    "running"
+                };
+                json!({"schema":1,"phones":[{"id":"device-a64-phone","name":"phone","path":self.path,"state":state}]})
+            }
+            _ => {
+                return Err(DriverError::new(
+                    DriverErrorCode::CommandFailed,
+                    "unexpected x86sim command",
+                ));
+            }
+        };
+        Ok(CommandOutput {
+            status_code: Some(0),
+            stdout: response.to_string().into_bytes(),
+            stderr: vec![],
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
+}
+
+fn x86sim_session(host: &Arc<Inventory>, root: &Path) -> DriverResult<Drivers> {
+    let driver = X86SimDriver::with_config(X86SimConfig {
+        runner: host.clone(),
+        simbox_home: root.into(),
+        x86sim_data_dir: root.into(),
+        proc_root: root.join("proc"),
+        x86sim_binary: Some(root.join("x86sim-bin")),
+        host_os: "linux".into(),
+        host_arch: "x86_64".into(),
+        ..X86SimConfig::default_host()
+    });
+    Ok(Drivers::new(
+        DriverRegistry::from_drivers(vec![Box::new(driver)])?,
+        Some(root.into()),
+        CopyMode::ForceCopy,
+    ))
+}
+
+#[test]
+fn a_refused_x86sim_stop_gives_the_lease_back() -> Result<(), Box<dyn std::error::Error>> {
+    for (case, code) in [
+        ("paired", DriverErrorCode::CapabilityUnsupported),
+        ("unverified process", DriverErrorCode::CapabilityUnsupported),
+        ("no process", DriverErrorCode::QuiescenceFailed),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let host = Arc::new(Inventory {
+            path: root.join("var/device-a64-phone"),
+            stopped: AtomicBool::new(false),
+        });
+        fs::create_dir_all(&host.path)?;
+        let marks = format!("SIMULATOR_UDID={UDID}\n");
+        fs::write(host.path.join("sim.env"), &marks)?;
+        fs::create_dir(root.join("proc"))?;
+        fs::write(root.join("x86sim-bin"), "fixture")?;
+        let guest = root.join("proc/46009");
+        match case {
+            "paired" => fs::write(
+                root.join("var/device_pairs.json"),
+                format!(
+                    r#"{{"pairs":{{"P":{{"companion":"{UDID}","gizmo":"W","active":true}}}}}}"#
+                ),
+            )?,
+            "unverified process" => {
+                fs::create_dir(&guest)?;
+                fs::write(
+                    guest.join("stat"),
+                    "46009 (app) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n",
+                )?;
+                fs::write(guest.join("cmdline"), "app")?;
+                fs::write(guest.join("environ"), marks.trim_end())?;
+            }
+            _ => {}
+        }
+        let session = || x86sim_session(&host, &root);
+        let id = session()?
+            .devices(BackendKind::LinuxX86Sim)?
+            .devices
+            .remove(0)
+            .identity;
+        let stop = || session()?.run(id.clone(), &PolicyConfig::default(), Operation::Teardown);
+        // This x86Sim fails on any command that is not a question.
+        let mut refusals = Vec::new();
+        for _ in 0..2 {
+            let Err(err) = stop() else {
+                return Err(format!("{case}: not refused").into());
+            };
+            assert_eq!(err.code, code, "{case}: {err}");
+            assert!(!err.requires_reconciliation(), "{case}: {err}");
+            refusals.push(err.to_string());
+        }
+        // A lease that is still held would give a lease error the second time.
+        assert_eq!(refusals[0], refusals[1], "{case}");
+    }
+    Ok(())
+}
+
 #[test]
 fn leased_x86sim_restore_requires_a_stopped_device_and_releases_the_slot()
 -> Result<(), Box<dyn std::error::Error>> {
-    use x86sim::{X86SimConfig, X86SimDriver};
-    struct Inventory {
-        path: PathBuf,
-        stopped: AtomicBool,
-    }
-    impl ToolRunner for Inventory {
-        fn which(&self, _: &str) -> Option<PathBuf> {
-            None
-        }
-
-        fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
-            let args: Vec<_> = spec.args.iter().map(String::as_str).collect();
-            let response = match args.as_slice() {
-                ["check", "--no-aot", "--json"] => json!({"schema":1,"ready":true,"checks":[]}),
-                ["runtime", "list", "--json"] => json!({"schema":1,"runtimes":[
-                    {"name":"iOS 27.2","build":"24A","platform":"ios","downloaded":true}
-                ]}),
-                ["gpu", ..] => json!({}),
-                ["device", "list", "--json"] => {
-                    let state = if self.stopped.load(Ordering::SeqCst) {
-                        "stopped"
-                    } else {
-                        "running"
-                    };
-                    json!({"schema":1,"phones":[{"name":"phone","uuid":UDID,"path":self.path,"state":state}]})
-                }
-                _ => {
-                    return Err(DriverError::new(
-                        DriverErrorCode::CommandFailed,
-                        "unexpected x86sim command",
-                    ));
-                }
-            };
-            Ok(CommandOutput {
-                status_code: Some(0),
-                stdout: response.to_string().into_bytes(),
-                stderr: vec![],
-                stdout_truncated: false,
-                stderr_truncated: false,
-            })
-        }
-    }
-
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
     let host = Arc::new(Inventory {
-        path: root.join("devices/phone"),
+        path: root.join("var/device-a64-phone"),
         stopped: AtomicBool::new(false),
     });
     let app = host.path.join("app-state").join(BUNDLE);
     fs::create_dir_all(app.join("Documents"))?;
+    fs::write(
+        host.path.join("sim.env"),
+        format!("SIMULATOR_UDID={UDID}\n"),
+    )?;
     let file = app.join("Documents/data");
     fs::write(&file, "snapshot")?;
     let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, BUNDLE);
@@ -449,23 +534,7 @@ fn leased_x86sim_restore_requires_a_stopped_device_and_releases_the_slot()
     fs::write(&file, "live")?;
     fs::create_dir(root.join("proc"))?;
     fs::write(root.join("x86sim-bin"), "fixture")?;
-    let session = || -> DriverResult<Drivers> {
-        let driver = X86SimDriver::with_config(X86SimConfig {
-            runner: host.clone(),
-            simbox_home: root.clone(),
-            x86sim_data_dir: root.clone(),
-            proc_root: root.join("proc"),
-            x86sim_binary: Some(root.join("x86sim-bin")),
-            host_os: "linux".into(),
-            host_arch: "x86_64".into(),
-            ..X86SimConfig::default_host()
-        });
-        Ok(Drivers::new(
-            DriverRegistry::from_drivers(vec![Box::new(driver)])?,
-            Some(root.clone()),
-            CopyMode::ForceCopy,
-        ))
-    };
+    let session = || x86sim_session(&host, &root);
     let id = session()?
         .devices(BackendKind::LinuxX86Sim)?
         .devices

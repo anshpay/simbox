@@ -100,7 +100,8 @@ Apple hardware for additional steps, e.g. `{"require_apple_hardware_for":["build
 3. To replace enrolled app data, run `simbox driver restore --identity "$identity" --bundle-id
    com.example.app --snapshot-digest "$digest"`. Optional `--strict-permissions` treats partial
    privacy updates as errors. Inspect `details` before retrying any failed services.
-   Stop a Linux x86sim device before restoring its container.
+   `linux-x86sim` refuses capture and restore on real x86Sim simulators. It has never run
+   against one.
 4. Only when you intend to stop the device, use `simbox driver teardown --identity "$identity"`.
    Capture, restore and teardown accept `--policy` and require admission for `verify`.
 

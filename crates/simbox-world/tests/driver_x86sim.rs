@@ -58,6 +58,8 @@ struct MockRunner {
     calls: Mutex<Vec<Vec<String>>>,
     handler: Handler,
     interrupt_on_record: Option<PathBuf>,
+    /// Runs each time the driver looks x86Sim up, as every process scan does.
+    on_which: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl MockRunner {
@@ -70,6 +72,7 @@ impl MockRunner {
             calls: Mutex::new(Vec::new()),
             handler: Box::new(handler),
             interrupt_on_record: None,
+            on_which: Mutex::new(None),
         })
     }
 
@@ -87,6 +90,9 @@ impl ToolRunner for MockRunner {
                 .is_some_and(|path| path.exists())
             {
                 panic_any("interrupted during cgroup membership check");
+            }
+            if let Some(hook) = self.on_which.lock().unwrap().as_mut() {
+                hook();
             }
             self.x86sim_bin.clone()
         } else {
@@ -138,6 +144,7 @@ struct MockSignaler {
     fork_before_stop: AtomicBool,
     exit_before_stop: AtomicU32,
     interrupt_before_stop: AtomicU32,
+    on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MockSignaler {
@@ -154,6 +161,7 @@ impl MockSignaler {
             fork_before_stop: AtomicBool::new(false),
             exit_before_stop: AtomicU32::new(0),
             interrupt_before_stop: AtomicU32::new(0),
+            on_stop: Mutex::new(None),
         })
     }
 
@@ -223,6 +231,9 @@ impl PinnedProcess for MockPin<'_> {
                 }
                 let updated = replace_proc_stat_state(&raw, 'T');
                 fs::write(&stat_path, updated)?;
+                if let Some(change) = signaler.on_stop.lock().unwrap().take() {
+                    change();
+                }
             }
             ProcessSignal::Cont if signaler.fail_resume.load(Ordering::SeqCst) => {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -381,7 +392,7 @@ impl TestEnv {
         let proc_root = root.join("proc");
         let store_dir = root.join("store");
         fs::create_dir_all(&simbox_home).unwrap();
-        fs::create_dir_all(x86sim_data_dir.join("devices")).unwrap();
+        fs::create_dir_all(x86sim_data_dir.join("var")).unwrap();
         fs::create_dir_all(&cg_root).unwrap();
         fs::create_dir_all(proc_root.join("bin")).unwrap();
         fs::write(proc_root.join("bin/x86sim"), "fixture").unwrap();
@@ -395,9 +406,13 @@ impl TestEnv {
         }
     }
 
+    /// A phone's folder and `sim.env`, laid out as x86Sim does it.
     fn device_dir(&self, name: &str) -> PathBuf {
-        let dir = self.x86sim_data_dir.join("devices").join(name);
+        let dir = self.x86sim_data_dir.join(format!("var/device-a64-{name}"));
         fs::create_dir_all(&dir).unwrap();
+        if !dir.join("sim.env").exists() {
+            set_uuid(&dir, UUID_A);
+        }
         dir
     }
 
@@ -421,8 +436,56 @@ impl TestEnv {
             cgroup_user_root: with_cgroup.then(|| self.cg_root.clone()),
             proc_root: self.proc_root.clone(),
             freeze_poll_interval: Duration::from_millis(5),
-            env_overrides: BTreeMap::new(),
+            env_overrides: BTreeMap::from([("X86SIM_SCRATCH".into(), "/scratch".into())]),
         }
+    }
+}
+
+fn set_uuid(dir: &Path, uuid: &str) {
+    let env = format!("HOME=/var/mobile\nSIMULATOR_UDID={uuid}\nSIMULATOR_RUNTIME_VERSION=27.2\n");
+    fs::write(dir.join("sim.env"), env).unwrap();
+}
+
+/// One row as x86Sim 0.18.0 lists it. It has a folder and no UUID.
+fn phone_row(dir: &Path, state: &str) -> serde_json::Value {
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let running = state == "running";
+    json!({
+        "id": id,
+        "name": id.strip_prefix("device-a64-").unwrap_or("iPhone"),
+        "model": "iPhone 17 Pro",
+        "os": "iOS 27.2",
+        "installed": true,
+        "state": if state == "stopped" { "off" } else { state },
+        "home": running,
+        "memory_mb": 0.0,
+        "gpu_memory_mb": null,
+        "gpu_shared_by": null,
+        "cpu_pct": 0.0,
+        "processes": 0,
+        "uptime_ms": running.then_some(60_000),
+        "path": dir,
+        "responsive": running.then_some(true),
+        "hung": false
+    })
+}
+
+fn inventory(dir: &Path, state: &str) -> serde_json::Value {
+    json!({ "schema": 1, "phones": [phone_row(dir, state)] })
+}
+
+/// What x86Sim does to a phone's folder: `stop` keeps it, `device delete` removes it.
+fn finish_teardown(dir: &Path, mode: TeardownMode) {
+    if mode == TeardownMode::DestroyDisposable {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn after_teardown(dir: &Path, mode: TeardownMode) -> serde_json::Value {
+    if mode == TeardownMode::Stop {
+        inventory(dir, "stopped")
+    } else {
+        json!({ "schema": 1, "phones": [] })
     }
 }
 
@@ -777,17 +840,7 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
     {
         Some("device") if spec.args.get(1).map(String::as_str) == Some("list") => {
             let st = state_clone.lock().unwrap().clone();
-            ok_json(json!({
-                "schema": 1,
-                "phones": [{
-                    "name": "iphone18",
-                    "id": UUID_A,
-                    "uuid": UUID_A,
-                    "path": dev_dir_clone.to_string_lossy(),
-                    "state": st,
-                    "os": "iOS 27.2"
-                }]
-            }))
+            ok_json(inventory(&dev_dir_clone, &st))
         }
         Some("stop") => {
             *state_clone.lock().unwrap() = "stopped".into();
@@ -1098,15 +1151,7 @@ fn cgroup_freeze_timeout_rolls_back_and_refuses_capture() {
 
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "running"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "running"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -1176,15 +1221,7 @@ fn cgroup_with_foreign_host_pid_is_refused_without_freezing() {
 
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "running"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "running"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -1265,15 +1302,7 @@ fn sigstop_fallback_pauses_only_bound_pids_and_leaves_host_pids_untouched() {
 
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "running"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "running"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     // with_cgroup = false forces SIGSTOP/SIGCONT fallback.
@@ -1334,15 +1363,7 @@ fn symlink_hardlink_traversal_and_case_colliding_plist_are_refused() {
     let dev_dir = env.device_dir("iphone18");
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "stopped"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "stopped"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -1363,7 +1384,7 @@ fn symlink_hardlink_traversal_and_case_colliding_plist_are_refused() {
         expected_identity: Some(DeviceIdentity::X86Sim {
             device_name: seg("iphone18"),
             uuid: UUID_A.into(),
-            device_dir: dev_dir.join("..").join("iphone18"),
+            device_dir: dev_dir.join("..").join("device-a64-iphone18"),
         }),
     };
     let err = driver
@@ -1381,7 +1402,7 @@ fn symlink_hardlink_traversal_and_case_colliding_plist_are_refused() {
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::ContainerViolation);
 
-    // Case B: Escaping device_dir outside x86sim_data_dir/devices
+    // Case B: Escaping device_dir outside x86sim_data_dir/var
     let outside_sel = DeviceSelector {
         name: seg("iphone18"),
         expected_identity: Some(DeviceIdentity::X86Sim {
@@ -1554,15 +1575,7 @@ fn restore_enforces_strict_permissions_refusal_before_mutating_live_container() 
 
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "stopped"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "stopped"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -1673,15 +1686,7 @@ fn teardown_refuses_unconfirmed_or_mismatched_identity_and_succeeds_with_lease_c
             if st == "deleted" {
                 ok_json(json!({ "schema": 1, "phones": [] }))
             } else {
-                ok_json(json!({
-                    "schema": 1,
-                    "phones": [{
-                        "name": "iphone18",
-                        "uuid": UUID_A,
-                        "path": dev_dir_clone.to_string_lossy(),
-                        "state": st
-                    }]
-                }))
+                ok_json(inventory(&dev_dir_clone, &st))
             }
         }
         Some("stop") => {
@@ -1691,6 +1696,7 @@ fn teardown_refuses_unconfirmed_or_mismatched_identity_and_succeeds_with_lease_c
         }
         Some("device") if spec.args.get(1).map(String::as_str) == Some("delete") => {
             *state_clone.lock().unwrap() = "deleted".into();
+            fs::remove_dir_all(&dev_dir_clone).unwrap();
             let _ = fs::remove_dir_all(proc_root_clone.join(sim_pid.to_string()));
             ok_json(json!({ "deleted": true }))
         }
@@ -1862,8 +1868,8 @@ fn duplicate_uuid_claims_in_inventory_fail_closed_with_identity_ambiguous() {
         ok_json(json!({
             "schema": 1,
             "phones": [
-                { "name": "dev1", "uuid": UUID_A, "path": d1.to_string_lossy(), "state": "running" },
-                { "name": "dev2", "uuid": UUID_A, "path": d2.to_string_lossy(), "state": "running" }
+                phone_row(&d1, "running"),
+                phone_row(&d2, "running")
             ]
         }))
     });
@@ -1908,15 +1914,7 @@ fn boot_thaws_frozen_simulator_and_clears_freeze_record() {
     let responses = Arc::new(Mutex::new(VecDeque::from(["running", "running"])));
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
         let st = responses.lock().unwrap().pop_front().unwrap_or("running");
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": st
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, st))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -2009,15 +2007,7 @@ fn sigstop_timeout_rolls_back_with_sigcont_and_refuses_capture() {
     );
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "running"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "running"))
     });
     // honor_stop = false -> process stays 'R' until quiesce_timeout expires!
     let signaler = MockSignaler::new(env.proc_root.clone(), false);
@@ -2073,15 +2063,7 @@ fn empty_plist_dict_is_preserved_distinctly_from_absent_plist() {
 
     let dev_dir_clone = dev_dir.clone();
     let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
-        ok_json(json!({
-            "schema": 1,
-            "phones": [{
-                "name": "iphone18",
-                "uuid": UUID_A,
-                "path": dev_dir_clone.to_string_lossy(),
-                "state": "stopped"
-            }]
-        }))
+        ok_json(inventory(&dev_dir_clone, "stopped"))
     });
     let signaler = MockSignaler::new(env.proc_root.clone(), true);
     let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
@@ -2206,12 +2188,15 @@ impl Fixture {
             .join("Documents");
         fs::create_dir_all(&docs).unwrap();
         fs::write(docs.join("test"), "fixture").unwrap();
+        if state == "absent" {
+            fs::remove_dir_all(&device_dir).unwrap();
+        }
         let path = device_dir.clone();
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
             let phones = if state == "absent" {
                 vec![]
             } else {
-                vec![json!({"name":"phone","uuid":UUID_A,"path":path,"state":state})]
+                vec![phone_row(&path, state)]
             };
             ok_json(json!({"schema":1, "phones":phones}))
         });
@@ -2260,6 +2245,16 @@ impl Fixture {
             require_confirmed_identity: true,
             timeout: TIMEOUT,
         }
+    }
+
+    /// Freezes the phone through a new cgroup with these processes.
+    fn freeze_group(&self, pids: &[u32]) -> PathBuf {
+        let group = setup_fake_cgroup(&self.env.cg_root, UUID_A, pids, false);
+        let _controller = FakeCgroupController::spawn(group.clone(), Duration::ZERO);
+        self.driver
+            .teardown(&self.teardown(TeardownMode::Freeze))
+            .unwrap();
+        group
     }
 
     fn boot(&self) -> BootRequest {
@@ -2336,8 +2331,9 @@ fn interrupted_cgroup_freeze_binds_members_before_request_and_cancels_pending_fr
     let meta = group.metadata().unwrap();
     // Resolve the binary through the mock during the last membership check.
     // Unwinding here skips returned-error rollback while releasing the journal lock.
-    let mut runner = MockRunner::new(Some(f.env.proc_root.join("bin/x86sim")), |_| {
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+    let phone = f.env.device_dir("phone");
+    let mut runner = MockRunner::new(Some(f.env.proc_root.join("bin/x86sim")), move |_| {
+        ok_json(inventory(&phone, "running"))
     });
     Arc::get_mut(&mut runner).unwrap().interrupt_on_record = Some(f.record_path());
     let mut config = f.env.base_config(runner, f.signaler.clone(), true);
@@ -2431,14 +2427,80 @@ fn unreadable_events_roll_back_and_keep_unconfirmed_record() {
     let f = Fixture::new("running");
     f.add_process();
     let dir = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], false);
-    fs::remove_file(dir.join("cgroup.events")).unwrap();
+    let group = dir.clone();
+    let controller = thread::spawn(move || {
+        let until = deadline();
+        while fs::read_to_string(group.join("cgroup.freeze")).unwrap() != "1\n" {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        fs::remove_file(group.join("cgroup.events")).unwrap();
+    });
     let err = f.driver.capture(&f.store, &f.request).unwrap_err();
+    controller.join().unwrap();
     assert!(err.ownership_unconfirmed);
     assert_eq!(
         fs::read_to_string(dir.join("cgroup.freeze")).unwrap(),
         "0\n"
     );
     f.check_recovery();
+}
+
+#[test]
+fn a_group_that_someone_else_froze_is_never_written_to() {
+    for case in ["frozen", "freezing", "thawing", "unreadable", "later"] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], case == "frozen");
+        let control = group.join("cgroup.freeze");
+        let events = group.join("cgroup.events");
+        match case {
+            "freezing" => fs::write(&control, "1\n").unwrap(),
+            "thawing" => fs::write(&events, "populated 1\nfrozen 1\n").unwrap(),
+            "unreadable" => fs::remove_file(&events).unwrap(),
+            _ => {}
+        }
+        let phone = f.env.device_dir("phone");
+        let runner = MockRunner::new(Some(f.env.proc_root.join("bin/x86sim")), move |_| {
+            ok_json(inventory(&phone, "running"))
+        });
+        let recorded = Arc::new(AtomicBool::new(false));
+        let (record, seen) = (f.record_path(), recorded.clone());
+        let (freeze, frozen) = (control.clone(), events.clone());
+        *runner.on_which.lock().unwrap() = Some(Box::new(move || {
+            // Simbox has written its record, and has not frozen the group yet.
+            if record.exists() {
+                seen.store(true, Ordering::SeqCst);
+                if case == "later" {
+                    fs::write(&freeze, "1\n").unwrap();
+                    fs::write(&frozen, "populated 1\nfrozen 1\n").unwrap();
+                }
+            }
+        }));
+        let mut config = f.env.base_config(runner, f.signaler.clone(), true);
+        config.x86sim_binary = None;
+        let driver = X86SimDriver::with_config(config);
+        let untouched = std::time::SystemTime::UNIX_EPOCH;
+        let file = fs::OpenOptions::new().write(true).open(&control).unwrap();
+        file.set_modified(untouched).unwrap();
+        let err = driver
+            .teardown(&f.teardown(TeardownMode::Freeze))
+            .unwrap_err();
+        assert!(!err.ownership_unconfirmed, "{case}: {err}");
+        assert!(!f.record_path().exists(), "{case}");
+        // A group that was frozen from the start is never recorded as Simbox's.
+        assert_eq!(recorded.load(Ordering::SeqCst), case == "later", "{case}");
+        if case != "unreadable" {
+            assert_eq!(err.code, DriverErrorCode::QuiescenceFailed, "{case}: {err}");
+            assert!(err.message.contains("did not freeze it"), "{case}: {err}");
+        }
+        if case == "later" {
+            assert_eq!(fs::read_to_string(&control).unwrap(), "1\n");
+        } else {
+            let modified = fs::metadata(&control).unwrap().modified().unwrap();
+            assert_eq!(modified, untouched, "{case}");
+        }
+    }
 }
 
 #[test]
@@ -2505,9 +2567,10 @@ fn verified_record_allows_frozen_inventory_to_reuse_quiescence() {
     for cgroup in [false, true] {
         let f = Fixture::new("running");
         f.add_process();
-        if cgroup {
-            setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
-        }
+        let _controller = cgroup.then(|| {
+            let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], false);
+            FakeCgroupController::spawn(group, Duration::ZERO)
+        });
         let freeze = f.teardown(TeardownMode::Freeze);
         let frozen = f.driver.teardown(&freeze).unwrap();
         assert_eq!(frozen.transition, LifecycleTransition::Frozen);
@@ -2515,8 +2578,9 @@ fn verified_record_allows_frozen_inventory_to_reuse_quiescence() {
         let record = f.record();
         assert_eq!(record["frozen"], true);
         assert_eq!(record["ownership_unconfirmed"], false);
-        let runner = MockRunner::new(Some("/mock/x86sim".into()), |_| {
-            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"frozen"}]}))
+        let phone = f.env.device_dir("phone");
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
+            ok_json(inventory(&phone, "frozen"))
         });
         let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), true));
         let signals = f.signaler.recorded();
@@ -2659,15 +2723,10 @@ fn only_verified_roots_and_unmarked_descendants_receive_signals() {
         "",
     );
     write_fake_proc(proc, 46003, 'S', 125, &format!("du\0{UUID_A}"), "");
-    // Even a spoofed argv[0] and explicit metadata cannot substitute for exe.
+    // Even a spoofed argv[0] cannot substitute for exe.
     fs::write(
         proc.join("46003/cmdline"),
         format!("x86sim\0--uuid={UUID_A}"),
-    )
-    .unwrap();
-    fs::write(
-        proc.join("46003/environ"),
-        format!("X86SIM_DEVICE_UUID={UUID_A}"),
     )
     .unwrap();
     for (pid, parent) in [(46004, 46001), (46005, 46004)] {
@@ -2733,10 +2792,7 @@ fn thaw_refuses_changed_members_replaced_missing_or_nested_cgroups() {
     for change in ["members", "replacement", "missing", "nested", "exited"] {
         let f = Fixture::new("running");
         f.add_process();
-        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
-        f.driver
-            .teardown(&f.teardown(TeardownMode::Freeze))
-            .unwrap();
+        let group = f.freeze_group(&[46001]);
         match change {
             "members" => {
                 write_fake_proc(
@@ -2786,8 +2842,9 @@ fn thaw_keeps_recovery_until_inventory_confirms_running_device() {
     f.driver
         .teardown(&f.teardown(TeardownMode::Freeze))
         .unwrap();
-    let runner = MockRunner::new(Some("/mock/x86sim".into()), |_| {
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"stopped"}]}))
+    let phone = f.env.device_dir("phone");
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
+        ok_json(inventory(&phone, "stopped"))
     });
     let driver =
         X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), true));
@@ -2818,8 +2875,14 @@ fn thaw_keeps_recovery_until_inventory_confirms_running_device() {
 #[test]
 fn conflicting_sibling_claims_block_selection_and_teardown_confirmation() {
     let f = Fixture::new("running");
-    let target = json!({"name":"phone","uuid":UUID_A,"state":"running"});
-    let sibling = json!({"name":"other","uuid":UUID_B,"udid":UUID_A,"state":"stopped"});
+    let target = phone_row(&f.env.device_dir("phone"), "running");
+    let other = f.env.device_dir("other");
+    fs::write(
+        other.join("sim.env"),
+        format!("SIMULATOR_UDID={UUID_B}\nSIMULATOR_UDID={UUID_A}\n"),
+    )
+    .unwrap();
+    let sibling = phone_row(&other, "stopped");
     let inventory = json!({"schema":1,"phones":[target,sibling]});
     let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
         ok_json(inventory.clone())
@@ -2894,6 +2957,7 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
     let stat = fs::read_to_string(&path).unwrap();
     fs::write(&path, stat.replace(") R 1 ", ") R 46001 ")).unwrap();
     let signaler = f.signaler.begin_reparenting();
+    let phone = f.env.device_dir("phone");
     let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         if spec.args[0] == "stop" {
             fs::remove_dir_all(proc.join("46001")).unwrap();
@@ -2906,7 +2970,7 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
         } else {
             "stopped"
         };
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":state}]}))
+        ok_json(inventory(&phone, state))
     });
     let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
     let outcome = driver.teardown(&f.teardown(TeardownMode::Stop)).unwrap();
@@ -2926,10 +2990,7 @@ fn teardown_recovers_only_a_matching_completed_cgroup_thaw() {
     for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
         let f = Fixture::new("running");
         f.add_process();
-        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
-        f.driver
-            .teardown(&f.teardown(TeardownMode::Freeze))
-            .unwrap();
+        let group = f.freeze_group(&[46001]);
         fs::write(group.join("cgroup.events"), "frozen 0\n").unwrap();
         // No second write is needed for a completed thaw.
         fs::remove_file(group.join("cgroup.freeze")).unwrap();
@@ -3060,15 +3121,23 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
             let proc = f.env.proc_root.clone();
             add_worker(&proc, 46001, 46002);
             let signaler = f.signaler.begin_reparenting();
+            let phone = f.env.device_dir("phone");
             let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
                 if spec.args[1] == "list" {
-                    return ok_json(
-                        json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
-                    );
+                    return ok_json(inventory(&phone, "running"));
                 }
                 match mode {
-                    TeardownMode::Stop => assert_eq!(spec.args, ["stop", "phone"]),
-                    _ => assert_eq!(spec.args, ["device", "delete", "--stop", "phone", "--json"]),
+                    TeardownMode::Stop => assert_eq!(spec.args, ["stop", phone.to_str().unwrap()]),
+                    _ => assert_eq!(
+                        spec.args,
+                        [
+                            "device",
+                            "delete",
+                            "--stop",
+                            phone.to_str().unwrap(),
+                            "--json"
+                        ]
+                    ),
                 }
                 signaler.deny_pin.store(true, Ordering::SeqCst);
                 fs::remove_dir_all(proc.join("46001")).unwrap();
@@ -3126,6 +3195,7 @@ fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
         add_worker(&proc, 46001, 46003);
         f.signaler.deny_kill.store(46002, Ordering::SeqCst);
         let signaler = f.signaler.begin_reparenting();
+        let phone = f.env.device_dir("phone");
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args[1] != "list" {
                 fs::remove_dir_all(proc.join("46001")).unwrap();
@@ -3142,7 +3212,7 @@ fn failed_teardown_keeps_evidence_for_survivors_and_still_kills_other_pins() {
             } else {
                 "stopped"
             };
-            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":state}]}))
+            ok_json(inventory(&phone, state))
         });
         let driver =
             X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
@@ -3182,11 +3252,10 @@ fn cancelled_pinned_teardown_propagates_to_worker_and_reaps_cohort() {
     let proc = f.env.proc_root.clone();
     let flag = Arc::new(AtomicBool::new(false));
     let cancel = flag.clone();
+    let phone = f.env.device_dir("phone");
     let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         if spec.args[1] == "list" {
-            return ok_json(
-                json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
-            );
+            return ok_json(inventory(&phone, "running"));
         }
         assert!(!cancellation::is_cancelled());
         cancel.store(true, Ordering::Relaxed);
@@ -3220,14 +3289,13 @@ fn teardown_unblocks_a_command_waiting_for_a_stopped_root() {
         let f = Fixture::new("running");
         f.add_process();
         let proc = f.env.proc_root.clone();
+        let phone = f.env.device_dir("phone");
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args[1] == "list" {
                 return if proc.join("46001").exists() {
-                    ok_json(
-                        json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
-                    )
+                    ok_json(inventory(&phone, "running"))
                 } else {
-                    ok_json(json!({"schema":1,"phones":[]}))
+                    ok_json(after_teardown(&phone, mode))
                 };
             }
             let until = Instant::now() + spec.timeout;
@@ -3237,6 +3305,7 @@ fn teardown_unblocks_a_command_waiting_for_a_stopped_root() {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
+            finish_teardown(&phone, mode);
             ok_text("stopped")
         });
         let driver =
@@ -3265,22 +3334,19 @@ fn interrupted_teardown_blocks_clearance_until_reparented_worker_exits() {
         let path = proc.join("46002/stat");
         let stat = fs::read_to_string(&path).unwrap();
         fs::write(&path, stat.replace(") R 1 ", ") R 46001 ")).unwrap();
+        let phone = f.env.device_dir("phone");
+        let phone_folder = json!(phone);
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args.get(1).map(String::as_str) != Some("list") {
                 fs::remove_dir_all(proc.join("46001")).unwrap();
                 fs::write(&path, &stat).unwrap();
+                finish_teardown(&phone, mode);
                 panic_any("interrupted after root exit");
             }
             if proc.join("46001").exists() {
-                ok_json(
-                    json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
-                )
-            } else if mode == TeardownMode::Stop {
-                ok_json(
-                    json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"stopped"}]}),
-                )
+                ok_json(inventory(&phone, "running"))
             } else {
-                ok_json(json!({"schema":1,"phones":[]}))
+                ok_json(after_teardown(&phone, mode))
             }
         });
         let new_driver = || {
@@ -3301,7 +3367,7 @@ fn interrupted_teardown_blocks_clearance_until_reparented_worker_exits() {
         let record: serde_json::Value =
             serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
         assert_eq!(record["uuid"], UUID_A);
-        assert_eq!(record["device_dir"], json!(f.env.device_dir("phone")));
+        assert_eq!(record["device_dir"], phone_folder);
         assert_eq!(
             record["pids"],
             json!([
@@ -3364,10 +3430,7 @@ fn damaged_or_misbound_teardown_record_cannot_authorize_clearance() {
 fn thaw_accepts_a_worker_fork_and_matching_retry_after_exit() {
     let f = Fixture::new("running");
     f.add_process();
-    let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
-    f.driver
-        .teardown(&f.teardown(TeardownMode::Freeze))
-        .unwrap();
+    let group = f.freeze_group(&[46001]);
 
     // Acknowledge the thaw only after the new worker is visible to both
     // procfs and cgroup.procs. Keep the acknowledgement on disk for retry.
@@ -3391,10 +3454,7 @@ fn thaw_accepts_a_worker_fork_and_matching_retry_after_exit() {
 
     // Simulate a crash after the kernel completed a second thaw. The worker
     // has since exited and replaying the control write is impossible.
-    setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001, 46002], true);
-    f.driver
-        .teardown(&f.teardown(TeardownMode::Freeze))
-        .unwrap();
+    f.freeze_group(&[46001, 46002]);
     fs::remove_dir_all(f.env.proc_root.join("46002")).unwrap();
     fs::write(group.join("cgroup.procs"), "46001\n").unwrap();
     fs::write(group.join("cgroup.events"), "frozen 0\n").unwrap();
@@ -3419,6 +3479,7 @@ fn teardown_stops_a_late_fork_before_journaling_and_dispatch() {
         f.signaler.fork_before_stop.store(true, Ordering::SeqCst);
         let proc = f.env.proc_root.clone();
         let journal = f.record_path().with_extension("stopping");
+        let phone = f.env.device_dir("phone");
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args[1] != "list" {
                 for pid in [46001, 46002] {
@@ -3435,12 +3496,13 @@ fn teardown_stops_a_late_fork_before_journaling_and_dispatch() {
                 let child = proc.join("46002/stat");
                 let stat = fs::read_to_string(&child).unwrap();
                 fs::write(child, stat.replace(") T 46001 ", ") T 1 ")).unwrap();
+                finish_teardown(&phone, mode);
                 return ok_text("stopped");
             }
             if !proc.join("46001").exists() {
-                return ok_json(json!({"schema":1, "phones":[]}));
+                return ok_json(after_teardown(&phone, mode));
             }
-            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+            ok_json(inventory(&phone, "running"))
         });
         let driver =
             X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
@@ -3461,17 +3523,19 @@ fn teardown_stops_a_late_fork_before_journaling_and_dispatch() {
 fn boot_without_expected_identity_rejects_replacement_after_start() {
     let f = Fixture::new("stopped");
     let started = AtomicBool::new(false);
+    let phone = f.env.device_dir("phone");
     let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         if spec.args[0] == "start" {
+            set_uuid(&phone, UUID_B);
             started.store(true, Ordering::SeqCst);
             return ok_text("started");
         }
-        let (uuid, state) = if started.load(Ordering::SeqCst) {
-            (UUID_B, "running")
+        let state = if started.load(Ordering::SeqCst) {
+            "running"
         } else {
-            (UUID_A, "stopped")
+            "stopped"
         };
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":uuid,"state":state}]}))
+        ok_json(inventory(&phone, state))
     });
     let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
     let mut req = f.boot();
@@ -3486,6 +3550,7 @@ fn boot_marks_expired_deadline_and_failed_journal_scan_after_start_unconfirmed()
     for expire in [true, false] {
         let f = Fixture::new("stopped");
         let dir = f.env.simbox_home.join("x86sim/freeze");
+        let phone = f.env.device_dir("phone");
         let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
             if spec.args[0] == "start" {
                 if expire {
@@ -3497,7 +3562,7 @@ fn boot_marks_expired_deadline_and_failed_journal_scan_after_start_unconfirmed()
                 return ok_text("started");
             }
             let state = if dir.is_dir() { "stopped" } else { "running" };
-            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":state}]}))
+            ok_json(inventory(&phone, state))
         });
         let driver =
             X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
@@ -3906,11 +3971,12 @@ fn expected_bundle_id_requires_a_verifiable_string_before_install() {
     let f = Fixture::new("stopped");
     let app = f.env.simbox_home.join("Demo.app");
     fs::create_dir(&app).unwrap();
-    let runner = MockRunner::new(Some("/mock/x86sim".into()), |spec| {
+    let phone = f.env.device_dir("phone");
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         if spec.args[0] == "--phone" {
             return ok_text("installed");
         }
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"stopped"}]}))
+        ok_json(inventory(&phone, "stopped"))
     });
     let driver =
         X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
@@ -3986,10 +4052,7 @@ fn matching_thaw_intent_accepts_a_new_verified_tree_without_claiming_ownership()
     for pending in [false, true] {
         let f = Fixture::new("running");
         f.add_process();
-        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
-        f.driver
-            .teardown(&f.teardown(TeardownMode::Freeze))
-            .unwrap();
+        let group = f.freeze_group(&[46001]);
         if pending {
             let mut record = f.record();
             record["frozen"] = json!(false);
@@ -4034,9 +4097,10 @@ fn teardown_does_not_dispatch_when_workers_cannot_be_stopped() {
     let f = Fixture::new("running");
     f.add_process();
     f.signaler.honor_stop.store(false, Ordering::SeqCst);
-    let runner = MockRunner::new(Some("/mock/x86sim".into()), |spec| {
+    let phone = f.env.device_dir("phone");
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
         assert_eq!(spec.args[1], "list");
-        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+        ok_json(inventory(&phone, "running"))
     });
     let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
     let mut req = f.teardown(TeardownMode::Stop);
@@ -4048,4 +4112,1312 @@ fn teardown_does_not_dispatch_when_workers_cannot_be_stopped() {
         [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
     );
     assert!(!f.record_path().exists() && !f.record_path().with_extension("stopping").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Finding and identifying phones as x86Sim 0.18.0 lays them out
+// ---------------------------------------------------------------------------
+
+/// A driver whose x86Sim lists exactly `rows`. Every other command succeeds.
+fn listing(f: &Fixture, rows: Vec<serde_json::Value>) -> (Arc<MockRunner>, X86SimDriver) {
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+        if spec.args == ["device", "list", "--json"] {
+            return ok_json(json!({"schema":1,"phones":rows}));
+        }
+        ok_text("ok")
+    });
+    let driver =
+        X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
+    (runner, driver)
+}
+
+fn only_listed(runner: &MockRunner) -> bool {
+    runner
+        .calls()
+        .iter()
+        .all(|args| args[..] == ["device", "list", "--json"])
+}
+
+#[test]
+fn a_phone_is_found_by_its_folder_and_sim_env() {
+    let upper = UUID_A.to_uppercase();
+    for sim_env in [
+        format!("SIMULATOR_UDID={UUID_A}\n"),
+        format!("SIMULATOR_UDID={upper}\n"),
+        format!("OTHER=1\nSIMULATOR_UDID={UUID_A}\nSIMULATOR_UDID={UUID_A}\n"),
+    ] {
+        let f = Fixture::new("stopped");
+        let phone = f.env.device_dir("phone");
+        fs::write(phone.join("sim.env"), &sim_env).unwrap();
+        let mut row = phone_row(&phone, "stopped");
+        // x86Sim allows a space in the name. Simbox then uses the folder name.
+        row["name"] = json!("My phone");
+        let (_, driver) = listing(&f, vec![row]);
+        let found = driver.list_devices(deadline()).unwrap();
+        assert_eq!(found.len(), 1, "{sim_env}");
+        assert_eq!(
+            found[0].identity,
+            DeviceIdentity::X86Sim {
+                device_name: seg("device-a64-phone"),
+                uuid: UUID_A.into(),
+                device_dir: phone,
+            }
+        );
+        assert_eq!(found[0].state, "stopped");
+        assert_eq!(found[0].runtime.as_deref(), Some("iOS 27.2"));
+        assert!(!found[0].ownership_unconfirmed);
+    }
+}
+
+#[test]
+fn a_phone_that_does_not_check_out_is_never_acted_on() {
+    type Break = fn(&Path, &mut serde_json::Value);
+    let mismatch = DriverErrorCode::IdentityMismatch;
+    let cases: [(&str, DriverErrorCode, Break); 16] = [
+        ("no folder given", mismatch, |_, row| {
+            row.as_object_mut().unwrap().remove("path");
+        }),
+        ("folder outside var", mismatch, |dir, row| {
+            let outside = dir.join("../../device-a64-phone");
+            fs::create_dir_all(&outside).unwrap();
+            let outside = outside.canonicalize().unwrap();
+            set_uuid(&outside, UUID_A);
+            row["path"] = json!(outside);
+        }),
+        ("folder below another phone", mismatch, |dir, row| {
+            let nested = dir.join("device-a64-phone");
+            fs::create_dir_all(&nested).unwrap();
+            set_uuid(&nested, UUID_A);
+            row["path"] = json!(nested);
+        }),
+        ("folder not named as a phone", mismatch, |dir, row| {
+            let other = dir.with_file_name("phone");
+            fs::create_dir_all(&other).unwrap();
+            set_uuid(&other, UUID_A);
+            row["path"] = json!(other);
+            row["id"] = json!("phone");
+        }),
+        ("folder is a link", mismatch, |dir, _| {
+            let real = dir.with_file_name("device-a64-real");
+            fs::rename(dir, &real).unwrap();
+            symlink(real, dir).unwrap();
+        }),
+        ("id names another folder", mismatch, |_, row| {
+            row["id"] = json!("device-a64-other");
+        }),
+        ("no sim.env", mismatch, |dir, _| {
+            fs::remove_file(dir.join("sim.env")).unwrap();
+        }),
+        ("sim.env is a link", mismatch, |dir, _| {
+            let real = dir.join("real.env");
+            fs::rename(dir.join("sim.env"), &real).unwrap();
+            symlink(real, dir.join("sim.env")).unwrap();
+        }),
+        ("sim.env has no UUID", mismatch, |dir, _| {
+            fs::write(dir.join("sim.env"), "HOME=/var/mobile\n").unwrap();
+        }),
+        ("only the list has a UUID", mismatch, |dir, row| {
+            fs::write(dir.join("sim.env"), "HOME=/var/mobile\n").unwrap();
+            row["uuid"] = json!(UUID_A);
+        }),
+        ("sim.env has a broken UUID", mismatch, |dir, _| {
+            set_uuid(dir, "not-a-uuid");
+        }),
+        ("spaces around the UUID", mismatch, |dir, _| {
+            set_uuid(dir, &format!(" {UUID_A} "));
+        }),
+        ("quoted UUID", mismatch, |dir, _| {
+            set_uuid(dir, &format!("\"{UUID_A}\""));
+        }),
+        ("exported UUID", mismatch, |dir, _| {
+            let line = format!("export SIMULATOR_UDID={UUID_A}\n");
+            fs::write(dir.join("sim.env"), line).unwrap();
+        }),
+        ("sim.env is not text", mismatch, |dir, _| {
+            let mut line = format!("SIMULATOR_UDID={UUID_A}\nNAME=").into_bytes();
+            line.push(0xff);
+            fs::write(dir.join("sim.env"), line).unwrap();
+        }),
+        (
+            "sim.env has two UUIDs",
+            DriverErrorCode::IdentityAmbiguous,
+            |dir, _| {
+                let both = format!("SIMULATOR_UDID={UUID_A}\nSIMULATOR_UDID={UUID_B}\n");
+                fs::write(dir.join("sim.env"), both).unwrap();
+            },
+        ),
+    ];
+    for (case, code, break_it) in cases {
+        let f = Fixture::new("stopped");
+        let phone = f.env.device_dir("phone");
+        let mut row = phone_row(&phone, "stopped");
+        break_it(&phone, &mut row);
+        let (runner, driver) = listing(&f, vec![row]);
+        assert!(
+            driver.list_devices(deadline()).unwrap().is_empty(),
+            "{case}"
+        );
+        let mut boot = f.boot();
+        boot.selector.expected_identity = None;
+        let err = driver.boot(&boot).unwrap_err();
+        assert_eq!(err.code, code, "{case}: {err}");
+        assert!(driver.boot(&f.boot()).is_err(), "{case}");
+        for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+            assert!(driver.teardown(&f.teardown(mode)).is_err(), "{case}");
+        }
+        assert!(only_listed(&runner), "{case}: {:?}", runner.calls());
+    }
+}
+
+#[test]
+fn every_command_names_the_phone_by_its_folder() {
+    let f = Fixture::new("stopped");
+    let phone = f.env.device_dir("phone");
+    let folder = phone.to_str().unwrap().to_owned();
+    let created = AtomicBool::new(false);
+    let started = AtomicBool::new(false);
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+        match (spec.args[0].as_str(), spec.args[1].as_str()) {
+            ("device", "list") if !created.load(Ordering::SeqCst) => {
+                ok_json(json!({"schema":1,"phones":[]}))
+            }
+            ("device", "list") if started.load(Ordering::SeqCst) => {
+                ok_json(inventory(&phone, "running"))
+            }
+            ("device", "list") => ok_json(inventory(&phone, "stopped")),
+            (command, _) => {
+                created.store(true, Ordering::SeqCst);
+                started.fetch_or(command == "start", Ordering::SeqCst);
+                ok_text("ok")
+            }
+        }
+    });
+    let driver =
+        X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
+    let mut boot = f.boot();
+    boot.selector.expected_identity = None;
+    boot.preset = Some("iPhone 17 Pro".into());
+    boot.gpu_mode = Some("cpu".into());
+    assert_eq!(
+        driver.boot(&boot).unwrap().identity,
+        f.request.selector.expected_identity.clone().unwrap()
+    );
+    let app = f.env.simbox_home.join("Demo.app");
+    fs::create_dir(&app).unwrap();
+    driver
+        .install_app(&f.request.selector, &app, None, TIMEOUT)
+        .unwrap();
+    let mut calls = runner.calls();
+    calls.retain(|args| args[1] != "list");
+    let app = app.canonicalize().unwrap();
+    assert_eq!(
+        calls,
+        [
+            vec!["device", "create", "--model", "iPhone 17 Pro", "phone"],
+            vec!["--phone", &folder, "gpu", "set", "cpu"],
+            vec!["start", &folder],
+            vec!["--phone", &folder, "install", app.to_str().unwrap()],
+        ]
+    );
+}
+
+#[test]
+fn teardown_needs_the_folder_and_the_uuid_to_match() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let phone = f.env.device_dir("phone");
+    let other = f.env.device_dir("other");
+    set_uuid(&other, UUID_B);
+    let rows = vec![phone_row(&phone, "running"), phone_row(&other, "running")];
+    let (runner, driver) = listing(&f, rows);
+    let request = |uuid: &str, device_dir: &Path, mode| {
+        let mut request = f.teardown(mode);
+        request.selector.expected_identity = Some(DeviceIdentity::X86Sim {
+            device_name: seg("phone"),
+            uuid: uuid.into(),
+            device_dir: device_dir.into(),
+        });
+        request
+    };
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        for (uuid, dir) in [(UUID_A, &other), (UUID_B, &phone), (UUID_B, &other)] {
+            let err = driver.teardown(&request(uuid, dir, mode)).unwrap_err();
+            assert_eq!(err.code, DriverErrorCode::IdentityMismatch, "{uuid}");
+        }
+        assert!(only_listed(&runner) && f.signaler.recorded().is_empty());
+    }
+
+    // The folder gets a new UUID after the phone was found and before it stops.
+    *f.signaler.on_stop.lock().unwrap() = Some(Box::new(move || set_uuid(&phone, UUID_B)));
+    let err = driver
+        .teardown(&f.teardown(TeardownMode::Stop))
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch, "{err}");
+    assert!(only_listed(&runner));
+    assert_eq!(
+        f.signaler.recorded(),
+        [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
+    );
+}
+
+#[test]
+fn capture_and_restore_refuse_a_phone_without_app_state_and_change_nothing() {
+    let f = Fixture::new("stopped");
+    let restore = f.restore_request();
+    let phone = f.env.device_dir("phone");
+    fs::remove_dir_all(phone.join("app-state")).unwrap();
+    // What a real phone has instead.
+    let apps = phone.join("data/Containers/Data/Application");
+    fs::create_dir_all(&apps).unwrap();
+    fs::write(apps.join("save"), "kept").unwrap();
+    let contents = || {
+        let mut names: Vec<_> = fs::read_dir(&phone)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        (names, fs::metadata(&phone).unwrap().mtime_nsec())
+    };
+    let before = contents();
+    for err in [
+        f.driver.capture(&f.store, &f.request).unwrap_err(),
+        f.driver.restore(&f.store, &restore).unwrap_err(),
+    ] {
+        assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{err}");
+        assert!(err.message.contains("not supported yet"), "{err}");
+        assert!(err.message.contains("no app data was changed"), "{err}");
+        assert!(!err.ownership_unconfirmed);
+    }
+    assert_eq!(contents(), before);
+    assert_eq!(fs::read_to_string(apps.join("save")).unwrap(), "kept");
+}
+
+/// Adds a process of the phone that is not x86Sim's own program.
+fn add_guest(f: &Fixture, pid: u32, cmdline: &str, environ: &str) {
+    fs::write(f.env.proc_root.join("bin/mldr"), "loader").unwrap();
+    write_fake_proc(&f.env.proc_root, pid, 'S', 777, "mldr", environ);
+    fs::write(
+        f.env.proc_root.join(format!("{pid}/cmdline")),
+        cmdline.as_bytes(),
+    )
+    .unwrap();
+}
+
+/// The command line of a phone's first process.
+fn launchd_sim(phone: &Path) -> String {
+    format!(
+        "launchd_sim\0/Volumes/SystemRoot{}/data/var/run/launchd_bootstrap.plist\0",
+        phone.display()
+    )
+}
+
+/// The command line of one of x86Sim's host helpers.
+fn helper(socket: &str) -> String {
+    format!("x86sim-ctl\0ctl\0simaudio\0{socket}\0")
+}
+
+/// Where x86Sim 0.18.0 puts the sockets of the phone with this state folder.
+fn socket_dir(state: &Path) -> String {
+    let mut hash = 2_166_136_261_u32;
+    for byte in state.to_str().unwrap().bytes() {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
+    }
+    format!("x86sim-st-{hash:08x}")
+}
+
+#[test]
+fn a_phone_with_processes_that_cannot_be_verified_is_never_partly_frozen() {
+    let scope = |pid: u32| format!("0::/user.slice/x86sim.slice/x86sim-{pid}.scope\n");
+    for case in [
+        "uuid",
+        "folder",
+        "prefix",
+        "server",
+        "scope",
+        "first",
+        "state",
+        "helper",
+        "socket",
+        "large",
+        "relative",
+        "relative state",
+        "relative helper",
+        "default state",
+        "default prefix",
+        "default socket",
+    ] {
+        for grouped in [false, true] {
+            let f = Fixture::new("running");
+            f.add_process();
+            let phone = f.env.device_dir("phone");
+            let state = phone.with_file_name("run-a64-phone");
+            let default = phone.with_file_name("run-a64");
+            if case.starts_with("default") {
+                fs::create_dir(&default).unwrap();
+                fs::write(default.join("device"), format!("{}\n", phone.display())).unwrap();
+            }
+            let (cmdline, environ) = match case {
+                "relative" => ("sh".into(), "A64_DEVICE=device-a64-phone".to_owned()),
+                "relative state" => ("sh".into(), "A64_STATE=run-a64-phone".to_owned()),
+                "relative helper" => (helper("run-a64-phone/simaudio.sock"), String::new()),
+                "default state" => ("sh".into(), format!("A64_STATE={}", default.display())),
+                "default prefix" => ("sh".into(), "DPREFIX=/scratch/a64prefix".to_owned()),
+                "default socket" => (
+                    helper(&format!("/run/{}/simcam.sock", socket_dir(&default))),
+                    String::new(),
+                ),
+                "uuid" => ("SpringBoard".into(), format!("SIMULATOR_UDID={UUID_A}")),
+                "folder" => ("sh".into(), format!("A64_DEVICE={}", phone.display())),
+                "prefix" => (
+                    "launchd".into(),
+                    "DPREFIX=/scratch/a64prefix-phone".to_owned(),
+                ),
+                "server" => (
+                    "darlingserver\0/scratch/a64prefix-phone\0".to_owned(),
+                    String::new(),
+                ),
+                "first" => (launchd_sim(&phone), String::new()),
+                "state" => (
+                    "x86sim-ctl\0ctl\0jetsam\0".into(),
+                    format!("X86SIM_STATE={}", state.display()),
+                ),
+                "helper" => (
+                    helper(&state.join("simaudio.sock").display().to_string()),
+                    String::new(),
+                ),
+                "socket" => (
+                    helper(&format!(
+                        "/run/user/1000/{}/simcam.sock",
+                        socket_dir(&state)
+                    )),
+                    String::new(),
+                ),
+                "large" => (
+                    "app".into(),
+                    format!("PAD={}\0SIMULATOR_UDID={UUID_A}", "x".repeat(100_000)),
+                ),
+                _ => ("helper".into(), String::new()),
+            };
+            add_guest(&f, 46009, &cmdline, &environ);
+            symlink(phone.parent().unwrap(), f.env.proc_root.join("46009/cwd")).unwrap();
+            if case == "scope" {
+                for pid in [46001, 46009] {
+                    let file = f.env.proc_root.join(format!("{pid}/cgroup"));
+                    fs::write(file, scope(500)).unwrap();
+                }
+            }
+            let group = grouped.then(|| setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], false));
+            for err in [
+                f.driver
+                    .teardown(&f.teardown(TeardownMode::Freeze))
+                    .unwrap_err(),
+                f.driver.capture(&f.store, &f.request).unwrap_err(),
+                f.driver
+                    .teardown(&f.teardown(TeardownMode::Stop))
+                    .unwrap_err(),
+            ] {
+                assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{case}");
+                assert!(err.message.contains("46009"), "{case}: {err}");
+                assert!(!err.ownership_unconfirmed, "{case}: {err}");
+            }
+            assert!(f.signaler.recorded().is_empty(), "{case}");
+            assert!(!f.record_path().exists(), "{case}");
+            if let Some(group) = group {
+                let control = fs::read_to_string(group.join("cgroup.freeze")).unwrap();
+                assert_eq!(control, "0\n", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn another_phones_processes_do_not_block_a_freeze() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let other = f.env.device_dir("other");
+    add_guest(&f, 46011, "app", &format!("SIMULATOR_UDID={UUID_B}"));
+    add_guest(&f, 46012, "app", &format!("A64_DEVICE={}", other.display()));
+    add_guest(&f, 46013, "app", "DPREFIX=/scratch/a64prefix-phone2");
+    add_guest(&f, 46014, "darlingserver\0/scratch/a64prefix", "");
+    let state = other.with_file_name("run-a64-other");
+    add_guest(&f, 46015, &launchd_sim(&other), "");
+    add_guest(
+        &f,
+        46016,
+        &helper(&format!("/run/{}/a", socket_dir(&state))),
+        "",
+    );
+    add_guest(
+        &f,
+        46017,
+        "app",
+        &format!("X86SIM_STATE={}", state.display()),
+    );
+    // The default phone's places, last used by the default phone.
+    let default = other.with_file_name("run-a64");
+    fs::create_dir(&default).unwrap();
+    let main = other.with_file_name("device-a64");
+    fs::write(default.join("device"), main.to_str().unwrap()).unwrap();
+    add_guest(
+        &f,
+        46018,
+        "app",
+        &format!("X86SIM_STATE={}", default.display()),
+    );
+    // The same relative folder, seen from somewhere else and from nowhere known.
+    for pid in [46019, 46020] {
+        add_guest(&f, pid, "app", "A64_DEVICE=device-a64-phone");
+    }
+    symlink(&f.env.simbox_home, f.env.proc_root.join("46019/cwd")).unwrap();
+    let out = f
+        .driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap();
+    assert_eq!(out.transition, LifecycleTransition::Frozen);
+    assert_eq!(f.signaler.recorded(), [(46001, ProcessSignal::Stop)]);
+}
+
+#[test]
+fn a_process_that_appears_during_a_freeze_undoes_it() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let proc = f.env.proc_root.clone();
+    *f.signaler.on_stop.lock().unwrap() = Some(Box::new(move || {
+        let environ = format!("SIMULATOR_UDID={UUID_A}");
+        write_fake_proc(&proc, 46009, 'S', 777, "worker", &environ);
+    }));
+    let err = f
+        .driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{err}");
+    assert_eq!(
+        f.signaler.recorded(),
+        [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
+    );
+    assert!(!f.record_path().exists());
+}
+
+#[test]
+fn a_stopped_phone_with_leftover_processes_is_not_reported_clear() {
+    for state in ["stopped", "absent"] {
+        let f = Fixture::new(state);
+        add_guest(&f, 46009, "app", &format!("SIMULATOR_UDID={UUID_A}"));
+        let observe = || {
+            f.driver
+                .observe_lease_state(
+                    &f.request.selector,
+                    &seg("slot"),
+                    MonotonicGen::ZERO,
+                    deadline(),
+                )
+                .unwrap()
+                .observation
+        };
+        let stop = || {
+            f.driver
+                .teardown(&f.teardown(TeardownMode::Stop))
+                .unwrap()
+                .observation
+        };
+        assert_eq!(
+            (observe(), stop()),
+            (Observation::Unknown, Observation::Unknown)
+        );
+        fs::remove_dir_all(f.env.proc_root.join("46009")).unwrap();
+        let clear = Observation::AllEffectsCleared;
+        assert_eq!((observe(), stop()), (clear, clear), "{state}");
+    }
+}
+
+#[test]
+fn a_refused_stop_leaves_a_paused_phone_paused() {
+    for grouped in [false, true] {
+        for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+            let f = Fixture::new("running");
+            f.add_process();
+            let group = grouped.then(|| f.freeze_group(&[46001]));
+            if !grouped {
+                f.driver
+                    .teardown(&f.teardown(TeardownMode::Freeze))
+                    .unwrap();
+            }
+            let (record, signals) = (f.record(), f.signaler.recorded());
+            add_guest(&f, 46009, "app", &format!("SIMULATOR_UDID={UUID_A}"));
+            let err = f.driver.teardown(&f.teardown(mode)).unwrap_err();
+            assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{err}");
+            assert_eq!(f.record(), record);
+            assert_eq!(f.signaler.recorded(), signals);
+            if let Some(group) = group {
+                let control = fs::read_to_string(group.join("cgroup.freeze")).unwrap();
+                assert_eq!(control.trim(), "1");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_phone_paused_by_x86sim_is_not_running_and_is_left_alone() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let mut row = phone_row(&f.env.device_dir("phone"), "running");
+    row["paused"] = json!(true);
+    let (runner, driver) = listing(&f, vec![row]);
+    let found = driver.list_devices(deadline()).unwrap();
+    assert_eq!(found[0].state, "frozen");
+    assert!(found[0].ownership_unconfirmed);
+    let slot = seg("slot");
+    let seen = driver
+        .observe_lease_state(&f.request.selector, &slot, MonotonicGen::ZERO, deadline())
+        .unwrap();
+    assert_eq!(seen.observation, Observation::Unknown);
+    let mut errors = vec![
+        driver.boot(&f.boot()).unwrap_err(),
+        driver.capture(&f.store, &f.request).unwrap_err(),
+    ];
+    for mode in [
+        TeardownMode::Freeze,
+        TeardownMode::Stop,
+        TeardownMode::DestroyDisposable,
+    ] {
+        errors.push(driver.teardown(&f.teardown(mode)).unwrap_err());
+    }
+    for err in errors {
+        assert_eq!(err.code, DriverErrorCode::QuiescenceFailed, "{err}");
+        assert!(err.message.contains("Simbox did not pause it"), "{err}");
+    }
+    assert!(only_listed(&runner) && f.signaler.recorded().is_empty());
+}
+
+#[test]
+fn x86sims_own_pause_is_left_alone_even_next_to_a_simbox_pause() {
+    for grouped in [false, true] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let group = grouped.then(|| f.freeze_group(&[46001]));
+        if !grouped {
+            f.driver
+                .teardown(&f.teardown(TeardownMode::Freeze))
+                .unwrap();
+        }
+        let (record, signals) = (f.record(), f.signaler.recorded());
+        let mut row = phone_row(&f.env.device_dir("phone"), "running");
+        row["paused"] = json!(true);
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
+            ok_json(json!({"schema":1,"phones":[row]}))
+        });
+        let driver =
+            X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), true));
+        let found = driver.list_devices(deadline()).unwrap();
+        assert_eq!(found[0].state, "frozen");
+        assert!(found[0].ownership_unconfirmed);
+        let mut errors = vec![driver.boot(&f.boot()).unwrap_err()];
+        for mode in [
+            TeardownMode::Freeze,
+            TeardownMode::Stop,
+            TeardownMode::DestroyDisposable,
+        ] {
+            errors.push(driver.teardown(&f.teardown(mode)).unwrap_err());
+        }
+        for err in errors {
+            assert!(err.message.contains("Simbox did not pause it"), "{err}");
+            assert!(err.ownership_unconfirmed);
+        }
+        assert!(only_listed(&runner));
+        assert_eq!((f.record(), f.signaler.recorded()), (record, signals));
+        if let Some(group) = group {
+            let control = fs::read_to_string(group.join("cgroup.freeze")).unwrap();
+            assert_eq!(control.trim(), "1");
+        }
+        // Once x86Sim has resumed it, Simbox can undo its own pause again.
+        if !grouped {
+            let out = f.driver.boot(&f.boot()).unwrap();
+            assert_eq!(out.transition, LifecycleTransition::Thawed);
+        }
+    }
+}
+
+#[test]
+fn a_paused_phone_that_x86sim_stops_listing_stays_paused() {
+    let f = Fixture::new("running");
+    f.add_process();
+    f.driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap();
+    let (record, signals) = (f.record(), f.signaler.recorded());
+    add_guest(&f, 46009, "app", &format!("SIMULATOR_UDID={UUID_A}"));
+    fs::remove_file(f.env.x86sim_data_dir.join("var/device-a64-phone/sim.env")).unwrap();
+    let (runner, driver) = listing(&f, vec![]);
+    for mode in [
+        TeardownMode::Freeze,
+        TeardownMode::Stop,
+        TeardownMode::DestroyDisposable,
+    ] {
+        let out = driver.teardown(&f.teardown(mode)).unwrap();
+        assert_eq!(out.transition, LifecycleTransition::Noop);
+        assert_eq!(out.observation, Observation::Unknown);
+        assert!(out.ownership_unconfirmed);
+        assert!(out.warnings[0].contains("folder is still at"));
+    }
+    assert!(only_listed(&runner));
+    assert_eq!((f.record(), f.signaler.recorded()), (record, signals));
+}
+
+#[test]
+fn a_phone_that_is_no_longer_listed_but_still_on_disk_is_not_reported_gone() {
+    let f = Fixture::new("stopped");
+    let phone = f.env.device_dir("phone");
+    let observe = |driver: &X86SimDriver| {
+        driver
+            .observe_lease_state(
+                &f.request.selector,
+                &seg("slot"),
+                MonotonicGen::ZERO,
+                deadline(),
+            )
+            .unwrap()
+            .observation
+    };
+    // x86Sim says it deleted the phone. Only its sim.env is gone.
+    let folder = phone.clone();
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+        if spec.args[1] == "delete" {
+            fs::remove_file(folder.join("sim.env")).unwrap();
+            return ok_text("deleted");
+        }
+        let listed = folder.join("sim.env").exists();
+        let rows: Vec<_> = listed
+            .then(|| phone_row(&folder, "stopped"))
+            .into_iter()
+            .collect();
+        ok_json(json!({"schema":1,"phones":rows}))
+    });
+    let driver =
+        X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
+    let delete = f.teardown(TeardownMode::DestroyDisposable);
+    for transition in [LifecycleTransition::Deleted, LifecycleTransition::Noop] {
+        let out = driver.teardown(&delete).unwrap();
+        assert_eq!(out.transition, transition);
+        assert_eq!(out.observation, Observation::Unknown);
+        assert!(out.ownership_unconfirmed);
+        assert_eq!(observe(&driver), Observation::Unknown);
+    }
+    // A stopped phone is deleted without `--stop`, so x86Sim refuses one that
+    // has started since.
+    let mut calls = runner.calls();
+    calls.retain(|args| args[1] == "delete");
+    assert_eq!(
+        calls,
+        [["device", "delete", phone.to_str().unwrap(), "--json"]]
+    );
+    fs::remove_dir_all(&phone).unwrap();
+    let clear = Observation::AllEffectsCleared;
+    assert_eq!(observe(&driver), clear);
+    assert_eq!(driver.teardown(&delete).unwrap().observation, clear);
+}
+
+#[test]
+fn a_paired_phone_is_not_changed_when_its_partner_would_change_too() {
+    let pair = |companion: &str, gizmo: &str, extra: &str| {
+        format!(r#"{{"pairs":{{"P":{{"companion":"{companion}","gizmo":"{gizmo}"{extra}}}}}}}"#)
+    };
+    let upper = UUID_A.to_uppercase();
+    let active = r#","active":true"#;
+    let apart = r#","active":true,"together":false"#;
+    // Whether starting or stopping is refused, then whether deleting is.
+    let cases = [
+        ("the phone", pair(&upper, UUID_B, active), true, true),
+        ("the watch", pair(UUID_B, UUID_A, active), true, true),
+        (
+            "said so",
+            pair(UUID_A, UUID_B, r#","active":true,"together":true"#),
+            true,
+            true,
+        ),
+        ("damaged", "{".to_owned(), true, true),
+        ("no pairs field", "{}".to_owned(), true, true),
+        ("apart", pair(UUID_A, UUID_B, apart), false, true),
+        ("inactive by default", pair(UUID_A, UUID_B, ""), false, true),
+        (
+            "inactive watch",
+            pair(UUID_B, UUID_A, r#","active":false"#),
+            false,
+            true,
+        ),
+        ("others", pair(UUID_B, UUID_B, active), false, false),
+    ];
+    for (case, pairs, run_refused, delete_refused) in cases {
+        for (state, delete) in [
+            ("stopped", false),
+            ("running", false),
+            ("stopped", true),
+            ("running", true),
+        ] {
+            let f = Fixture::new(state);
+            if state == "running" {
+                f.add_process();
+            }
+            let phone = f.env.device_dir("phone");
+            fs::write(phone.with_file_name("device_pairs.json"), &pairs).unwrap();
+            // A stand-in that does what it is told, and lists the result.
+            let (folder, now) = (phone.clone(), Mutex::new(state));
+            let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+                let mut now = now.lock().unwrap();
+                match (spec.args[0].as_str(), spec.args.get(1).map(String::as_str)) {
+                    ("device", Some("list")) => {
+                        let rows: Vec<_> = folder
+                            .exists()
+                            .then(|| phone_row(&folder, *now))
+                            .into_iter()
+                            .collect();
+                        return ok_json(json!({"schema":1,"phones":rows}));
+                    }
+                    ("device", Some("delete")) => fs::remove_dir_all(&folder).unwrap(),
+                    ("stop", _) => *now = "stopped",
+                    ("start", _) => *now = "running",
+                    _ => return Err(DriverErrorCode::CommandFailed),
+                }
+                ok_text("ok")
+            });
+            let driver = X86SimDriver::with_config(f.env.base_config(
+                runner.clone(),
+                f.signaler.clone(),
+                false,
+            ));
+            let teardown = |mode| {
+                let out = driver.teardown(&f.teardown(mode))?;
+                assert_eq!(out.observation, Observation::AllEffectsCleared, "{case}");
+                Ok(out.transition)
+            };
+            let (result, done) = if delete {
+                (
+                    teardown(TeardownMode::DestroyDisposable),
+                    LifecycleTransition::Deleted,
+                )
+            } else if state == "stopped" {
+                (
+                    driver.boot(&f.boot()).map(|out| out.transition),
+                    LifecycleTransition::Booted,
+                )
+            } else {
+                (teardown(TeardownMode::Stop), LifecycleTransition::Stopped)
+            };
+            let refused = if delete { delete_refused } else { run_refused };
+            let case = format!("{case}, {state}, delete {delete}");
+            assert_eq!(only_listed(&runner), refused, "{case}");
+            if refused {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{case}");
+                assert!(f.signaler.recorded().is_empty(), "{case}");
+            } else {
+                assert_eq!(result.unwrap(), done, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_phone_whose_folder_has_a_second_name_is_never_acted_on() {
+    for link in ["device-a64", "device-a64-alias", "device-a64alias"] {
+        for listed in [false, true] {
+            for state in ["running", "stopped"] {
+                let f = Fixture::new(state);
+                let phone = f.env.device_dir("phone");
+                let alias = phone.with_file_name(link);
+                symlink(&phone, &alias).unwrap();
+                // x86Sim lists links too, and acts on whichever comes first.
+                let mut rows = vec![phone_row(&phone, state)];
+                if listed {
+                    rows.insert(0, phone_row(&alias, state));
+                }
+                let (runner, driver) = listing(&f, rows);
+                assert!(driver.list_devices(deadline()).unwrap().is_empty());
+                let mut errors = vec![
+                    driver.boot(&f.boot()).unwrap_err(),
+                    driver.capture(&f.store, &f.request).unwrap_err(),
+                ];
+                for mode in [
+                    TeardownMode::Freeze,
+                    TeardownMode::Stop,
+                    TeardownMode::DestroyDisposable,
+                ] {
+                    errors.push(driver.check_teardown(&f.teardown(mode)).unwrap_err());
+                    errors.push(driver.teardown(&f.teardown(mode)).unwrap_err());
+                }
+                for err in errors {
+                    assert_eq!(err.code, DriverErrorCode::IdentityMismatch, "{err}");
+                    assert!(err.message.contains(&format!("'{link}'")), "{err}");
+                }
+                assert!(only_listed(&runner) && f.signaler.recorded().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn links_that_x86sim_does_not_take_for_this_phone_are_ignored() {
+    let f = Fixture::new("stopped");
+    let phone = f.env.device_dir("phone");
+    let other = f.env.device_dir("other");
+    set_uuid(&other, UUID_B);
+    symlink(&phone, phone.with_file_name("my-phone")).unwrap();
+    symlink(&other, phone.with_file_name("device-a64-another")).unwrap();
+    symlink("nowhere", phone.with_file_name("device-a64-gone")).unwrap();
+    let (_, driver) = listing(&f, vec![phone_row(&phone, "stopped")]);
+    assert_eq!(driver.list_devices(deadline()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_second_name_that_appears_during_a_stop_undoes_it() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let phone = f.env.device_dir("phone");
+        let (runner, driver) = listing(&f, vec![phone_row(&phone, "running")]);
+        *f.signaler.on_stop.lock().unwrap() = Some(Box::new(move || {
+            symlink(&phone, phone.with_file_name("device-a64-alias")).unwrap();
+        }));
+        let err = driver.teardown(&f.teardown(mode)).unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::IdentityMismatch, "{err}");
+        assert!(err.message.contains("'device-a64-alias'"), "{err}");
+        assert!(only_listed(&runner));
+        assert_eq!(
+            f.signaler.recorded(),
+            [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
+        );
+        assert!(!f.record_path().exists());
+    }
+}
+
+/// Starts x86Sim's own program, or a child of 46001, in `var/`.
+fn add_x86sim(f: &Fixture, child: bool, environ: &str) {
+    let proc = &f.env.proc_root;
+    if child {
+        add_worker(proc, 46001, 46002);
+        fs::write(proc.join("46002/environ"), environ).unwrap();
+    } else {
+        let environ = format!("SIMULATOR_UDID={UUID_A}\0{environ}");
+        write_fake_proc(proc, 46002, 'R', 456, "x86sim", &environ);
+    }
+    symlink(f.env.x86sim_data_dir.join("var"), proc.join("46002/cwd")).unwrap();
+}
+
+#[test]
+fn a_process_that_names_another_phones_folder_is_not_ours() {
+    for child in [false, true] {
+        for (variable, value) in [
+            ("A64_DEVICE", "/VAR/device-a64-other"),
+            ("A64_DEVICE", "device-a64-other"),
+            ("A64_DEVICE", "../var/device-a64-other"),
+            ("A64_DEVICE", "/VAR/link"),
+            ("A64_DEVICE", "link"),
+            ("A64_DEVICE", "device-a64-gone"),
+            // An empty folder is the one that the process runs in.
+            ("A64_DEVICE", ""),
+            ("X86SIM_DEVICE", "/VAR/device-a64-other"),
+            ("X86SIM_DEVICE", "./device-a64-other"),
+            ("X86SIM_DEVICE", "device-a64-other"),
+            ("X86SIM_DEVICE", "link"),
+        ] {
+            let f = Fixture::new("running");
+            f.add_process();
+            let other = f.env.device_dir("other");
+            symlink(&other, other.with_file_name("link")).unwrap();
+            let var = other.parent().unwrap().to_str().unwrap();
+            let entry = format!("{variable}={}", value.replace("/VAR", var));
+            add_x86sim(&f, child, &entry);
+            for mode in [TeardownMode::Freeze, TeardownMode::Stop] {
+                let err = f.driver.teardown(&f.teardown(mode)).unwrap_err();
+                let code = if child {
+                    DriverErrorCode::IdentityAmbiguous
+                } else {
+                    // Its UUID still says it is this phone, so nothing is touched.
+                    DriverErrorCode::CapabilityUnsupported
+                };
+                assert_eq!(err.code, code, "{entry}, child {child}: {err}");
+            }
+            assert!(f.signaler.recorded().is_empty(), "{entry}");
+        }
+    }
+}
+
+#[test]
+fn a_process_that_names_this_phones_folder_is_still_ours() {
+    for child in [false, true] {
+        for (variable, value) in [
+            ("A64_DEVICE", "/VAR/device-a64-phone"),
+            ("A64_DEVICE", "device-a64-phone"),
+            ("A64_DEVICE", "link"),
+            ("X86SIM_DEVICE", "/VAR/device-a64-phone"),
+            ("X86SIM_DEVICE", "device-a64-phone"),
+            // To x86Sim this is the same as not set.
+            ("X86SIM_DEVICE", ""),
+        ] {
+            let f = Fixture::new("running");
+            f.add_process();
+            let phone = f.env.device_dir("phone");
+            symlink(&phone, phone.with_file_name("link")).unwrap();
+            let var = phone.parent().unwrap().to_str().unwrap();
+            let entry = format!("{variable}={}", value.replace("/VAR", var));
+            add_x86sim(&f, child, &entry);
+            let out = f
+                .driver
+                .teardown(&f.teardown(TeardownMode::Freeze))
+                .unwrap_or_else(|err| panic!("{entry}, child {child}: {err}"));
+            assert_eq!(out.transition, LifecycleTransition::Frozen);
+            let mut stopped = f.signaler.recorded();
+            stopped.sort_by_key(|(pid, _)| *pid);
+            assert_eq!(
+                stopped,
+                [(46001, ProcessSignal::Stop), (46002, ProcessSignal::Stop)]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_in_x86sim_device_says_which_phone_a_process_is_of() {
+    // What each phone's `name` file holds, the value, and whether that is our phone.
+    type Case = (&'static [(&'static str, &'static str)], &'static str, bool);
+    let cases: [Case; 15] = [
+        (&[], "phone", true),
+        (&[], " PHONE ", true),
+        (&[], "device-a64-phone", true),
+        (&[("phone", " \n")], "phone", true),
+        (&[("phone", "My phone\n")], "my PHONE", true),
+        (&[("phone", "My phone")], "phone", true),
+        (&[], "other", false),
+        (&[], "device-a64-other", false),
+        (&[], "nothing", false),
+        (&[("other", "Work")], "work", false),
+        // A phone's name goes before the end of another one's folder.
+        (&[("phone", "My phone"), ("other", "phone")], "phone", false),
+        // Two phones have this name, given or made up by x86Sim.
+        (&[("other", "phone")], "phone", false),
+        (&[("phone", "Twin"), ("second", "Twin")], "twin", false),
+        (&[("phone", "Device AB"), ("ab", "")], "device ab", false),
+        (&[("phone", "Main device"), ("", "")], "main device", false),
+    ];
+    for child in [false, true] {
+        for (names, value, ours) in cases {
+            let case = format!("{names:?}, {value:?}, child {child}");
+            let f = Fixture::new("running");
+            f.add_process();
+            f.env.device_dir("other");
+            for (folder, name) in names {
+                fs::write(f.env.device_dir(folder).join("name"), name).unwrap();
+            }
+            add_x86sim(&f, child, &format!("X86SIM_DEVICE={value}"));
+            // Not in `var/`, where the end of a path could be a phone's folder.
+            let cwd = f.env.proc_root.join("46002/cwd");
+            fs::remove_file(&cwd).unwrap();
+            symlink(&f.env.simbox_home, cwd).unwrap();
+            let result = f.driver.teardown(&f.teardown(TeardownMode::Freeze));
+            if ours {
+                let out = result.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(out.transition, LifecycleTransition::Frozen);
+                assert_eq!(f.signaler.recorded().len(), 2, "{case}");
+            } else {
+                assert!(result.is_err(), "{case}");
+                assert!(f.signaler.recorded().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Adds what can remain of a boot: a loader with no arguments or environment.
+fn add_leftover(f: &Fixture, name: &str, pids: &str, mount: &str) {
+    add_guest(f, 46009, "", "");
+    let dir = f.env.proc_root.join("46009");
+    fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
+    fs::write(
+        dir.join("status"),
+        format!("Name:\t{name}\nNSpid:\t{pids}\nThreads:\t1\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mountinfo"),
+        format!("30 1 8:1 / / rw - ext4 /dev/a rw\n{mount} rw - overlay overlay rw\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_leftover_loader_with_no_marks_of_its_own_is_noticed() {
+    let ours = "36 30 0:32 / /scratch/a64prefix-phone";
+    for (name, pids, mount, noticed) in [
+        ("mldr", "46009\t1", ours, true),
+        ("mldr", "46009\t7\t1", ours, true),
+        ("sh", "46009\t1", ours, false),
+        ("mldr", "46009\t7", ours, false),
+        ("mldr", "46009", ours, false),
+        (
+            "mldr",
+            "46009\t1",
+            "36 30 0:32 / /scratch/a64prefix-other",
+            false,
+        ),
+        (
+            "mldr",
+            "46009\t1",
+            "36 30 0:32 /scratch/a64prefix-phone /mnt",
+            false,
+        ),
+    ] {
+        let case = format!("{name}, {pids}, {mount}");
+        for state in ["stopped", "absent"] {
+            let f = Fixture::new(state);
+            add_leftover(&f, name, pids, mount);
+            let seen = f
+                .driver
+                .observe_lease_state(
+                    &f.request.selector,
+                    &seg("slot"),
+                    MonotonicGen::ZERO,
+                    deadline(),
+                )
+                .unwrap()
+                .observation;
+            let out = f.driver.teardown(&f.teardown(TeardownMode::Stop)).unwrap();
+            let expected = if noticed {
+                Observation::Unknown
+            } else {
+                Observation::AllEffectsCleared
+            };
+            assert_eq!((seen, out.observation), (expected, expected), "{case}");
+        }
+        let f = Fixture::new("running");
+        f.add_process();
+        add_leftover(&f, name, pids, mount);
+        let result = f.driver.teardown(&f.teardown(TeardownMode::Freeze));
+        if noticed {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported, "{case}");
+            assert!(f.signaler.recorded().is_empty(), "{case}");
+        } else {
+            assert_eq!(result.unwrap().transition, LifecycleTransition::Frozen);
+        }
+    }
+}
+
+/// Whether Simbox, with these variables set, sees process 46009 as part of the phone.
+fn notices(f: &Fixture, variables: &[(&str, &str)]) -> bool {
+    let row = phone_row(&f.env.device_dir("phone"), "stopped");
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |_| {
+        ok_json(json!({"schema":1,"phones":[row]}))
+    });
+    let mut config = f.env.base_config(runner, f.signaler.clone(), false);
+    for (name, value) in variables {
+        config.env_overrides.insert((*name).into(), (*value).into());
+    }
+    let out = X86SimDriver::with_config(config)
+        .teardown(&f.teardown(TeardownMode::Stop))
+        .unwrap();
+    out.observation == Observation::Unknown
+}
+
+#[test]
+fn a_prefix_is_told_from_another_installations_by_its_whole_path() {
+    let sock = ".darlingserver.sock";
+    for (scratch, noticed) in [("real one", true), ("link", true), ("elsewhere", false)] {
+        for case in ["mount", "DPREFIX", "A64_DPREFIX", "socket", "server"] {
+            let f = Fixture::new("stopped");
+            let root = f.env.simbox_home.clone();
+            for dir in ["real one", "elsewhere"] {
+                fs::create_dir_all(root.join(dir).join("a64prefix-phone")).unwrap();
+            }
+            symlink("real one", root.join("link")).unwrap();
+            let prefix = root.join(scratch).join("a64prefix-phone");
+            let prefix = prefix.to_str().unwrap();
+            match case {
+                "mount" => {
+                    let place = prefix.replace(' ', "\\040");
+                    add_leftover(&f, "mldr", "46009\t1", &format!("36 30 0:32 / {place}"));
+                }
+                "socket" => add_guest(
+                    &f,
+                    46009,
+                    "app",
+                    &format!("__mldr_sockpath={prefix}/{sock}"),
+                ),
+                "server" => add_guest(&f, 46009, &format!("darlingserver\0{prefix}\0"), ""),
+                variable => add_guest(&f, 46009, "app", &format!("{variable}={prefix}")),
+            }
+            let setting = root.join("link");
+            let setting = [("X86SIM_SCRATCH", setting.to_str().unwrap())];
+            assert_eq!(notices(&f, &setting), noticed, "{scratch}, {case}");
+        }
+    }
+}
+
+#[test]
+fn the_scratch_folder_is_found_as_x86sim_finds_it() {
+    // Set up as an AppImage, its settings file, the variables, where the prefix
+    // is, and whether it is this phone's.
+    type Case = (
+        bool,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+        bool,
+    );
+    let moved = "export X86SIM_SCRATCH=\"$HOME/x\"\n";
+    let cases: [Case; 17] = [
+        (false, "", &[], "/home/me/scratch/x86sim", true),
+        (false, "", &[], "/home/me/.cache/x86sim", false),
+        (false, "A=1\n # X86SIM_SCRATCH=/x\n", &[], "/x", false),
+        (true, "", &[], "/home/me/.cache/x86sim", true),
+        (true, "", &[], "/home/me/scratch/x86sim", false),
+        (true, "", &[("XDG_CACHE_HOME", "/xdg")], "/xdg/x86sim", true),
+        (true, "", &[("X86SIM_CACHE", "/cache")], "/cache", true),
+        (false, "", &[("X86SIM_SCRATCH", "/s")], "/s", true),
+        (false, moved, &[("X86SIM_SCRATCH", "/s")], "/x", false),
+        (true, "", &[("X86SIM_SCRATCH", "/s")], "/s", true),
+        // Simbox cannot tell, so the folder's name is enough.
+        (false, moved, &[], "/x", true),
+        (true, moved, &[], "/x", true),
+        (false, "", &[("X86SIM_SCRATCH", "s")], "/x", true),
+        (false, "", &[("X86SIM_CONFIG", "/proc/self")], "/x", true),
+        (false, "", &[("X86SIM_CONFIG", "my.env")], "/x", true),
+        (false, "", &[("HOME", "")], "/x", true),
+        (true, "", &[("HOME", "")], "/x", true),
+    ];
+    for (installed, settings, variables, scratch, noticed) in cases {
+        let f = Fixture::new("stopped");
+        let data = &f.env.x86sim_data_dir;
+        if installed {
+            fs::create_dir(data.join("app")).unwrap();
+            symlink("app/x86sim", data.join("cli")).unwrap();
+        }
+        if !settings.is_empty() {
+            fs::write(data.join("x86sim.env"), settings).unwrap();
+        }
+        let mount = format!("36 30 0:32 / {scratch}/a64prefix-phone");
+        add_leftover(&f, "mldr", "46009\t1", &mount);
+        let mut all = vec![("HOME", "/home/me")];
+        for unset in [
+            "X86SIM_SCRATCH",
+            "X86SIM_CACHE",
+            "X86SIM_CONFIG",
+            "XDG_CACHE_HOME",
+        ] {
+            all.push((unset, ""));
+        }
+        all.extend(variables);
+        assert_eq!(
+            notices(&f, &all),
+            noticed,
+            "installed {installed}, {settings:?}, {variables:?}, {scratch}"
+        );
+    }
+}
+
+#[test]
+fn a_verified_process_outside_the_group_undoes_a_group_freeze() {
+    // Start one more of the phone's processes at every scan in turn.
+    for scan in 0_u32.. {
+        let f = Fixture::new("running");
+        f.add_process();
+        let phone = f.env.device_dir("phone");
+        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], false);
+        let _controller = FakeCgroupController::spawn(group.clone(), Duration::ZERO);
+        let runner = MockRunner::new(Some(f.env.proc_root.join("bin/x86sim")), move |_| {
+            ok_json(inventory(&phone, "running"))
+        });
+        let mut config = f.env.base_config(runner.clone(), f.signaler.clone(), true);
+        config.x86sim_binary = None;
+        let driver = X86SimDriver::with_config(config);
+        let (proc, mut left) = (f.env.proc_root.clone(), scan);
+        let added = proc.join("46002");
+        *runner.on_which.lock().unwrap() = Some(Box::new(move || {
+            if left == 0 && !proc.join("46002").exists() {
+                let environ = format!("SIMULATOR_UDID={UUID_A}");
+                write_fake_proc(&proc, 46002, 'R', 456, "x86sim", &environ);
+            }
+            left = left.saturating_sub(1);
+        }));
+        let freeze = group.join("cgroup.freeze");
+        let untouched = std::time::SystemTime::UNIX_EPOCH;
+        let file = fs::OpenOptions::new().write(true).open(&freeze).unwrap();
+        file.set_modified(untouched).unwrap();
+        let result = driver.teardown(&f.teardown(TeardownMode::Freeze));
+        let control = fs::read_to_string(&freeze).unwrap();
+        if !added.exists() {
+            assert_eq!(result.unwrap().transition, LifecycleTransition::Frozen);
+            assert_eq!(control.trim(), "1");
+            // At least before and after the group was frozen.
+            assert!(scan > 4, "{scan}");
+            break;
+        }
+        let err = result.unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::QuiescenceFailed, "{scan}: {err}");
+        assert!(!err.ownership_unconfirmed, "{scan}: {err}");
+        assert_eq!(control.trim(), "0", "{scan}");
+        if scan == 0 {
+            // It was there from the start, so the group was never frozen at all.
+            assert_eq!(
+                fs::metadata(&freeze).unwrap().modified().unwrap(),
+                untouched
+            );
+        }
+        assert!(!f.record_path().exists(), "{scan}");
+    }
+}
+
+#[test]
+fn a_teardown_check_refuses_what_a_teardown_refuses_and_changes_nothing() {
+    let all = [
+        TeardownMode::Freeze,
+        TeardownMode::Stop,
+        TeardownMode::DestroyDisposable,
+    ];
+    // Running with nothing that can be verified, then with a process that cannot be.
+    for stray in [false, true] {
+        for mode in all {
+            let f = Fixture::new("running");
+            if stray {
+                f.add_process();
+                add_guest(&f, 46009, "app", &format!("SIMULATOR_UDID={UUID_A}"));
+            }
+            let (runner, driver) =
+                listing(&f, vec![phone_row(&f.env.device_dir("phone"), "running")]);
+            let check = driver.check_teardown(&f.teardown(mode)).unwrap_err();
+            let act = driver.teardown(&f.teardown(mode)).unwrap_err();
+            assert_eq!((check.code, &check.message), (act.code, &act.message));
+            assert!(!check.ownership_unconfirmed);
+            assert!(only_listed(&runner) && f.signaler.recorded().is_empty());
+            assert!(!f.record_path().exists());
+        }
+    }
+    // Listed as stopped, with a process that still runs.
+    let f = Fixture::new("stopped");
+    f.add_process();
+    let delete = f.teardown(TeardownMode::DestroyDisposable);
+    let (runner, driver) = listing(&f, vec![phone_row(&f.env.device_dir("phone"), "stopped")]);
+    let check = driver.check_teardown(&delete).unwrap_err();
+    let act = driver.teardown(&delete).unwrap_err();
+    assert_eq!(check.code, DriverErrorCode::QuiescenceFailed, "{check}");
+    assert_eq!((check.code, &check.message), (act.code, &act.message));
+    assert!(only_listed(&runner) && f.signaler.recorded().is_empty());
+    for state in ["running", "stopped", "absent"] {
+        for mode in all {
+            let f = Fixture::new(state);
+            if state == "running" {
+                f.add_process();
+            }
+            f.driver.check_teardown(&f.teardown(mode)).unwrap();
+            assert!(f.signaler.recorded().is_empty() && !f.record_path().exists());
+        }
+    }
+    // A pause made by Simbox can be undone by a stop, and is left in place here.
+    let f = Fixture::new("running");
+    f.add_process();
+    f.driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap();
+    let before = (f.record(), f.signaler.recorded());
+    for mode in all {
+        f.driver.check_teardown(&f.teardown(mode)).unwrap();
+    }
+    assert_eq!((f.record(), f.signaler.recorded()), before);
 }

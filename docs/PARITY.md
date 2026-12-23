@@ -152,11 +152,11 @@ and inspect `copy_stats` and `copy_strategy` for actual transfers.
 | Native driver | Status | EvidenceTier | Limits |
 | --- | --- | --- | --- |
 | `android` | Live-verified on v0.3.0 | `LiveHardware` | App-container capture and restore require `android:debuggable="true"` and `run-as`. Quick Boot snapshots are host- and ABI-bound and non-portable. `android-host` supplies no Apple provenance. |
-| `linux-x86sim` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires `x86_64` Linux. `linux-emulated` never qualifies for `sign`, `archive`, `release`, `kmp-link` or `xcode-asset`. TCC privacy permissions are unsupported. The [non-Apple hardware licensing notice](../NOTICE.md#apple-licensing-risks) applies. |
+| `linux-x86sim` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires `x86_64` Linux. `linux-emulated` never qualifies for `sign`, `archive`, `release`, `kmp-link` or `xcode-asset`. TCC privacy permissions are unsupported. Never run against a real x86Sim simulator. App data capture and restore are not supported there yet, and freeze and teardown are expected to refuse while it is running. The [non-Apple hardware licensing notice](../NOTICE.md#apple-licensing-risks) applies. |
 | `mac-native` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires genuine Apple hardware verified via `sysctl`. KVM, non-Apple VMs and inconclusive probes fail closed. `simctl privacy` updates are non-transactional and can fail after the container commits. No native `simctl` accessibility tree dump is available. |
 
 Select devices by complete identity. Capture and teardown require a running device.
-Restore requires a stopped x86sim device or a running Android or CoreSimulator device.
+Restore requires a running Android or CoreSimulator device.
 Teardown stops the device without deleting it.
 
 ### Android lifecycle and state

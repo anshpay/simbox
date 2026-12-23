@@ -149,7 +149,7 @@ fn tools() -> Value {
         ),
         tool(
             "driver_restore",
-            "Replace app data from a verified snapshot. Stop x86sim before restore. Android and CoreSimulator must be running.",
+            "Replace app data from a verified snapshot. Android and CoreSimulator must be running. Not supported on real x86Sim simulators yet.",
             json!({"identity":identity,"bundle_id":string,"snapshot_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"strict_permissions":{"type":"boolean"},"policy":policy}),
             &["identity", "bundle_id", "snapshot_digest"]
         ),

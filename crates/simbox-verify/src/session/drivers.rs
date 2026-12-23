@@ -301,19 +301,23 @@ impl Drivers {
                     coordinator.acquire_leased(driver, &selector, preflight()?, deadline)?;
                 match remaining(deadline) {
                     Err(error) => finish(Err(error), || coordinator.release_leased(grant)),
-                    Ok(timeout) => coordinator
-                        .cool_and_teardown(
-                            driver,
-                            grant,
-                            &TeardownRequest {
-                                selector,
-                                mode: TeardownMode::Stop,
-                                require_confirmed_identity: true,
-                                timeout,
-                            },
-                        )
-                        .map(Outcome::Teardown)
-                        .map_err(TeardownLeaseError::into_one_shot_error),
+                    Ok(timeout) => match coordinator.cool_and_teardown(
+                        driver,
+                        grant,
+                        &TeardownRequest {
+                            selector,
+                            mode: TeardownMode::Stop,
+                            require_confirmed_identity: true,
+                            timeout,
+                        },
+                    ) {
+                        Ok(outcome) => Ok(Outcome::Teardown(outcome)),
+                        // Refused before anything was stopped, so give the lease back.
+                        Err(TeardownLeaseError::RetainedActive { grant, error }) => {
+                            finish(Err(error), || coordinator.release_leased(grant))
+                        }
+                        Err(error) => Err(error.into_one_shot_error()),
+                    },
                 }
             }
             Operation::Capture {

@@ -433,6 +433,11 @@ pub trait WorldDriver: Send + Sync {
     /// Restore a verified container. Report any subsequent permission failures separately (§4.3).
     fn restore(&self, store: &WorldStore, req: &RestoreRequest) -> DriverResult<RestoreOutcome>;
 
+    /// Refuse a teardown that `teardown` would refuse too, without changing the
+    /// device. A leased teardown asks before it gives up its active lease, so
+    /// `teardown` must still check again.
+    fn check_teardown(&self, _req: &TeardownRequest) -> DriverResult<()> { Ok(()) }
+
     /// Identity-safe stop, freeze, or disposable destroy, returning kernel `Observation`.
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome>;
 
@@ -814,7 +819,8 @@ impl<J: Journal> LeaseCoordinator<J> {
         Ok(outcome)
     }
 
-    /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`.
+    /// Verifies slot↔(driver, device) binding and asks `WorldDriver::check_teardown` BEFORE
+    /// transitioning `Active -> Released -> Cooling`.
     /// Retains and returns the live move-only grant inside `TeardownLeaseError` on pre-commit
     /// refusals (`RetainedActive`/`RetainedReleased`) and recoverable cooling failures
     /// (`RetainedCooling`), matching `crates/simbox-kernel/src/lease.rs:71-93`.
@@ -841,6 +847,11 @@ impl<J: Journal> LeaseCoordinator<J> {
                 },
             });
         }
+        // The request with the time left after the driver was asked whether it would refuse.
+        let req = &match checked_teardown(driver, req) {
+            Ok(req) => req,
+            Err(error) => return Err(TeardownLeaseError::RetainedActive { grant, error }),
+        };
         let cooling_grant = {
             let mut guard = match self.lock_table() {
                 Ok(g) => g,
@@ -910,6 +921,12 @@ impl<J: Journal> LeaseCoordinator<J> {
                 },
             });
         }
+        let req = &match checked_teardown(driver, req) {
+            Ok(req) => req,
+            Err(error) => {
+                return Err(TeardownLeaseError::RetainedReleased { grant: released_grant, error });
+            }
+        };
         let cooling_grant = {
             let mut guard = match self.lock_table() {
                 Ok(g) => g,
@@ -1289,19 +1306,36 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 - **Lazy discovery:** Locate `x86sim` under `SIMBOX_HOME` or `PATH` without auto-downloading anything. Missing binary -> `DriverReadiness::Offline`, `DriverErrorCode::MissingTool`.
 - **Readiness & runtime inventory:** Probe `x86sim` readiness (`no_aot`), check `missing_assets` and `boot_blockers`, parse `runtimes --json` for `downloaded == true` runtimes, and probe Vulkan GPU vs CPU `lavapipe` rendering (`gpu_available = false`, label `"cpu-only"` when only `lavapipe` is usable). `node.ready == true` ONLY when `boot_blockers` is empty AND at least one runtime is downloaded.
 
+#### Finding & Identifying Phones
+This driver has never run against a real x86Sim simulator (a "phone" below). The layout below comes from x86Sim's public v0.18.0 source.
+
+- x86Sim keeps each phone in `<x86sim_data_dir>/var/device-a64` or `var/device-a64-<slug>`. `x86sim device list --json` gives that folder as `path` but gives no UUID.
+- **UUID:** Read `SIMULATOR_UDID` from the folder's `sim.env`. It must be one valid UUID with no quotes or spaces, even when the list also gives one. Two different UUIDs, in `sim.env` or in the list, return `IdentityAmbiguous`.
+- **Folder:** Accept only a real folder directly under `var/` whose name matches the row's `id`. Refuse links at every level. A missing, linked or unreadable `sim.env`, or one that is not UTF-8 text, returns `IdentityMismatch`.
+- Leave a phone that fails these checks out of `list_devices`. A direct request for it returns the reason.
+- When the display name is not a valid `SafeSegment` (for example, it contains a space), use the folder name as `device_name`.
+- Pass the folder path, never the display name, to `start`, `stop`, `install`, `gpu set` and `device delete`. Read the list again after `device create`.
+- x86Sim derives the UUID from the folder path. A phone that is deleted and created again under the same name has the same identity, so this driver cannot tell the two apart. A saved identity from the old phone also matches the new one.
+- **Paused by x86Sim:** x86Sim's own pause leaves `state` at `running` and adds `"paused": true`. It means that x86Sim froze its own `x86sim-<pid>.scope`, which Simbox never does. Treat the phone as frozen by someone else, even when a Simbox freeze record exists: refuse every action, keep the record and report `Unknown`.
+- **Pairs:** Read them from `var/device_pairs.json`. x86Sim starts and stops both halves of an active pair unless it says `"together": false`, so refuse to start or stop either one with `CapabilityUnsupported`. Deleting one half of any pair also changes the other, so always refuse that. Refuse all three when the file is damaged. A missing file means no pairs.
+
 #### Rootless Darling, Cgroup v2 Freeze/Thaw & UUID Binding
 - **Lock ordering invariant (strict):** Whenever both locks are needed, acquire the **lease/pool lock first** and the **freeze-journal lock second** (never reversed; matches `ARCHITECTURE.md`).
 - **Rootless freeze strategy (synchronous completion barrier):**
-  1. **Delegated user cgroup v2 (preferred, zero root):** Open `<user_cgroup>/simbox-x86sim-<uuid>` with `O_DIRECTORY | O_NOFOLLOW` (pinning the cgroup inode). Verify `cgroup.procs` contains the expected bound simulator PID(s) (each checked against `(pid, starttime_ticks)` and UUID/device-dir metadata). Write `"1\n"` to `cgroup.freeze` — note that Linux cgroup v2 freezing is **asynchronous**. Poll `cgroup.events` on the exact pinned directory descriptor (bounded by `req.quiesce_timeout`, 10 ms backoff) until an exact line `frozen 1` is observed, then re-verify `cgroup.procs` membership (confirming no tracked simulator process escaped). On thaw, write `"0\n"` and wait for `frozen 0`.
+  1. **Delegated user cgroup v2 (preferred, zero root):** Open `<user_cgroup>/simbox-x86sim-<uuid>` with `O_DIRECTORY | O_NOFOLLOW` (pinning the cgroup inode). Verify `cgroup.procs` contains the expected bound simulator PID(s) (each checked against `(pid, starttime_ticks)` and UUID/device-dir metadata). Refuse a group that is already frozen or being frozen (`cgroup.freeze` must hold `0` and `cgroup.events` must say `frozen 0`), before the record is written and again right before the freeze. If the group is refused, or the freeze is not written, write nothing to it: only a freeze made by this call is undone. Another program that freezes the group between that last check and the write is not noticed. Write `"1\n"` to `cgroup.freeze` — note that Linux cgroup v2 freezing is **asynchronous**. Poll `cgroup.events` on the exact pinned directory descriptor (bounded by `req.quiesce_timeout`, 10 ms backoff) until an exact line `frozen 1` is observed, then re-verify `cgroup.procs` membership (confirming no tracked simulator process escaped). On thaw, write `"0\n"` and wait for `frozen 0`.
   2. **`pidfd` + `(pid, starttime_ticks)` `SIGSTOP` / `SIGCONT` fallback (when delegated cgroup v2 is unavailable):** Discover and pin every PID in the bound simulator process tree via `(pid, starttime_ticks)` + UUID/device-dir metadata; send `SIGSTOP` to each pinned PID. Poll `/proc/<pid>/stat` (re-verifying `starttime_ticks` unchanged so PID reuse can never match an unrelated process) until EVERY bound PID reports stopped state `'T'` or `'t'`, and re-scan children until fixed point within `req.quiesce_timeout`.
-  3. **Fail-closed timeout & rollback:** If `frozen 1` (cgroup v2) or all-PIDs-stopped (`SIGSTOP` fallback) is NOT confirmed before `req.quiesce_timeout`, roll back any pause initiated by this call (`cgroup.freeze = 0` or `SIGCONT`) and refuse the operation with `DriverErrorCode::QuiescenceFailed` (reporting `ConsistencyBoundary::UnquiescedRefused`).
+  3. **Whole phone or nothing:** A real phone also runs Darling loaders, a `darlingserver` and host helpers that this driver cannot prove are its own. Look for them by UUID, phone folder, state folder (`var/run-a64…`), socket folder (`x86sim-st-<hash>`), Darling prefix (its whole path, not only the folder's name) and x86Sim's `x86sim-<pid>.scope`, before and after the pause. Resolve a relative folder against the process's working directory. A value of `X86SIM_DEVICE` that is no folder there is a phone's name, and is looked up as x86Sim does: by folder, then display name, then the end of the folder's name. No match, or more than one, counts as another phone. Also look in the default phone's state folder, socket folder and prefix when `var/run-a64/device` names this phone. If any is found, undo a pause made by this call and return `CapabilityUnsupported`. Freeze, capture and teardown of a running real phone are therefore expected to refuse. Such a process also blocks `AllEffectsCleared`. A process whose environment cannot be read, outside a known scope, is not detected.
+     The prefix is in x86Sim's scratch folder: `X86SIM_SCRATCH`, else `~/scratch/x86sim` for a checkout, or `X86SIM_CACHE` and `$XDG_CACHE_HOME/x86sim` for an AppImage. If x86Sim's settings file (`X86SIM_CONFIG` or `x86sim.env`) mentions `X86SIM_SCRATCH` or cannot be read, any prefix with the right folder name counts. Limits: Simbox reads these variables from its own environment, not from the shell that started x86Sim. A phone started by hand with its own `A64_DPREFIX` is not found by its prefix. Two x86Sim folders that share a scratch folder also share prefixes.
+  4. **Fail-closed timeout & rollback:** If `frozen 1` (cgroup v2) or all-PIDs-stopped (`SIGSTOP` fallback) is NOT confirmed before `req.quiesce_timeout`, roll back any pause initiated by this call (`cgroup.freeze = 0` or `SIGCONT`) and refuse the operation with `DriverErrorCode::QuiescenceFailed` (reporting `ConsistencyBoundary::UnquiescedRefused`).
 - **Freeze & thaw intent journal:** Persist atomic `0o600` freeze records and `.thawing`/`.thawed` write-ahead intents under `SIMBOX_HOME/x86sim/freeze/` (locked with `flock`).
   - Before booting or thawing, check live inventory and freeze records under lock.
   - Refuse non-exclusive fallback start if a conflicting freeze record or refusal guard exists for a different UUID (`DriverErrorCode::IdentityMismatch`).
-  - Record canonical `DeviceIdentity::X86Sim { device_name, uuid, device_dir }` where `device_dir` is canonicalized and verified to reside inside `<x86sim_data_dir>/devices/<device_name>`.
+  - Record canonical `DeviceIdentity::X86Sim { device_name, uuid, device_dir }` where `device_dir` is canonicalized and verified to reside directly inside `<x86sim_data_dir>/var`.
 
 #### State Capture & Restore
-1. **Path containment:** Walk `<x86sim_data_dir>/devices/<device_name>/app-state/<bundle_id>` component-by-component with `O_NOFOLLOW | O_DIRECTORY`, rejecting symlinks, non-directories, or escapes outside `x86sim_data_dir`.
+**Not supported on real phones yet.** They keep app data under `data/Containers` and have no `app-state` folder. Capture and restore return `CapabilityUnsupported` when `app-state` is missing, before any app data is changed. x86Sim itself can write a `.home-reached` file in a phone's folder when Simbox asks it for its phones. The steps below have run only against test folders that contain `app-state`.
+
+1. **Path containment:** Walk `<device_dir>/app-state/<bundle_id>` component-by-component with `O_NOFOLLOW | O_DIRECTORY`, rejecting symlinks, non-directories, or escapes outside `x86sim_data_dir`.
 2. **Quiescence held through staging:** Before reading any container file, either execute the synchronous freeze barrier above (confirming `frozen 1` + `cgroup.procs` membership, or all bound PIDs in `'T'`/`'t'` state) or verify the device is stopped. **Hold the confirmed pause continuously across the entire container scan, plist parse, sibling staging, and `WorldStore::snap_with_metadata()` source recheck.** Only thaw in a drop guard AFTER `WorldStore` commits or errors (leaving already-frozen devices frozen). If quiescence times out or membership diverges, refuse capture with `DriverErrorCode::QuiescenceFailed` (`ConsistencyBoundary::UnquiescedRefused`) — never copy live mutating SQLite WAL files.
 3. **Preferences & files:**
    - Scan `Library/Preferences` case-insensitively for `<bundle_id>.plist`; fail closed on case-colliding duplicates (`DriverErrorCode::ContainerViolation`). Parse and losslessly encode `UserDefaults` into `driver_manifest.json` (preserving an explicit empty `{}` plist distinctly from an absent plist).
@@ -1314,6 +1348,10 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
    - Hold the guard continuously through `atomic_swap_container` and any backup-rename rollback. Preserve backups on rollback failure. Release only a pause acquired by this operation, including on error. Leave previously frozen or stopped devices in their original state.
 
 #### Teardown & Identity-Safe Cleanup
+- Act only when the UUID and folder both match. Read `sim.env` again immediately before `stop` or `device delete`.
+- Pass `--stop` to `device delete` only for a phone this call found running. For a stopped phone x86Sim then refuses if it has started since. x86Sim has no "delete only if it is still this phone", so a phone replaced after the last check is not detected. That window covers writing the stop journal, x86Sim's own start-up and its status check. Closing it needs a change in x86Sim.
+- A phone is gone only when its folder is gone. x86Sim stops listing a phone whose `sim.env` is missing, even when its data remains. While the folder exists, change nothing, keep any freeze record and report `Unknown`.
+- Refuse a stop that cannot cover every process before undoing a pause, so that a paused phone stays paused.
 - Always resolve by canonical `uuid` when present; reject duplicate or conflicting sibling inventory claims with `DriverErrorCode::IdentityAmbiguous` and `Observation::Unknown`.
 - Never treat a mutable display name as a verified rollback selector when `require_confirmed_identity == true`.
 - In x86sim v0.12.6 and v0.12.9, [container shutdown](https://github.com/x86sim/x86sim/blob/v0.12.9/tools/launcher/core/src/boot/container.rs#L57-L90) sends `SIGKILL` to launchers and container leftovers, but sends `SIGTERM` to earlier boot processes. [Device deletion with `--stop`](https://github.com/x86sim/x86sim/blob/v0.12.9/tools/launcher/core/src/devdelete.rs#L130-L149) can then poll for up to 60 seconds. A process held by `SIGSTOP` cannot handle `SIGTERM`.
@@ -1444,6 +1482,6 @@ Before `v0.3.0` is tagged, the Stage 3 integration PR MUST update `docs/PARITY.m
 - [ ] Mark a driver `Live-verified on v0.3.0` **only** if §6.2 live evidence exists for the exact release candidate SHA; otherwise keep it marked `Implemented and mock-tested; live sign-off pending` (and do not advertise it as Production-qualified in the `v0.3.0` release notes).
 - [ ] Explicitly document per-driver limits in `docs/PARITY.md`:
   - `android`: app-container capture/restore requires `android:debuggable="true"` (`run-as`); Quick Boot snapshots are host/ABI-bound and non-portable; no Apple provenance.
-  - `linux-x86sim`: `x86_64` Linux only; `linux-emulated` provenance (never satisfies `sign`/`archive`/`release`/`kmp-link`/`xcode-asset`); TCC privacy permissions unsupported; non-Apple hardware licensing notice applies.
+  - `linux-x86sim`: `x86_64` Linux only; `linux-emulated` provenance (never satisfies `sign`/`archive`/`release`/`kmp-link`/`xcode-asset`); TCC privacy permissions unsupported; never run against a real x86Sim simulator; app data capture and restore refused there; non-Apple hardware licensing notice applies.
   - `mac-native`: genuine Apple hardware verified via `sysctl` (fails closed on KVM/non-Apple VMs); `simctl privacy` updates are non-transactional; no native `simctl` accessibility tree dump.
 - [ ] Confirm zero skipped-hardware tests were counted as passing gates and link the published live evidence run IDs and commit SHA.

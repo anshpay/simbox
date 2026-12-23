@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Native iPhone simulator driver.** It looked for x86Sim simulators in a place x86Sim does not use, so it recognised none. It now finds them where x86Sim keeps them, and refuses to save, restore, freeze or delete one it cannot fully identify. It has been tested against a stand-in only, never a real x86Sim simulator. Saving and restoring app data is not supported yet.
 - **Simulator commands no longer fail when an unrelated program exits.** While looking for a simulator's processes, Simbox could stop with `driver I/O failed` if any program on the computer closed at that moment. A program that has exited is now treated as gone.
 - **`simbox driver reconcile` no longer calls a running Android emulator gone** because the current `adb` server does not list it. It also checks that the emulator's console is closed.
 

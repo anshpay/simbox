@@ -39,6 +39,14 @@ use simbox_kernel::{
 
 use super::*;
 use crate::cow;
+use identity::{
+    InventoryRow, confirm_phone, named_phone, open_phone_dir, parse_inventory_json, phone_dir,
+    phone_dir_gone, refuse_paired_phone, uuid_counts,
+};
+use processes::same_dir;
+
+mod identity;
+mod processes;
 
 const DEFAULT_NODE_ID: &str = "local-x86sim";
 const MAX_CMD_STDOUT_BYTES: usize = 1024 * 1024;
@@ -334,7 +342,7 @@ impl X86SimDriver {
     }
 
     fn devices_root(&self) -> PathBuf {
-        self.cfg.x86sim_data_dir.join("devices")
+        self.cfg.x86sim_data_dir.join("var")
     }
 
     fn resolve_cgroup_user_root(&self) -> Option<PathBuf> {
@@ -387,52 +395,13 @@ impl X86SimDriver {
             ownership_unconfirmed: false,
             source: None,
         })?;
-        let canonical_dir = self.validate_device_dir_path(device_name, device_dir)?;
+        let canonical_dir = phone_dir(&self.devices_root(), device_dir)?;
         Ok(Some(X86SimIdentityParts {
             device_name: device_name.clone(),
             uuid: canonical_uuid,
             device_dir: canonical_dir,
             original: expected.clone(),
         }))
-    }
-
-    fn validate_device_dir_path(
-        &self,
-        device_name: &SafeSegment,
-        candidate: &Path,
-    ) -> DriverResult<PathBuf> {
-        validate_no_nul_or_parent(candidate, "device_dir")?;
-        if !candidate.is_absolute() {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "device_dir must be an absolute path",
-            ));
-        }
-        let expected_devices_root = self.devices_root();
-        validate_no_nul_or_parent(&expected_devices_root, "x86sim_data_dir")?;
-        let expected_dir = expected_devices_root.join(device_name.as_str());
-        let expected_canon = canonicalize_or_lexical(&expected_dir)?;
-        let candidate_canon = canonicalize_or_lexical(candidate)?;
-        let devices_root_canon = canonicalize_or_lexical(&expected_devices_root)?;
-        if !candidate_canon.starts_with(&devices_root_canon) || candidate_canon != expected_canon {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: format!(
-                    "device_dir '{}' does not match contained device path '{}'",
-                    candidate.display(),
-                    expected_canon.display()
-                ),
-                hint: Some(
-                    "device_dir must reside strictly under <x86sim_data_dir>/devices/<device_name>."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
-        }
-        // Reject symlinks on the devices root or the device directory itself if they exist.
-        reject_symlink_component(&expected_devices_root, device_name.as_str())?;
-        Ok(candidate_canon)
     }
 
     fn query_inventory(&self, binary: &Path, timeout: Duration) -> DriverResult<Vec<InventoryRow>> {
@@ -525,7 +494,7 @@ impl X86SimDriver {
             return Err(DriverError::new(
                 DriverErrorCode::IdentityAmbiguous,
                 format!(
-                    "multiple x86sim inventory rows match device name '{}'",
+                    "multiple x86sim devices are called '{}'; rename one in x86Sim",
                     selector.name
                 ),
             ));
@@ -551,7 +520,11 @@ impl X86SimDriver {
                     ));
                 }
                 row
-            } else if let Some(name_row) = name_matches.first() {
+            } else if let Some(name_row) = name_matches
+                .first()
+                .copied()
+                .or_else(|| rows.iter().find(|r| r.device_dir == exp.device_dir))
+            {
                 return Err(DriverError {
                     code: DriverErrorCode::IdentityMismatch,
                     message: format!(
@@ -584,28 +557,14 @@ impl X86SimDriver {
             row
         };
 
-        if matched.uuid_claims.len() > 1 {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
-                    "inventory row for '{}' reports conflicting UUID fields",
-                    selector.name
-                ),
-            ));
-        }
-        let uuid = matched.uuid().cloned().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!("x86sim device '{}' lacks a canonical UUID", selector.name),
-            )
-        })?;
+        let uuid = matched.uuid()?.clone();
         if uuid_counts.get(uuid.as_str()).copied().unwrap_or(0) > 1 {
             return Err(DriverError::new(
                 DriverErrorCode::IdentityAmbiguous,
                 format!("duplicate inventory rows claim UUID '{uuid}'"),
             ));
         }
-        let device_dir = self.validate_device_dir_path(&matched.name, &matched.device_dir)?;
+        let device_dir = phone_dir(&self.devices_root(), &matched.device_dir)?;
         if let Some(exp) = &expected
             && (exp.uuid != uuid || exp.device_dir != device_dir)
         {
@@ -641,11 +600,15 @@ impl X86SimDriver {
                 "freeze record does not match device identity",
             ));
         }
+        // Even next to a freeze record, x86Sim's own pause is not ours to undo.
+        if matched.paused {
+            return Err(paused_elsewhere());
+        }
         // A pending freeze also blocks the running/stopped fast paths. Only a
         // verified record may authorize reuse, but either phase can be resumed.
         let state = normalize_device_state(&matched.state, frozen_record.is_some());
         if state == "frozen" && frozen_record.is_none() {
-            return Err(missing_freeze_record());
+            return Err(paused_elsewhere());
         }
         let identity = expected
             .map(|e| e.original)
@@ -675,58 +638,51 @@ impl X86SimDriver {
         let bound = device.bound_selector();
         match self.resolve_target_device(rows, &bound, &FreezeJournalScan::default()) {
             Ok(found) => !deleted && found.state == "stopped",
-            Err(err) => err.code == DriverErrorCode::DeviceNotFound,
+            Err(err) => {
+                err.code == DriverErrorCode::DeviceNotFound && phone_dir_gone(&device.device_dir)
+            }
+        }
+    }
+
+    /// Opens `app-state`, the folder this driver's capture and restore use.
+    /// Neither may create it: no app would read data placed there.
+    fn open_app_state(&self, device_dir: &Path) -> DriverResult<File> {
+        let device_dir = phone_dir(&self.devices_root(), device_dir)?;
+        let phone = open_phone_dir(&self.devices_root(), &device_dir).map_err(|e| {
+            container_violation_with_source("x86sim device directory missing or symlinked", e)
+        })?;
+        match cow::subdir(&phone, OsStr::new("app-state")) {
+            Ok(dir) => Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(DriverError {
+                hint: Some("x86Sim keeps app data in data/Containers, which Simbox cannot save or restore yet.".into()),
+                ..DriverError::new(
+                    DriverErrorCode::CapabilityUnsupported,
+                    "saving and restoring app data is not supported yet for this x86Sim phone (it has no app-state folder); no app data was changed",
+                )
+            }),
+            Err(e) => Err(container_violation_with_source(
+                "x86sim app-state parent is symlinked or not a directory",
+                e,
+            )),
         }
     }
 
     fn open_contained_app_container(
         &self,
-        device_name: &SafeSegment,
         device_dir: &Path,
         bundle_id: &str,
-        create_if_missing: bool,
     ) -> DriverResult<PathBuf> {
-        let verified_dev = self.validate_device_dir_path(device_name, device_dir)?;
-        let devices_root = self.devices_root();
-        let devices_fd = cow::directory(&devices_root, false).map_err(|e| {
-            container_violation_with_source("x86sim devices root missing or symlinked", e)
+        cow::subdir(&self.open_app_state(device_dir)?, bundle_id.as_ref()).map_err(|e| {
+            container_violation_with_source(
+                "x86sim app container missing, non-directory, or symlinked",
+                e,
+            )
         })?;
-        let dev_fd = cow::subdir(&devices_fd, device_name.as_str().as_ref()).map_err(|e| {
-            container_violation_with_source("x86sim device directory missing or symlinked", e)
-        })?;
-        let app_state_fd = match cow::subdir(&dev_fd, OsStr::new("app-state")) {
-            Ok(fd) => fd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create_if_missing => {
-                cow::mkdir(&dev_fd, OsStr::new("app-state")).map_err(|err| {
-                    container_violation_with_source("failed to create app-state directory", err)
-                })?
-            }
-            Err(e) => {
-                return Err(container_violation_with_source(
-                    "x86sim app-state parent missing, non-directory, or symlinked",
-                    e,
-                ));
-            }
-        };
-        let _bundle_fd = match cow::subdir(&app_state_fd, bundle_id.as_ref()) {
-            Ok(fd) => fd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create_if_missing => {
-                cow::mkdir(&app_state_fd, bundle_id.as_ref()).map_err(|err| {
-                    container_violation_with_source("failed to create app container directory", err)
-                })?
-            }
-            Err(e) => {
-                return Err(container_violation_with_source(
-                    "x86sim app container missing, non-directory, or symlinked",
-                    e,
-                ));
-            }
-        };
-        let app_path = verified_dev.join("app-state").join(bundle_id);
+        let app_path = device_dir.join("app-state").join(bundle_id);
         let canon = app_path.canonicalize().map_err(|e| {
             container_violation_with_source("cannot canonicalize app container path", e)
         })?;
-        if !canon.starts_with(&verified_dev) {
+        if !canon.starts_with(device_dir) {
             return Err(DriverError::new(
                 DriverErrorCode::ContainerViolation,
                 "x86sim app container escapes device root",
@@ -837,11 +793,12 @@ impl X86SimDriver {
         record: &mut FreezeRecord,
         deadline: Instant,
     ) -> DriverResult<()> {
-        let uuid = &record.uuid;
-        let device_dir = &record.device_dir;
+        let (uuid, device_dir) = (&record.uuid.clone(), &record.device_dir.clone());
         let meta = cg_dir.metadata()?;
         record.cgroup_id = Some((meta.dev(), meta.ino()));
+        refuse_frozen_group(cg_dir)?;
         let initial_pids = self.verify_cgroup_procs(cg_dir, uuid, device_dir)?;
+        self.whole_phone(uuid, device_dir)?;
         if initial_pids.is_empty() {
             return Err(DriverError::new(
                 DriverErrorCode::QuiescenceFailed,
@@ -851,17 +808,27 @@ impl X86SimDriver {
 
         record.pids = initial_pids;
         write_freeze_record(&self.freeze_dir(), record)?;
-        // Membership can change while the journal is being synced.
+        // Members can change, and someone else can freeze the group, while the
+        // journal is being synced. Nothing is undone until this call has frozen it.
         if let Err(err) = self
             .verify_recorded_group(cg_dir, record)
             .and_then(|()| Self::remaining(deadline))
+            .and_then(|_| refuse_frozen_group(cg_dir))
+            .and_then(|()| write_cgroup_freeze(cg_dir, true))
         {
             return Err(self.after_rollback(record, err, Ok(())));
         }
-        let result = write_cgroup_freeze(cg_dir, true)
-            .and_then(|()| self.wait_for_cgroup(cg_dir, true, deadline))
+        let result = self
+            .wait_for_cgroup(cg_dir, true, deadline)
             .and_then(|()| self.verify_cgroup_procs(cg_dir, uuid, device_dir))
             .and_then(|post_pids| {
+                // A verified process outside the group would keep running while it is frozen.
+                if self.whole_phone(uuid, device_dir)? != post_pids {
+                    return Err(DriverError::new(
+                        DriverErrorCode::QuiescenceFailed,
+                        "simulator processes changed while its cgroup was being frozen",
+                    ));
+                }
                 if record
                     .pids
                     .iter()
@@ -876,9 +843,9 @@ impl X86SimDriver {
                 self.finalize_freeze(record)
             });
         if let Err(err) = result {
-            // Roll back on the pinned descriptor even if the path was replaced.
-            let rollback = self
-                .verify_recorded_group(cg_dir, record)
+            // Roll back on the pinned descriptor even if the path was replaced. This
+            // group was frozen above, so resume it whatever has joined or left since.
+            let rollback = Self::verify_group_identity(cg_dir, record)
                 .and_then(|()| write_cgroup_freeze(cg_dir, false))
                 .and_then(|()| self.wait_for_cgroup(cg_dir, false, deadline));
             return Err(self.after_rollback(record, err, rollback));
@@ -1026,13 +993,12 @@ impl X86SimDriver {
     fn freeze_via_sigstop(&self, record: &mut FreezeRecord, deadline: Instant) -> DriverResult<()> {
         let uuid = &record.uuid;
         let device_dir = &record.device_dir;
+        // Refuse before stopping anything, and again before reporting success.
+        self.whole_phone(uuid, device_dir)?;
         loop {
             let discovered = self.discover_bound_pids(uuid, device_dir)?;
             if discovered.is_empty() && record.pids.is_empty() {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "no verified bound simulator PIDs found for SIGSTOP quiescence",
-                ));
+                return Err(no_verified_processes());
             }
             let new_tasks: Vec<_> = discovered
                 .iter()
@@ -1099,7 +1065,7 @@ impl X86SimDriver {
 
             if all_stopped && !newly_signaled {
                 // Confirm fixed point: rescan once more to ensure no new child appeared.
-                let rescan = self.discover_bound_pids(uuid, device_dir)?;
+                let rescan = self.whole_phone(uuid, device_dir)?;
                 if !rescan.is_empty() && rescan == record.pids {
                     return Ok(());
                 }
@@ -1509,13 +1475,7 @@ impl X86SimDriver {
         quiesce_timeout: Duration,
     ) -> DriverResult<(QuiescenceGuard<'a>, Vec<String>)> {
         if resolved.state == "stopped" {
-            let live = self.discover_bound_pids(&resolved.uuid, &resolved.device_dir)?;
-            if !live.is_empty() {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "inventory reports stopped but verified bound simulator processes are still alive",
-                ));
-            }
+            self.confirm_stopped(resolved)?;
             return Ok((
                 QuiescenceGuard {
                     driver: self,
@@ -1555,6 +1515,20 @@ impl X86SimDriver {
         ))
     }
 
+    /// Refuses a phone that x86Sim lists as stopped while its processes still run.
+    fn confirm_stopped(&self, device: &ResolvedDevice) -> DriverResult<()> {
+        if self
+            .whole_phone(&device.uuid, &device.device_dir)?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        Err(DriverError::new(
+            DriverErrorCode::QuiescenceFailed,
+            "inventory reports stopped but verified bound simulator processes are still alive",
+        ))
+    }
+
     fn confirm_still_frozen(&self, record: &FreezeRecord) -> DriverResult<()> {
         if !record.frozen || record.ownership_unconfirmed || record.pids.is_empty() {
             return Err(DriverError {
@@ -1565,6 +1539,7 @@ impl X86SimDriver {
                 )
             });
         }
+        let live = self.whole_phone(&record.uuid, &record.device_dir)?;
         match record.mode {
             FreezeBackend::CgroupV2 => {
                 let cg_dir = self.open_recorded_group(record)?;
@@ -1578,7 +1553,7 @@ impl X86SimDriver {
                 Ok(())
             }
             FreezeBackend::PidSignal => {
-                if self.discover_bound_pids(&record.uuid, &record.device_dir)? != record.pids {
+                if live != record.pids {
                     return Err(DriverError::new(
                         DriverErrorCode::QuiescenceFailed,
                         "frozen PID membership changed",
@@ -1632,6 +1607,24 @@ impl X86SimDriver {
         Ok(true)
     }
 
+    /// What a stop or delete refuses before it changes anything.
+    fn check_stop(&self, device: &ResolvedDevice, delete: bool) -> DriverResult<()> {
+        let paused = device.frozen_record.is_some();
+        let stopped = device.state == "stopped" && !paused;
+        if stopped && !delete {
+            return Ok(());
+        }
+        refuse_paired_phone(&self.devices_root(), &device.uuid, delete)?;
+        if stopped {
+            return self.confirm_stopped(device);
+        }
+        let found = self.whole_phone(&device.uuid, &device.device_dir)?;
+        if found.is_empty() && !paused {
+            return Err(no_verified_processes());
+        }
+        Ok(())
+    }
+
     fn pin_for_teardown(
         &self,
         device: &ResolvedDevice,
@@ -1642,6 +1635,7 @@ impl X86SimDriver {
             // Only delete can reach here for a stopped device. Reconciliation
             // already checked the journal, now rule out a stale inventory row.
             self.acquire_quiescence(device, Self::remaining(deadline)?)?;
+            confirm_phone(&self.devices_root(), &device.device_dir, &device.uuid)?;
             return Ok(Vec::new());
         }
 
@@ -1673,6 +1667,7 @@ impl X86SimDriver {
                 device_dir: device.device_dir.clone(),
                 pids: freeze.pids.clone(),
             };
+            confirm_phone(&self.devices_root(), &device.device_dir, &device.uuid)?;
             Self::remaining(deadline)?;
             write_journal_record(
                 &self.freeze_dir(),
@@ -1809,6 +1804,35 @@ impl WorldDriver for X86SimDriver {
 
     fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
         self.require_binary().map(|_| ())
+    }
+
+    fn check_teardown(&self, req: &TeardownRequest) -> DriverResult<()> {
+        let binary = self.require_binary()?;
+        let deadline = Instant::now() + req.timeout;
+        self.validate_expected_identity(&req.selector)?;
+        let freeze_dir = self.freeze_dir();
+        let _freeze_lock = FreezeDirLock::acquire(&freeze_dir, deadline)?;
+        let freeze_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
+        let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
+        let device = match self.resolve_inventory_device(&rows, &req.selector, &freeze_scan) {
+            Ok(device) => device,
+            // `teardown` clears up after a phone that is already gone.
+            Err(err) if err.code == DriverErrorCode::DeviceNotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        match req.mode {
+            TeardownMode::Freeze if device.state == "frozen" => Ok(()),
+            TeardownMode::Freeze if device.state == "stopped" => Ok(()),
+            TeardownMode::Freeze => {
+                let found = self.whole_phone(&device.uuid, &device.device_dir)?;
+                if found.is_empty() {
+                    return Err(no_verified_processes());
+                }
+                Ok(())
+            }
+            TeardownMode::Stop => self.check_stop(&device, false),
+            TeardownMode::DestroyDisposable => self.check_stop(&device, true),
+        }
     }
 
     fn probe(&self, deadline: Instant) -> CapabilityReport {
@@ -1998,16 +2022,14 @@ impl WorldDriver for X86SimDriver {
         let uuid_counts = uuid_counts(&rows);
         let mut records = Vec::with_capacity(rows.len());
         for row in &rows {
-            let Some(uuid) = row.uuid().cloned() else {
+            let Ok(uuid) = row.uuid().cloned() else {
                 continue;
             };
-            let Ok(device_dir) = self.validate_device_dir_path(&row.name, &row.device_dir) else {
-                continue;
-            };
+            let device_dir = row.device_dir.clone();
             let frozen = freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen)
                 || row.state.eq_ignore_ascii_case("frozen");
-            let ownership_unconfirmed = (frozen
-                && !freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen))
+            let ownership_unconfirmed = row.paused
+                || (frozen && !freeze_scan.records.get(&uuid).is_some_and(|r| r.frozen))
                 || uuid_counts.get(uuid.as_str()).copied().unwrap_or(0) > 1
                 || freeze_scan
                     .records
@@ -2091,7 +2113,7 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
         let mut warnings = Vec::new();
 
-        let bound = match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
+        let target = match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
             Ok(resolved) => {
                 if resolved.state == "frozen" {
                     let rec = resolved.require_freeze_record()?;
@@ -2145,7 +2167,7 @@ impl WorldDriver for X86SimDriver {
                         ));
                     }
                 }
-                resolved.bound_selector()
+                resolved
             }
             Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
                 if expected.is_some() {
@@ -2188,17 +2210,25 @@ impl WorldDriver for X86SimDriver {
                         ),
                     ));
                 }
-                req.selector.clone()
+                // x86Sim picks the folder and the UUID, so ask it which phone this is.
+                let rows = self
+                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
+                    .map_err(unconfirmed)?;
+                self.resolve_target_device(&rows, &req.selector, &freeze_scan)
+                    .map_err(unconfirmed)?
             }
             Err(e) => return Err(e),
         };
+        refuse_paired_phone(&self.devices_root(), &target.uuid, false)?;
+        let bound = target.bound_selector();
+        let phone = target.phone_arg()?;
 
         if let Some(gpu_mode) = &req.gpu_mode {
             let out = self.run_x86sim(
                 &binary,
                 vec![
                     "--phone".into(),
-                    req.selector.name.as_str().to_owned(),
+                    phone.clone(),
                     "gpu".into(),
                     "set".into(),
                     gpu_mode.clone(),
@@ -2216,7 +2246,7 @@ impl WorldDriver for X86SimDriver {
         let start_out = self
             .run_x86sim(
                 &binary,
-                vec!["start".into(), req.selector.name.as_str().to_owned()],
+                vec!["start".into(), phone],
                 Self::remaining(deadline)?,
             )
             .map_err(unconfirmed)?;
@@ -2321,7 +2351,7 @@ impl WorldDriver for X86SimDriver {
             &binary,
             vec![
                 "--phone".into(),
-                resolved.device_name.as_str().to_owned(),
+                resolved.phone_arg()?,
                 "install".into(),
                 canonical_app.to_string_lossy().into_owned(),
             ],
@@ -2365,12 +2395,8 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
         let resolved = self.resolve_target_device(&rows, &req.selector, &freeze_scan)?;
 
-        let container_dir = self.open_contained_app_container(
-            &resolved.device_name,
-            &resolved.device_dir,
-            &req.bundle_id,
-            false,
-        )?;
+        let container_dir =
+            self.open_contained_app_container(&resolved.device_dir, &req.bundle_id)?;
 
         // Acquire and hold quiescence continuously across container scan, plist
         // parse, sibling staging, AND `WorldStore::snap_with_metadata_and_stats`.
@@ -2453,30 +2479,7 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
         let resolved = self.resolve_target_device(&rows, &req.selector, &freeze_scan)?;
 
-        // Ensure `app-state` parent exists safely without following symlinks.
-        let devices_fd = cow::directory(&self.devices_root(), false).map_err(|e| {
-            container_violation_with_source("x86sim devices root missing or symlinked", e)
-        })?;
-        let dev_fd =
-            cow::subdir(&devices_fd, resolved.device_name.as_str().as_ref()).map_err(|e| {
-                container_violation_with_source("x86sim device dir missing or symlinked", e)
-            })?;
-        let app_state_fd = match cow::subdir(&dev_fd, OsStr::new("app-state")) {
-            Ok(fd) => fd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                cow::mkdir(&dev_fd, OsStr::new("app-state")).map_err(|err| {
-                    container_violation_with_source("failed to create app-state directory", err)
-                })?
-            }
-            Err(e) => {
-                return Err(container_violation_with_source(
-                    "x86sim app-state parent is symlinked or not a directory",
-                    e,
-                ));
-            }
-        };
-        // Persist the app-state entry too, including on retry after a failed mkdir sync.
-        dev_fd.sync_all()?;
+        let app_state_fd = self.open_app_state(&resolved.device_dir)?;
         let app_state_path = resolved.device_dir.join("app-state");
 
         // Pre-validate snapshot and stage into a sibling directory inside `app-state/`
@@ -2701,6 +2704,22 @@ impl WorldDriver for X86SimDriver {
                 // Device is already absent from live inventory. If we have an expected
                 // identity, clean up any stale freeze record strictly matching that UUID.
                 if let Some(exp) = &expected {
+                    // x86Sim also stops listing a phone that only lost its `sim.env`.
+                    // It can no longer be identified, so leave it and any pause as
+                    // they are.
+                    if !phone_dir_gone(&exp.device_dir) {
+                        warnings.push(format!(
+                            "x86Sim no longer lists this phone, but its folder is still at '{}', so Simbox cannot confirm that it is gone",
+                            exp.device_dir.display()
+                        ));
+                        return Ok(TeardownOutcome {
+                            transition: LifecycleTransition::Noop,
+                            identity: Some(exp.original.clone()),
+                            observation: Observation::Unknown,
+                            ownership_unconfirmed: true,
+                            warnings,
+                        });
+                    }
                     let cohort_cleared = self.reconcile_teardown(
                         &freeze_scan,
                         &exp.uuid,
@@ -2722,10 +2741,9 @@ impl WorldDriver for X86SimDriver {
                     }
                     let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
                     let cleared = cohort_cleared
+                        && phone_dir_gone(&exp.device_dir)
                         && !post_scan.has_pending_effects(&exp.uuid)
-                        && self
-                            .discover_bound_pids(&exp.uuid, &exp.device_dir)?
-                            .is_empty();
+                        && self.no_phone_processes(&exp.uuid, &exp.device_dir)?;
                     return Ok(TeardownOutcome {
                         transition: LifecycleTransition::AlreadyStopped,
                         identity: Some(exp.original.clone()),
@@ -2775,9 +2793,7 @@ impl WorldDriver for X86SimDriver {
                 }
                 if resolved.state == "stopped" {
                     let cleared = !freeze_scan.has_intent_for(&resolved.uuid)
-                        && self
-                            .discover_bound_pids(&resolved.uuid, &resolved.device_dir)?
-                            .is_empty();
+                        && self.no_phone_processes(&resolved.uuid, &resolved.device_dir)?;
                     return Ok(TeardownOutcome {
                         transition: LifecycleTransition::AlreadyStopped,
                         identity: Some(resolved.identity),
@@ -2808,26 +2824,25 @@ impl WorldDriver for X86SimDriver {
             TeardownMode::Stop | TeardownMode::DestroyDisposable => {
                 let delete = req.mode == TeardownMode::DestroyDisposable;
                 let was_stopped = resolved.state == "stopped" && resolved.frozen_record.is_none();
+                // Refuse before a pause is undone, so that it stays in place.
+                self.check_stop(&resolved, delete)?;
                 if let Some(rec) = &resolved.frozen_record {
                     self.recover_thaw(rec, &freeze_scan, deadline)?;
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                 }
                 if delete || !was_stopped {
                     let pinned = self.pin_for_teardown(&resolved, &freeze_scan, deadline)?;
-                    let name = resolved.device_name.as_str().to_owned();
+                    let phone = resolved.phone_arg()?;
                     let (command, args) = if delete {
-                        (
-                            "device delete",
-                            vec![
-                                "device".into(),
-                                "delete".into(),
-                                "--stop".into(),
-                                name,
-                                "--json".into(),
-                            ],
-                        )
+                        let mut args = vec!["device".into(), "delete".into()];
+                        // Without this, x86Sim refuses if the phone has started since.
+                        if !was_stopped {
+                            args.push("--stop".into());
+                        }
+                        args.extend([phone, "--json".into()]);
+                        ("device delete", args)
                     } else {
-                        ("stop", vec!["stop".into(), name])
+                        ("stop", vec!["stop".into(), phone])
                     };
                     let result =
                         self.run_teardown_command(&binary, args, command, deadline, &pinned);
@@ -2846,12 +2861,12 @@ impl WorldDriver for X86SimDriver {
                     .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
                     .map_err(unconfirmed)?;
                 let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
-                let live_pids = self
-                    .discover_bound_pids(&resolved.uuid, &resolved.device_dir)
+                let processes_gone = self
+                    .no_phone_processes(&resolved.uuid, &resolved.device_dir)
                     .map_err(unconfirmed)?;
                 let cleared = self.teardown_inventory_cleared(&post_rows, &resolved, delete)
                     && !post_scan.has_pending_effects(&resolved.uuid)
-                    && live_pids.is_empty();
+                    && processes_gone;
 
                 Ok(TeardownOutcome {
                     transition: if delete {
@@ -2936,8 +2951,7 @@ impl WorldDriver for X86SimDriver {
                 } else if resolved.state == "running" {
                     Observation::RunningAndUnfrozen
                 } else if resolved.state == "stopped" {
-                    let live = self.discover_bound_pids(&resolved.uuid, &resolved.device_dir)?;
-                    if live.is_empty() {
+                    if self.no_phone_processes(&resolved.uuid, &resolved.device_dir)? {
                         Observation::AllEffectsCleared
                     } else {
                         Observation::Unknown
@@ -2954,13 +2968,14 @@ impl WorldDriver for X86SimDriver {
                         .records
                         .values()
                         .any(|r| r.device_name == selector.name.as_str());
-                let no_live_pids = match &expected {
-                    Some(exp) => self
-                        .discover_bound_pids(&exp.uuid, &exp.device_dir)?
-                        .is_empty(),
+                let gone = match &expected {
+                    Some(exp) => {
+                        phone_dir_gone(&exp.device_dir)
+                            && self.no_phone_processes(&exp.uuid, &exp.device_dir)?
+                    }
                     None => false,
                 };
-                if has_surviving || !no_live_pids {
+                if has_surviving || !gone {
                     Observation::Unknown
                 } else {
                     Observation::AllEffectsCleared
@@ -3043,30 +3058,6 @@ struct X86SimIdentityParts {
     original: DeviceIdentity,
 }
 
-struct InventoryRow {
-    name: SafeSegment,
-    uuid_claims: BTreeSet<String>,
-    device_dir: PathBuf,
-    state: String,
-    runtime: Option<String>,
-}
-
-impl InventoryRow {
-    fn uuid(&self) -> Option<&String> {
-        self.uuid_claims
-            .first()
-            .filter(|_| self.uuid_claims.len() == 1)
-    }
-}
-
-fn uuid_counts(rows: &[InventoryRow]) -> BTreeMap<&str, usize> {
-    let mut counts = BTreeMap::new();
-    for claim in rows.iter().flat_map(|row| &row.uuid_claims) {
-        *counts.entry(claim.as_str()).or_default() += 1;
-    }
-    counts
-}
-
 struct ResolvedDevice {
     identity: DeviceIdentity,
     device_name: SafeSegment,
@@ -3086,17 +3077,25 @@ impl ResolvedDevice {
         }
     }
 
+    /// How to name this phone to x86Sim. Only its folder always means one phone.
+    fn phone_arg(&self) -> DriverResult<String> {
+        self.device_dir.to_str().map(str::to_owned).ok_or_else(|| {
+            DriverError::new(
+                DriverErrorCode::InvalidInput,
+                "x86sim device_dir is not valid UTF-8",
+            )
+        })
+    }
+
     fn require_freeze_record(&self) -> DriverResult<&FreezeRecord> {
-        self.frozen_record
-            .as_ref()
-            .ok_or_else(missing_freeze_record)
+        self.frozen_record.as_ref().ok_or_else(paused_elsewhere)
     }
 }
 
-fn missing_freeze_record() -> DriverError {
+fn paused_elsewhere() -> DriverError {
     unconfirmed(DriverError::new(
         DriverErrorCode::QuiescenceFailed,
-        "inventory reports frozen without a matching freeze record",
+        "x86Sim reports this phone as paused, but Simbox did not pause it. Resume it where it was paused",
     ))
 }
 
@@ -3409,6 +3408,13 @@ fn require_childless(children: &BTreeMap<u32, Vec<BoundPid>>, pid: u32) -> Drive
     Ok(())
 }
 
+fn no_verified_processes() -> DriverError {
+    DriverError::new(
+        DriverErrorCode::QuiescenceFailed,
+        "no verified bound simulator PIDs found for SIGSTOP quiescence",
+    )
+}
+
 fn changed_during_discovery() -> DriverError {
     DriverError::new(
         DriverErrorCode::QuiescenceFailed,
@@ -3466,6 +3472,14 @@ fn process_claim(pid_dir: &File, uuid: &str, device_dir: &Path) -> io::Result<De
                 value.eq_ignore_ascii_case(uuid.as_bytes())
             }
             b"X86SIM_DEVICE_DIR" => value == dir,
+            name @ (b"A64_DEVICE" | b"X86SIM_DEVICE") => {
+                // x86Sim goes by these too. They only rule a process out: one that
+                // names this phone still needs one of the marks above.
+                if names_another_folder(pid_dir, name, value, device_dir)? {
+                    return Ok(DeviceClaim::Conflicts);
+                }
+                continue;
+            }
             _ => continue,
         };
         if !valid {
@@ -3480,6 +3494,34 @@ fn process_claim(pid_dir: &File, uuid: &str, device_dir: &Path) -> io::Result<De
     } else {
         DeviceClaim::Matches
     })
+}
+
+fn names_another_folder(
+    pid_dir: &File,
+    variable: &[u8],
+    value: &[u8],
+    device_dir: &Path,
+) -> io::Result<bool> {
+    let device = variable == b"X86SIM_DEVICE";
+    if device && value.is_empty() {
+        // The same to x86Sim as not being set. An empty `A64_DEVICE` is a folder.
+        return Ok(false);
+    }
+    let mut path = PathBuf::from(OsStr::from_bytes(value));
+    if path.is_relative() {
+        // As x86Sim does, resolve a relative folder where the process runs.
+        let cwd = rfs::readlinkat(pid_dir, "cwd", Vec::new())?;
+        path = Path::new(OsStr::from_bytes(cwd.as_bytes())).join(path);
+    }
+    if device && !value.contains(&b'/') && !path.exists() {
+        // x86Sim then takes it for the name of a phone.
+        let named = std::str::from_utf8(value)
+            .ok()
+            .zip(device_dir.parent())
+            .and_then(|(name, var)| named_phone(var, name));
+        return Ok(!named.is_some_and(|dir| same_dir(&dir, device_dir)));
+    }
+    Ok(!same_dir(&path, device_dir))
 }
 
 fn has_conflicting_uuid(blob: &[u8], expected_lower: &str) -> bool {
@@ -3813,95 +3855,6 @@ fn parse_gpu_json(raw: &str) -> DriverResult<GpuProbe> {
     }
 }
 
-fn parse_inventory_json(raw: &str, devices_root: &Path) -> DriverResult<Vec<InventoryRow>> {
-    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "failed to parse x86sim device list JSON",
-        )
-    })?;
-    let obj = doc.as_object().ok_or_else(|| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "x86sim device list JSON root must be an object",
-        )
-    })?;
-    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "unsupported x86sim device list JSON schema",
-        ));
-    }
-    let phones = obj
-        .get("phones")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim device list JSON missing 'phones' array",
-            )
-        })?;
-
-    let mut rows = Vec::with_capacity(phones.len());
-    for entry in phones {
-        let Some(p) = entry.as_object() else {
-            continue;
-        };
-        let mut uuid_candidates = BTreeSet::new();
-        for key in ["uuid", "udid", "device_uuid", "id", "device_id"] {
-            if let Some(val) = p.get(key).and_then(serde_json::Value::as_str)
-                && let Some(u) = parse_canonical_uuid(val)
-            {
-                uuid_candidates.insert(u);
-            }
-        }
-        let Some(name) = p
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|raw| SafeSegment::new(raw).ok())
-        else {
-            if !uuid_candidates.is_empty() {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityAmbiguous,
-                    "unnamed or invalid inventory row claims a device UUID",
-                ));
-            }
-            continue;
-        };
-
-        let device_dir = match p
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw_path) => PathBuf::from(raw_path),
-            None => devices_root.join(name.as_str()),
-        };
-
-        let state = p
-            .get("state")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let runtime = p
-            .get("os")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        rows.push(InventoryRow {
-            name,
-            uuid_claims: uuid_candidates,
-            device_dir,
-            state,
-            runtime,
-        });
-    }
-    Ok(rows)
-}
-
 // ---------------------------------------------------------------------------
 // Cgroup v2 helpers (zero root, O_DIRECTORY | O_NOFOLLOW anchored)
 // ---------------------------------------------------------------------------
@@ -3999,6 +3952,19 @@ fn write_cgroup_freeze(cg_dir: &File, freeze: bool) -> DriverResult<()> {
         )
     })?;
     Ok(())
+}
+
+/// Refuses a group that is frozen, or being frozen, before Simbox freezes it.
+/// Undoing a freeze would otherwise wake what someone else had paused.
+fn refuse_frozen_group(cg_dir: &File) -> DriverResult<()> {
+    let wanted = read_anchored_file(cg_dir, OsStr::new("cgroup.freeze"), 16)?;
+    if wanted.trim_ascii() == b"0" && read_cgroup_frozen(cg_dir)? == Some(false) {
+        return Ok(());
+    }
+    Err(DriverError::new(
+        DriverErrorCode::QuiescenceFailed,
+        "this phone's cgroup is already frozen, but Simbox did not freeze it. Unfreeze it where it was frozen",
+    ))
 }
 
 fn read_cgroup_frozen(cg_dir: &File) -> DriverResult<Option<bool>> {

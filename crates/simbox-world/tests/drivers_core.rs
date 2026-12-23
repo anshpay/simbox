@@ -60,6 +60,8 @@ fn teardown(name: &str) -> TeardownRequest {
     }
 }
 
+type Check = Box<dyn FnMut() -> DriverResult<()> + Send>;
+
 struct Mock {
     id: SafeSegment,
     backend: BackendKind,
@@ -71,6 +73,7 @@ struct Mock {
     restore_identity: Option<DeviceIdentity>,
     calls: AtomicUsize,
     failure: Mutex<Option<DriverError>>,
+    check: Mutex<Option<Check>>,
     observation: Mutex<Observation>,
     scan: Option<Arc<Barrier>>,
 }
@@ -88,6 +91,7 @@ impl Mock {
             restore_identity: None,
             calls: AtomicUsize::new(0),
             failure: Mutex::new(None),
+            check: Mutex::new(None),
             observation: Mutex::new(Observation::RunningAndUnfrozen),
             scan: None,
         }
@@ -125,6 +129,9 @@ impl WorldDriver for Mock {
             _ => unreachable!(),
         };
         r
+    }
+    fn check_teardown(&self, _: &TeardownRequest) -> DriverResult<()> {
+        self.check.lock().unwrap().as_mut().map_or(Ok(()), |f| f())
     }
     fn list_devices(&self, _: Instant) -> DriverResult<Vec<DeviceRecord>> {
         unreachable!()
@@ -630,6 +637,48 @@ fn wrong_active_target_and_unconfirmed_request_retain_the_grant() {
 }
 
 #[test]
+fn a_teardown_the_driver_refuses_never_starts_cooling() {
+    let driver = Mock::new("linux", LinuxX86Sim);
+    let c = coordinator(&driver, "a");
+    let mut grant = acquire(&c, &driver, "a");
+    let mut short = teardown("a");
+    short.timeout = Duration::from_nanos(1);
+    let refusal = || {
+        Err(DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "no",
+        ))
+    };
+    let checks: [(Check, _, _); 2] = [
+        (
+            Box::new(refusal),
+            teardown("a"),
+            DriverErrorCode::CapabilityUnsupported,
+        ),
+        // The check used up all the time there was.
+        (Box::new(|| Ok(())), short, DriverErrorCode::Timeout),
+    ];
+    for (check, request, code) in checks {
+        *driver.check.lock().unwrap() = Some(check);
+        let Err(TeardownLeaseError::RetainedActive { grant: kept, error }) =
+            c.cool_and_teardown(&driver, grant, &request)
+        else {
+            panic!()
+        };
+        assert_eq!(error.code, code);
+        assert_eq!(driver.calls(), 0);
+        assert!(matches!(c.snapshot().unwrap().state, SlotState::Leased(_)));
+        grant = kept;
+    }
+    // The lease can be given back and taken again.
+    c.release_leased(grant).unwrap();
+    *driver.check.lock().unwrap() = None;
+    let grant = acquire(&c, &driver, "a");
+    c.cool_and_teardown(&driver, grant, &teardown("a")).unwrap();
+    assert_eq!(driver.calls(), 1);
+}
+
+#[test]
 fn cooling_grant_cannot_dispatch_to_another_slot_and_can_retry() {
     let a = Mock::new("first", LinuxX86Sim);
     let b = Mock::new("second", LinuxX86Sim);
@@ -845,6 +894,21 @@ fn released_grant_retries_begin_cool_and_completes_teardown() {
     assert_eq!(error.code, DriverErrorCode::LeaseFenced);
     assert_eq!(b.calls(), 0);
     assert!(matches!(cb.snapshot().unwrap().state, SlotState::Leased(_)));
+
+    *a.check.lock().unwrap() = Some(Box::new(|| {
+        Err(DriverError::new(
+            DriverErrorCode::CapabilityUnsupported,
+            "no",
+        ))
+    }));
+    let Err(TeardownLeaseError::RetainedReleased { grant, error }) =
+        ca.cool_released_and_teardown(&a, grant, &teardown("a"))
+    else {
+        panic!("expected RetainedReleased when the driver refuses");
+    };
+    assert_eq!(error.code, DriverErrorCode::CapabilityUnsupported);
+    assert_eq!(a.calls(), 0);
+    *a.check.lock().unwrap() = None;
 
     ca.cool_released_and_teardown(&a, grant, &teardown("a"))
         .unwrap();
