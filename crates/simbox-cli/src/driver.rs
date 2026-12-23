@@ -10,7 +10,7 @@ use simbox_verify::{
     },
 };
 
-fn keyword<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> {
+pub(super) fn keyword<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> {
     serde_json::from_value(Value::String(s.into())).map_err(|e| e.to_string())
 }
 

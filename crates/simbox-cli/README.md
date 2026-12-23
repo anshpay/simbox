@@ -138,6 +138,9 @@ identity needed for capture, restore or an explicit stop. See the
 [command reference](../../docs/commands.md#simbox-driver) for JSON arguments and
 [parity matrix](../../docs/PARITY.md) for the outstanding live checks.
 
+`simbox-v2 play RECORDING STEP` plays recorded movement into a running Android
+emulator. See the [command reference](../../docs/commands.md#simbox-play).
+
 The CLI and MCP share the world store and lease journals under `SIMBOX_HOME`.
 Keep the same home across calls. A missing acknowledgement can leave an effect
 unresolved. Preserve the journal, check the exact device and reconcile after

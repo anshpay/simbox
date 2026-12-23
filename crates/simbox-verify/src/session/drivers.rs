@@ -8,8 +8,8 @@ use simbox_world::{
     CopyMode, WorldStore,
     drivers::{
         CaptureOutcome, CaptureRequest, DeviceRecord, DriverRegistry, DriverResult,
-        LeaseCoordinator, RestoreOutcome, RestoreRequest, RunId, TeardownLeaseError, TeardownMode,
-        TeardownOutcome, TeardownRequest,
+        LeaseCoordinator, Motion, Platform, PlayOutcome, PlayRequest, RestoreOutcome,
+        RestoreRequest, RunId, TeardownLeaseError, TeardownMode, TeardownOutcome, TeardownRequest,
     },
 };
 use std::{
@@ -36,6 +36,7 @@ pub enum Operation {
         snapshot_digest: Sha256Digest,
         strict_permissions: bool,
     },
+    Play(Motion),
     Teardown,
     Reconcile,
 }
@@ -45,6 +46,7 @@ pub enum Operation {
 pub enum Outcome {
     Capture(CaptureOutcome),
     Restore(RestoreOutcome),
+    Play(PlayOutcome),
     Teardown(TeardownOutcome),
     Reconcile(DeviceIdentity),
 }
@@ -114,6 +116,57 @@ fn remaining(deadline: Instant) -> DriverResult<Duration> {
         .ok_or_else(|| DriverError::new(DriverErrorCode::Timeout, "driver deadline expired"))
 }
 
+fn pick(rows: Vec<DeviceRecord>, wanted: Option<&str>) -> DriverResult<DeviceIdentity> {
+    // One that is still starting, or whose console is locked, has no name to choose by.
+    let (rows, unnamed): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| !row.ownership_unconfirmed);
+    let name = |row: &DeviceRecord| row.identity.selector().name;
+    let mut matches = rows
+        .iter()
+        .filter(|row| wanted.is_none_or(|wanted| name(row).as_str() == wanted));
+    let running = || {
+        let names: Vec<_> = rows.iter().map(|row| name(row).to_string()).collect();
+        format!(
+            "Running: {}. Choose one with --device NAME.",
+            names.join(", ")
+        )
+    };
+    let Some(row) = matches.next() else {
+        unnamed
+            .iter()
+            .try_for_each(DeviceRecord::check_console_access)?;
+        let mut error = DriverError::new(
+            DriverErrorCode::DeviceNotFound,
+            wanted.map_or("no Android emulator is running".into(), |wanted| {
+                format!("no running Android emulator is named {wanted}")
+            }),
+        );
+        error.hint = Some(if !rows.is_empty() {
+            running()
+        } else if unnamed.is_empty() {
+            "Start an Android emulator and try again.".into()
+        } else {
+            "An emulator is starting or not responding. Wait for it and try again.".into()
+        });
+        return Err(error);
+    };
+    if matches.next().is_some() {
+        let mut error = DriverError::new(
+            DriverErrorCode::IdentityAmbiguous,
+            wanted.map_or("several Android emulators are running".into(), |wanted| {
+                format!("several running Android emulators are named {wanted}")
+            }),
+        );
+        error.hint = Some(if wanted.is_some() {
+            "Stop all but one of them and try again.".into()
+        } else {
+            running()
+        });
+        return Err(error);
+    }
+    Ok(row.identity.clone())
+}
+
 impl Drivers {
     pub fn local() -> Self {
         let home = crate::world::home();
@@ -159,6 +212,24 @@ impl Drivers {
             driver: report,
             devices: driver.list_devices(deadline)?,
         })
+    }
+
+    /// Play recorded movement into the named running emulator, or the only one running.
+    pub fn play(self, motion: Motion, device: Option<&str>) -> DriverResult<DeviceResult> {
+        if motion.platform() != Platform::Android {
+            let mut error = DriverError::new(
+                DriverErrorCode::CapabilityUnsupported,
+                "this is an iPhone recording, and Simbox can only play movement into an Android emulator so far",
+            );
+            error.hint = Some("Record the movement on an Android phone instead.".into());
+            return Err(error);
+        }
+        let registry = self.registry.only(BackendKind::Android);
+        let policy = PolicyConfig::default();
+        let deadline = Instant::now() + BUDGET;
+        let (driver, _) = registry.route_device(&policy, deadline)?;
+        let identity = pick(driver.list_devices(deadline)?, device)?;
+        Self { registry, ..self }.run(identity, &policy, Operation::Play(motion))
     }
 
     pub fn run(
@@ -272,6 +343,24 @@ impl Drivers {
                     )
                 });
                 finish(result.map(Outcome::Capture), || {
+                    coordinator.release_leased(grant)
+                })
+            }
+            Operation::Play(motion) => {
+                let grant =
+                    coordinator.acquire_leased(driver, &selector, preflight()?, deadline)?;
+                let result = remaining(deadline).and_then(|timeout| {
+                    coordinator.play_leased(
+                        driver,
+                        &grant,
+                        &PlayRequest {
+                            selector,
+                            motion,
+                            timeout,
+                        },
+                    )
+                });
+                finish(result.map(Outcome::Play), || {
                     coordinator.release_leased(grant)
                 })
             }

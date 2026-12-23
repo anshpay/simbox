@@ -1,8 +1,10 @@
-//! Recorded movement for a device's virtual sensors.
+//! Recorded movement and the request to play it into a device's virtual sensors.
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use super::{DeviceIdentity, DeviceSelector};
 
 /// Whose units and sign convention the readings follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -52,4 +54,22 @@ impl Motion {
     pub fn length(&self) -> Duration {
         self.readings.last().map_or(Duration::ZERO, |last| last.at)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayRequest {
+    pub selector: DeviceSelector,
+    pub motion: Motion,
+    /// Time to reach the device. The movement itself comes on top.
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayOutcome {
+    pub identity: DeviceIdentity,
+    pub readings: usize,
+    pub duration_ms: u64,
+    /// How far behind the recorded timing the latest reading was sent.
+    pub worst_delay_ms: u64,
 }

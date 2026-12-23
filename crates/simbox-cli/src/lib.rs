@@ -1,12 +1,15 @@
 #![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod driver;
 mod mcp;
+mod play;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simbox_verify::{
-    Error, Result, bisect, diff, equiv, read_json, session, shrink,
+    Error, Result, bisect, diff, equiv, read_json,
+    recording::Step,
+    session, shrink,
     spec::{self, PinnedSpec},
 };
 use std::{
@@ -193,6 +196,18 @@ enum Action {
     /// Probe, route and manage explicitly selected mobile devices.
     #[command(subcommand)]
     Driver(driver::Driver),
+    /// Play recorded movement into a running Android emulator's motion sensors.
+    #[serde(skip)]
+    Play {
+        /// Recording file, one JSON object per line.
+        recording: PathBuf,
+        /// Which recorded movement to play: still, tilt or walk.
+        #[arg(value_parser = driver::keyword::<Step>)]
+        step: Step,
+        /// Virtual device name. Only needed when several are running.
+        #[arg(long, value_name = "NAME")]
+        device: Option<String>,
+    },
     /// Serve trusted local MCP clients over newline-delimited JSON-RPC.
     #[serde(skip)]
     Mcp,
@@ -417,6 +432,11 @@ impl Action {
                 )
             }
             Self::Driver(command) => command.execute(),
+            Self::Play {
+                recording,
+                step,
+                device,
+            } => play::play(&recording, step, device.as_deref()),
             Self::Mcp => {
                 mcp::serve()?;
                 Report::new(true, Value::Null, "")
@@ -489,6 +509,20 @@ fn argv(args: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
     out
 }
 
+/// Text from files and devices must not control the terminal. Quotes and
+/// backslashes stay as they are, so a printed command can be pasted.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\n' | '"' | '\'' | '\\') {
+            out.push(c);
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    out
+}
+
 fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
     if json_output {
         let _ = writeln!(
@@ -497,7 +531,7 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
             json!({"ok":false,"type":kind,"error":msg})
         );
     } else {
-        let _ = writeln!(io::stderr().lock(), "error: {msg}");
+        let _ = writeln!(io::stderr().lock(), "error: {}", printable(msg));
     }
     ExitCode::from(2)
 }
@@ -593,13 +627,9 @@ pub fn run(name: &'static str) -> ExitCode {
             if cli.json {
                 let _ = writeln!(io::stdout(), "{payload}");
             } else {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "error: {}",
-                    e.to_string().escape_debug()
-                );
+                let _ = writeln!(io::stderr().lock(), "error: {}", printable(&e.to_string()));
                 if let Some(hint) = e.hint {
-                    let _ = writeln!(io::stderr().lock(), "{}", hint.escape_debug());
+                    let _ = writeln!(io::stderr().lock(), "{}", printable(&hint));
                 }
                 if let Some(details) = payload.get("details") {
                     let _ = writeln!(io::stderr().lock(), "{details:#}");

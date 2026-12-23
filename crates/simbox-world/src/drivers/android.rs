@@ -43,6 +43,7 @@ use simbox_kernel::{
 use super::*;
 use crate::cow;
 
+mod motion;
 mod qcow2;
 use qcow2::L1Digest;
 #[cfg(test)]
@@ -2081,7 +2082,7 @@ impl AndroidDriver {
 
     // Setup and snapshot listing are read-only. Both the flag and
     // UnconfirmedEffect independently trigger lease recovery.
-    fn before_quick_boot_effect(mut error: DriverError) -> DriverError {
+    fn before_effect(mut error: DriverError) -> DriverError {
         error.ownership_unconfirmed = false;
         if error.code == DriverErrorCode::UnconfirmedEffect {
             error.code = DriverErrorCode::IoError;
@@ -2089,7 +2090,7 @@ impl AndroidDriver {
         error
     }
 
-    fn quick_boot_command(
+    fn console_command(
         console: &mut BufReader<TcpStream>,
         dev: &ResolvedEmulator,
         line: &str,
@@ -2107,10 +2108,13 @@ impl AndroidDriver {
         if status == ConsoleStatus::Ok {
             return Ok(lines);
         }
-        let message = format!(
+        let mut message = format!(
             "bound console {line} failed for '{}' ({status:?})",
             dev.serial
         );
+        if !lines.is_empty() {
+            message = format!("{message}: {}", sanitize_single_line(&lines.join(" "), 256));
+        }
         Err(match status {
             ConsoleStatus::Ko => err(refusal, message, None),
             ConsoleStatus::Timeout => unconfirmed_err(DriverErrorCode::Timeout, message, None),
@@ -2127,7 +2131,7 @@ impl AndroidDriver {
         deadline: Instant,
         pin: impl FnOnce() -> DriverResult<QuickBootPin>,
     ) -> DriverResult<QuickBootPin> {
-        Self::quick_boot_command(
+        Self::console_command(
             console,
             dev,
             "avd stop",
@@ -2139,7 +2143,7 @@ impl AndroidDriver {
         // hash may have consumed the entire operation budget.
         let result = pin();
         let resume_deadline = Instant::now() + self.quick_boot_resume_timeout;
-        if let Err(mut error) = Self::quick_boot_command(
+        if let Err(mut error) = Self::console_command(
             console,
             dev,
             "avd start",
@@ -2543,15 +2547,15 @@ impl AndroidDriver {
         // authenticated connection for every console command in this capture.
         let mut console = self
             .bind_console(adb, dev, deadline)
-            .map_err(Self::before_quick_boot_effect)?;
-        let list = Self::quick_boot_command(
+            .map_err(Self::before_effect)?;
+        let list = Self::console_command(
             &mut console,
             dev,
             "avd snapshot list",
             deadline.min(Instant::now() + Duration::from_secs(15)),
             DriverErrorCode::CommandFailed,
         )
-        .map_err(Self::before_quick_boot_effect)?;
+        .map_err(Self::before_effect)?;
         let existing = parse_snapshot_list_tags(&list.join("\n"));
         let snapshots_name = OsStr::new("snapshots");
         let snapshots = match cow::tree_subdir(&avd, snapshots_name) {
@@ -2580,7 +2584,7 @@ impl AndroidDriver {
         // Recheck transport after the shell round trip, still holding the
         // original socket. Never reconnect to a replacement on this port.
         self.verify_transports(adb, std::slice::from_ref(dev), deadline)
-            .map_err(Self::before_quick_boot_effect)?;
+            .map_err(Self::before_effect)?;
         cow::ensure_owned(&avd, snapshots_name, &snapshots)?;
         // AOSP Saver uses mkdir-if-needed. Publish a private, already open
         // directory with NOREPLACE so save cannot confer ownership of a
@@ -2593,7 +2597,7 @@ impl AndroidDriver {
             cow::ensure_owned(&snapshots, name, &reservation.dir)
         };
         let saved = check_owner().map_err(DriverError::from).and_then(|()| {
-            Self::quick_boot_command(
+            Self::console_command(
                 &mut console,
                 dev,
                 &format!("avd snapshot save {tag}"),
@@ -2633,7 +2637,7 @@ impl AndroidDriver {
                 if !acknowledged && cow::names(&reservation.dir)?.is_empty() {
                     return reservation.cleanup_published();
                 }
-                let delete = Self::quick_boot_command(
+                let delete = Self::console_command(
                     &mut console,
                     dev,
                     &format!("avd snapshot delete {tag}"),
@@ -2741,7 +2745,7 @@ impl AndroidDriver {
 
         let mut console = self
             .bind_console(adb, dev, deadline)
-            .map_err(Self::before_quick_boot_effect)?;
+            .map_err(Self::before_effect)?;
         let actual = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
             let read = |mode| {
                 self.quick_boot_pin(&avd_dir, &pin.qb_tag, mode, deadline)
@@ -3368,6 +3372,8 @@ fn read_console_reply(
             {
                 return (lines, ConsoleStatus::Timeout);
             }
+            // A handled Ctrl-C interrupts a read with a timeout. The reply is still coming.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return (lines, ConsoleStatus::Error),
         }
     }
@@ -3642,7 +3648,9 @@ impl WorldDriver for AndroidDriver {
 
     fn list_devices(&self, deadline: Instant) -> DriverResult<Vec<DeviceRecord>> {
         let adb = self.require_adb()?;
-        let inv = self.scan_adb_inventory(&adb, deadline)?;
+        let inv = self
+            .scan_adb_inventory(&adb, deadline)
+            .map_err(Self::before_effect)?;
         let mut records = Vec::with_capacity(inv.resolved.len() + inv.unresolved.len());
         for dev in inv.resolved {
             records.push(DeviceRecord {
@@ -4013,6 +4021,10 @@ impl WorldDriver for AndroidDriver {
             ));
         }
         Ok(dev.identity())
+    }
+
+    fn play(&self, req: &PlayRequest) -> DriverResult<PlayOutcome> {
+        self.play_motion(req)
     }
 
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {

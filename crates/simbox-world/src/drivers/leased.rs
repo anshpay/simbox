@@ -257,6 +257,19 @@ impl<J: Journal> LeaseCoordinator<J> {
         })
     }
 
+    pub fn play_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: &LeaseGrant,
+        request: &PlayRequest,
+    ) -> DriverResult<PlayOutcome> {
+        self.run_leased(driver, grant, &request.selector, |bound| {
+            let outcome = bound.play(request)?;
+            self.confirm_outcome(&outcome.identity)?;
+            Ok(outcome)
+        })
+    }
+
     /// A verified Quick Boot restore may restart adbd. Exclusive access
     /// prevents dispatch with the old transport during the handoff. Use
     /// the returned identity's selector with the same grant from now on.

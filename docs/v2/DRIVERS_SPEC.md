@@ -1276,6 +1276,8 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 5. Poll `adb devices -l` until `(serial, transport_id)` disappears within `timeout`; only then return `LifecycleTransition::Stopped` and `Observation::AllEffectsCleared`.
 6. On interrupted boot (timeout or signal), terminate the spawned process group (`SIGTERM`, 2s grace, then `SIGKILL`) and reap. If termination fails or serial ownership is uncertain, mark `ownership_unconfirmed = true` and `Observation::Unknown`.
 
+**Motion playback.** `play` holds one verified console socket for the whole recording. Read each sensor with `sensor get` before the first `sensor set`, and send nothing if either read is refused. Send readings on the recorded clock, a late one at once. At the end, after a refused reading and after cancellation, put back the earlier value of each sensor that was moved. A lost reply requires reconciliation, and nothing more is sent on that socket. The console cannot clear an override, so the sensors stay fixed until the virtual phone is moved, even across Quick Boot.
+
 ---
 
 ### 4.2 `linux-x86sim` (`crates/simbox-world/src/drivers/x86sim.rs`)

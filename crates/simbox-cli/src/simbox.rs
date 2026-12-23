@@ -28,6 +28,7 @@ mod compat {
                 | "bisect"
                 | "shrink"
                 | "driver"
+                | "play"
                 | "mcp"
                 | "init-spec"
                 | "help"

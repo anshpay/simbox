@@ -140,6 +140,26 @@ removal marker for that UUID and sync the `freeze` directory. Then run
 
 MCP takes identity and policy as JSON objects. Both interfaces return the same driver errors.
 
+### simbox play
+
+Play recorded accelerometer and gyroscope readings into a running Android emulator. See the
+[example recording](../examples/motion/README.md) for the file format. This has been tested
+against a stand-in emulator only.
+
+```sh
+simbox play examples/motion/made-up-tilt.jsonl tilt
+```
+
+- `recording`: Recording file.
+- `step`: Recorded movement to play. One of: `still`, `tilt`, `walk`.
+- `--device NAME`: Virtual device name. Only needed when several are running.
+
+Simbox reads the sensor values first and puts them back at the end or on Ctrl-C. They then stay
+fixed until you move the virtual phone, even after a Quick Boot. Android passes readings to apps at
+its own pace, so an app can miss or repeat some. iPhone recordings are not supported yet. If the
+emulator connection drops midway, Simbox exits 1. Follow the printed steps to stop the emulator and
+free it.
+
 ### simbox init-spec
 
 Create a starter `.simspec`, SHA-256 sidecar, and sample world.
@@ -290,7 +310,7 @@ def render() -> str:
     lines.extend(_argument_line(action) for action in root._actions if action.option_strings)
     lines.append("\n## Command groups\n")
     lines.append(
-        "- **Native verification & MCP:** [`driver`](#simbox-driver) · "
+        "- **Native verification & MCP:** [`driver`](#simbox-driver) · [`play`](#simbox-play) · "
         "[`mcp`](#simbox-mcp) · [`init-spec`](#simbox-init-spec) · [`snap`](#simbox-snap) · "
         "[`recover-staging`](#simbox-recover-staging) · "
         "[`fork`](#simbox-fork) · [`chaos`](#simbox-chaos) · [`diff`](#simbox-diff) · "

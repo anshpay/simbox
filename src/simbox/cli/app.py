@@ -73,6 +73,7 @@ Native verification (v2 platform wheels or simbox-v2)
   init-spec, snap, fork, recover-staging, chaos, diff, equiv, verify --world, shrink, bisect
   mcp     Serve local tools over stdio.
   driver  Probe, route, capture, restore and stop mobile devices.
+  play    Play recorded movement into a running Android emulator.
 Run 'simbox help' for native commands or 'simbox help verify' for .simspec flags.
 Python-only installs need the standalone simbox-v2 binary for these commands.
 

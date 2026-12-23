@@ -35,6 +35,7 @@ NATIVE_VERBS: tuple[str, ...] = (
     "bisect",
     "mcp",
     "driver",
+    "play",
     "init-spec",
 )
 

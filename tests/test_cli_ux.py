@@ -126,6 +126,7 @@ class TestShellCompletions:
             "shrink",
             "bisect",
             "driver",
+            "play",
             "init-spec",
             "mcp",
             "doctor",

@@ -27,6 +27,7 @@ NATIVE_VERBS: frozenset[str] = frozenset(
         "shrink",
         "mcp",
         "driver",
+        "play",
         "init-spec",
         "help",
     }
@@ -312,6 +313,11 @@ def build_native_parser() -> argparse.ArgumentParser:
     init_spec = _add("init-spec")
     init_spec.add_argument("file", nargs="?", default="example.simspec")
 
+    play = _add("play")
+    play.add_argument("recording")
+    play.add_argument("step", choices=("still", "tilt", "walk"))
+    play.add_argument("--device", action=_StoreOnceAction, default=None)
+
     _add("mcp")
     driver = _add("driver").add_subparsers(dest="operation", required=True)
 
@@ -366,6 +372,7 @@ def _reject_unquoted_hyphen_values(
         "--trace",
         "--retries",
         "--history",
+        "--device",
     }
     for idx, tok in enumerate(expanded):
         if tok in scalar_opts and idx + 1 < len(expanded) and expanded[idx + 1].startswith("-"):

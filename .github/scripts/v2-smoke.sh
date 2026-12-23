@@ -95,7 +95,7 @@ if [[ "$compat" == true ]]; then
   "$bin/simbox" help --help | grep -F 'recover-staging'
   "$bin/simbox" --help | grep -F '2 for usage or execution errors'
   "$bin/simbox" verify --help | grep -F -- '--world'
-  for verb in snap fork recover-staging chaos diff equiv verify bisect shrink init-spec mcp driver; do
+  for verb in snap fork recover-staging chaos diff equiv verify bisect shrink init-spec mcp driver play; do
     "$bin/simbox" "$verb" --help >/dev/null
   done
   for exe in "$out/simbox-$target" "$bin/simbox"; do
