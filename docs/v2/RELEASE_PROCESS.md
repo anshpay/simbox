@@ -4,7 +4,7 @@
 
 ## 1. Merge a small change
 
-Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
+Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. v2 CI leaves out the Mac Rust jobs when a PR only touches files the Rust code never reads; the push to `main` still runs them. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
 
 ## 2. Inspect Nightly
 

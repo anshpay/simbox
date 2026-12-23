@@ -10,13 +10,40 @@ permissions:
   contents: read
 
 jobs:
+  # GitHub has few Mac machines, so a pull request that only touches files the
+  # Rust code never reads runs the Rust checks on Linux alone. A path that is not
+  # listed here, any other event or a failure of this job means every system.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      os: ${{ steps.scope.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        if: github.event_name == 'pull_request'
+        run: |
+          # HEAD is the merge commit and HEAD^1 the tip of the base branch.
+          git diff --name-only --no-renames HEAD^1 HEAD -- . \
+            ':!src' ':!tests' ':!scripts' ':!deploy' ':!docs' ':!ARCHITECTURE.md' ':!CHANGELOG.md' > changes
+          # crates/simbox-cli/tests/docs_contract.rs reads these two.
+          git diff --name-only --no-renames HEAD^1 HEAD -- \
+            docs/commands.md docs/getting-started.md >> changes
+          cat changes
+          if [[ ! -s changes ]]; then echo 'os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"; fi
+
   rust:
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel]
+        os: ${{ fromJSON(needs.scope.outputs.os || '["ubuntu-latest","macos-latest","macos-15-intel"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup component add rustfmt clippy
