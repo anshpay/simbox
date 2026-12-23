@@ -500,7 +500,7 @@ fn after_teardown(dir: &Path, mode: TeardownMode) -> serde_json::Value {
 fn ready_check_json(rootless_darling: bool, blockers: &[&str]) -> serde_json::Value {
     json!({
         "schema": 1,
-        "ready": blockers.is_empty(),
+        "ready": true,
         "version": "0.9.4",
         "checks": [
             {
@@ -842,24 +842,51 @@ fn probe_reports_missing_cgroup_and_lavapipe_explicitly_without_failing() {
 }
 
 #[test]
-fn probe_refuses_readiness_when_boot_blockers_or_no_runtimes() {
-    let env = TestEnv::new();
-    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |spec| {
-        match spec.args.first().map(String::as_str) {
-            Some("check") => ok_json(ready_check_json(true, &["low memory (< 2 GiB)"])),
-            Some("runtime") => ok_json(json!({ "schema": 1, "runtimes": [] })),
+fn no_room_for_another_phone_only_refuses_to_start_one() {
+    // What x86Sim 0.18.0 says on a 16 GB computer while a phone is running.
+    let blocker = "1.3 GB of memory available, a boot needs 3.0 GB free (X86SIM_MIN_FREE_MEM)";
+    for (blockers, runtimes, ready) in [
+        (&[blocker][..], ready_runtimes_json(), true),
+        (&[], json!({ "schema": 1, "runtimes": [] }), false),
+        (&[blocker], json!({ "schema": 1, "runtimes": [] }), false),
+    ] {
+        let env = TestEnv::new();
+        let check = ready_check_json(true, blockers);
+        let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |spec| match spec
+            .args
+            .first()
+            .map(String::as_str)
+        {
+            Some("check") => ok_json(check.clone()),
+            Some("runtime") => ok_json(runtimes.clone()),
             Some("gpu") => ok_json(hw_gpu_json()),
             _ => Err(DriverErrorCode::CommandFailed),
-        }
-    });
-    let signaler = MockSignaler::new(env.proc_root.clone(), true);
-    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+        });
+        let signaler = MockSignaler::new(env.proc_root.clone(), true);
+        let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
 
-    let report = driver.probe(deadline());
-    assert_eq!(report.readiness, DriverReadiness::Offline);
-    assert!(!report.node.ready);
-    assert!(report.node.supported_steps.is_empty());
-    assert!(report.limitations.iter().any(|l| l.contains("low memory")));
+        let report = driver.probe(deadline());
+        assert_eq!(report.node.ready, ready);
+        let (readiness, steps) = if ready {
+            (DriverReadiness::Degraded, vec![Verify])
+        } else {
+            (DriverReadiness::Offline, vec![])
+        };
+        assert_eq!(report.readiness, readiness);
+        assert_eq!(report.node.supported_steps, steps);
+
+        let registry = DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap();
+        let policy = PolicyConfig::default();
+        assert_eq!(registry.route_device(&policy, deadline()).is_ok(), ready);
+        for step in [Preflight, Boot, DevRun, Build, Test, XcTest, Sweep] {
+            let error = registry
+                .route_checked(step, &policy, deadline())
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(error.code, DriverErrorCode::MissingCapability);
+            assert_eq!(error.message.contains(blocker), !blockers.is_empty());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
