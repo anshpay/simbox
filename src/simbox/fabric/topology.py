@@ -9,9 +9,10 @@ import json
 import math
 import os
 import re
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -2744,14 +2745,6 @@ class _BootProvisionalTracker:
         if transition.get("_op_id_conflict") is True:
             return self.drop()
         if embedded is not None:
-            exc_op = getattr(boot_exc, "boot_op_id", None)
-            if (
-                isinstance(exc_op, str)
-                and exc_op
-                and embedded.get("op_id") is not None
-                and embedded["op_id"] != exc_op
-            ):
-                return self.drop()
             cleaned_up = embedded.get("cleanup_succeeded") is True
             if cleaned_up or is_rollback_unauthorized(embedded) or _is_prior_running(embedded):
                 self.drop()
@@ -2790,8 +2783,9 @@ class _BootProvisionalTracker:
             return self.drop()
         target_id, target_verified = target
         if transition.get("cleanup_succeeded") is True:
+            self.drop()
             self._run.prior.pop(self.key(target_id), None)
-            return self.drop()
+            return None
         if self.claimed(target_id):
             return self.drop()
         self.stop_pins = _boot_stop_pins(self._act.backend, transition)
@@ -2844,7 +2838,7 @@ class _BootProvisionalTracker:
         return self.keep(target_id, boot_res, verified_uuid=target_verified)
 
 
-def _boot_ensured_device(
+def _prepare_boot_call(
     driver: SimboxDriver,
     dev: DeviceSpec,
     backend: BackendKind,
@@ -2852,8 +2846,12 @@ def _boot_ensured_device(
     *,
     is_verified_uuid: bool,
     device_path: str | None,
-) -> DriverActionResult:
-    """Boot by ID, pinning a simulator to the identity that ensure saw where the driver can."""
+) -> Callable[[], DriverActionResult]:
+    """Prepare a boot by ID, pinned to the simulator that ensure saw where the driver can.
+
+    The caller makes the call itself: a Ctrl-C between the driver's return and the
+    caller's assignment would lose track of a device that this run started.
+    """
     boot_fn = driver.boot_device
     if backend is BackendKind.LINUX_X86SIM:
         try:
@@ -2866,7 +2864,8 @@ def _boot_ensured_device(
             and uuid_param.kind in (uuid_param.KEYWORD_ONLY, uuid_param.POSITIONAL_OR_KEYWORD)
         )
         if (is_verified_uuid and accepts_uuid_pin) or device_path is not None:
-            return call_driver_boot_device(
+            return partial(
+                call_driver_boot_device,
                 driver,
                 dev.name,
                 preset=dev.preset,
@@ -2875,7 +2874,7 @@ def _boot_ensured_device(
                 expected_device_path=device_path,
                 boot_fn=boot_fn,
             )
-    return boot_fn(resolved_id, preset=dev.preset, dry_run=False)
+    return partial(boot_fn, resolved_id, preset=dev.preset, dry_run=False)
 
 
 def _execute_apply_boot_step(
@@ -2922,11 +2921,10 @@ def _execute_apply_boot_step(
     run.check_not_rebound(act, dev.name, resolved_id, compare_id=ensure_udid is not None)
     run.check_not_aliased(act, dev.name, resolved_id)
 
-    provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
     ensure_already_running = _is_ensure_already_running(ensure_res)
     ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
     prior_recs = _prior_records_for_name(run.prior, dev.name)
-    prior_key = provisional.key(resolved_id)
+    prior_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, resolved_id)
     prior_same_record = run.prior.get(prior_key) if len(prior_recs) == 1 else None
     if (
         prior_same_record is not None
@@ -2939,6 +2937,7 @@ def _execute_apply_boot_step(
         and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
     )
 
+    provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
     _init_driver_last_boot_transition(driver, resolved_id)
 
     boot_res: DriverActionResult | None = None
@@ -2957,7 +2956,7 @@ def _execute_apply_boot_step(
                         verified_uuid=resolved_is_verified_uuid,
                         ownership_unconfirmed=True,
                     )
-            boot_res = _boot_ensured_device(
+            boot = _prepare_boot_call(
                 driver,
                 dev,
                 act.backend,
@@ -2965,6 +2964,7 @@ def _execute_apply_boot_step(
                 is_verified_uuid=resolved_is_verified_uuid,
                 device_path=ensure_device_path,
             )
+            boot_res = boot()
         except BaseException as exc:
             reported = isinstance(exc, (SimboxError, OSError))
             provisional.reconcile_boot_exception(

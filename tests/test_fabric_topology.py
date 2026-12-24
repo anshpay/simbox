@@ -3846,7 +3846,7 @@ class TestRound9RegressionFixes:
             nonlocal injected
             if event == "line" and not injected:
                 src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-                if "_boot_ensured_device(" in src_line:
+                if "boot_res = boot()" in src_line:
                     injected = True
                     raise KeyboardInterrupt("simulated ctrl-c right before driver.boot_device")
             return _local_trace
@@ -3888,6 +3888,49 @@ class TestRound9RegressionFixes:
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
         }
+
+    def test_apply_topology_interrupt_as_boot_returns_still_stops_the_started_device(
+        self, tmp_path: Path
+    ) -> None:
+        driver = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_EMULATED,
+            supported_runtimes=("macos26-x64",),
+            ensure_data_by_device={"vm": {"state": "paused"}},
+            boot_data_by_device={"vm": {"did_transition": True, "prior_state": "paused"}},
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="boot-return",
+            devices=(DeviceSpec(name="vm", platform="macos", preset="macos26-x64"),),
+        )
+        boot_code = _FakeDriver.boot_device.__code__
+        booted = injected = False
+
+        def _trace(frame: Any, event: str, _arg: Any) -> Any:
+            nonlocal booted, injected
+            if frame.f_code is boot_code:
+                booted = booted or event == "return"
+            elif booted and not injected and frame.f_code.co_filename == topology_mod.__file__:
+                injected = True
+                raise KeyboardInterrupt("simulated ctrl-c as boot_device returns")
+            return _trace
+
+        prev_trace = sys.gettrace()
+        sys.settrace(_trace)
+        try:
+            with pytest.raises(KeyboardInterrupt, match="as boot_device returns"):
+                apply_topology(
+                    spec,
+                    paths=_make_paths(tmp_path),
+                    registry=registry,
+                    record_provenance=False,
+                )
+        finally:
+            sys.settrace(prev_trace)
+
+        assert [args for name, args in driver.calls if name == "stop_device"] == [("vm", False)]
 
 
 class TestRound10RegressionFixes:
