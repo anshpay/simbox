@@ -249,23 +249,21 @@ def _saved_entry(raw_id: str, item: object) -> _WorkerOpEntry:
     if not isinstance(item, Mapping):
         raise _journal_error(f"Corrupt worker journal entry {raw_id!r}")
     op_id = validate_op_id(raw_id)
-    state: Any = item.get("state")
-    op: Any = item.get("op")
+    state = item.get("state")
+    if not isinstance(state, str) or state not in _JOURNAL_STATES:
+        raise _journal_error(f"Invalid worker journal state {state!r} for {op_id!r}")
+    op = item.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise _journal_error(f"Invalid worker journal op {op!r} for {op_id!r}")
+    seq = item.get("seq", 0)
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise _journal_error(f"Invalid worker journal seq for {op_id!r}")
+    acked = item.get("acked", False)
+    if not isinstance(acked, bool):
+        raise _journal_error(f"Invalid worker journal acked flag for {op_id!r}")
     exec_ms = item.get("exec_ms")
-    seq, acked = item.get("seq", 0), item.get("acked", False)
-    for bad, what in (
-        (not isinstance(state, str) or state not in _JOURNAL_STATES, f"state {state!r}"),
-        (not isinstance(op, str) or op not in VALID_MESH_OPS, f"op {op!r}"),
-        (isinstance(seq, bool) or not isinstance(seq, int) or seq < 0, "seq"),
-        (not isinstance(acked, bool), "acked flag"),
-        (
-            exec_ms is not None
-            and (isinstance(exec_ms, bool) or not isinstance(exec_ms, (int, float))),
-            "exec_ms",
-        ),
-    ):
-        if bad:
-            raise _journal_error(f"Invalid worker journal {what} for {op_id!r}")
+    if exec_ms is not None and (isinstance(exec_ms, bool) or not isinstance(exec_ms, (int, float))):
+        raise _journal_error(f"Invalid worker journal exec_ms for {op_id!r}")
 
     def text(key: str) -> str | None:
         value = item.get(key)
@@ -450,6 +448,7 @@ class WorkerOpJournal:
             self._forget_history()
             self.enrollment_id = clean_id
             self._save()
+            return
         self.enrollment_id = clean_id
 
     def record_pending_session(self, session_id: str) -> None:
@@ -662,7 +661,6 @@ class WorkerOpJournal:
         if result.png_b64 is not None:
             self._store_frame(op_id, result.png_b64)
 
-        entry.acked = False
         prev = vars(entry).copy()
         entry.state = result.outcome
         entry.outcome = result.outcome
@@ -673,6 +671,7 @@ class WorkerOpJournal:
         entry.error_type = result.error_type
         entry.exec_ms = sanitize_optional_timing_ms(exec_ms)
         entry.frame_stored = frame_stored
+        entry.acked = False
         entry.compacted = compacted
         entry.delivery_abandoned = False
         entry.artifact_upload_pending = bool(artifact_upload_pending)
@@ -682,7 +681,7 @@ class WorkerOpJournal:
             # Journal file already points to the updated entry/frame; do NOT delete the new frame!
             raise
         except BaseException:
-            vars(entry).update(prev)
+            vars(entry).update(prev | {"acked": False})
             if frame_stored and not entry.frame_stored:
                 self._drop_frame(op_id)
             raise
@@ -1123,7 +1122,8 @@ def download_worker_artifact(
             try:
                 fh = os.fdopen(fd, "wb")
             except BaseException:
-                os.close(fd)
+                with contextlib.suppress(OSError):  # Python may have closed it already
+                    os.close(fd)
                 raise
             with fh:
                 rem_time = deadline - time.monotonic()
