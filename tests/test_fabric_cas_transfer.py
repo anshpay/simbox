@@ -489,3 +489,31 @@ def test_apk_materialize_reserves_filename_space_before_appending_suffix(tmp_pat
     assert installed.suffix == ".apk"
     assert len(installed.name.encode("utf-8")) <= 255
     assert installed.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("use", ["pack", "materialize"])
+@pytest.mark.parametrize("stored_as", ["file", "directory"])
+@pytest.mark.parametrize("swapped_for", ["link", "other kind"])
+def test_payload_swapped_after_verification_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped_for: str, stored_as: str, use: str
+) -> None:
+    source = tmp_path / "app"
+    if stored_as == "file":
+        source.write_bytes(b"app")
+    else:
+        source.mkdir()
+    store = ArtifactStore(SimboxPaths(home=tmp_path / "home"))
+    manifest = store.put(source)
+    swapped = tmp_path / "swapped"
+    if swapped_for == "link":
+        swapped.symlink_to("app")
+    elif stored_as == "file":
+        swapped.mkdir()
+    else:
+        swapped.write_bytes(b"other")
+    monkeypatch.setattr(store, "verified_manifest", lambda _artifact_id: manifest)
+    monkeypatch.setattr(store, "payload_path", lambda _artifact_id: swapped)
+
+    transfer = pack_artifact_archive if use == "pack" else materialize_artifact_for_install
+    with pytest.raises(FabricError, match=r"not (regular|a dir)"):
+        transfer(store, manifest.artifact_id, tmp_path / "out")
