@@ -6,9 +6,9 @@ import contextlib
 import errno
 import json
 import os
-import tempfile
+import secrets
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -63,22 +63,21 @@ def _hint(hint: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _wrap(
-    message: str, hint: str, errors: tuple[type[Exception], ...] = (OSError,)
-) -> Iterator[None]:
+def _wrap(message: str, hint: str, *errors: type[Exception]) -> Iterator[None]:
     try:
         yield
     except errors as exc:
         raise FabricError(f"{message}: {exc}", hint=hint) from exc
 
 
+def _need(value: object, kind: type | tuple[type, ...], message: str, hint: str) -> None:
+    if not isinstance(value, kind):
+        raise FabricError(f"{message}, got {type(value).__name__}", hint=hint)
+
+
 def _typed(kind: type, expected: str, hint: str) -> _Parser:
     def parse(value: Any, label: str) -> Any:
-        if not isinstance(value, kind):
-            raise FabricError(
-                f"Invalid {label}: expected {expected}, got {type(value).__name__}",
-                hint=hint.format(label),
-            )
+        _need(value, kind, f"Invalid {label}: expected {expected}", hint.format(label))
         return value
 
     return parse
@@ -142,7 +141,7 @@ def _step_rules(value: Any, _label: str) -> tuple[tuple[Any, Any], ...]:
 
 _strs, _slugs = partial(_each, _str), partial(_each, _slug)
 _backend = partial(_enum, BackendKind)
-_project_name = partial(_slug, hint="Use an ASCII identifier slug for {} (e.g. 'my-apple-app').")
+_NAME_HINT = "Use an ASCII identifier slug for {} (e.g. 'my-apple-app')."
 _positive = _checked(validate_int_range, "a positive integer", minimum=1)
 _ratio = _checked(
     validate_finite_float, "a finite number between 0.0 and 1.0", minimum=0.0, maximum=1.0
@@ -158,6 +157,7 @@ _timeout = _checked(
 )
 
 # Every key allowed in each section, in the order problems are reported.
+_PROJECT: dict[str, _Parser] = {"name": partial(_slug, hint=_NAME_HINT)}
 _POLICY: dict[str, _Parser] = {
     "default_rule": partial(_enum, PolicyRule),
     "require_apple_hardware_for": partial(_each, partial(_enum, StepKind)),
@@ -216,9 +216,7 @@ _REQUIRED = {
 }
 
 
-def _reject_unknown_keys(
-    table: Mapping[str, Any], allowed: Mapping[str, Any], section: str
-) -> None:
+def _reject_unknown_keys(table: Mapping[str, Any], allowed: Iterable[str], section: str) -> None:
     if unknown := sorted(set(table) - set(allowed)):
         raise FabricError(
             f"Unknown key(s) in {section}: {', '.join(map(repr, unknown))}",
@@ -226,8 +224,18 @@ def _reject_unknown_keys(
         )
 
 
-def _fields(table: Any, parsers: Mapping[str, _Parser], section: str) -> dict[str, Any]:
-    _reject_unknown_keys(_table(table, section), parsers, section)
+def _fields(
+    raw: Any, parsers: Mapping[str, _Parser], section: str, required: Mapping[str, str]
+) -> dict[str, Any]:
+    table = _table(raw, section)
+    _reject_unknown_keys(table, parsers, section)
+    for key, hint in required.items():
+        if key not in table:
+            raise FabricError(
+                f"Missing required key {key!r} in {section}", hint=hint.format(section)
+            )
+    if table.get("kind") == StepKind.PREFLIGHT and len(table) > 1:
+        raise FabricError(f"{section} offline preflight accepts only kind")
     return {k: parse(table[k], f"{section}.{k}") for k, parse in parsers.items() if k in table}
 
 
@@ -236,20 +244,12 @@ def _entries[T](
 ) -> tuple[T, ...]:
     """Read every ``[key.<name>]`` table into ``cls``."""
     out = []
+    noun = key[:-1].capitalize()
     for raw_name, entry in _table(doc.get(key, {}), f"[{key}]").items():
-        noun = key[:-1].capitalize()
         with _hint(f"{noun} names under [{key}.<name>] must be valid ASCII identifier slugs."):
             name = validate_fabric_slug(raw_name, f"[{key}] key")
         section = f"[{key}.{name}]"
-        _reject_unknown_keys(_table(entry, section), parsers, section)
-        for field, hint in _REQUIRED[key].items():
-            if field not in entry:
-                raise FabricError(
-                    f"Missing required key {field!r} in {section}", hint=hint.format(section)
-                )
-        if key == "workflows" and entry["kind"] == StepKind.PREFLIGHT and len(entry) > 1:
-            raise FabricError(f"{section} offline preflight accepts only kind")
-        values = _fields(entry, parsers, section)
+        values = _fields(entry, parsers, section, _REQUIRED[key])
         with _hint(f"Fix configuration in {section}."):
             out.append(cls(name=name, **values))
     return tuple(out)
@@ -278,6 +278,8 @@ def _parse_schema_version(raw: Any) -> int:
 
 
 def _check_references(spec: SimboxProjectSpec) -> dict[str, DeviceSpec]:
+    hint = "Load or parse a SimboxProjectSpec before validating."
+    _need(spec, SimboxProjectSpec, "spec must be a SimboxProjectSpec", hint)
     _check_version(spec.schema_version)
     for section in ("devices", "nodes", "sweeps", "workflows"):
         seen: set[str] = set()
@@ -367,11 +369,12 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
 
 def _reject_bad_chars(text: str, what: str, hint: str) -> None:
     if has_control_chars(text) or has_surrogates(text):
-        message = f"{what} contains disallowed control or surrogate characters"
-        raise FabricError(message, hint=hint)
+        raise FabricError(f"{what} contains disallowed control or surrogate characters", hint=hint)
 
 
 def _clean_path(path: Path | str, label: str) -> Path:
+    hint = f"Pass a valid local filesystem path for {label}."
+    _need(path, (Path, str), f"{label} must be a Path or str", hint)
     raw = os.fspath(path)
     if not raw:
         raise FabricError(
@@ -380,7 +383,7 @@ def _clean_path(path: Path | str, label: str) -> Path:
     hint = "Remove NUL, newline, control, or surrogate characters from the path."
     _reject_bad_chars(raw, label, hint)
     hint = f"Provide a valid local filesystem path for {label}."
-    with _wrap(f"Invalid {label} {raw!r}", hint, _PATH_ERRORS):
+    with _wrap(f"Invalid {label} {raw!r}", hint, *_PATH_ERRORS):
         return Path(raw).expanduser()
 
 
@@ -389,7 +392,7 @@ def discover_project_spec(
 ) -> Path | None:
     """Walk upward from ``start_dir`` (or the current folder) looking for ``filename``."""
     hint = f"Use a plain filename such as {DEFAULT_SPEC_FILENAME!r}."
-    if not filename:
+    if not isinstance(filename, str) or not filename:
         raise FabricError("Spec filename must be a non-empty string", hint=hint)
     _reject_bad_chars(filename, "Spec filename", hint)
     if filename in {".", ".."} or "/" in filename or "\\" in filename:
@@ -399,12 +402,12 @@ def discover_project_spec(
         )
     if start_dir is None:
         hint = "Pass an explicit start_dir or spec path."
-        with _wrap("Failed to determine current working directory", hint, _PATH_ERRORS):
+        with _wrap("Failed to determine current working directory", hint, *_PATH_ERRORS):
             current = Path.cwd().resolve()
     else:
         clean = _clean_path(start_dir, "start_dir")
         hint = "Pass an accessible directory path."
-        with _wrap(f"Failed to resolve start_dir {clean}", hint, _PATH_ERRORS):
+        with _wrap(f"Failed to resolve start_dir {clean}", hint, *_PATH_ERRORS):
             current = clean.resolve()
     # A start_dir that is a file is harmless: nothing can exist below it.
     for directory in (current, *current.parents):
@@ -416,6 +419,8 @@ def discover_project_spec(
 
 def parse_project_spec_toml(text: str, *, source_path: str | None = None) -> SimboxProjectSpec:
     """Parse and strictly validate a ``simbox.toml`` document string."""
+    hint = "Decode simbox.toml bytes as UTF-8 before parsing."
+    _need(text, str, "TOML spec content must be a string", hint)
     if has_surrogates(text):
         raise FabricError(
             "TOML spec content contains invalid UTF-16 surrogate characters",
@@ -426,20 +431,21 @@ def parse_project_spec_toml(text: str, *, source_path: str | None = None) -> Sim
             f"TOML spec content exceeds maximum allowed size of {MAX_SPEC_BYTES} bytes",
             hint="Keep simbox.toml under 1 MiB.",
         )
+    hint = "Pass a valid string path for source_path."
+    _need(source_path, (str, type(None)), "source_path must be a string or None", hint)
     hint = "Provide a clean filesystem path string without control characters."
     _reject_bad_chars(source_path or "", "source_path", hint)
     where = f" ({source_path})" if source_path else ""
     hint = "Fix the TOML syntax error near the reported line and column."
-    with _wrap(
-        f"Failed to parse {DEFAULT_SPEC_FILENAME}{where}", hint, (ValueError, RecursionError)
-    ):
+    message = f"Failed to parse {DEFAULT_SPEC_FILENAME}{where}"
+    with _wrap(message, hint, ValueError, RecursionError):
         doc = tomllib.loads(text)
 
-    allowed = dict.fromkeys(("schema_version", "project", "policy", *_REQUIRED))
+    allowed = ("schema_version", "project", "policy", *_REQUIRED)
     _reject_unknown_keys(doc, allowed, f"top-level {DEFAULT_SPEC_FILENAME}")
     version = _parse_schema_version(doc.get("schema_version", SUPPORTED_SCHEMA_VERSION))
-    project = _fields(doc.get("project", {}), {"name": _project_name}, "[project]")
-    policy = _fields(doc.get("policy", {}), _POLICY, "[policy]")
+    project = _fields(doc.get("project", {}), _PROJECT, "[project]", {})
+    policy = _fields(doc.get("policy", {}), _POLICY, "[policy]", {})
     with _hint(f"Fix [policy] settings in {DEFAULT_SPEC_FILENAME}."):
         policy_config = PolicyConfig(**policy)
     tables: dict[str, Any] = {
@@ -500,7 +506,7 @@ def load_project_spec(
     else:
         clean = _clean_path(path, "spec_path")
         hint = f"Check that {clean} is a valid accessible path."
-        with _wrap(f"Failed to resolve spec path {clean}", hint, _PATH_ERRORS):
+        with _wrap(f"Failed to resolve spec path {clean}", hint, *_PATH_ERRORS):
             found = clean.resolve()
     try:
         text = read_bounded_regular_bytes(found, MAX_SPEC_BYTES, follow_symlinks=True).decode()
@@ -579,9 +585,13 @@ def render_default_simbox_toml(
     project_name: str = "my-apple-app", *, include_mac_node: bool = True, include_duo: bool = True
 ) -> str:
     """Render a commented starter ``simbox.toml``."""
+    with _hint(_NAME_HINT.format("project_name")):
+        validate_fabric_slug(project_name, "project_name")
+    _bool(include_mac_node, "include_mac_node")
+    _bool(include_duo, "include_duo")
     return _TEMPLATE.format(
         version=SUPPORTED_SCHEMA_VERSION,
-        name=json.dumps(_project_name(project_name, "project_name")),
+        name=json.dumps(project_name),
         apple_steps=", ".join(json.dumps(step.value) for step in DEFAULT_APPLE_HARDWARE_STEPS),
         duo=_DUO if include_duo else "",
         mac=_MAC if include_mac_node else "",
@@ -600,11 +610,8 @@ def init_project_spec(
     include_duo: bool = True,
 ) -> Path:
     """Atomically write a starter ``simbox.toml``; replace an existing file only with ``force``."""
-    if not isinstance(force, bool):  # force="false" must never replace a file
-        raise FabricError(
-            f"Invalid force: expected a boolean (true/false), got {type(force).__name__}"
-        )
     target = _clean_path(target_path, "target_path")
+    _bool(force, "force")
     content = render_default_simbox_toml(
         project_name, include_mac_node=include_mac_node, include_duo=include_duo
     )
@@ -612,8 +619,8 @@ def init_project_spec(
         f"Spec file already exists at {target}",
         hint="Pass force=True (or --force) to overwrite the existing file.",
     )
-    hint = "Verify parent directory permissions and path validity."
-    with _wrap(f"Failed to inspect target path {target}", hint):
+    hint = "Verify directory permissions and path validity."
+    with _wrap(f"Failed to inspect target path {target}", hint, OSError):
         if os.path.lexists(target) and not force:
             raise exists_error
         symlink = target.is_symlink()
@@ -623,23 +630,21 @@ def init_project_spec(
                 hint=f"Pass a file path such as {target / DEFAULT_SPEC_FILENAME}.",
             )
 
-    with _wrap(
-        f"Failed to write {target}", "Check directory permissions and available disk space."
-    ):
+    hint = "Check directory permissions and available disk space."
+    with _wrap(f"Failed to write {target}", hint, OSError):
         if force:
             atomic_write_text(target, content, mode=0o644 if symlink else None)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=target.parent, prefix=".simbox-", suffix=".tmp"
-            ) as staged:
-                staged.write(content)
-                staged.flush()
-                os.fsync(staged.fileno())
-                try:
-                    os.link(staged.name, target)  # refuses to replace a file made meanwhile
-                except FileExistsError as exc:
-                    raise exists_error from exc
+            staged = target.parent / f".simbox-{secrets.token_hex(8)}.tmp"
+            try:
+                atomic_write_text(staged, content, mode=0o600)
+                os.link(staged, target)  # refuses to replace an existing file
+            except FileExistsError as exc:
+                raise exists_error from exc
+            finally:
+                with contextlib.suppress(OSError):
+                    staged.unlink()
             fsync_dir(target.parent)
     with contextlib.suppress(OSError):
         return target.resolve()
