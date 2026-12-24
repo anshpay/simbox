@@ -187,7 +187,7 @@ def test_freeze_is_refused_when_its_only_process_ends_during_the_check(
 def test_child_of_a_process_that_ends_while_processes_are_listed_is_frozen(
     device: Device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    read = freeze._read_proc_uid_state_and_starttime
+    read = freeze._read_proc_cmdline_args
 
     def send(fd: int, sig: int) -> None:
         device.send(fd, sig)
@@ -202,7 +202,7 @@ def test_child_of_a_process_that_ends_while_processes_are_listed_is_frozen(
 
     set_exited(monkeypatch, 102)
     monkeypatch.setattr(pool, "pidfd_send_signal", send)
-    monkeypatch.setattr(freeze, "_read_proc_uid_state_and_starttime", end_after_listing)
+    monkeypatch.setattr(freeze, "_read_proc_cmdline_args", end_after_listing)
     assert device.freeze().pids == ((101, 101), (103, 103))
 
 
