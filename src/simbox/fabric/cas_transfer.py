@@ -105,11 +105,19 @@ def _raise_walk_error(exc: OSError) -> None:
     raise FabricError(f"Failed to traverse CAS payload: {exc}") from exc
 
 
-def _walk(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
-    """Yield ``root`` and everything below it, folders before their contents, in a fixed order."""
+def _walk(root: Path, *, root_type: str) -> Iterator[tuple[Path, os.stat_result]]:
+    """Yield ``root`` and everything below it, folders before their contents, in a fixed order.
+
+    The payload may have been swapped since it was verified, so another kind of root is refused.
+    """
     root_stat = os.lstat(root)
+    is_file = root_type == "file"
+    if is_file and not stat.S_ISREG(root_stat.st_mode):
+        raise FabricError(f"CAS single-file payload {root} not regular")
+    if not is_file and not stat.S_ISDIR(root_stat.st_mode):
+        raise FabricError(f"CAS directory payload {root} not a dir")
     yield root, root_stat
-    if stat.S_ISDIR(root_stat.st_mode):
+    if not is_file:
         for folder, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
             dirnames.sort()
             filenames.sort()
@@ -208,7 +216,7 @@ def _verify_symlink_contained(link: Path, root: Path) -> None:
 
 
 def _verify_symlink_tree_contained(root: Path) -> None:
-    for entry, entry_stat in _walk(root):
+    for entry, entry_stat in _walk(root, root_type="directory"):
         if stat.S_ISLNK(entry_stat.st_mode):
             _verify_symlink_contained(entry, root)
 
@@ -298,15 +306,14 @@ def pack_artifact_archive(
                 info = tarfile.TarInfo("manifest.json")
                 info.size = len(manifest_bytes)
                 tar.addfile(info, io.BytesIO(manifest_bytes))
+                arc_root = Path("payload")
                 if manifest.root_type == "file":
-                    name = validate_safe_artifact_filename(
+                    arc_root /= validate_safe_artifact_filename(
                         manifest.entries[0].rel_path, field_name="rel_path"
                     )
-                    _add_member(tar, f"payload/{name}", payload_path, os.lstat(payload_path))
-                else:
-                    for entry, entry_stat in _walk(payload_path):
-                        name = Path("payload", entry.relative_to(payload_path)).as_posix()
-                        _add_member(tar, name, entry, entry_stat)
+                for entry, entry_stat in _walk(payload_path, root_type=manifest.root_type):
+                    name = (arc_root / entry.relative_to(payload_path)).as_posix()
+                    _add_member(tar, name, entry, entry_stat)
             raw_fh.flush()
             os.fsync(raw_fh.fileno())
 
@@ -628,7 +635,7 @@ def materialize_artifact_for_install(
         remove_path_force(target)
 
     dir_modes: list[tuple[Path, int]] = []
-    for entry, entry_stat in _walk(src):
+    for entry, entry_stat in _walk(src, root_type=manifest.root_type):
         dest = target / entry.relative_to(src)
         if stat.S_ISLNK(entry_stat.st_mode):
             os.symlink(os.readlink(entry), dest)
