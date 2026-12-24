@@ -795,16 +795,14 @@ class _CoolGuardHeartbeat:
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._deadlines: dict[str, datetime] = {}
         fallback_deadline = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
-        for lease in initial_leases:
-            # CodeRabbit R6 #3: Prefer deadlines refreshed during pre-dispatch verification while
-            # retaining original lease IDs for continuity verification.
-            if initial_deadlines is not None and lease.resource in initial_deadlines:
-                self._deadlines[lease.resource] = initial_deadlines[lease.resource]
-            else:
-                parsed_exp = _parse_iso_utc(lease.expires_at)
-                self._deadlines[lease.resource] = parsed_exp or fallback_deadline
+        # Verification may have extended a deadline since. The original lease IDs still count.
+        self._deadlines: dict[str, datetime] = {
+            lease.resource: (initial_deadlines or {}).get(lease.resource)
+            or _parse_iso_utc(lease.expires_at)
+            or fallback_deadline
+            for lease in initial_leases
+        }
         self.renew_count = 0
         self._renewal_failures: list[str] = []
         self._exclusivity_lost = False
@@ -857,21 +855,17 @@ class _CoolGuardHeartbeat:
                     self._record_failure(res_slug, str(exc), lost=(expired or conflict))
                     continue
 
-                new_deadline = _parse_iso_utc(renewed.expires_at)
-                lost_during_gap = (prior_deadline is not None and before_now >= prior_deadline) or (
+                if (prior_deadline is not None and before_now >= prior_deadline) or (
                     expected_lease_id is not None and renewed.lease_id != expected_lease_id
-                )
+                ):
+                    self._record_failure(
+                        res_slug,
+                        "guard lease expired or was replaced before renewal completed",
+                        lost=True,
+                    )
+                new_deadline = _parse_iso_utc(renewed.expires_at)
                 with self._state_lock:
                     self.renew_count += 1
-                    if lost_during_gap:
-                        self._exclusivity_lost = True
-                        if len(self._renewal_failures) < 32:
-                            self._renewal_failures.append(
-                                sanitize_detail(
-                                    f"{res_slug}: guard lease expired or was replaced before "
-                                    "renewal completed"
-                                )
-                            )
                     if new_deadline is not None:
                         self._deadlines[res_slug] = new_deadline
             wait_seconds = (
@@ -1089,176 +1083,115 @@ def _execute_backend_warm(
 
     Returns ``(ok, final_state, transition, detail, data)``.
     """
+
+    def outcome(
+        raw: Any,
+        done: str,
+        failed: str,
+        *,
+        lifecycles: Mapping[str, str] | None = None,
+        otherwise: str = "booted",
+        failed_state: str = "cold",
+    ) -> tuple[bool, str, str, str, dict[str, Any]]:
+        ok, detail, data = _interpret_driver_outcome(
+            raw,
+            default_ok_detail=f"{done} {device_name!r}",
+            default_fail_detail=f"Failed to {failed} {device_name!r}",
+        )
+        if not ok:
+            return False, failed_state, "failed", detail, data
+        lifecycle = str(data.get("lifecycle_transition", "")).lower()
+        return True, "warm", (lifecycles or {}).get(lifecycle, otherwise), detail, data
+
+    def live_state() -> str:
+        if pre_probed_live_state is not None:
+            return pre_probed_live_state
+        return _probe_live_device(paths, backend, device_name, driver).live_state
+
     if backend is BackendKind.LINUX_X86SIM:
         if has_unreadable_thaw_intent_dir(paths.native_freeze_dir):
             return (
                 False,
                 "cold",
                 "failed",
-                (
-                    f"Refusing to warm x86sim device {device_name!r}: fallback thaw-intent "
-                    "directory is unreadable; inspect freeze recovery state first."
-                ),
+                f"Refusing to warm x86sim device {device_name!r}: fallback thaw-intent "
+                "directory is unreadable; inspect freeze recovery state first.",
                 {"dispatched": False, "manual_recovery_required": True},
             )
-        boot_kwargs: dict[str, Any] = {"preset": preset}
+        lifecycles = {"thawed": "thawed", "already_running": "already_warm"}
+        if live_state() == "frozen":
+            thaw = getattr(driver, "thaw_device", None)
+            if callable(thaw):
+                return outcome(
+                    thaw(device_name),
+                    "Thawed frozen x86sim device",
+                    "thaw frozen x86sim device",
+                    otherwise="thawed",
+                    failed_state="frozen",
+                )
+            del lifecycles["already_running"]
+        pinned: dict[str, Any] = {}
         if expected_uuid is not None and (
             isinstance(driver, LinuxX86SimDriver)
             or _callable_declares_kwarg(driver.boot_device, "expected_uuid")
         ):
-            boot_kwargs["expected_uuid"] = expected_uuid
-        live_state = pre_probed_live_state
-        if live_state is None:
-            live_state = _probe_live_device(paths, backend, device_name, driver).live_state
-        if live_state == "frozen":
-            thaw_fn = getattr(driver, "thaw_device", None)
-            if callable(thaw_fn):
-                raw = thaw_fn(device_name)
-                ok, detail, data = _interpret_driver_outcome(
-                    raw,
-                    default_ok_detail=f"Thawed frozen x86sim device {device_name!r}",
-                    default_fail_detail=f"Failed to thaw frozen x86sim device {device_name!r}",
-                )
-                return (
-                    ok,
-                    "warm" if ok else "frozen",
-                    "thawed" if ok else "failed",
-                    detail,
-                    data,
-                )
-            raw = driver.boot_device(device_name, **boot_kwargs)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Warmed x86sim device {device_name!r}",
-                default_fail_detail=f"Failed to warm x86sim device {device_name!r}",
-            )
-            lifecycle = str(data.get("lifecycle_transition", "")).lower()
-            transition = (
-                "thawed" if ok and lifecycle == "thawed" else ("booted" if ok else "failed")
-            )
-            return ok, ("warm" if ok else "cold"), transition, detail, data
-
-        raw = driver.boot_device(device_name, **boot_kwargs)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Warmed x86sim device {device_name!r}",
-            default_fail_detail=f"Failed to warm x86sim device {device_name!r}",
+            pinned["expected_uuid"] = expected_uuid
+        return outcome(
+            driver.boot_device(device_name, preset=preset, **pinned),
+            "Warmed x86sim device",
+            "warm x86sim device",
+            lifecycles=lifecycles,
         )
-        lifecycle = str(data.get("lifecycle_transition", "")).lower()
-        if ok:
-            if lifecycle == "already_running":
-                transition = "already_warm"
-            elif lifecycle == "thawed":
-                transition = "thawed"
-            else:
-                transition = "booted"
-        else:
-            transition = "failed"
-        return ok, ("warm" if ok else "cold"), transition, detail, data
 
     if backend is BackendKind.LINUX_KVM_VM:
-        live_state = pre_probed_live_state
-        if live_state is None:
-            live_state = _probe_live_device(paths, backend, device_name, driver).live_state
-        if live_state == "standby":
-            wake_fn = getattr(driver, "wake_device", None)
-            if callable(wake_fn):
-                raw = (
-                    wake_fn(device_name, allow_start=False)
-                    if _callable_accepts_kwarg(wake_fn, "allow_start")
-                    else wake_fn(device_name)
-                )
-                ok, detail, data = _interpret_driver_outcome(
-                    raw,
-                    default_ok_detail=f"Woke standby KVM VM {device_name!r}",
-                    default_fail_detail=f"Failed to wake standby KVM VM {device_name!r}",
-                )
-                return (
-                    ok,
-                    ("warm" if ok else "standby"),
-                    ("woken" if ok else "failed"),
-                    detail,
-                    data,
-                )
-            if is_default_builtin and isinstance(driver, LinuxKvmVmDriver):
-                wake_res = VmManager(paths).wake_vm(device_name, allow_start=False)
-                is_running = (
-                    wake_res.status.get("running") is True
-                    if isinstance(wake_res.status, Mapping)
-                    else True
-                )
-                ok = is_running and wake_res.action in {"resumed", "already_running"}
-                transition = (
-                    "already_warm"
-                    if ok and wake_res.action == "already_running"
-                    else ("woken" if ok else "failed")
-                )
-                detail = f"VM {device_name!r} {wake_res.action} in {wake_res.elapsed_ms:.1f}ms"
-                return (
-                    ok,
-                    ("warm" if ok else "standby"),
-                    transition,
-                    detail,
-                    {"wake": sanitize_json_data(wake_res.to_dict())},
-                )
-            raw = driver.boot_device(device_name, preset=preset)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Woke standby KVM VM {device_name!r}",
-                default_fail_detail=f"Failed to wake standby KVM VM {device_name!r}",
+        if live_state() != "standby":
+            return outcome(
+                driver.boot_device(device_name, preset=preset),
+                "Booted KVM VM",
+                "boot KVM VM",
+                lifecycles={"already_running": "already_warm", "woken": "woken"},
             )
-            lifecycle = str(data.get("lifecycle_transition", "")).lower()
-            transition = (
-                "woken"
-                if ok and lifecycle in {"woken", "resumed"}
-                else ("booted" if ok else "failed")
+        woke, wake = "Woke standby KVM VM", "wake standby KVM VM"
+        wake_device = getattr(driver, "wake_device", None)
+        if callable(wake_device):
+            bounded = _callable_accepts_kwarg(wake_device, "allow_start")
+            return outcome(
+                wake_device(device_name, **({"allow_start": False} if bounded else {})),
+                woke,
+                wake,
+                otherwise="woken",
+                failed_state="standby",
             )
-            return ok, ("warm" if ok else "standby"), transition, detail, data
-
-        raw = driver.boot_device(device_name, preset=preset)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Booted KVM VM {device_name!r}",
-            default_fail_detail=f"Failed to boot KVM VM {device_name!r}",
+        if is_default_builtin and isinstance(driver, LinuxKvmVmDriver):
+            result = VmManager(paths).wake_vm(device_name, allow_start=False)
+            status = result.status
+            transition = {"resumed": "woken", "already_running": "already_warm"}.get(result.action)
+            if isinstance(status, Mapping) and status.get("running") is not True:
+                transition = None
+            return (
+                transition is not None,
+                "standby" if transition is None else "warm",
+                transition or "failed",
+                f"VM {device_name!r} {result.action} in {result.elapsed_ms:.1f}ms",
+                {"wake": sanitize_json_data(result.to_dict())},
+            )
+        return outcome(
+            driver.boot_device(device_name, preset=preset),
+            woke,
+            wake,
+            lifecycles={"woken": "woken", "resumed": "woken"},
+            failed_state="standby",
         )
-        lifecycle = str(data.get("lifecycle_transition", "")).lower()
-        if ok:
-            if lifecycle == "already_running":
-                transition = "already_warm"
-            elif lifecycle == "woken":
-                transition = "woken"
-            else:
-                transition = "booted"
-        else:
-            transition = "failed"
-        return ok, ("warm" if ok else "cold"), transition, detail, data
 
-    if backend in (
-        BackendKind.MAC_NATIVE,
-        BackendKind.ANDROID,
-        BackendKind.EXTERNAL_INTEROP,
-    ):
-        raw = driver.boot_device(device_name, preset=preset)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Warmed {backend.value} device {device_name!r}",
-            default_fail_detail=f"Failed to warm {backend.value} device {device_name!r}",
+    if backend in (BackendKind.MAC_NATIVE, BackendKind.ANDROID, BackendKind.EXTERNAL_INTEROP):
+        return outcome(
+            driver.boot_device(device_name, preset=preset),
+            f"Warmed {backend.value} device",
+            f"warm {backend.value} device",
+            lifecycles={"already_running": "already_warm"},
         )
-        lifecycle = str(data.get("lifecycle_transition", "")).lower()
-        transition = (
-            "already_warm"
-            if ok and lifecycle == "already_running"
-            else ("booted" if ok else "failed")
-        )
-        return ok, ("warm" if ok else "cold"), transition, detail, data
 
-    return (
-        False,
-        "cold",
-        "unsupported",
-        f"Unsupported warm pool backend {backend.value!r}",
-        {},
-    )
+    return False, "cold", "unsupported", f"Unsupported warm pool backend {backend.value!r}", {}
 
 
 def _confirm_post_boot_android_identity(
@@ -1595,107 +1528,74 @@ def _fail_closed_on_probe_error(
 ) -> WarmPoolActionResult | None:
     """Reject conflicting identities, or inventory failures with unresolved leases."""
     probe_error = probe.probe_error
-    if probe_error is None:
-        return None
-    is_alias_backend = clean_backend in _ALIAS_CAPABLE_BACKENDS
     is_android = clean_backend is BackendKind.ANDROID
-    if not is_alias_backend and not is_android:
+    if probe_error is None or not (is_android or clean_backend in _ALIAS_CAPABLE_BACKENDS):
         return None
-
-    direct_uuid = (
-        None
-        if is_android
-        else (_extract_uuid(clean_name) or (existing.canonical_uuid() if existing else None))
-    )
     reply = SlotReply.about(action, clean_backend, started, clean_name, existing)
-
     if probe.identity_conflict:
         return reply("refused_identity", probe_error)
 
-    # Check if any active simlock lease (any owner on cool; foreign owner on acquire/warm)
-    # exists on the host whose alias or live Android serial cannot be ruled out.
+    refusing = f"Refusing to {action} {clean_name!r}"
+    cooling = action == "cool"
+    # Without an inventory, a simlock lease on any alias or Android serial may be this device.
     try:
-        all_simlocks = _list_active_simlock_leases(paths, now=now)
+        simlocks = _list_active_simlock_leases(paths, now=now)
     except (SimboxError, OSError) as exc:
         return reply(
             "refused_simlock",
-            f"Refusing to {action} {clean_name!r}: device alias probe failed ({probe_error}) "
+            f"{refusing}: device alias probe failed ({probe_error}) "
             f"and simlock verification failed ({exc}).",
             warn=f"Cannot verify alias safety for {clean_name!r}: list_devices() failed and "
             f"simlock inspection failed ({exc}).",
             data={"probe_error": probe_error},
         )
-
-    candidate_simlocks = (
-        all_simlocks
-        if is_alias_backend
-        else tuple(
-            lease for lease in all_simlocks if _simlock_resource_is_android_serial(lease.resource)
-        )
-    )
-    risky_simlocks = (
-        candidate_simlocks
-        if action == "cool"
-        else tuple(
-            lease for lease in candidate_simlocks if owner is not None and lease.owner != owner
-        )
-    )
-    if risky_simlocks:
+    risky = [
+        lease
+        for lease in simlocks
+        if (cooling or (owner is not None and lease.owner != owner))
+        and (not is_android or _simlock_resource_is_android_serial(lease.resource))
+    ]
+    if risky:
         return reply(
             "refused_simlock",
-            f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
-            f"({probe_error}) while {len(risky_simlocks)} active simlock lease(s) exist.",
+            f"{refusing}: live device alias discovery failed "
+            f"({probe_error}) while {len(risky)} active simlock lease(s) exist.",
             state="leased",
-            warn=f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while active "
+            warn=f"{refusing}: driver.list_devices() failed while active "
             "simlock lease(s) exist; cannot verify device aliases.",
-            data={
-                "probe_error": probe_error,
-                "active_simlock_count": len(risky_simlocks),
-            },
+            data={"probe_error": probe_error, "active_simlock_count": len(risky)},
         )
-
-    if not is_alias_backend:
+    if is_android:
         return None
 
-    # Also fail closed if another warm-pool slot for this backend is actively leased or running a
-    # live pending op and might be an alias of clean_name (skip slots proven distinct by UUID).
+    # So may another leased or busy slot of this backend, unless both UUIDs are known and differ.
+    # The caller's own lease counts too: a second row must not lease the same device again.
+    uuid = _extract_uuid(clean_name) or (existing.canonical_uuid() if existing else None)
     for slot in snapshot.slots:
-        if slot.backend is not clean_backend:
-            continue
-        if existing is not None and slot.slot_id == existing.slot_id:
+        if slot.backend is not clean_backend or (existing and slot.slot_id == existing.slot_id):
             continue
         slot_uuid = slot.canonical_uuid()
-        if direct_uuid is not None and slot_uuid is not None and direct_uuid != slot_uuid:
+        if uuid is not None and slot_uuid is not None and uuid != slot_uuid:
             continue
         if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
             return _busy_pending_refusal(action=action, slot=slot, started=started)
-        if action == "cool" and slot.is_protected_from_cooling(now=now):
+        data: dict[str, Any] = {"probe_error": probe_error, "conflicting_slot": slot.slot_id}
+        if cooling:
+            blocked = slot.is_protected_from_cooling(now=now)
+            kind, where = "leased", f" on {clean_backend.value}"
+        else:
+            blocked = owner is not None and slot.is_actively_leased(now=now)
+            kind, where = "foreign leased" if slot.lease_owner != owner else "active leased", ""
+            data["lease_owner"] = slot.lease_owner
+        if blocked:
             return reply(
                 "refused_leased",
-                f"Refusing to cool {clean_name!r}: live device alias discovery failed "
-                f"({probe_error}) while leased slot {slot.slot_id!r} exists.",
+                f"{refusing}: live device alias discovery failed "
+                f"({probe_error}) while {kind} slot {slot.slot_id!r} exists.",
                 state="leased",
-                warn=f"Refusing to cool {clean_name!r}: driver.list_devices() failed while leased "
-                f"slot {slot.slot_id!r} exists on {clean_backend.value}.",
-                data={"probe_error": probe_error, "conflicting_slot": slot.slot_id},
-            )
-        # CodeRabbit R3 #2 & R4 #4: Refuse BOTH foreign and same-owner (including reentrant)
-        # grants while an unresolved active lease exists so probe failure can never create a
-        # second active lease row for the same device!
-        if action != "cool" and owner is not None and slot.is_actively_leased(now=now):
-            conflict_kind = "foreign leased" if slot.lease_owner != owner else "active leased"
-            return reply(
-                "refused_leased",
-                f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
-                f"({probe_error}) while {conflict_kind} slot {slot.slot_id!r} exists.",
-                state="leased",
-                warn=f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while "
-                f"{conflict_kind} slot {slot.slot_id!r} exists.",
-                data={
-                    "probe_error": probe_error,
-                    "conflicting_slot": slot.slot_id,
-                    "lease_owner": slot.lease_owner,
-                },
+                warn=f"{refusing}: driver.list_devices() failed while "
+                f"{kind} slot {slot.slot_id!r} exists{where}.",
+                data=data,
             )
     return None
 
@@ -3162,129 +3062,84 @@ def _boot_and_verify_warm_slot(
     is_default_builtin: bool,
 ) -> _WarmBoot:
     """Inspect boot evidence and obtain any required follow-up inventory."""
-    ok, final_state, warm_transition, detail, extra_data = _dispatch_warm_boot(
+    backend, probe = request.backend, reservation.probe
+    is_android = backend is BackendKind.ANDROID
+    ok, state, transition, detail, data = _dispatch_warm_boot(
         request, reservation, direct_uuid, resolved_driver, is_default_builtin
     )
-    extracted_post_aliases, boot_action_identity_conflict = _inspect_action_data_identity(
-        extra_data,
-        backend=request.backend,
-        ambiguous_names=reservation.probe.ambiguous_names,
+    aliases, identity_conflict = _inspect_action_data_identity(
+        data,
+        backend=backend,
+        ambiguous_names=probe.ambiguous_names,
         check_readiness=ok,
         driver=resolved_driver,
     )
-    post_aliases = (
-        ()
-        if (reservation.probe.ambiguous_display_name or boot_action_identity_conflict)
-        else extracted_post_aliases
+    if probe.ambiguous_display_name:
+        aliases = ()
+    boot_serials = _extract_live_android_serials(data) if is_android else ()
+    reports = (data, *(data.get(key) for key in ("device", "vm", "simulator")))
+    reported_ambiguity = is_android and (
+        any(isinstance(m, Mapping) and m.get("ambiguous") is True for m in reports)
+        or len({serial.lower() for serial in boot_serials}) > 1
     )
-    post_live_ephemeral = (
-        _extract_live_android_serials(extra_data) if request.backend is BackendKind.ANDROID else ()
-    )
-    boot_reported_android_ambiguity = request.backend is BackendKind.ANDROID and (
-        extra_data.get("ambiguous") is True
-        or any(
-            isinstance(extra_data.get(k), Mapping) and extra_data[k].get("ambiguous") is True
-            for k in ("device", "vm", "simulator")
-        )
-        or len({s.lower() for s in post_live_ephemeral}) > 1
-    )
-    (
-        post_android_status,
-        post_android_serials,
-        post_android_serial_from_inventory,
-    ) = _confirm_post_boot_android_identity(
+    android_status, serials, serial_from_inventory = _confirm_post_boot_android_identity(
         request.paths,
-        backend=request.backend,
+        backend=backend,
         device_name=request.name,
         driver=resolved_driver,
         boot_ok=ok,
-        pre_probe=reservation.probe,
-        post_boot_serials=post_live_ephemeral,
+        pre_probe=probe,
+        post_boot_serials=boot_serials,
         reserved_guard_aliases=reservation.guard_aliases,
         had_unresolved_identity=bool(
             reservation.existing is not None and reservation.existing.identity_unresolved
         ),
-        boot_reported_ambiguity=boot_reported_android_ambiguity,
+        boot_reported_ambiguity=reported_ambiguity,
     )
-    post_android_confirmed = post_android_status == "confirmed_running"
-    post_android_not_running = post_android_status == "confirmed_not_running"
-    post_android_ambiguous = post_android_status == "confirmed_ambiguous"
-    if (
-        post_android_not_running
-        or post_android_ambiguous
-        or (boot_reported_android_ambiguity and (not ok or not post_android_confirmed))
-    ):
-        final_state = "cold"
-    # CodeRabbit R24 #3, R25 #1 & R26 #1: Narrow commit-time Android simlock checks to ONLY the
-    # verified serial ONLY when fresh follow-up inventory itself identified that single
-    # running serial; normalize Android serials case-insensitively on both branches!
-    if (
-        request.backend is BackendKind.ANDROID
-        and post_android_confirmed
-        and post_android_serial_from_inventory
-        and post_android_serials
-    ):
-        merged_post_live_ephemeral = tuple(
-            dict.fromkeys(
-                _normalize_alias_key(s, backend=request.backend) for s in post_android_serials
-            )
-        )
-    else:
-        merged_post_live_ephemeral = tuple(
-            dict.fromkeys(
-                _normalize_alias_key(s, backend=request.backend)
-                for s in (
-                    *reservation.probe.live_ephemeral_aliases,
-                    *post_live_ephemeral,
-                    *post_android_serials,
-                )
-            )
-        )
+    confirmed = android_status == "confirmed_running"
+    not_running = android_status == "confirmed_not_running"
+    ambiguous = android_status == "confirmed_ambiguous"
+    if not_running or ambiguous or (reported_ambiguity and not (ok and confirmed)):
+        state = "cold"
+    # Only a fresh inventory that names the one running serial may narrow the simlock check.
+    if not (is_android and confirmed and serial_from_inventory and serials):
+        serials = (*probe.live_ephemeral_aliases, *boot_serials, *serials)
 
-    post_uuids = (
-        {_extract_uuid(a) for a in post_aliases if is_uuid_identifier(a)}
-        if request.backend is not BackendKind.ANDROID
-        else set()
+    uuids = set() if is_android else _uuids(aliases)
+    # A device created by this boot may not have named its UUID yet. A lease must record it.
+    identity_conflict, aliases, verified_uuid = _reconcile_post_boot_probe_identity(
+        request.paths,
+        clean_backend=backend,
+        clean_owner=request.owner,
+        ok=ok,
+        existing_slot=reservation.existing,
+        direct_uuid=direct_uuid,
+        preserve_legacy_unanchored_sim=reservation.preserve_legacy,
+        boot_action_identity_conflict=identity_conflict,
+        probe=probe,
+        dispatch_device_name=reservation.dispatch_name,
+        target_device_name=reservation.pending.device_name,
+        resolved_driver=resolved_driver,
+        reserved_guard_aliases=reservation.guard_aliases,
+        post_aliases=aliases,
+        boot_verified_uuid=uuids.pop() if len(uuids) == 1 else None,
     )
-    boot_verified_uuid = next(iter(post_uuids)) if len(post_uuids) == 1 else None
-
-    # CodeRabbit R14 #5: If a simulator boot succeeded for a lease grant without yet capturing
-    # its canonical UUID (e.g. device was created on boot or boot result omitted udid), probe
-    # live inventory once outside the lock so the active lease records the canonical UUID!
-    boot_action_identity_conflict, post_aliases, boot_verified_uuid = (
-        _reconcile_post_boot_probe_identity(
-            request.paths,
-            clean_backend=request.backend,
-            clean_owner=request.owner,
-            ok=ok,
-            existing_slot=reservation.existing,
-            direct_uuid=direct_uuid,
-            preserve_legacy_unanchored_sim=reservation.preserve_legacy,
-            boot_action_identity_conflict=boot_action_identity_conflict,
-            probe=reservation.probe,
-            dispatch_device_name=reservation.dispatch_name,
-            target_device_name=reservation.pending.device_name,
-            resolved_driver=resolved_driver,
-            reserved_guard_aliases=reservation.guard_aliases,
-            post_aliases=post_aliases,
-            boot_verified_uuid=boot_verified_uuid,
-        )
-    )
-
     return _WarmBoot(
         ok=ok,
-        state=final_state,
-        transition=warm_transition,
+        state=state,
+        transition=transition,
         detail=detail,
-        data=extra_data,
-        aliases=post_aliases,
-        live_aliases=merged_post_live_ephemeral,
-        verified_uuid=boot_verified_uuid,
-        identity_conflict=boot_action_identity_conflict,
-        android_ambiguity=boot_reported_android_ambiguity,
-        android_ambiguous=post_android_ambiguous,
-        android_confirmed=post_android_confirmed,
-        android_not_running=post_android_not_running,
+        data=data,
+        aliases=aliases,
+        live_aliases=tuple(
+            dict.fromkeys(_normalize_alias_key(serial, backend=backend) for serial in serials)
+        ),
+        verified_uuid=verified_uuid,
+        identity_conflict=identity_conflict,
+        android_ambiguity=reported_ambiguity,
+        android_ambiguous=ambiguous,
+        android_confirmed=confirmed,
+        android_not_running=not_running,
     )
 
 
@@ -4136,193 +3991,154 @@ def _evaluate_cool_guards_locked(
     check_unanchored: bool = True,
     preferred_slot_id: str | None = None,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
-    """Verify warm-pool leases, live pending ops, and simlock leases before cooling."""
+    """Verify warm-pool leases, live pending ops, and simlock leases before cooling.
+
+    Returns ``(refusal, slot, persistent_aliases, guard_aliases)``.
+    """
     now = datetime.now(UTC)
-    matched_slots = _find_matching_slots(
+    primary, matched = _select_cool_primary_slot(
         snapshot,
-        clean_backend,
-        guard_aliases,
-        device_name=clean_name,
-        target_uuid=target_uuid,
-    )
-    primary_slot, matched_slots = _select_cool_primary_slot(
-        snapshot,
-        matched_slots,
+        _find_matching_slots(
+            snapshot,
+            clean_backend,
+            guard_aliases,
+            device_name=clean_name,
+            target_uuid=target_uuid,
+        ),
         clean_backend=clean_backend,
         clean_name=clean_name,
         preferred_slot_id=preferred_slot_id,
     )
-    # CodeRabbit R21 #2 & R22 #4: Before invoking strict _merge_aliases, check whether the primary
-    # UUID-capable simulator slot has cooling_pending active; disable strict priority overflow and
-    # preferred_uuid narrowing so a 32-UUID cooling-pending row with inventory_confirmed_uuid=None
-    # never raises FabricError and never drops any stored UUID candidate!
-    primary_stored_uuids = (
-        {u for a in primary_slot.all_aliases() if (u := _extract_uuid(a)) is not None}
-        if (primary_slot is not None and clean_backend in _UUID_SIMULATOR_BACKENDS)
-        else set()
-    )
-    primary_has_pending_or_interrupted_cool = primary_slot is not None and (
-        primary_slot.cooling_pending
-        or primary_slot.pending_op == "cooling"
-        or (
-            primary_slot.last_error is not None
-            and primary_slot.last_error.startswith(_INTERRUPTED_COOLING_ERROR_PREFIX)
+    anchor = primary.device_name if primary is not None else clean_name
+    # While a simulator's cooldown is unfinished, every UUID it stored is still a candidate, so
+    # neither the alias limit nor the confirmed UUID may drop one.
+    unfinished = (
+        primary is not None
+        and clean_backend in _UUID_SIMULATOR_BACKENDS
+        and (
+            primary.cooling_pending
+            or primary.pending_op == "cooling"
+            or (primary.last_error or "").startswith(_INTERRUPTED_COOLING_ERROR_PREFIX)
         )
     )
-    preserve_primary_stored_aliases = (
-        primary_slot is not None
-        and clean_backend in _UUID_SIMULATOR_BACKENDS
-        and primary_has_pending_or_interrupted_cool
-    )
-    merged_persistent = _merge_aliases(
+    persistent = _merge_aliases(
         persistent_aliases,
         *(
             slot.all_aliases()
-            for slot in matched_slots
-            if (primary_slot is not None and slot.slot_id == primary_slot.slot_id)
-            or not (target_uuid is None and len(matched_slots) > 1)
+            for slot in matched
+            if target_uuid is not None
+            or len(matched) <= 1
+            or (primary is not None and slot.slot_id == primary.slot_id)
         ),
         backend=clean_backend,
-        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        preserve_primary=anchor,
         exclude_keys=ambiguous_names,
-        preferred_uuid=None if preserve_primary_stored_aliases else inventory_confirmed_uuid,
-        strict_priority_limit=strict_priority_limit and not preserve_primary_stored_aliases,
+        preferred_uuid=None if unfinished else inventory_confirmed_uuid,
+        strict_priority_limit=strict_priority_limit and not unfinished,
     )
-    if preserve_primary_stored_aliases and primary_slot is not None:
-        merged_stored_uuids = {
-            u
-            for a in (primary_slot.device_name, *merged_persistent)
-            if (u := _extract_uuid(a)) is not None
-        }
-        if not primary_stored_uuids or not primary_stored_uuids.issubset(merged_stored_uuids):
-            merged_persistent = primary_slot.aliases
-    merged_guard = _merge_aliases(
+    if unfinished and primary is not None:
+        stored = _uuids(primary.all_aliases())
+        if not stored or not stored <= _uuids((anchor, *persistent)):
+            persistent = primary.aliases
+    guards = _merge_aliases(
         guard_aliases,
-        merged_persistent,
-        *(slot.all_aliases() for slot in matched_slots),
+        persistent,
+        *(slot.all_aliases() for slot in matched),
         backend=clean_backend,
-        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        preserve_primary=anchor,
         max_items=None,
     )
 
-    # Guard 1: Never cool a device that is leased on ANY matching slot/alias (including any
-    # cross-backend slot matching the same canonical UUID — R38 #4 — or an active UUID-less
-    # simulator lease that could refer to target_uuid after a rename — R15 #8).
-    cross_backend_uuid_slots = _find_cross_backend_uuid_slots(
-        snapshot,
-        exclude_backend=clean_backend,
-        aliases=merged_guard,
-        target_uuid=target_uuid,
+    # The same UUID may be leased through another backend, and a simulator lease without a UUID
+    # may be this device under an older name.
+    related = (
+        *matched,
+        *_find_cross_backend_uuid_slots(
+            snapshot, exclude_backend=clean_backend, aliases=guards, target_uuid=target_uuid
+        ),
     )
-    unanchored_cool_conflict = (
+    unanchored = (
         _find_unanchored_simulator_lease_conflict(
             snapshot,
             clean_backend,
             target_uuid=target_uuid,
-            exclude_slot_ids=(s.slot_id for s in matched_slots),
+            exclude_slot_ids=(slot.slot_id for slot in matched),
             now=now,
             include_protected=True,
         )
         if check_unanchored
         else None
     )
-    cool_conflict_slots = (
-        (*matched_slots, *cross_backend_uuid_slots, unanchored_cool_conflict)
-        if unanchored_cool_conflict is not None
-        else (*matched_slots, *cross_backend_uuid_slots)
-    )
-    for slot in cool_conflict_slots:
-        if slot.is_protected_from_cooling(now=now):
-            owner_slot = slot if slot.backend is clean_backend else primary_slot
-            reply = replace(
-                SlotReply.about("cool", clean_backend, started, clean_name, owner_slot),
-                slot=slot,
-                previous_state=slot.state,
-            )
-            res_data: dict[str, Any] = {
-                "lease_owner": slot.lease_owner,
-                "lease_id": slot.lease_id,
-                "lease_expires_at": slot.lease_expires_at,
-            }
-            if slot.backend is not clean_backend:
-                res_data["conflicting_slot"] = slot.slot_id
-                res_data["conflicting_backend"] = slot.backend.value
-            return (
-                reply(
-                    "refused_leased",
-                    f"Refusing to cool {clean_name!r}: device is leased "
-                    f"(slot={slot.slot_id!r}, owner={slot.lease_owner!r}, "
-                    f"lease_id={slot.lease_id!r}, expires_at={slot.lease_expires_at!r}). "
-                    "Release the lease first.",
-                    state="leased",
-                    warn=f"Refusing to cool leased device {slot.device_name!r} "
-                    f"(owner={slot.lease_owner or 'unknown'}, "
-                    f"lease_id={slot.lease_id or 'none'}).",
-                    data=res_data,
-                ),
-                slot,
-                merged_persistent,
-                merged_guard,
-            )
+    for slot in (*related, *(() if unanchored is None else (unanchored,))):
+        if not slot.is_protected_from_cooling(now=now):
+            continue
+        same_backend = slot.backend is clean_backend
+        about = SlotReply.about(
+            "cool", clean_backend, started, clean_name, slot if same_backend else primary
+        )
+        data: dict[str, Any] = {
+            "lease_owner": slot.lease_owner,
+            "lease_id": slot.lease_id,
+            "lease_expires_at": slot.lease_expires_at,
+        }
+        if not same_backend:
+            data["conflicting_slot"] = slot.slot_id
+            data["conflicting_backend"] = slot.backend.value
+        refusal = replace(about, slot=slot, previous_state=slot.state)(
+            "refused_leased",
+            f"Refusing to cool {clean_name!r}: device is leased "
+            f"(slot={slot.slot_id!r}, owner={slot.lease_owner!r}, "
+            f"lease_id={slot.lease_id!r}, expires_at={slot.lease_expires_at!r}). "
+            "Release the lease first.",
+            state="leased",
+            warn=f"Refusing to cool leased device {slot.device_name!r} "
+            f"(owner={slot.lease_owner or 'unknown'}, "
+            f"lease_id={slot.lease_id or 'none'}).",
+            data=data,
+        )
+        return refusal, slot, persistent, guards
 
-    # Guard 2: Reject if another live operation currently owns any matching or cross-backend UUID
-    # slot.
-    for slot in (*matched_slots, *cross_backend_uuid_slots):
+    for slot in related:
         if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
-            return (
-                _busy_pending_refusal(action="cool", slot=slot, started=started),
-                slot,
-                merged_persistent,
-                merged_guard,
-            )
+            busy = _busy_pending_refusal(action="cool", slot=slot, started=started)
+            return busy, slot, persistent, guards
 
-    # Guard 3: Never cool a device with ANY active non-expired simlock lease on ANY alias.
-    reply = SlotReply.about("cool", clean_backend, started, clean_name, primary_slot)
+    reply = SlotReply.about("cool", clean_backend, started, clean_name, primary)
     try:
-        matching_simlocks = _find_active_simlock_leases(
+        simlocks = _find_active_simlock_leases(
             clean_paths,
-            aliases=merged_guard,
+            aliases=guards,
             backend=clean_backend,
             now=now,
             extra_live_aliases=extra_live_aliases,
             durable_selector=reply.device_name,
         )
     except (SimboxError, OSError) as exc:
-        return (
-            reply(
-                "refused_simlock",
-                f"Refusing to cool {clean_name!r}: failed to verify active simlock leases ({exc}).",
-                warn=f"Unable to verify simlock leases before cooling {clean_name!r}: {exc}",
-                data={"error_type": type(exc).__name__},
-            ),
-            primary_slot,
-            merged_persistent,
-            merged_guard,
+        refusal = reply(
+            "refused_simlock",
+            f"Refusing to cool {clean_name!r}: failed to verify active simlock leases ({exc}).",
+            warn=f"Unable to verify simlock leases before cooling {clean_name!r}: {exc}",
+            data={"error_type": type(exc).__name__},
         )
-
-    if matching_simlocks:
-        simlock_lease = matching_simlocks[0]
-        return (
-            reply(
-                "refused_simlock",
-                f"Refusing to cool {clean_name!r}: held by active simlock lease "
-                f"{simlock_lease.lease_id!r} (resource={simlock_lease.resource!r}, "
-                f"owner={simlock_lease.owner!r}, expires_at={simlock_lease.expires_at!r}). "
-                "Release the simlock lease first.",
-                state="leased",
-                warn=f"Refusing to cool {clean_name!r}: active simlock lease "
-                f"{simlock_lease.lease_id!r} held by {simlock_lease.owner!r}.",
-                data={
-                    "simlock_lease": simlock_lease.to_dict(),
-                    "matching_simlock_leases": [lease.to_dict() for lease in matching_simlocks],
-                },
-            ),
-            primary_slot,
-            merged_persistent,
-            merged_guard,
-        )
-
-    return None, primary_slot, merged_persistent, merged_guard
+        return refusal, primary, persistent, guards
+    if not simlocks:
+        return None, primary, persistent, guards
+    held = simlocks[0]
+    refusal = reply(
+        "refused_simlock",
+        f"Refusing to cool {clean_name!r}: held by active simlock lease "
+        f"{held.lease_id!r} (resource={held.resource!r}, "
+        f"owner={held.owner!r}, expires_at={held.expires_at!r}). "
+        "Release the simlock lease first.",
+        state="leased",
+        warn=f"Refusing to cool {clean_name!r}: active simlock lease "
+        f"{held.lease_id!r} held by {held.owner!r}.",
+        data={
+            "simlock_lease": held.to_dict(),
+            "matching_simlock_leases": [lease.to_dict() for lease in simlocks],
+        },
+    )
+    return refusal, primary, persistent, guards
 
 
 def _android_failed_stop_invalidates_warm_cache(
@@ -5760,21 +5576,16 @@ def reconcile_warm_pool(
             raise FabricError("backends must be a sequence of BackendKind")
         target_backends = {_validate_backend(b) for b in backends}
 
-    # CodeRabbit R25 #2: Separate semantic fingerprints (revision, updated_at, pending_op_id) from
-    # inventory_generation so a generation-only bump by an overlapping reconciliation re-probes
-    # ONLY the conflicted slot(s) with a fresh baseline (bounded to 2 retries = 3 total passes),
-    # while semantic mutations still skip cleanly and already-committed slots are never re-probed!
+    # Another reconciliation may only have refreshed a slot's inventory. Those slots are probed
+    # again, twice at most. A slot that really changed is left as it is.
     max_gen_retries = 2
     accumulated_warnings: list[str] = []
     retry_slot_keys: set[tuple[BackendKind, str]] | None = None
     attempt = 0
 
     while True:
-        # Phase 1: Snapshot slots and capture per-slot (semantic_fp, inventory_generation) BEFORE
-        # probing drivers.
-        # CodeRabbit R3 #6: Skip any slot whose pending_op owner is STILL ALIVE before the Phase 2
-        # inventory read! Otherwise, if that owner stops the device and exits after Phase 2 read
-        # (leaving fingerprint unchanged), Phase 3 could commit stale pre-exit "running" as "warm".
+        # Phase 1: Note each slot as it is before the drivers are asked. A slot whose operation
+        # still runs is skipped: it could stop the device and exit after the inventory was read.
         baseline_fingerprints: dict[
             tuple[BackendKind, str],
             tuple[tuple[int, str, str | None], int, tuple[Any, ...]],
@@ -5783,31 +5594,22 @@ def reconcile_warm_pool(
             initial_snapshot = _load_snapshot_locked(clean_paths)
             for slot in initial_snapshot.slots:
                 slot_key = (slot.backend, slot.device_name)
-                if retry_slot_keys is not None and slot_key not in retry_slot_keys:
-                    continue
-                if target_backends is not None and slot.backend not in target_backends:
-                    continue
-                if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
-                    continue
-                baseline_fingerprints[slot_key] = (
-                    (slot.revision, slot.updated_at, slot.pending_op_id),
-                    slot.inventory_generation,
-                    _slot_lifecycle_fingerprint(slot),
-                )
+                if (
+                    (retry_slot_keys is None or slot_key in retry_slot_keys)
+                    and (target_backends is None or slot.backend in target_backends)
+                    and not (slot.pending_op is not None and _is_pending_op_owner_alive(slot))
+                ):
+                    baseline_fingerprints[slot_key] = (
+                        (slot.revision, slot.updated_at, slot.pending_op_id),
+                        slot.inventory_generation,
+                        _slot_lifecycle_fingerprint(slot),
+                    )
 
         if attempt > 0 and not baseline_fingerprints:
-            if accumulated_warnings:
-                merged_warns = tuple(
-                    dict.fromkeys((*initial_snapshot.warnings, *accumulated_warnings))
-                )
-                if merged_warns != initial_snapshot.warnings:
-                    return replace(initial_snapshot, warnings=merged_warns)
-            return initial_snapshot
+            warnings = tuple(dict.fromkeys((*initial_snapshot.warnings, *accumulated_warnings)))
+            return replace(initial_snapshot, warnings=warnings)
 
-        backends_to_probe = sorted(
-            {bk for bk, _dev in baseline_fingerprints},
-            key=lambda b: b.value,
-        )
+        backends_to_probe = sorted({key[0] for key in baseline_fingerprints})
 
         # Phase 2: Probe live driver inventory outside lock.
         live_entries_by_backend, x86sim_pre_probe_sig = _probe_backends_for_reconcile(
@@ -5837,8 +5639,7 @@ def reconcile_warm_pool(
             now = datetime.now(UTC)
             current = _load_snapshot_locked(clean_paths)
             reconciled_slots: list[WarmPoolSlot] = []
-            changed = False
-            inventory_generation_bumped = False
+            changed = refreshed = False
             for slot in current.slots:
                 slot_key = (slot.backend, slot.device_name)
                 expected = baseline_fingerprints.get(slot_key)
@@ -5869,16 +5670,11 @@ def reconcile_warm_pool(
                 updated_slot, warnings = reconcile_slot(slot, probe, now=now)
                 accumulated_warnings.extend(warnings)
                 changed |= updated_slot.revision != slot.revision
-                inventory_generation_bumped |= (
-                    updated_slot.inventory_generation != slot.inventory_generation
-                )
+                refreshed |= updated_slot.inventory_generation != slot.inventory_generation
                 reconciled_slots.append(updated_slot)
 
             if gen_conflicted_keys and attempt >= max_gen_retries:
-                for bk, dev in sorted(
-                    gen_conflicted_keys,
-                    key=lambda item: (item[0].value, item[1]),
-                ):
+                for bk, dev in sorted(gen_conflicted_keys):
                     accumulated_warnings.append(
                         sanitize_warning(
                             "Could not obtain an uncontested fresh inventory observation for "
@@ -5903,7 +5699,7 @@ def reconcile_warm_pool(
             is_final_pass = not gen_conflicted_keys or attempt >= max_gen_retries
             if (
                 changed
-                or inventory_generation_bumped
+                or refreshed
                 or final_warnings != current.warnings
                 or (is_final_pass and os.path.lexists(warm_pool_state_path(clean_paths)))
             ):
