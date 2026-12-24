@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import simbox.fabric.warm_pool_index as warm_pool_index
 from simbox.core.validate import (
@@ -54,32 +54,23 @@ from simbox.fabric.protocol import (
     validate_driver_preset,
 )
 from simbox.fabric.warm_pool_cooldown import (
-    apply_unconfirmed_cool_outcome as _apply_unconfirmed_cool_outcome,
-)
-from simbox.fabric.warm_pool_cooldown import (
-    apply_x86sim_cool_mismatch_invalidation as _apply_x86sim_cool_mismatch_invalidation,
+    FREEZE_OPS,
+    CoolEffect,
+    CoolReport,
+    CoolTarget,
+    cool_coverage,
+    next_cool_freeze_refs,
+    plan_cool_commit,
+    retire_cooled_siblings,
+    without_reservation,
 )
 from simbox.fabric.warm_pool_cooldown import callable_accepts_kwarg as _callable_accepts_kwarg
 from simbox.fabric.warm_pool_cooldown import callable_declares_kwarg as _callable_declares_kwarg
-from simbox.fabric.warm_pool_cooldown import cool_covered_primary_slot as _cool_covered_primary_slot
-from simbox.fabric.warm_pool_cooldown import (
-    extract_backend_confirmed_uuids as _extract_backend_confirmed_uuids,
-)
-from simbox.fabric.warm_pool_cooldown import (
-    next_cool_freeze_refs,
-    plan_cool_commit,
-)
 from simbox.fabric.warm_pool_cooldown import (
     plan_cool_reservation as _plan_cool_reservation,
 )
 from simbox.fabric.warm_pool_cooldown import (
-    resolve_cool_committed_state as _resolve_cool_committed_state,
-)
-from simbox.fabric.warm_pool_cooldown import (
     resolve_cool_target as _resolve_cool_target,
-)
-from simbox.fabric.warm_pool_cooldown import (
-    retire_completed_cool_siblings as _retire_completed_cool_siblings,
 )
 from simbox.fabric.warm_pool_cooldown import select_cool_operation as _select_cool_operation
 from simbox.fabric.warm_pool_cooldown import select_cool_primary_slot as _select_cool_primary_slot
@@ -258,6 +249,19 @@ def _save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot) -> Non
 # ---------------------------------------------------------------------------
 
 
+def _prior_freeze_evidence(slot: WarmPoolSlot | None) -> dict[str, Any]:
+    """What an earlier x86sim freeze recorded, as probe arguments. Other backends keep none."""
+    if slot is None or slot.backend is not BackendKind.LINUX_X86SIM:
+        return {}
+    return {
+        "prior_freeze_record_name": slot.freeze_record_name,
+        "prior_freeze_record_basename": slot.freeze_record_basename,
+        "prior_tracked_freeze_basenames": slot.tracked_freeze_record_basenames,
+        "prior_tracked_freeze_owners": dict(slot.tracked_freeze_record_owners),
+        "prior_tracked_freeze_overflow": slot.tracked_freeze_records_overflow,
+    }
+
+
 def _abandon_reservation(paths: SimboxPaths, op_id: str) -> None:
     """Release only our operation. Interrupted effects cannot certify readiness."""
     with warm_pool_lock(paths):
@@ -290,11 +294,8 @@ def _abandon_reservation_safe(
     op_id: str,
     *,
     reserved: bool,
-    heartbeat: Any = None,
 ) -> None:
-    """Stop any active lease heartbeat and best-effort abandon our pending op."""
-    if heartbeat is not None:
-        heartbeat.stop()
+    """Best-effort abandon our pending op."""
     if reserved:
         with contextlib.suppress(SimboxError, OSError):
             _abandon_reservation(paths, op_id)
@@ -328,50 +329,6 @@ def _is_pending_op_owner_alive(slot: WarmPoolSlot) -> bool:
     except OSError as exc:
         return exc.errno != errno.ESRCH
     return True
-
-
-def _apply_unrelated_freeze_conflict(
-    paths: SimboxPaths,
-    *,
-    backend: BackendKind,
-    selected_op: str,
-    target_slot_id: str,
-    dispatch_device_name: str,
-    cur_slot: WarmPoolSlot,
-    backend_stop_ok: bool,
-    guard_lost: bool,
-    result_detail: str,
-    result_warnings: list[str],
-    out_data: dict[str, Any],
-) -> str:
-    """Clarify detail when an x86sim freeze fails due to a valid freeze record for another UUID."""
-    if backend_stop_ok:
-        return result_detail
-    blocking_uuid = _detect_unrelated_x86sim_freeze_conflict(
-        paths,
-        backend=backend,
-        selected_op=selected_op,
-        detail=result_detail,
-        target_slot=cur_slot,
-        dispatch_name=dispatch_device_name,
-    )
-    if blocking_uuid is None:
-        return result_detail
-    out_data["unrelated_freeze_record"] = True
-    out_data["blocking_freeze_uuid"] = blocking_uuid
-    if guard_lost:
-        return result_detail
-    warn_text = (
-        f"Cooling for {target_slot_id!r} is blocked by an unrelated freeze record for "
-        f"UUID {blocking_uuid}; an operator must inspect and resolve that record first."
-    )
-    detail_text = (
-        f"Native device {dispatch_device_name!r} is already recorded as frozen for another "
-        f"UUID ({blocking_uuid}); unrelated freeze record blocks cooling for {target_slot_id!r} "
-        "— an operator must inspect and resolve that record first."
-    )
-    result_warnings.append(sanitize_warning(warn_text))
-    return sanitize_detail(detail_text)
 
 
 def _detect_unrelated_x86sim_freeze_conflict(
@@ -718,45 +675,6 @@ def _cool_guard_slug_resources(
     return tuple(sorted(slugs))
 
 
-def _release_cool_simlock_guards(
-    paths: SimboxPaths,
-    guard_resources: Sequence[str],
-    owner: str,
-    *,
-    lease_ids: Mapping[str, str] | None = None,
-) -> None:
-    """Release built-in simlock cooling guard leases cleanly without masking primary errors."""
-    for res_slug in reversed(guard_resources):
-        with contextlib.suppress(SimboxError, OSError):
-            release_simlock_lease(
-                paths,
-                res_slug,
-                lease_id=lease_ids.get(res_slug) if lease_ids is not None else None,
-                owner=owner,
-                prefer_builtin=True,
-            )
-
-
-def _release_cool_guards_and_barrier(
-    paths: SimboxPaths,
-    guard_resources: list[str],
-    guard_leases: Sequence[SimlockLease],
-    guard_owner: str,
-    cooling_barrier: SimlockCoolingBarrier | None,
-) -> None:
-    """Release any acquired cooling simlock guards and in-flight cooling barrier cleanly."""
-    if guard_resources:
-        _release_cool_simlock_guards(
-            paths,
-            guard_resources,
-            guard_owner,
-            lease_ids={guard_lease.resource: guard_lease.lease_id for guard_lease in guard_leases},
-        )
-        guard_resources.clear()
-    if cooling_barrier is not None:
-        cooling_barrier.release()
-
-
 def _check_cooling_barrier_conflict(
     paths: SimboxPaths,
     reply: SlotReply,
@@ -944,15 +862,8 @@ class _CoolGuardHeartbeat:
                     prior_deadline = self._deadlines.get(res_slug)
                     expected_lease_id = self._initial_lease_ids.get(res_slug)
                 try:
-                    renewed = acquire_simlock_lease(
-                        self._paths,
-                        res_slug,
-                        owner=self._owner,
-                        ttl_seconds=self._ttl_seconds,
-                        reentrant=True,
-                        process_scoped=True,
-                        prefer_builtin=True,
-                        expected_lease_id=expected_lease_id,
+                    renewed = _acquire_cool_guard(
+                        self._paths, res_slug, self._owner, self._ttl_seconds, expected_lease_id
                     )
                 except (SimboxError, OSError) as exc:
                     round_had_failure = True
@@ -1002,92 +913,136 @@ class _CoolGuardHeartbeat:
             )
 
 
-def _verify_cool_guard_exclusivity(
+def _acquire_cool_guard(
     paths: SimboxPaths,
-    *,
-    initial_leases: Sequence[SimlockLease],
-    guard_owner: str,
-    guard_ttl: int,
-    heartbeat: _CoolGuardHeartbeat | None,
-    initial_deadlines: Mapping[str, datetime],
-    now: datetime,
+    resource: str,
+    owner: str,
+    ttl_seconds: int,
+    expected_lease_id: str | None = None,
+) -> SimlockLease:
+    """Take a guard. With ``expected_lease_id``, only renew that exact lease."""
+    return acquire_simlock_lease(
+        paths,
+        resource,
+        owner=owner,
+        ttl_seconds=ttl_seconds,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+        expected_lease_id=expected_lease_id,
+    )
+
+
+class _CoolGuards:
+    """The simlock leases, their renewal and the barrier that protect one cooling run."""
+
+    def __init__(self, paths: SimboxPaths, op_id: str) -> None:
+        self.paths = paths
+        self.op_id = op_id
+        self.owner = f"{_COOL_GUARD_OWNER_PREFIX}{op_id}"
+        self.ttl = _COOL_GUARD_TTL_SECONDS
+        self.leases: list[SimlockLease] = []
+        self.deadlines: dict[str, datetime] = {}
+        self.barrier: SimlockCoolingBarrier | None = None
+        self.heartbeat: _CoolGuardHeartbeat | None = None
+
+    def acquire(self, resources: Iterable[str]) -> None:
+        for resource in resources:
+            lease = _acquire_cool_guard(self.paths, resource, self.owner, self.ttl)
+            self.leases.append(lease)
+            expires = _parse_iso_utc(lease.expires_at)
+            if expires is not None:
+                self.deadlines[lease.resource] = expires
+
+    def raise_barrier(self) -> None:
+        self.barrier = acquire_simlock_cooling_barrier(
+            self.paths,
+            [lease.resource for lease in self.leases],
+            op_id=self.op_id,
+            lease_ids={lease.resource: lease.lease_id for lease in self.leases},
+            expected_owner=self.owner,
+        )
+
+    def start_renewing(self) -> None:
+        self.heartbeat = _CoolGuardHeartbeat(
+            self.paths,
+            self.leases,
+            owner=self.owner,
+            ttl_seconds=self.ttl,
+            interval_seconds=min(self.ttl / 3.0, _COOL_GUARD_RENEW_INTERVAL_SECONDS),
+            initial_deadlines=self.deadlines,
+        )
+        self.heartbeat.start()
+
+    def stop_renewing(self) -> None:
+        if self.heartbeat is not None:
+            self.heartbeat.stop()
+
+    def release(self) -> None:
+        """Release only our own leases, then the barrier. Safe to call again."""
+        for lease in reversed(self.leases):
+            with contextlib.suppress(SimboxError, OSError):
+                release_simlock_lease(
+                    self.paths,
+                    lease.resource,
+                    lease_id=lease.lease_id,
+                    owner=self.owner,
+                    prefer_builtin=True,
+                )
+        self.leases.clear()
+        if self.barrier is not None:
+            self.barrier.release()
+            self.barrier = None
+
+
+def _verify_cool_guard_exclusivity(
+    guards: _CoolGuards, *, now: datetime
 ) -> tuple[bool, tuple[str, ...], dict[str, datetime]]:
-    """Atomically verify cooling simlock guard ownership survived uninterrupted (R4 #3, R5 #6)."""
-    exclusivity_lost = False
+    """Renew every guard under its own lease ID, so a gap or a replacement cannot go unseen."""
+    lost = False
     failures: list[str] = []
-    deadlines: dict[str, datetime] = dict(initial_deadlines)
+    deadlines = dict(guards.deadlines)
+    if guards.heartbeat is not None:
+        lost, seen, renewed_deadlines = guards.heartbeat.snapshot_status()
+        failures.extend(seen)
+        deadlines.update(renewed_deadlines)
 
-    if heartbeat is not None:
-        hb_lost, hb_failures, hb_deadlines = heartbeat.snapshot_status()
-        exclusivity_lost = exclusivity_lost or hb_lost
-        failures.extend(hb_failures)
-        deadlines.update(hb_deadlines)
+    for lease in guards.leases:
+        failure = None
+        deadline = deadlines.get(lease.resource)
+        if deadline is not None and max(now, datetime.now(UTC)) >= deadline:
+            failure = "cooling guard passed deadline before commit"
+        else:
+            try:
+                verified = _acquire_cool_guard(
+                    guards.paths, lease.resource, guards.owner, guards.ttl, lease.lease_id
+                )
+            except (SimboxError, OSError) as exc:
+                failure = f"cooling guard ownership lost while stop was in flight ({exc})"
+            else:
+                if verified.lease_id != lease.lease_id:
+                    failure = (
+                        "cooling guard expired or was removed before stop completed "
+                        f"(expected {lease.lease_id!r}, got {verified.lease_id!r})"
+                    )
+                elif (expires := _parse_iso_utc(verified.expires_at)) is not None:
+                    deadlines[lease.resource] = expires
+        if failure is not None:
+            lost = True
+            failures.append(sanitize_detail(f"{lease.resource}: {failure}"))
 
-    if not initial_leases:
-        return exclusivity_lost, tuple(failures), deadlines
-
-    # Perform an atomic reentrant verification against each built-in guard lease under
-    # _simlock_dir_lock:
-    # - Active same-owner guard -> preserves exact initial lease_id (continuous exclusivity!).
-    # - Expired or removed guard -> generates a DIFFERENT lease_id -> exclusivity lost!
-    # - Foreign owner takeover -> raises FabricError("already leased") -> exclusivity lost!
-    for initial_lease in initial_leases:
-        res_slug = initial_lease.resource
-        deadline = deadlines.get(res_slug)
-        check_now = max(now, datetime.now(UTC))
-        if deadline is not None and check_now >= deadline:
-            exclusivity_lost = True
-            failures.append(
-                sanitize_detail(f"{res_slug}: cooling guard passed deadline before commit")
-            )
-            continue
-        try:
-            verified = acquire_simlock_lease(
-                paths,
-                res_slug,
-                owner=guard_owner,
-                ttl_seconds=guard_ttl,
-                reentrant=True,
-                process_scoped=True,
-                prefer_builtin=True,
-                expected_lease_id=initial_lease.lease_id,
-            )
-        except (SimboxError, OSError) as exc:
-            exclusivity_lost = True
+    # An early guard can lapse while a later one is being renewed.
+    renewed_at = max(now, datetime.now(UTC))
+    for lease in guards.leases:
+        deadline = deadlines.get(lease.resource)
+        if deadline is not None and renewed_at >= deadline:
+            lost = True
             failures.append(
                 sanitize_detail(
-                    f"{res_slug}: cooling guard ownership lost while stop was in flight ({exc})"
+                    f"{lease.resource}: refreshed cooling guard lapsed before dispatch/commit"
                 )
             )
-            continue
-        if verified.lease_id != initial_lease.lease_id:
-            exclusivity_lost = True
-            failures.append(
-                sanitize_detail(
-                    f"{res_slug}: cooling guard expired or was removed before stop completed "
-                    f"(expected {initial_lease.lease_id!r}, got {verified.lease_id!r})"
-                )
-            )
-            continue
-        new_exp = _parse_iso_utc(verified.expires_at)
-        if new_exp is not None:
-            deadlines[res_slug] = new_exp
-
-    # CodeRabbit R7 #4: Re-check EVERY refreshed guard deadline against current time after the
-    # final renewal completes so an early-renewed guard that lapsed during a later renewal fails!
-    post_renew_now = max(now, datetime.now(UTC))
-    for initial_lease in initial_leases:
-        res_slug = initial_lease.resource
-        refreshed_deadline = deadlines.get(res_slug)
-        if refreshed_deadline is not None and post_renew_now >= refreshed_deadline:
-            exclusivity_lost = True
-            failures.append(
-                sanitize_detail(
-                    f"{res_slug}: refreshed cooling guard lapsed before dispatch/commit"
-                )
-            )
-
-    return exclusivity_lost, tuple(failures), deadlines
+    return lost, tuple(failures), deadlines
 
 
 def _physical_ios_refusal(
@@ -1417,69 +1372,52 @@ def _execute_backend_cool(
     expected_android_serials: frozenset[str] | None = None,
     expected_x86sim_uuid: str | None = None,
 ) -> tuple[bool, str, str, str, tuple[str, ...], dict[str, Any]]:
-    """Execute the pre-selected backend cooling operation.
+    """Run the chosen cooling operation, bound to the device that was verified.
 
-    Contract for ``BackendKind.ANDROID`` stop dispatch:
-    - Android cooling drivers MUST declare ``expected_serials`` on ``stop_device`` and honor it;
-      when absent (or ``expected_android_serials is None``), cooling fails closed with
-      ``transition="unsupported"`` and ``data["dispatched"] = False`` without calling
-      ``stop_device``.
-    - When declared, pass the exact ``frozenset[str]`` validated by
-      ``_verify_cool_pre_dispatch_state`` (including an empty ``frozenset()``) so the stop binds
-      strictly to the validated serial(s) and refuses any replacement emulator that started under
-      the same AVD name.
-
-    Returns ``(ok, final_state, transition, detail, warnings, data)``.
+    Android stops only the verified serials (an empty set binds too) and an x86sim effect only
+    the verified UUID. A driver that cannot bind is refused without being called.
+    Returns ``(ok, state, transition, detail, warnings, data)``.
     """
+
+    def outcome(
+        raw: Any, state: str, transition: str, done: str, failed: str
+    ) -> tuple[bool, str, str, str, tuple[str, ...], dict[str, Any]]:
+        ok, detail, data = _interpret_driver_outcome(
+            raw, default_ok_detail=done, default_fail_detail=failed
+        )
+        if ok:
+            return True, state, transition, detail, (), data
+        return False, previous_state, "failed", detail, (), data
+
     if op_kind == "freeze":
-        freeze_fn = driver.freeze_device
+        pinned: dict[str, Any] = {}
         if expected_x86sim_uuid is not None:
-            if not _callable_declares_kwarg(freeze_fn, "expected_uuid"):
+            pinned["expected_uuid"] = expected_x86sim_uuid
+            if not _callable_declares_kwarg(driver.freeze_device, "expected_uuid"):
                 return (
                     False,
                     previous_state,
                     "unsupported",
-                    (
-                        f"Refusing UUID-bound x86sim freeze for {device_name!r}: driver "
-                        "freeze_device does not declare expected_uuid support."
-                    ),
+                    f"Refusing UUID-bound x86sim freeze for {device_name!r}: driver "
+                    "freeze_device does not declare expected_uuid support.",
                     (),
-                    {"dispatched": False, "expected_uuid": expected_x86sim_uuid},
+                    {"dispatched": False, **pinned},
                 )
-            raw = freeze_fn(device_name, expected_uuid=expected_x86sim_uuid)
-        else:
-            raw = freeze_fn(device_name)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Frozen x86sim device {device_name!r}",
-            default_fail_detail=f"Failed to freeze x86sim device {device_name!r}",
+        ok, state, transition, detail, _, data = outcome(
+            driver.freeze_device(device_name, **pinned),
+            "frozen",
+            "frozen",
+            f"Frozen x86sim device {device_name!r}",
+            f"Failed to freeze x86sim device {device_name!r}",
         )
         if not ok and data.get("identity_mismatch") is True:
-            return (
-                False,
-                "cold",
-                "identity_mismatch",
-                detail,
-                (),
-                data,
-            )
-        return (
-            ok,
-            ("frozen" if ok else previous_state),
-            ("frozen" if ok else "failed"),
-            detail,
-            (),
-            data,
-        )
+            state, transition = "cold", "identity_mismatch"
+        return ok, state, transition, detail, (), data
 
     if op_kind == "turbo_freeze":
-        turbo_client = NativeTurboClient(paths=paths)
+        pinned = {} if expected_x86sim_uuid is None else {"expected_uuid": expected_x86sim_uuid}
         try:
-            record = (
-                turbo_client.freeze_device(device_name, expected_uuid=expected_x86sim_uuid)
-                if expected_x86sim_uuid is not None
-                else turbo_client.freeze_device(device_name)
-            )
+            record = NativeTurboClient(paths=paths).freeze_device(device_name, **pinned)
         except FreezeIdentityMismatchError as exc:
             return (
                 False,
@@ -1502,20 +1440,15 @@ def _execute_backend_cool(
             {"record": sanitize_json_data(record.to_dict())},
         )
 
-    if op_kind == "standby":
-        raw = driver.standby_device(device_name)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
-            default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
-        )
-        return (
-            ok,
-            ("standby" if ok else previous_state),
-            ("standby" if ok else "failed"),
-            detail,
-            (),
-            data,
+    if op_kind in {"standby", "stop_standby"}:
+        return outcome(
+            driver.standby_device(device_name)
+            if op_kind == "standby"
+            else driver.stop_device(device_name, standby=True),
+            "standby",
+            "standby",
+            f"Placed KVM VM {device_name!r} into QMP standby",
+            f"Failed to place KVM VM {device_name!r} into QMP standby",
         )
 
     if op_kind == "vm_manager_standby":
@@ -1530,29 +1463,12 @@ def _execute_backend_cool(
             {"result": sanitize_json_data(dict(res))},
         )
 
-    if op_kind == "stop_standby":
-        raw = driver.stop_device(device_name, standby=True)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
-            default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
-        )
-        return (
-            ok,
-            ("standby" if ok else previous_state),
-            ("standby" if ok else "failed"),
-            detail,
-            (),
-            data,
-        )
-
     if op_kind == "stop":
-        stop_fn = getattr(driver, "stop_device", None)
+        done = f"Stopped {backend.value} device {device_name!r}"
         if backend is BackendKind.ANDROID:
-            if (
-                expected_android_serials is None
-                or not callable(stop_fn)
-                or not _callable_declares_kwarg(stop_fn, "expected_serials")
+            stop = getattr(driver, "stop_device", None)
+            if expected_android_serials is None or not _callable_declares_kwarg(
+                stop, "expected_serials"
             ):
                 warn = sanitize_warning(
                     f"Refusing unbound Android stop for {device_name!r}: "
@@ -1567,7 +1483,8 @@ def _execute_backend_cool(
                     (warn,),
                     {"dispatched": False, "missing_expected_serials": True},
                 )
-            raw = stop_fn(device_name, expected_serials=expected_android_serials)
+            done = f"Stopped Android emulator {device_name!r} (Quick Boot snapshot saved)"
+            raw = driver.stop_device(device_name, expected_serials=expected_android_serials)
         elif backend is BackendKind.LINUX_X86SIM:
             # Pin the effect itself. Keep the original selector for commit, where a
             # name-origin request still needs independent confirmation by the backend.
@@ -1579,40 +1496,19 @@ def _execute_backend_cool(
             )
         else:
             raw = driver.stop_device(device_name)
-        if backend is BackendKind.ANDROID:
-            ok_msg = f"Stopped Android emulator {device_name!r} (Quick Boot snapshot saved)"
-        else:
-            ok_msg = f"Stopped {backend.value} device {device_name!r}"
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=ok_msg,
-            default_fail_detail=f"Failed to stop {backend.value} device {device_name!r}",
+        ok, state, transition, detail, _, data = outcome(
+            raw, "cold", "stopped", done, f"Failed to stop {backend.value} device {device_name!r}"
         )
-        failed_state = previous_state
         if (
             not ok
             and backend is BackendKind.ANDROID
-            and (data.get("action") == "serial_mismatch" or bool(data.get("unexpected_serials")))
+            and (data.get("action") == "serial_mismatch" or data.get("unexpected_serials"))
         ):
-            failed_state = "cold"
-        return (
-            ok,
-            ("cold" if ok else failed_state),
-            ("stopped" if ok else "failed"),
-            detail,
-            (),
-            data,
-        )
+            state = "cold"
+        return ok, state, transition, detail, (), data
 
-    warn = sanitize_warning(f"Cooling is unsupported for backend {backend.value!r}.")
-    return (
-        False,
-        previous_state,
-        "unsupported",
-        f"Cooling is unsupported for backend {backend.value!r}",
-        (warn,),
-        {},
-    )
+    detail = f"Cooling is unsupported for backend {backend.value!r}"
+    return False, previous_state, "unsupported", detail, (sanitize_warning(f"{detail}."),), {}
 
 
 # ---------------------------------------------------------------------------
@@ -2345,53 +2241,6 @@ def _should_force_android_cold_on_unconfirmed_grant(
         and allow_fast_grant
         and not effective_android_confirmed
         and not ambiguous_display_name
-    )
-
-
-def _check_stale_cool_release(
-    snapshot: WarmPoolSnapshot,
-    *,
-    preferred_slot_id: str | None,
-    selected_op: str,
-    released_lease_generation: int | None,
-    released_lease_id: str | None,
-    clean_backend: BackendKind,
-    clean_name: str,
-    direct_uuid: str | None,
-    started: float,
-) -> WarmPoolActionResult | None:
-    if preferred_slot_id is None or selected_op == "keep_warm":
-        return None
-    row = next((s for s in snapshot.slots if s.slot_id == preferred_slot_id), None)
-    if (
-        row is not None
-        and row.lease_generation == released_lease_generation
-        and row.cooling_pending
-        and row.last_released_lease_id == released_lease_id
-        and (
-            clean_backend is not BackendKind.MAC_NATIVE
-            or (
-                direct_uuid is not None
-                and row.last_released_uuid is not None
-                and _extract_uuid(row.last_released_uuid) == direct_uuid == row.canonical_uuid()
-                and not _slot_aliases_have_multiple_uuids(clean_backend, row.all_aliases())
-            )
-        )
-    ):
-        return None
-    return WarmPoolActionResult(
-        ok=False,
-        action="cool",
-        slot_id=preferred_slot_id,
-        device_name=clean_name if row is None else row.device_name,
-        backend=clean_backend,
-        state="cold" if row is None else row.state,
-        previous_state="cold" if row is None else row.state,
-        transition="slot_changed",
-        detail="This release no longer owns the pending cooling request.",
-        slot=row,
-        duration_ms=elapsed_ms(started),
-        data={"stale_release": True, "dispatched": False},
     )
 
 
@@ -3526,26 +3375,13 @@ def _probe_warm_inventory(
     request: _WarmRequest, lookup: _WarmLookup, resolved_driver: Any
 ) -> _WarmInventory:
     """Probe outside the pool lock, carrying forward Linux recovery evidence."""
-    fast_slot = lookup.slot if request.backend is BackendKind.LINUX_X86SIM else None
     probe = _probe_live_device(
         request.paths,
         request.backend,
         request.name,
         resolved_driver,
         match_aliases=lookup.guards,
-        prior_freeze_record_name=(fast_slot.freeze_record_name if fast_slot is not None else None),
-        prior_freeze_record_basename=(
-            fast_slot.freeze_record_basename if fast_slot is not None else None
-        ),
-        prior_tracked_freeze_basenames=(
-            fast_slot.tracked_freeze_record_basenames if fast_slot is not None else ()
-        ),
-        prior_tracked_freeze_owners=(
-            dict(fast_slot.tracked_freeze_record_owners) if fast_slot is not None else None
-        ),
-        prior_tracked_freeze_overflow=(
-            fast_slot.tracked_freeze_records_overflow if fast_slot is not None else False
-        ),
+        **_prior_freeze_evidence(lookup.slot),
     )
     # Handle conflicting inventory before enforcing the persisted alias storage limit so
     # 32-alias unresolved slots still return refused_identity cleanly without raising.
@@ -4440,11 +4276,7 @@ class _WarmCommit:
                 dispatch_device_name=self.reservation.dispatch_name,
                 merged_post_guard=self.identity.guards,
                 resolved_post_uuid=self.identity.uuid,
-                prior_freeze_record_name=self.slot.freeze_record_name,
-                prior_freeze_record_basename=self.slot.freeze_record_basename,
-                prior_tracked_freeze_basenames=self.slot.tracked_freeze_record_basenames,
-                prior_tracked_freeze_owners=dict(self.slot.tracked_freeze_record_owners),
-                prior_tracked_freeze_overflow=self.slot.tracked_freeze_records_overflow,
+                **_prior_freeze_evidence(self.slot),
             )
 
         return None
@@ -5445,78 +5277,59 @@ def _android_failed_stop_invalidates_warm_cache(
 
 
 def _verify_cool_pre_dispatch_state(
-    paths: SimboxPaths,
+    request: _CoolRequest,
+    guards: _CoolGuards,
     *,
-    backend: BackendKind,
-    device_name: str,
-    driver: Any,
-    final_guard: tuple[str, ...],
-    guarded_android_serials: frozenset[str],
-    heartbeat: _CoolGuardHeartbeat,
-    acquired_guard_leases: Sequence[SimlockLease],
-    initial_guard_deadlines: Mapping[str, datetime],
+    names: tuple[str, ...],
+    guarded_serials: frozenset[str],
 ) -> tuple[bool, tuple[str, ...], frozenset[str], str | None]:
-    """Run final pre-dispatch Android serial & guard-deadline checks immediately before stop.
+    """Check Android serials and guard deadlines right before the effect.
 
-    Returns ``(dispatch_lost, failures, validated_android_serials, state_override)``. Any
-    unreadable final Android inventory fails closed even when ``guarded_android_serials`` is
-    empty (R11 #1) and sets ``state_override="cold"`` so the aborted cooldown cannot restore a
-    stale cache-eligible ``warm`` state (R12 #1).
+    Returns ``(lost, failures, serials, state)``. An Android inventory that cannot be read, or
+    names another emulator, also makes the stored state ``cold``: it may no longer be warm.
     """
-    dispatch_lost = False
-    dispatch_failures: list[str] = []
-    validated_android_serials: frozenset[str] = frozenset()
-    state_override: str | None = None
-
-    if backend is BackendKind.ANDROID and driver is not None:
-        recheck_probe = _probe_live_device(
-            paths,
-            backend,
-            device_name,
-            driver,
-            match_aliases=final_guard,
+    failures: list[str] = []
+    serials: frozenset[str] = frozenset()
+    state: str | None = None
+    if request.backend is BackendKind.ANDROID:
+        probe = _probe_live_device(
+            request.paths, request.backend, request.name, request.driver, match_aliases=names
         )
-        live_serials_now = frozenset(s.lower() for s in recheck_probe.live_ephemeral_aliases)
-        if recheck_probe.probe_error is not None:
-            dispatch_lost = True
-            state_override = "cold"
-            dispatch_failures.append(
-                sanitize_detail(
-                    "Android serial verification failed before dispatch "
-                    f"({recheck_probe.probe_error})"
-                )
+        live = frozenset(s.lower() for s in probe.live_ephemeral_aliases)
+        if probe.probe_error is not None:
+            failures.append(
+                f"Android serial verification failed before dispatch ({probe.probe_error})"
             )
-        elif not live_serials_now.issubset(guarded_android_serials):
-            unguarded = ", ".join(sorted(live_serials_now - guarded_android_serials))
-            dispatch_lost = True
-            state_override = "cold"
-            dispatch_failures.append(
-                sanitize_detail(
-                    "Android instance serial changed before dispatch "
-                    f"(unguarded serial: {unguarded})"
-                )
+        elif not live <= guarded_serials:
+            failures.append(
+                "Android instance serial changed before dispatch "
+                f"(unguarded serial: {', '.join(sorted(live - guarded_serials))})"
             )
         else:
-            validated_android_serials = live_serials_now
-            if recheck_probe.live_state != "running":
-                state_override = "cold"
+            serials = live
+        if failures or probe.live_state != "running":
+            state = "cold"
 
-    hb_lost, hb_failures, hb_deadlines = heartbeat.snapshot_status()
-    effective_deadlines = {**initial_guard_deadlines, **hb_deadlines}
-    dispatch_now = datetime.now(UTC)
-    dispatch_lost = dispatch_lost or hb_lost
-    dispatch_failures.extend(hb_failures)
-    for initial_lease in acquired_guard_leases:
-        res_slug = initial_lease.resource
-        res_deadline = effective_deadlines.get(res_slug)
-        if res_deadline is not None and dispatch_now >= res_deadline:
-            dispatch_lost = True
-            dispatch_failures.append(
-                sanitize_detail(
-                    f"{res_slug}: cooling guard deadline passed immediately before dispatch"
-                )
-            )
-    return dispatch_lost, tuple(dispatch_failures), validated_android_serials, state_override
+    deadlines = dict(guards.deadlines)
+    renewal_lost = False
+    if guards.heartbeat is not None:
+        renewal_lost, renewal_failures, renewed = guards.heartbeat.snapshot_status()
+        deadlines.update(renewed)
+    else:
+        renewal_failures = ()
+    now = datetime.now(UTC)
+    expired = [
+        f"{lease.resource}: cooling guard deadline passed immediately before dispatch"
+        for lease in guards.leases
+        if (deadline := deadlines.get(lease.resource)) is not None and now >= deadline
+    ]
+    lost = bool(failures or expired or renewal_lost)
+    return (
+        lost,
+        tuple(sanitize_detail(f) for f in (*failures, *renewal_failures, *expired)),
+        serials,
+        state,
+    )
 
 
 def cool_pool_device(
@@ -5542,55 +5355,712 @@ def cool_pool_device(
     )
 
 
-def _check_x86sim_cool_pin_support(
-    *,
-    clean_backend: BackendKind,
-    selected_op: str,
-    resolved_driver: Any,
-    existing_slot: WarmPoolSlot | None,
-    expected_uuid: str | None,
-    target_slot_id: str,
-    target_device_name: str,
-    previous_state: str,
-    clean_dry_run: bool,
-    started: float,
-) -> WarmPoolActionResult | None:
-    """Check the selected x86sim operation before dry-run or reservation."""
-    if selected_op not in {"freeze", "stop"} or clean_backend is not BackendKind.LINUX_X86SIM:
-        return None
-    if expected_uuid is None:
-        return None
-    if selected_op == "stop":
-        supported = stop_selector_keywords(
-            resolved_driver.stop_device,
-            x86sim=getattr(resolved_driver, "backend", None) is BackendKind.LINUX_X86SIM,
+def _slot_versions(snapshot: WarmPoolSnapshot, backend: BackendKind) -> dict[str, tuple[int, int]]:
+    return {
+        s.slot_id: (s.revision, s.inventory_generation)
+        for s in snapshot.slots
+        if s.backend is backend
+    }
+
+
+def _without_name(names: Iterable[str], name: str, backend: BackendKind) -> tuple[str, ...]:
+    dropped = _normalize_alias_key(name, backend=backend)
+    return tuple(n for n in names if _normalize_alias_key(n, backend=backend) != dropped)
+
+
+@dataclass(frozen=True)
+class _CoolRequest:
+    paths: SimboxPaths
+    backend: BackendKind
+    name: str
+    uuid: str | None
+    driver: Any
+    allow_stop: bool
+    dry_run: bool
+    started: float
+    # Set when a release retries its own cooling: only that release may still cool the slot.
+    release_slot_id: str | None
+    release_lease_id: str | None
+    release_generation: int | None
+
+
+class _CoolRun:
+    """Cool one device: admit and reserve, verify the guards, act, then commit.
+
+    The probe and the backend run outside the pool lock, so ownership is checked again under
+    the lock before each step. Guards go down before the lock is dropped.
+    """
+
+    probe: _LiveDeviceProbe
+    reply: SlotReply
+    target: CoolTarget
+    dispatch_name: str
+
+    def __init__(
+        self, request: _CoolRequest, selected: tuple[str, str, str, tuple[str, ...]]
+    ) -> None:
+        self.request = request
+        self.op, self.predicted_state, self.refusal_detail, self.refusal_warnings = selected
+        self.op_id = f"wpop-{secrets.token_hex(8)}"
+        self.guards = _CoolGuards(request.paths, self.op_id)
+        self.reserved = False
+        self.first_slot: WarmPoolSlot | None = None
+        self.known_names: tuple[str, ...] = (request.name,)
+        self.versions: dict[str, tuple[int, int]] = {}
+        self.serials: frozenset[str] = frozenset()
+
+    def run(self) -> WarmPoolActionResult:
+        refusal = self.admit_from_cache()
+        if refusal is not None:
+            return refusal
+        try:
+            refusal = self.reserve() or self.verify_before_dispatch()
+            return refusal if refusal is not None else self.commit(self.dispatch())
+        except BaseException:
+            self.guards.stop_renewing()
+            _abandon_reservation_safe(self.request.paths, self.op_id, reserved=self.reserved)
+            raise
+        finally:
+            self.guards.stop_renewing()
+            self.guards.release()
+            if self.reserved:
+                _unregister_local_op(self.op_id)
+
+    def stale_release(self, snapshot: WarmPoolSnapshot) -> WarmPoolActionResult | None:
+        request = self.request
+        slot_id = request.release_slot_id
+        if slot_id is None or self.op == "keep_warm":
+            return None
+        row = next((s for s in snapshot.slots if s.slot_id == slot_id), None)
+        if (
+            row is not None
+            and row.lease_generation == request.release_generation
+            and row.cooling_pending
+            and row.last_released_lease_id == request.release_lease_id
+            and (
+                request.backend is not BackendKind.MAC_NATIVE
+                or (
+                    request.uuid is not None
+                    and row.last_released_uuid is not None
+                    and _extract_uuid(row.last_released_uuid)
+                    == request.uuid
+                    == row.canonical_uuid()
+                    and not _slot_aliases_have_multiple_uuids(request.backend, row.all_aliases())
+                )
+            )
+        ):
+            return None
+        return replace(
+            SlotReply.about("cool", request.backend, request.started, request.name, row),
+            slot_id=slot_id,
+        )(
+            "slot_changed",
+            "This release no longer owns the pending cooling request.",
+            data={"stale_release": True, "dispatched": False},
         )
-        if {"by_uuid", "allow_ambiguous_cli"} <= supported:
+
+    def admit_from_cache(self) -> WarmPoolActionResult | None:
+        """Refuse, or keep a tracked simulator warm, without calling the driver."""
+        request = self.request
+        with warm_pool_lock(request.paths):
+            snapshot = _load_snapshot_locked(request.paths)
+            if stale := self.stale_release(snapshot):
+                return stale
+            self.versions = _slot_versions(snapshot, request.backend)
+            refusal, slot, _, self.known_names = _evaluate_cool_guards_locked(
+                request.paths,
+                snapshot,
+                clean_name=request.name,
+                clean_backend=request.backend,
+                persistent_aliases=(request.name,),
+                guard_aliases=(request.name,),
+                target_uuid=request.uuid,
+                started=request.started,
+                strict_priority_limit=False,
+                check_unanchored=request.driver is None,
+                preferred_slot_id=request.release_slot_id,
+            )
+            if refusal is not None:
+                return refusal
+            self.first_slot = slot
+            self.reply = SlotReply.about(
+                "cool", request.backend, request.started, request.name, slot
+            )
+            if self.op in {"unsupported", "unsupported_serial_binding"}:
+                data = {
+                    "allow_stop": request.allow_stop,
+                    "dry_run": request.dry_run,
+                    "dispatched": False,
+                    "selected_op": self.op,
+                }
+                if self.op == "unsupported_serial_binding":
+                    data["missing_expected_serials"] = True
+                return self.reply(
+                    "unsupported", self.refusal_detail, warnings=self.refusal_warnings, data=data
+                )
+            if self.op == "keep_warm" and slot is not None and not self.aliases_at_risk(snapshot):
+                return self.keep_warm(slot)
+        return None
+
+    def aliases_at_risk(self, snapshot: WarmPoolSnapshot) -> bool:
+        """Whether a lease elsewhere may be on this device under a name not yet known here."""
+        request = self.request
+        if request.driver is None or request.backend not in _ALIAS_CAPABLE_BACKENDS:
+            return False
+        now = datetime.now(UTC)
+        leased = any(
+            s.backend is request.backend
+            and s.slot_id != self.reply.slot_id
+            and s.is_protected_from_cooling(now=now)
+            for s in snapshot.slots
+        )
+        try:
+            return bool(_list_active_simlock_leases(request.paths, now=now)) or leased
+        except (SimboxError, OSError):
+            return True
+
+    def untouched(
+        self, detail: str, data: dict[str, Any], **reply_args: Any
+    ) -> WarmPoolActionResult:
+        """Answer a cool without ``allow_stop`` on a simulator that can only be stopped."""
+        dry_run = self.request.dry_run
+        return self.reply(
+            "dry_run" if dry_run else "noop",
+            detail,
+            ok=True,
+            data={**data, "allow_stop": False, "dry_run": dry_run},
+            **reply_args,
+        )
+
+    def keep_warm(self, slot: WarmPoolSlot) -> WarmPoolActionResult:
+        state = slot.state if slot.state in {"warm", "cold"} else "cold"
+        return self.untouched(
+            f"Keeping mac-native simulator {slot.device_name!r} pre-booted warm "
+            "(pass allow_stop=True to shut down)."
+            if state == "warm"
+            else f"mac-native simulator {slot.device_name!r} is already {state}; "
+            "no stop requested.",
+            {"kept_warm": state == "warm"},
+            state=state,
+        )
+
+    def keep_untracked_warm(
+        self, snapshot: WarmPoolSnapshot, aliases: tuple[str, ...]
+    ) -> WarmPoolActionResult:
+        """Record an untracked simulator as warm only if the inventory names exactly one."""
+        probe, backend, name = self.probe, self.request.backend, self.reply.device_name
+        if (
+            probe.live_state == "running"
+            and not probe.ambiguous_display_name
+            and probe.entry is not None
+            and (
+                backend not in _ALIAS_CAPABLE_BACKENDS or probe.inventory_confirmed_uuid is not None
+            )
+        ):
+            slot = WarmPoolSlot(
+                slot_id=self.reply.slot_id,
+                device_name=name,
+                backend=backend,
+                state="warm",
+                revision=1,
+                aliases=aliases,
+                updated_at=utc_now_iso(),
+            )
+            if not self.request.dry_run:
+                _save_snapshot_locked(self.request.paths, _upsert_slot(snapshot, slot))
+            self.reply = replace(self.reply, previous_state="warm")
+            return self.untouched(
+                f"Verified mac-native simulator {name!r} is running and kept it warm "
+                "(pass allow_stop=True to shut down).",
+                {"kept_warm": True},
+                slot=slot,
+            )
+        return self.untouched(
+            f"Untracked mac-native simulator {name!r} matches multiple simulators; "
+            "no-op without caching an ambiguous warm slot."
+            if probe.ambiguous_display_name
+            else f"Untracked mac-native simulator {name!r} is not verified running with a "
+            "unique identity; no-op without recording a warm slot.",
+            {
+                "kept_warm": False,
+                "live_state": probe.live_state,
+                "ambiguous_display_name": probe.ambiguous_display_name,
+            },
+        )
+
+    def reserve(self) -> WarmPoolActionResult | None:
+        """Probe outside the lock, then reserve. Probe again if the slot changed meanwhile."""
+        request = self.request
+        retries = 0 if request.backend is BackendKind.LINUX_X86SIM else _MAX_COOL_PROBE_RETRIES
+        while True:
+            self.probe = _probe_live_device(
+                request.paths,
+                request.backend,
+                request.name,
+                request.driver,
+                match_aliases=self.known_names,
+                **_prior_freeze_evidence(self.first_slot),
+            )
+            with warm_pool_lock(request.paths):
+                snapshot = _load_snapshot_locked(request.paths)
+                outcome = self.reserve_locked(snapshot, may_retry=retries > 0)
+            if outcome != "probe_again":
+                return outcome
+            retries -= 1
+
+    def reserve_locked(
+        self, snapshot: WarmPoolSnapshot, *, may_retry: bool
+    ) -> WarmPoolActionResult | Literal["probe_again"] | None:
+        request, probe, backend = self.request, self.probe, self.request.backend
+        if stale := self.stale_release(snapshot):
+            return stale
+        names = _merge_aliases(
+            probe.guard_aliases,
+            self.known_names,
+            backend=backend,
+            preserve_primary=request.name,
+            max_items=None,
+        )
+        persistent = (
+            ()
+            if probe.identity_conflict
+            else _merge_aliases(
+                probe.persistent_aliases,
+                backend=backend,
+                preserve_primary=request.name,
+                preferred_uuid=probe.inventory_confirmed_uuid,
+                strict_priority_limit=False,
+            )
+        )
+        primary, _ = _select_cool_primary_slot(
+            snapshot,
+            _find_matching_slots(
+                snapshot,
+                backend,
+                names,
+                device_name=request.name,
+                target_uuid=probe.canonical_uuid,
+            ),
+            clean_backend=backend,
+            clean_name=request.name,
+            preferred_slot_id=request.release_slot_id,
+        )
+        refusal = _fail_closed_on_probe_error(
+            request.paths,
+            snapshot,
+            action="cool",
+            clean_name=request.name,
+            clean_backend=backend,
+            owner=None,
+            existing=primary,
+            probe=probe,
+            now=datetime.now(UTC),
+            started=request.started,
+        )
+        if refusal is not None:
+            return replace(refusal, data={**refusal.data, "selected_op": self.op})
+        refusal, slot, persistent, self.known_names = _evaluate_cool_guards_locked(
+            request.paths,
+            snapshot,
+            clean_name=request.name,
+            clean_backend=backend,
+            persistent_aliases=persistent,
+            guard_aliases=names,
+            target_uuid=probe.canonical_uuid,
+            started=request.started,
+            ambiguous_names=probe.ambiguous_names,
+            extra_live_aliases=probe.live_ephemeral_aliases,
+            inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
+            preferred_slot_id=request.release_slot_id,
+        )
+        if refusal is not None:
+            return refusal
+
+        self.reply = SlotReply.about("cool", backend, request.started, request.name, slot)
+        name = self.reply.device_name
+        # Never guard a stale serial: the slot may have moved to another device since the probe.
+        if slot is not None and self.versions.get(slot.slot_id) != (
+            slot.revision,
+            slot.inventory_generation,
+        ):
+            if may_retry:
+                self.versions = _slot_versions(snapshot, backend)
+                return "probe_again"
+            changed = f"Refusing to cool {name!r}: slot {slot.slot_id!r} changed concurrently"
+            return self.reply(
+                "slot_changed",
+                f"{changed} across inventory probes; retry after concurrent operations settle.",
+                warn=f"{changed} during live inventory probing.",
+                data={"slot_changed": True, "dispatched": False, "dry_run": request.dry_run},
+            )
+        if self.op == "keep_warm":
+            if slot is not None:
+                return self.keep_warm(slot)
+            return self.keep_untracked_warm(snapshot, persistent)
+
+        facts = {"dry_run": request.dry_run, "selected_op": self.op}
+        if self.op == "missing_driver" or request.driver is None:
+            return self.reply(
+                "unsupported",
+                f"Cannot cool {name!r}: no driver available for backend {backend.value!r}.",
+                warn=f"No driver registered for backend {backend.value!r}.",
+                data={"missing_driver": backend.value, **facts},
+            )
+        facts["canonical_uuid"] = probe.raw_canonical_uuid
+        self.dispatch_name, problem = _resolve_dispatch_device_target(
+            backend, request.name, probe, existing_slot=slot
+        )
+        if problem is not None:
+            return self.reply("name_mismatch", problem, warn=problem, data=facts)
+        name, slot_id, redirected, problem = _resolve_storage_slot_key(
+            snapshot,
+            backend=backend,
+            clean_name=request.name,
+            existing_slot=slot,
+            target_uuid=probe.canonical_uuid,
+            raw_target_uuid=probe.raw_canonical_uuid,
+        )
+        self.reply = replace(self.reply, slot_id=slot_id, device_name=name)
+        if problem is not None:
+            return self.reply("slot_conflict", problem, warn=problem, data=facts)
+        if redirected:
+            persistent = _merge_aliases(
+                (name,),
+                _without_name(persistent, request.name, backend),
+                backend=backend,
+                preserve_primary=name,
+            )
+
+        self.target = _resolve_cool_target(backend, slot, probe, request.uuid)
+        refusal = self.unpinnable_refusal()
+        if refusal is not None:
+            return refusal
+        if request.dry_run:
+            return self.reply(
+                "dry_run",
+                f"Dry-run: would cool {backend.value} device {name!r}",
+                ok=True,
+                state=self.predicted_state,
+                data={
+                    "dry_run": True,
+                    "allow_stop": request.allow_stop,
+                    "selected_op": self.op,
+                    "dispatch_device": self.dispatch_name,
+                },
+            )
+        # The requested name now belongs to another device, whose lease is not ours to take.
+        reassigned = redirected or (
+            probe.name_reassigned_to_other_uuid
+            and probe.raw_canonical_uuid is not None
+            and self.dispatch_name == probe.raw_canonical_uuid
+        )
+        return self.take_guards(
+            snapshot,
+            _cool_guard_slug_resources(
+                _without_name(self.known_names, request.name, backend)
+                if reassigned
+                else self.known_names,
+                backend=backend,
+                extra_live_aliases=probe.live_ephemeral_aliases,
+                durable_selector=None if reassigned else name,
+            ),
+            persistent,
+        )
+
+    def unpinnable_refusal(self) -> WarmPoolActionResult | None:
+        """Refuse a driver that cannot bind its effect to the x86sim UUID we verified."""
+        driver, uuid = self.request.driver, self.target.expected_x86sim_uuid
+        if uuid is None:
             return None
-        requirement = "stop_device cannot enforce by_uuid and allow_ambiguous_cli"
-    else:
-        if _callable_declares_kwarg(resolved_driver.freeze_device, "expected_uuid"):
+        if self.op == "stop":
+            supported = stop_selector_keywords(
+                driver.stop_device,
+                x86sim=getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM,
+            )
+            if {"by_uuid", "allow_ambiguous_cli"} <= supported:
+                return None
+            problem = "stop_device cannot enforce by_uuid and allow_ambiguous_cli"
+        elif self.op == "freeze":
+            if _callable_declares_kwarg(driver.freeze_device, "expected_uuid"):
+                return None
+            problem = "freeze_device does not declare expected_uuid support"
+        else:
             return None
-        requirement = "freeze_device does not declare expected_uuid support"
-    return SlotReply(
-        "cool",
-        clean_backend,
-        started,
-        target_slot_id,
-        target_device_name,
-        existing_slot,
-        previous_state,
-    )(
-        "unsupported",
-        f"Refusing UUID-bound x86sim {selected_op} for {target_device_name!r}: driver "
-        f"{requirement}.",
-        data={
-            "dry_run": clean_dry_run,
-            "dispatched": False,
-            "selected_op": selected_op,
-            "expected_uuid": expected_uuid,
-        },
-    )
+        return self.reply(
+            "unsupported",
+            f"Refusing UUID-bound x86sim {self.op} for {self.reply.device_name!r}: driver "
+            f"{problem}.",
+            data={
+                "dry_run": self.request.dry_run,
+                "dispatched": False,
+                "selected_op": self.op,
+                "expected_uuid": uuid,
+            },
+        )
+
+    def take_guards(
+        self, snapshot: WarmPoolSnapshot, resources: tuple[str, ...], aliases: tuple[str, ...]
+    ) -> WarmPoolActionResult | None:
+        """Lease every live name of the device, then record the reservation."""
+        name = self.reply.device_name
+        try:
+            self.guards.acquire(resources)
+        except (SimboxError, OSError) as exc:
+            self.guards.release()
+            return self.reply(
+                "refused_simlock",
+                f"Refusing to cool {name!r}: device is leased in simlock ({exc}).",
+                state="leased",
+                warn=f"Refusing to cool {name!r}: simlock guard rejected ({exc}).",
+                data={"error_type": type(exc).__name__, "selected_op": self.op},
+            )
+        pending = _plan_cool_reservation(
+            self.reply.slot,
+            self.target,
+            self.probe,
+            backend=self.request.backend,
+            slot_id=self.reply.slot_id,
+            device_name=name,
+            persistent_aliases=aliases,
+            op_id=self.op_id,
+            pid=os.getpid(),
+            host=socket.gethostname(),
+            now_iso=utc_now_iso(),
+        )
+        _register_local_op(self.op_id)
+        self.reserved = True
+        _save_snapshot_locked(self.request.paths, _upsert_slot(snapshot, pending))
+        return None
+
+    def own_slot_locked(self) -> tuple[WarmPoolSnapshot, WarmPoolSlot | None, bool]:
+        """Load our slot and tell whether it still carries our reservation."""
+        snapshot = _load_snapshot_locked(self.request.paths)
+        slot = snapshot.get_slot(self.request.backend, self.reply.device_name)
+        return snapshot, slot, slot is not None and slot.pending_op_id == self.op_id
+
+    def lost_reservation(
+        self, slot: WarmPoolSlot | None, when: str, data: dict[str, Any], **reply_args: Any
+    ) -> WarmPoolActionResult:
+        self.guards.release()
+        return self.reply(
+            "reservation_lost",
+            f"Cool operation {self.op_id!r} for {self.reply.device_name!r} lost its slot "
+            f"reservation before {when}.",
+            slot=slot,
+            data={"pending_op_id": self.op_id, **data},
+            **reply_args,
+        )
+
+    def verify_before_dispatch(self) -> WarmPoolActionResult | None:
+        """Prove right before the effect that nobody else holds or replaced the device."""
+        probe, guards, backend = self.probe, self.guards, self.request.backend
+        self.state_if_failed = _compute_cool_abort_fallback_state(
+            probe.live_state,
+            self.reply.previous_state or "cold",
+            ambiguous_display_name=probe.ambiguous_display_name,
+        )
+        if backend is BackendKind.ANDROID:
+            self.serials = frozenset(s.lower() for s in probe.live_ephemeral_aliases)
+        if not guards.leases:
+            return None
+        with warm_pool_lock(self.request.paths):
+            _, slot, ours = self.own_slot_locked()
+            if not ours:
+                return self.lost_reservation(
+                    slot,
+                    "dispatch",
+                    {"dispatched": False},
+                    warn=f"Cool reservation {self.op_id!r} for {self.reply.slot_id!r} was "
+                    "superseded before dispatch.",
+                )
+            lost, failures, deadlines = _verify_cool_guard_exclusivity(
+                guards, now=datetime.now(UTC)
+            )
+            if lost:
+                return self.abort_locked(failures)
+            guards.deadlines = deadlines
+            try:
+                guards.raise_barrier()
+            except (SimboxError, OSError) as exc:
+                return self.abort_locked((f"cooling barrier unavailable: {exc}",))
+
+        guards.start_renewing()
+        lost, failures, self.serials, state = _verify_cool_pre_dispatch_state(
+            self.request, guards, names=self.known_names, guarded_serials=self.serials
+        )
+        self.state_if_failed = state or self.state_if_failed
+        if not lost:
+            return None
+        guards.stop_renewing()
+        with warm_pool_lock(self.request.paths):
+            return self.abort_locked(failures)
+
+    def abort_locked(self, failures: Sequence[str]) -> WarmPoolActionResult:
+        """Give the reservation back without touching the device."""
+        snapshot, slot, ours = self.own_slot_locked()
+        reason = "; ".join(failures) if failures else "guard expired before dispatch"
+        detail = sanitize_detail(
+            f"Refusing to dispatch cool for {self.reply.device_name!r}: cooling guard "
+            f"exclusivity was lost before stop ({reason})."
+        )
+        if slot is not None and ours:
+            slot = replace(
+                without_reservation(slot),
+                slot_id=self.reply.slot_id,
+                device_name=self.reply.device_name,
+                state=self.state_if_failed,
+                updated_at=utc_now_iso(),
+                last_error=detail,
+            )
+            _save_snapshot_locked(self.request.paths, _upsert_slot(snapshot, slot))
+        self.guards.release()
+        return self.reply(
+            "guard_lost",
+            detail,
+            state=slot.state if slot is not None else self.state_if_failed,
+            slot=slot,
+            warnings=tuple(
+                sanitize_warning(f"Cooling guard pre-dispatch check failed: {failure}")
+                for failure in (failures or ("guard expired",))
+            ),
+            data={
+                "guard_exclusivity_lost": True,
+                "dispatched": False,
+                "selected_op": self.op,
+                "guard_renewal_failures": list(failures),
+            },
+        )
+
+    def dispatch(self) -> CoolEffect:
+        """Run the backend outside the pool lock, under our guards."""
+        request, backend = self.request, self.request.backend
+        try:
+            effect = CoolEffect(
+                *_execute_backend_cool(
+                    request.paths,
+                    op_kind=self.op,
+                    backend=backend,
+                    device_name=self.dispatch_name,
+                    driver=request.driver,
+                    previous_state=self.state_if_failed,
+                    expected_android_serials=(
+                        self.serials if backend is BackendKind.ANDROID else None
+                    ),
+                    expected_x86sim_uuid=self.target.expected_x86sim_uuid,
+                )
+            )
+        except (subprocess.TimeoutExpired, SimboxError, OSError) as exc:
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
+            effect = CoolEffect(
+                False,
+                "cold" if timed_out else self.state_if_failed,
+                "failed",
+                sanitize_detail(str(exc))
+                or f"{'Timed out cooling' if timed_out else 'Failed to cool'} {request.name!r}",
+                (),
+                {"error_type": type(exc).__name__},
+            )
+        if effect.ok:
+            return effect
+        if (
+            backend is BackendKind.ANDROID
+            and effect.state == "warm"
+            and _android_failed_stop_invalidates_warm_cache(
+                request.paths,
+                device_name=request.name,
+                driver=request.driver,
+                final_guard=self.known_names,
+                validated_android_serials=self.serials,
+                stop_data=effect.data,
+            )
+        ):
+            return replace(effect, state="cold")
+        if backend is BackendKind.LINUX_X86SIM and (
+            effect.data.get("identity_mismatch") is True or effect.transition == "identity_mismatch"
+        ):
+            return replace(effect, state="cold", transition="identity_mismatch")
+        return effect
+
+    def commit(self, effect: CoolEffect) -> WarmPoolActionResult:
+        """Check the guards held throughout, store the outcome and let go of the device."""
+        request, guards, backend = self.request, self.guards, self.request.backend
+        report = CoolReport.of(effect, selected_op=self.op, dispatch_device=self.dispatch_name)
+        guards.stop_renewing()
+        with warm_pool_lock(request.paths):
+            now = datetime.now(UTC)
+            lost, failures, _ = _verify_cool_guard_exclusivity(guards, now=now)
+            report.add_guard_failures(
+                failures, lost=lost, device=self.reply.device_name, slot_id=self.reply.slot_id
+            )
+            snapshot, slot, ours = self.own_slot_locked()
+            if slot is None or not ours:
+                return self.lost_reservation(
+                    slot,
+                    "commit",
+                    report.data,
+                    warn=f"Cool reservation {self.op_id!r} for {self.reply.slot_id!r} was "
+                    "superseded.",
+                    warnings=tuple(report.warnings),
+                )
+            coverage = cool_coverage(
+                slot, effect, self.target, selected_op=self.op, dispatch_name=self.dispatch_name
+            )
+            if backend is BackendKind.LINUX_X86SIM and effect.cooled and not coverage.complete:
+                report.add_unconfirmed_identity(slot, guard_lost=lost)
+            if not effect.ok:
+                blocker = _detect_unrelated_x86sim_freeze_conflict(
+                    request.paths,
+                    backend=backend,
+                    selected_op=self.op,
+                    detail=report.detail,
+                    target_slot=slot,
+                    dispatch_name=self.dispatch_name,
+                )
+                if blocker is not None:
+                    report.add_unrelated_freeze(
+                        blocker, slot_id=self.reply.slot_id, guard_lost=lost
+                    )
+            completed = effect.cooled and coverage.complete
+            report.data["cooling_completed"] = completed
+            final = plan_cool_commit(
+                slot,
+                state=(
+                    "cold"
+                    if backend is BackendKind.LINUX_X86SIM
+                    and effect.cooled
+                    and not coverage.complete
+                    else effect.state
+                ),
+                completed=completed,
+                refs=next_cool_freeze_refs(
+                    slot,
+                    clean_backend=backend,
+                    cool_froze_x86sim=backend is BackendKind.LINUX_X86SIM
+                    and completed
+                    and effect.state == "frozen"
+                    and self.op in FREEZE_OPS,
+                    dispatch_device_name=self.dispatch_name,
+                    dispatched_uuid=None,
+                    confirmed_uuid=coverage.confirmed_uuid,
+                ),
+                observed_at=utc_now_iso(),
+                error=None if report.ok else report.detail,
+            )
+            snapshot = _upsert_slot(snapshot, final)
+            if effect.cooled and coverage.stopped_uuid is not None:
+                snapshot = retire_cooled_siblings(
+                    snapshot, final, stopped_uuid=coverage.stopped_uuid, now=now
+                )
+            _save_snapshot_locked(request.paths, snapshot)
+            guards.release()
+        return self.reply(
+            report.transition,
+            report.detail,
+            ok=report.ok,
+            slot=final,
+            warnings=tuple(report.warnings),
+            data=report.data,
+        )
 
 
 def _cool_pool_device_impl(
@@ -5606,1062 +6076,40 @@ def _cool_pool_device_impl(
     released_lease_id: str | None = None,
     released_lease_generation: int | None = None,
 ) -> WarmPoolActionResult:
-    """Internal implementation of ``cool_pool_device`` supporting pinned release-retry slot IDs."""
+    """Cool a device. A release that retries its own cooling also pins its slot and lease."""
     started = time.monotonic()
     clean_paths = _validate_paths(paths)
     clean_backend = _validate_backend(backend)
     clean_name = validate_driver_device_name(device_name)
     clean_allow_stop = _validate_bool(allow_stop, "allow_stop")
     clean_dry_run = _validate_bool(dry_run, "dry_run")
-
     if clean_backend is BackendKind.PHYSICAL_IOS:
         return _physical_ios_refusal(action="cool", device_name=clean_name, started=started)
-
     resolved_driver, is_default_builtin = _resolve_driver(
-        clean_paths,
-        clean_backend,
-        driver=driver,
-        registry=registry,
+        clean_paths, clean_backend, driver=driver, registry=registry
     )
-    direct_uuid = _extract_uuid(clean_name) if clean_backend is not BackendKind.ANDROID else None
-
-    # Single authoritative cooling operation selection shared by dry-run and real dispatch!
-    selected_op, predicted_state, policy_detail, policy_warnings = _select_cool_operation(
-        clean_backend,
-        driver=resolved_driver,
-        is_default_builtin=is_default_builtin,
-        allow_stop=clean_allow_stop,
-        device_name=clean_name,
-    )
-
-    def stale_release(snapshot: WarmPoolSnapshot) -> WarmPoolActionResult | None:
-        return _check_stale_cool_release(
-            snapshot,
-            preferred_slot_id=preferred_slot_id,
-            selected_op=selected_op,
-            released_lease_generation=released_lease_generation,
-            released_lease_id=released_lease_id,
-            clean_backend=clean_backend,
-            clean_name=clean_name,
-            direct_uuid=direct_uuid,
+    return _CoolRun(
+        _CoolRequest(
+            paths=clean_paths,
+            backend=clean_backend,
+            name=clean_name,
+            uuid=_extract_uuid(clean_name) if clean_backend is not BackendKind.ANDROID else None,
+            driver=resolved_driver,
+            allow_stop=clean_allow_stop,
+            dry_run=clean_dry_run,
             started=started,
-        )
-
-    # Fast-path guard check under lock (zero driver calls if already refused, policy-rejected,
-    # or tracked mac-native allow_stop=False no-op!).
-    with warm_pool_lock(clean_paths):
-        initial_snap = _load_snapshot_locked(clean_paths)
-        if stale := stale_release(initial_snap):
-            return stale
-        baseline_revisions: dict[str, int] = {
-            s.slot_id: s.revision for s in initial_snap.slots if s.backend is clean_backend
-        }
-        baseline_inventory_generations: dict[str, int] = {
-            s.slot_id: s.inventory_generation
-            for s in initial_snap.slots
-            if s.backend is clean_backend
-        }
-        refusal, initial_slot, _known_persistent, known_guard = _evaluate_cool_guards_locked(
-            clean_paths,
-            initial_snap,
-            clean_name=clean_name,
-            clean_backend=clean_backend,
-            persistent_aliases=(clean_name,),
-            guard_aliases=(clean_name,),
-            target_uuid=direct_uuid,
-            started=started,
-            strict_priority_limit=False,
-            check_unanchored=resolved_driver is None,
-            preferred_slot_id=preferred_slot_id,
-        )
-        if refusal is not None:
-            return refusal
-
-        reply = SlotReply.about("cool", clean_backend, started, clean_name, initial_slot)
-
-        if selected_op in {"unsupported", "unsupported_serial_binding"}:
-            return reply(
-                "unsupported",
-                policy_detail,
-                warnings=policy_warnings,
-                data={
-                    "allow_stop": clean_allow_stop,
-                    "dry_run": clean_dry_run,
-                    "dispatched": False,
-                    "selected_op": selected_op,
-                    **(
-                        {"missing_expected_serials": True}
-                        if selected_op == "unsupported_serial_binding"
-                        else {}
-                    ),
-                },
-            )
-
-        if selected_op == "keep_warm" and initial_slot is not None:
-            can_fast_keep_warm = True
-            if resolved_driver is not None and clean_backend in _ALIAS_CAPABLE_BACKENDS:
-                fast_now = datetime.now(UTC)
-                other_leased = any(
-                    s.backend is clean_backend
-                    and s.slot_id != initial_slot.slot_id
-                    and s.is_protected_from_cooling(now=fast_now)
-                    for s in initial_snap.slots
-                )
-                try:
-                    any_simlocks = bool(_list_active_simlock_leases(clean_paths, now=fast_now))
-                except (SimboxError, OSError):
-                    any_simlocks = True
-                if other_leased or any_simlocks:
-                    can_fast_keep_warm = False
-            if can_fast_keep_warm:
-                kept_state = (
-                    initial_slot.state if initial_slot.state in {"warm", "cold"} else "cold"
-                )
-                return reply(
-                    "dry_run" if clean_dry_run else "noop",
-                    f"Keeping mac-native simulator {initial_slot.device_name!r} "
-                    "pre-booted warm (pass allow_stop=True to shut down)."
-                    if kept_state == "warm"
-                    else (
-                        f"mac-native simulator {initial_slot.device_name!r} is already "
-                        f"{kept_state}; no stop requested."
-                    ),
-                    ok=True,
-                    state=kept_state,
-                    data={
-                        "kept_warm": kept_state == "warm",
-                        "allow_stop": False,
-                        "dry_run": clean_dry_run,
-                    },
-                )
-
-    # Phase 1: Bounded probe + reservation retry loop.
-    # Probe live inventory OUTSIDE lock before reserving/cooling so UDID/name aliases and live
-    # Android emulator serials cannot bypass warm-pool or simlock lease protection (CodeRabbit
-    # 1240, 3089, R3 #4/#5, R10 #3/#4). If the matching slot's revision changed during the
-    # unlocked probe (e.g. a replacement Android emulator started on a new serial, or a lease
-    # round trip / stop occurred), retry probing and lease admission BEFORE guarding or saving!
-    my_op_id = f"wpop-{secrets.token_hex(8)}"
-    my_pid = os.getpid()
-    my_host = socket.gethostname()
-    guard_owner = f"{_COOL_GUARD_OWNER_PREFIX}{my_op_id}"
-    acquired_guard_resources: list[str] = []
-    acquired_guard_leases: list[SimlockLease] = []
-    initial_guard_deadlines: dict[str, datetime] = {}
-    guard_ttl = _COOL_GUARD_TTL_SECONDS
-    cooling_barrier: SimlockCoolingBarrier | None = None
-    heartbeat: _CoolGuardHeartbeat | None = None
-    reserved = False
-    target_device_name: str = clean_name
-    target_slot_id: str = canonical_slot_id(clean_backend, clean_name)
-    previous_state: str = "cold"
-    dispatch_device_name: str = clean_name
-    final_guard: tuple[str, ...] = known_guard
-    slot_changed_since_probe = False
-    probe: _LiveDeviceProbe | None = None
-
-    try:
-        for probe_attempt in range(_MAX_COOL_PROBE_RETRIES + 1):
-            probe = _probe_live_device(
-                clean_paths,
-                clean_backend,
-                clean_name,
-                resolved_driver,
-                match_aliases=known_guard,
-                prior_freeze_record_name=(
-                    initial_slot.freeze_record_name
-                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
-                    else None
-                ),
-                prior_freeze_record_basename=(
-                    initial_slot.freeze_record_basename
-                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
-                    else None
-                ),
-                prior_tracked_freeze_basenames=(
-                    initial_slot.tracked_freeze_record_basenames
-                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
-                    else ()
-                ),
-                prior_tracked_freeze_owners=(
-                    dict(initial_slot.tracked_freeze_record_owners)
-                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
-                    else None
-                ),
-                prior_tracked_freeze_overflow=(
-                    initial_slot.tracked_freeze_records_overflow
-                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
-                    else False
-                ),
-            )
-            combined_persistent = (
-                ()
-                if probe.identity_conflict
-                else _merge_aliases(
-                    probe.persistent_aliases,
-                    backend=clean_backend,
-                    preserve_primary=clean_name,
-                    preferred_uuid=probe.inventory_confirmed_uuid,
-                    strict_priority_limit=False,
-                )
-            )
-            combined_guard = _merge_aliases(
-                probe.guard_aliases,
-                known_guard,
-                backend=clean_backend,
-                preserve_primary=clean_name,
-                max_items=None,
-            )
-
-            with warm_pool_lock(clean_paths):
-                snapshot = _load_snapshot_locked(clean_paths)
-                if stale := stale_release(snapshot):
-                    return stale
-                matched_pre = _find_matching_slots(
-                    snapshot,
-                    clean_backend,
-                    combined_guard,
-                    device_name=clean_name,
-                    target_uuid=probe.canonical_uuid,
-                )
-                primary_pre, _ = _select_cool_primary_slot(
-                    snapshot,
-                    matched_pre,
-                    clean_backend=clean_backend,
-                    clean_name=clean_name,
-                    preferred_slot_id=preferred_slot_id,
-                )
-                # Astra P1 #6: Fail closed if list_devices() failed while active leases exist!
-                probe_refusal = _fail_closed_on_probe_error(
-                    clean_paths,
-                    snapshot,
-                    action="cool",
-                    clean_name=clean_name,
-                    clean_backend=clean_backend,
-                    owner=None,
-                    existing=primary_pre,
-                    probe=probe,
-                    now=datetime.now(UTC),
-                    started=started,
-                )
-                if probe_refusal is not None:
-                    return replace(
-                        probe_refusal,
-                        data={**probe_refusal.data, "selected_op": selected_op},
-                    )
-
-                refusal, existing_slot, final_persistent, final_guard = (
-                    _evaluate_cool_guards_locked(
-                        clean_paths,
-                        snapshot,
-                        clean_name=clean_name,
-                        clean_backend=clean_backend,
-                        persistent_aliases=combined_persistent,
-                        guard_aliases=combined_guard,
-                        target_uuid=probe.canonical_uuid,
-                        started=started,
-                        ambiguous_names=probe.ambiguous_names,
-                        extra_live_aliases=probe.live_ephemeral_aliases,
-                        inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
-                        preferred_slot_id=preferred_slot_id,
-                    )
-                )
-                if refusal is not None:
-                    return refusal
-
-                reply = SlotReply.about("cool", clean_backend, started, clean_name, existing_slot)
-                target_device_name, target_slot_id = reply.device_name, reply.slot_id
-                previous_state = reply.previous_state or "cold"
-
-                # CodeRabbit R10 #3: Do NOT guard a stale serial or reserve cooling when the slot
-                # changed during our unlocked probe! Retry inventory & admission on the newer
-                # revision; fail closed if the slot keeps mutating past the retry bound.
-                slot_changed_since_probe = existing_slot is not None and (
-                    baseline_revisions.get(existing_slot.slot_id) != existing_slot.revision
-                    or baseline_inventory_generations.get(existing_slot.slot_id)
-                    != existing_slot.inventory_generation
-                )
-                if slot_changed_since_probe:
-                    if (
-                        clean_backend is not BackendKind.LINUX_X86SIM
-                        and probe_attempt < _MAX_COOL_PROBE_RETRIES
-                    ):
-                        baseline_revisions = {
-                            s.slot_id: s.revision
-                            for s in snapshot.slots
-                            if s.backend is clean_backend
-                        }
-                        baseline_inventory_generations = {
-                            s.slot_id: s.inventory_generation
-                            for s in snapshot.slots
-                            if s.backend is clean_backend
-                        }
-                        known_guard = final_guard
-                        continue
-                    return reply(
-                        "slot_changed",
-                        f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
-                        "changed concurrently across inventory probes; retry after concurrent "
-                        "operations settle.",
-                        warn=f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
-                        "changed concurrently during live inventory probing.",
-                        data={
-                            "slot_changed": True,
-                            "dispatched": False,
-                            "dry_run": clean_dry_run,
-                        },
-                    )
-
-                # Untracked mac-native device with allow_stop=False (CodeRabbit 1240).
-                if selected_op == "keep_warm":
-                    if existing_slot is not None:
-                        kept_state = (
-                            existing_slot.state
-                            if existing_slot.state in {"warm", "cold"}
-                            else "cold"
-                        )
-                        return reply(
-                            "dry_run" if clean_dry_run else "noop",
-                            f"Keeping mac-native simulator {target_device_name!r} pre-booted "
-                            "warm (pass allow_stop=True to shut down)."
-                            if kept_state == "warm"
-                            else (
-                                f"mac-native simulator {target_device_name!r} is already "
-                                f"{kept_state}; no stop requested."
-                            ),
-                            ok=True,
-                            state=kept_state,
-                            data={
-                                "kept_warm": kept_state == "warm",
-                                "allow_stop": False,
-                                "dry_run": clean_dry_run,
-                            },
-                        )
-                    # CodeRabbit R11 #2: Require a unique, verified inventory match before caching
-                    # an untracked simulator as 'warm'. Ambiguous display names keep no-stop
-                    # behavior without recording an unverified warm row!
-                    has_unique_verified_running = (
-                        probe.live_state == "running"
-                        and not probe.ambiguous_display_name
-                        and probe.entry is not None
-                        and (
-                            clean_backend not in _ALIAS_CAPABLE_BACKENDS
-                            or probe.inventory_confirmed_uuid is not None
-                        )
-                    )
-                    if has_unique_verified_running:
-                        verified_slot = WarmPoolSlot(
-                            slot_id=target_slot_id,
-                            device_name=target_device_name,
-                            backend=clean_backend,
-                            state="warm",
-                            revision=1,
-                            aliases=final_persistent,
-                            updated_at=utc_now_iso(),
-                        )
-                        if not clean_dry_run:
-                            _save_snapshot_locked(
-                                clean_paths, _upsert_slot(snapshot, verified_slot)
-                            )
-                        return replace(reply, previous_state="warm")(
-                            "dry_run" if clean_dry_run else "noop",
-                            f"Verified mac-native simulator {target_device_name!r} is "
-                            "running and kept it warm (pass allow_stop=True to shut down).",
-                            ok=True,
-                            slot=verified_slot,
-                            data={
-                                "kept_warm": True,
-                                "allow_stop": False,
-                                "dry_run": clean_dry_run,
-                            },
-                        )
-                    return reply(
-                        "dry_run" if clean_dry_run else "noop",
-                        f"Untracked mac-native simulator {target_device_name!r} matches "
-                        "multiple simulators; no-op without caching an ambiguous warm slot."
-                        if probe.ambiguous_display_name
-                        else (
-                            f"Untracked mac-native simulator {target_device_name!r} is not "
-                            "verified running with a unique identity; no-op without "
-                            "recording a warm slot."
-                        ),
-                        ok=True,
-                        data={
-                            "kept_warm": False,
-                            "allow_stop": False,
-                            "live_state": probe.live_state,
-                            "ambiguous_display_name": probe.ambiguous_display_name,
-                            "dry_run": clean_dry_run,
-                        },
-                    )
-
-                # CodeRabbit R3 #7: Reject missing drivers BEFORE returning a dry-run prediction!
-                if selected_op == "missing_driver" or resolved_driver is None:
-                    return reply(
-                        "unsupported",
-                        f"Cannot cool {target_device_name!r}: no driver available for backend "
-                        f"{clean_backend.value!r}.",
-                        warn=f"No driver registered for backend {clean_backend.value!r}.",
-                        data={
-                            "missing_driver": clean_backend.value,
-                            "dry_run": clean_dry_run,
-                            "selected_op": selected_op,
-                        },
-                    )
-
-                # CodeRabbit R4 #2 & R5 #1: Bind cooling dispatch to the exact verified device
-                # (canonical UUID for mac-native, including stored UUID on probe failure; refuse on
-                # missing unique UUID during probe failure or name reassignment on non-UUID).
-                dispatch_device_name, dispatch_refusal = _resolve_dispatch_device_target(
-                    clean_backend,
-                    clean_name,
-                    probe,
-                    existing_slot=existing_slot,
-                )
-                if dispatch_refusal is not None:
-                    return reply(
-                        "name_mismatch",
-                        dispatch_refusal,
-                        warn=dispatch_refusal,
-                        data={
-                            "canonical_uuid": probe.raw_canonical_uuid,
-                            "dry_run": clean_dry_run,
-                            "selected_op": selected_op,
-                        },
-                    )
-
-                # CodeRabbit R5 #5: Verify storage key does not overwrite a different UUID's row!
-                (
-                    target_device_name,
-                    target_slot_id,
-                    storage_redirected,
-                    storage_conflict,
-                ) = _resolve_storage_slot_key(
-                    snapshot,
-                    backend=clean_backend,
-                    clean_name=clean_name,
-                    existing_slot=existing_slot,
-                    target_uuid=probe.canonical_uuid,
-                    raw_target_uuid=probe.raw_canonical_uuid,
-                )
-                reply = replace(reply, slot_id=target_slot_id, device_name=target_device_name)
-                if storage_conflict is not None:
-                    return reply(
-                        "slot_conflict",
-                        storage_conflict,
-                        warn=storage_conflict,
-                        data={
-                            "canonical_uuid": probe.raw_canonical_uuid,
-                            "dry_run": clean_dry_run,
-                            "selected_op": selected_op,
-                        },
-                    )
-                if storage_redirected:
-                    final_persistent = _merge_aliases(
-                        (target_device_name,),
-                        (
-                            a
-                            for a in final_persistent
-                            if _normalize_alias_key(a, backend=clean_backend)
-                            != _normalize_alias_key(clean_name, backend=clean_backend)
-                        ),
-                        backend=clean_backend,
-                        preserve_primary=target_device_name,
-                    )
-
-                cool_target = _resolve_cool_target(clean_backend, existing_slot, probe, direct_uuid)
-                pin_support_refusal = _check_x86sim_cool_pin_support(
-                    clean_backend=clean_backend,
-                    selected_op=selected_op,
-                    resolved_driver=resolved_driver,
-                    existing_slot=existing_slot,
-                    expected_uuid=cool_target.expected_x86sim_uuid,
-                    target_slot_id=target_slot_id,
-                    target_device_name=target_device_name,
-                    previous_state=previous_state,
-                    clean_dry_run=clean_dry_run,
-                    started=started,
-                )
-                if pin_support_refusal is not None:
-                    return pin_support_refusal
-
-                if clean_dry_run:
-                    return reply(
-                        "dry_run",
-                        f"Dry-run: would cool {clean_backend.value} device {target_device_name!r}",
-                        ok=True,
-                        state=predicted_state,
-                        data={
-                            "dry_run": True,
-                            "allow_stop": clean_allow_stop,
-                            "selected_op": selected_op,
-                            "dispatch_device": dispatch_device_name,
-                        },
-                    )
-
-                # CodeRabbit 3089 + R3 #4 & #5 + R4 #3: Acquire process-scoped built-in simlock
-                # guard lease(s) across ALL live identifiers (including shared display names and
-                # live Android serials) BEFORE releasing warm_pool_lock!
-                exclude_reassigned_name = storage_redirected or (
-                    probe.name_reassigned_to_other_uuid
-                    and probe.raw_canonical_uuid is not None
-                    and dispatch_device_name == probe.raw_canonical_uuid
-                )
-                guard_source = (
-                    tuple(
-                        a
-                        for a in final_guard
-                        if _normalize_alias_key(a, backend=clean_backend)
-                        != _normalize_alias_key(clean_name, backend=clean_backend)
-                    )
-                    if exclude_reassigned_name
-                    else final_guard
-                )
-                guard_resources = _cool_guard_slug_resources(
-                    guard_source,
-                    backend=clean_backend,
-                    extra_live_aliases=probe.live_ephemeral_aliases,
-                    durable_selector=None if exclude_reassigned_name else target_device_name,
-                )
-                acquired_guard_leases = []
-                initial_guard_deadlines = {}
-                try:
-                    for res_slug in guard_resources:
-                        lease = acquire_simlock_lease(
-                            clean_paths,
-                            res_slug,
-                            owner=guard_owner,
-                            ttl_seconds=guard_ttl,
-                            reentrant=True,
-                            process_scoped=True,
-                            prefer_builtin=True,
-                        )
-                        acquired_guard_resources.append(res_slug)
-                        acquired_guard_leases.append(lease)
-                        parsed_exp = _parse_iso_utc(lease.expires_at)
-                        if parsed_exp is not None:
-                            initial_guard_deadlines[res_slug] = parsed_exp
-                except (SimboxError, OSError) as exc:
-                    _release_cool_guards_and_barrier(
-                        clean_paths,
-                        acquired_guard_resources,
-                        acquired_guard_leases,
-                        guard_owner,
-                        cooling_barrier,
-                    )
-                    cooling_barrier = None
-                    return reply(
-                        "refused_simlock",
-                        f"Refusing to cool {target_device_name!r}: device is leased in "
-                        f"simlock ({exc}).",
-                        state="leased",
-                        warn=f"Refusing to cool {target_device_name!r}: simlock guard rejected "
-                        f"({exc}).",
-                        data={"error_type": type(exc).__name__, "selected_op": selected_op},
-                    )
-
-                pending_slot = _plan_cool_reservation(
-                    existing_slot,
-                    cool_target,
-                    probe,
-                    backend=clean_backend,
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    persistent_aliases=final_persistent,
-                    op_id=my_op_id,
-                    pid=my_pid,
-                    host=my_host,
-                    now_iso=utc_now_iso(),
-                )
-                _register_local_op(my_op_id)
-                reserved = True
-                _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, pending_slot))
-                break
-
-        if probe is None:
-            raise FabricError(f"Internal error: cooling probe did not complete for {clean_name!r}")
-        guarded_android_serials = (
-            frozenset(s.lower() for s in probe.live_ephemeral_aliases)
-            if clean_backend is BackendKind.ANDROID
-            else frozenset()
-        )
-        validated_android_serials: frozenset[str] = guarded_android_serials
-        pre_dispatch_state_override: str | None = None
-        fallback_prev = _compute_cool_abort_fallback_state(
-            probe.live_state,
-            previous_state,
-            slot_changed_since_probe=slot_changed_since_probe,
-            ambiguous_display_name=probe.ambiguous_display_name,
-        )
-
-        # CodeRabbit R5 #6, R7 #4 & R12 #1: Re-verify & renew cooling simlock guard(s) under
-        # warm_pool_lock, and check EVERY refreshed deadline against current time after the
-        # final renewal AND immediately before dispatching _execute_backend_cool!
-        def _abort_pre_dispatch_locked(
-            abort_snap: WarmPoolSnapshot,
-            abort_slot: WarmPoolSlot | None,
-            abort_failures: Sequence[str],
-            *,
-            abort_state: str | None = None,
-        ) -> WarmPoolActionResult:
-            resolved_abort_state = abort_state or fallback_prev
-            loss_summary = (
-                "; ".join(abort_failures) if abort_failures else "guard expired before dispatch"
-            )
-            pre_detail = sanitize_detail(
-                f"Refusing to dispatch cool for {target_device_name!r}: cooling guard "
-                f"exclusivity was lost before stop ({loss_summary})."
-            )
-            saved_slot: WarmPoolSlot | None = abort_slot
-            if abort_slot is not None and abort_slot.pending_op_id == my_op_id:
-                saved_slot = WarmPoolSlot(
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    preset=abort_slot.preset,
-                    state=resolved_abort_state,
-                    lease_owner=None,
-                    lease_id=None,
-                    lease_expires_at=None,
-                    pending_op=None,
-                    pending_op_id=None,
-                    pending_op_pid=None,
-                    pending_op_host=None,
-                    revision=abort_slot.revision + 1,
-                    lease_generation=abort_slot.lease_generation,
-                    inventory_generation=abort_slot.inventory_generation,
-                    aliases=abort_slot.aliases,
-                    identity_unresolved=abort_slot.identity_unresolved,
-                    cooling_pending=abort_slot.cooling_pending,
-                    late_cool_eligible=abort_slot.late_cool_eligible,
-                    last_released_lease_id=abort_slot.last_released_lease_id,
-                    last_released_owner=abort_slot.last_released_owner,
-                    last_released_uuid=abort_slot.last_released_uuid,
-                    last_released_selector=abort_slot.last_released_selector,
-                    freeze_record_name=abort_slot.freeze_record_name,
-                    freeze_record_basename=abort_slot.freeze_record_basename,
-                    tracked_freeze_record_basenames=abort_slot.tracked_freeze_record_basenames,
-                    tracked_freeze_record_owners=abort_slot.tracked_freeze_record_owners,
-                    tracked_freeze_records_overflow=abort_slot.tracked_freeze_records_overflow,
-                    updated_at=utc_now_iso(),
-                    last_error=pre_detail,
-                )
-                _save_snapshot_locked(clean_paths, _upsert_slot(abort_snap, saved_slot))
-            nonlocal cooling_barrier
-            _release_cool_guards_and_barrier(
-                clean_paths,
-                acquired_guard_resources,
-                acquired_guard_leases,
-                guard_owner,
-                cooling_barrier,
-            )
-            cooling_barrier = None
-            pre_warnings = tuple(
-                sanitize_warning(f"Cooling guard pre-dispatch check failed: {msg}")
-                for msg in (abort_failures or ("guard expired",))
-            )
-            return reply(
-                "guard_lost",
-                pre_detail,
-                state=saved_slot.state if saved_slot is not None else resolved_abort_state,
-                slot=saved_slot,
-                warnings=pre_warnings,
-                data={
-                    "guard_exclusivity_lost": True,
-                    "dispatched": False,
-                    "selected_op": selected_op,
-                    "guard_renewal_failures": list(abort_failures),
-                },
-            )
-
-        if acquired_guard_leases:
-            with warm_pool_lock(clean_paths):
-                pre_snap = _load_snapshot_locked(clean_paths)
-                pre_slot = pre_snap.get_slot(clean_backend, target_device_name)
-                if pre_slot is None or pre_slot.pending_op_id != my_op_id:
-                    _release_cool_guards_and_barrier(
-                        clean_paths,
-                        acquired_guard_resources,
-                        acquired_guard_leases,
-                        guard_owner,
-                        cooling_barrier,
-                    )
-                    cooling_barrier = None
-                    return reply(
-                        "reservation_lost",
-                        f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
-                        "slot reservation before dispatch.",
-                        slot=pre_slot,
-                        warn=f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded "
-                        "before dispatch.",
-                        data={"pending_op_id": my_op_id, "dispatched": False},
-                    )
-
-                pre_lost, pre_failures, refreshed_deadlines = _verify_cool_guard_exclusivity(
-                    clean_paths,
-                    initial_leases=acquired_guard_leases,
-                    guard_owner=guard_owner,
-                    guard_ttl=guard_ttl,
-                    heartbeat=None,
-                    initial_deadlines=initial_guard_deadlines,
-                    now=datetime.now(UTC),
-                )
-                if pre_lost:
-                    return _abort_pre_dispatch_locked(pre_snap, pre_slot, pre_failures)
-                initial_guard_deadlines = refreshed_deadlines
-                try:
-                    cooling_barrier = acquire_simlock_cooling_barrier(
-                        clean_paths,
-                        acquired_guard_resources,
-                        op_id=my_op_id,
-                        lease_ids={
-                            guard_lease.resource: guard_lease.lease_id
-                            for guard_lease in acquired_guard_leases
-                        },
-                        expected_owner=guard_owner,
-                    )
-                except (SimboxError, OSError) as barrier_exc:
-                    return _abort_pre_dispatch_locked(
-                        pre_snap,
-                        pre_slot,
-                        (f"cooling barrier unavailable: {barrier_exc}",),
-                    )
-
-            # Start renewal heartbeat with freshly verified deadlines for Phase 2 cooling I/O!
-            renew_interval = min(guard_ttl / 3.0, _COOL_GUARD_RENEW_INTERVAL_SECONDS)
-            heartbeat = _CoolGuardHeartbeat(
-                clean_paths,
-                acquired_guard_leases,
-                owner=guard_owner,
-                ttl_seconds=guard_ttl,
-                interval_seconds=renew_interval,
-                initial_deadlines=initial_guard_deadlines,
-            )
-            heartbeat.start()
-
-            # CodeRabbit R7 #4, R10 #3, R11 #1, R11 #4 & R12 #1: Re-verify live Android emulator
-            # serials (failing closed on ANY probe error and preventing stale cached 'warm'
-            # restoration) and every refreshed guard deadline immediately before dispatch!
-            (
-                dispatch_lost,
-                dispatch_failures,
-                validated_android_serials,
-                pre_dispatch_state_override,
-            ) = _verify_cool_pre_dispatch_state(
-                clean_paths,
-                backend=clean_backend,
-                device_name=clean_name,
-                driver=resolved_driver,
-                final_guard=final_guard,
-                guarded_android_serials=guarded_android_serials,
-                heartbeat=heartbeat,
-                acquired_guard_leases=acquired_guard_leases,
-                initial_guard_deadlines=initial_guard_deadlines,
-            )
-            if dispatch_lost:
-                heartbeat.stop()
-                heartbeat = None
-                with warm_pool_lock(clean_paths):
-                    abort_snap = _load_snapshot_locked(clean_paths)
-                    abort_slot = abort_snap.get_slot(clean_backend, target_device_name)
-                    return _abort_pre_dispatch_locked(
-                        abort_snap,
-                        abort_slot,
-                        dispatch_failures,
-                        abort_state=pre_dispatch_state_override,
-                    )
-
-        # Phase 2: Execute backend cooling outside warm_pool_lock (holding simlock guard leases!).
-        # Android cooling requires stop_device to declare expected_serials and receives the exact
-        # final validated_android_serials frozenset (never None) so stop binds strictly to the
-        # verified instance(s) and refuses any replacement emulator under the same AVD name.
-        effective_cool_prev = pre_dispatch_state_override or fallback_prev
-        try:
-            ok, final_state, transition, detail, warnings, extra_data = _execute_backend_cool(
-                clean_paths,
-                op_kind=selected_op,
-                backend=clean_backend,
-                device_name=dispatch_device_name,
-                driver=resolved_driver,
-                previous_state=effective_cool_prev,
-                expected_android_serials=(
-                    validated_android_serials if clean_backend is BackendKind.ANDROID else None
-                ),
-                expected_x86sim_uuid=cool_target.expected_x86sim_uuid,
-            )
-        except subprocess.TimeoutExpired as exc:
-            ok = False
-            final_state = "cold"
-            transition = "failed"
-            detail = sanitize_detail(str(exc)) or f"Timed out cooling {clean_name!r}"
-            warnings = ()
-            extra_data = {"error_type": type(exc).__name__}
-        except (SimboxError, OSError) as exc:
-            ok = False
-            final_state = effective_cool_prev
-            transition = "failed"
-            detail = sanitize_detail(str(exc)) or f"Failed to cool {clean_name!r}"
-            warnings = ()
-            extra_data = {"error_type": type(exc).__name__}
-
-        # CodeRabbit R13 #2: Never inherit 'warm' readiness from the previous Android instance
-        # when a bound stop rejects a replacement or fails without confirming the same serial(s).
-        if (
-            not ok
-            and clean_backend is BackendKind.ANDROID
-            and final_state == "warm"
-            and _android_failed_stop_invalidates_warm_cache(
-                clean_paths,
-                device_name=clean_name,
-                driver=resolved_driver,
-                final_guard=final_guard,
-                validated_android_serials=validated_android_serials,
-                stop_data=extra_data,
-            )
-        ):
-            final_state = "cold"
-
-        final_state, transition = _apply_x86sim_cool_mismatch_invalidation(
+            release_slot_id=preferred_slot_id,
+            release_lease_id=released_lease_id,
+            release_generation=released_lease_generation,
+        ),
+        _select_cool_operation(
             clean_backend,
-            ok=ok,
-            final_state=final_state,
-            transition=transition,
-            extra_data=extra_data,
-        )
-
-        # Phase 3: Stop heartbeat, re-acquire lock, verify unbroken guard ownership BEFORE
-        # releasing guards, and commit final slot state.
-        result_ok = ok
-        result_transition = transition
-        result_detail = sanitize_detail(detail)
-        result_warnings: list[str] = list(warnings)
-        out_data: dict[str, Any] = {
-            **extra_data,
-            "selected_op": selected_op,
-            "dispatch_device": dispatch_device_name,
-        }
-        # CR R61 Outside #7 & R62 Inline #6: Only pool-owned logic may set recovery,
-        # conflict, stale-release, or identity-confirmation control fields.
-        for _reserved_key in (
-            "manual_recovery_required",
-            "unrelated_freeze_record",
-            "blocking_freeze_uuid",
-            "stale_release",
-            "identity_unconfirmed",
-            "backend_cool_ok",
-            "guard_exclusivity_lost",
-            "guard_renewal_failures",
-        ):
-            out_data.pop(_reserved_key, None)
-
-        stopped_heartbeat, heartbeat = heartbeat, None
-        if stopped_heartbeat is not None:
-            stopped_heartbeat.stop()
-        with warm_pool_lock(clean_paths):
-            verify_now = datetime.now(UTC)
-            guard_lost, guard_failures, _final_deadlines = _verify_cool_guard_exclusivity(
-                clean_paths,
-                initial_leases=acquired_guard_leases,
-                guard_owner=guard_owner,
-                guard_ttl=guard_ttl,
-                heartbeat=stopped_heartbeat,
-                initial_deadlines=initial_guard_deadlines,
-                now=verify_now,
-            )
-
-            if guard_failures:
-                out_data["guard_renewal_failures"] = list(guard_failures)
-                for failure_msg in guard_failures:
-                    result_warnings.append(
-                        sanitize_warning(f"Cooling guard renewal issue: {failure_msg}")
-                    )
-            if guard_lost:
-                result_ok = False
-                result_transition = "guard_lost"
-                out_data["guard_exclusivity_lost"] = True
-                out_data["backend_cool_ok"] = ok
-                loss_summary = "; ".join(guard_failures) if guard_failures else "guard expired"
-                result_detail = sanitize_detail(
-                    f"Cooling guard exclusivity for {target_device_name!r} was lost before "
-                    f"cooling completed ({loss_summary}); backend outcome was {detail!r}."
-                )
-                result_warnings.append(
-                    sanitize_warning(
-                        f"Cooling exclusivity for {target_slot_id!r} was lost during stop; "
-                        "verify no concurrent simlock holder overlapped."
-                    )
-                )
-
-            current_snapshot = _load_snapshot_locked(clean_paths)
-            cur_slot = current_snapshot.get_slot(clean_backend, target_device_name)
-            if cur_slot is None or cur_slot.pending_op_id != my_op_id:
-                _release_cool_guards_and_barrier(
-                    clean_paths,
-                    acquired_guard_resources,
-                    acquired_guard_leases,
-                    guard_owner,
-                    cooling_barrier,
-                )
-                cooling_barrier = None
-                return reply(
-                    "reservation_lost",
-                    f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
-                    "slot reservation before commit.",
-                    slot=cur_slot,
-                    warn=f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded.",
-                    warnings=tuple(result_warnings),
-                    data={"pending_op_id": my_op_id, **out_data},
-                )
-            # CodeRabbit R20 #3 & R55 #1: Clear UUID-bound cooldown markers ONLY when the
-            # backend cooling operation confirmed the primary row's sole target UUID.
-            cur_slot_uuids = (
-                frozenset(
-                    u
-                    for a in (target_device_name, *cur_slot.aliases)
-                    if (u := _extract_uuid(a)) is not None
-                )
-                if clean_backend in _ALIAS_CAPABLE_BACKENDS
-                else frozenset()
-            )
-            dispatched_uuid = (
-                _extract_uuid(dispatch_device_name)
-                if clean_backend in _ALIAS_CAPABLE_BACKENDS
-                else None
-            )
-            has_pending_release_cool = cur_slot.cooling_pending or cur_slot.late_cool_eligible
-            cool_covered_all_stored_candidates = _cool_covered_primary_slot(
-                backend=clean_backend,
-                selected_op=selected_op,
-                pre_cool_slot_uuids=cool_target.stored_uuids,
-                cur_slot_uuids=cur_slot_uuids,
-                last_released_uuid=cur_slot.last_released_uuid,
-                has_pending_release_cool=has_pending_release_cool,
-                dispatched_uuid=dispatched_uuid,
-                backend_data=extra_data,
-            )
-            backend_cool_completed = (
-                ok and final_state in _COOLED_STATES and cool_covered_all_stored_candidates
-            )
-            committed_state = _resolve_cool_committed_state(
-                backend=clean_backend,
-                final_state=final_state,
-                backend_stop_ok=ok,
-                cool_covered_primary=cool_covered_all_stored_candidates,
-            )
-            result_ok, result_transition, result_detail = _apply_unconfirmed_cool_outcome(
-                backend=clean_backend,
-                target_device_name=target_device_name,
-                target_slot_id=target_slot_id,
-                dispatch_device_name=dispatch_device_name,
-                selected_op=selected_op,
-                cooling_pending=cur_slot.cooling_pending,
-                late_cool_eligible=cur_slot.late_cool_eligible,
-                backend_stop_ok=ok,
-                final_state=final_state,
-                cool_covered_primary=cool_covered_all_stored_candidates,
-                guard_lost=guard_lost,
-                backend_detail=detail,
-                result_ok=result_ok,
-                result_transition=result_transition,
-                result_detail=result_detail,
-                result_warnings=result_warnings,
-                out_data=out_data,
-            )
-            result_detail = _apply_unrelated_freeze_conflict(
-                clean_paths,
-                backend=clean_backend,
-                selected_op=selected_op,
-                target_slot_id=target_slot_id,
-                dispatch_device_name=dispatch_device_name,
-                cur_slot=cur_slot,
-                backend_stop_ok=ok,
-                guard_lost=guard_lost,
-                result_detail=result_detail,
-                result_warnings=result_warnings,
-                out_data=out_data,
-            )
-            out_data["cooling_completed"] = backend_cool_completed
-            cool_froze_x86sim = (
-                clean_backend is BackendKind.LINUX_X86SIM
-                and backend_cool_completed
-                and final_state == "frozen"
-                and selected_op in {"freeze", "turbo_freeze"}
-            )
-            backend_confirmed_uuids = _extract_backend_confirmed_uuids(extra_data)
-            backend_confirmed_uuid = (
-                next(iter(backend_confirmed_uuids)) if len(backend_confirmed_uuids) == 1 else None
-            )
-            cool_refs = next_cool_freeze_refs(
-                cur_slot,
-                clean_backend=clean_backend,
-                cool_froze_x86sim=cool_froze_x86sim,
-                dispatch_device_name=dispatch_device_name,
-                dispatched_uuid=None,
-                confirmed_uuid=backend_confirmed_uuid,
-            )
-            final_slot = plan_cool_commit(
-                cur_slot,
-                state=committed_state,
-                completed=backend_cool_completed,
-                refs=cool_refs,
-                observed_at=utc_now_iso(),
-                error=None if result_ok else result_detail,
-            )
-            committed_snap = _retire_completed_cool_siblings(
-                _upsert_slot(current_snapshot, final_slot),
-                final_slot,
-                backend_stop_ok=ok,
-                final_state=final_state,
-                selected_op=selected_op,
-                dispatched_uuid=dispatched_uuid,
-                backend_data=extra_data,
-                now=verify_now,
-                now_iso=final_slot.updated_at,
-            )
-            _save_snapshot_locked(clean_paths, committed_snap)
-            # Release ONLY guards still owned by guard_owner (never force-releasing another
-            # owner's replacement lease!) before dropping warm_pool_lock.
-            _release_cool_guards_and_barrier(
-                clean_paths,
-                acquired_guard_resources,
-                acquired_guard_leases,
-                guard_owner,
-                cooling_barrier,
-            )
-            cooling_barrier = None
-    except BaseException:
-        _abandon_reservation_safe(clean_paths, my_op_id, reserved=reserved, heartbeat=heartbeat)
-        heartbeat = None
-        raise
-    finally:
-        if heartbeat is not None:
-            heartbeat.stop()
-        _release_cool_guards_and_barrier(
-            clean_paths,
-            acquired_guard_resources,
-            acquired_guard_leases,
-            guard_owner,
-            cooling_barrier,
-        )
-        cooling_barrier = None
-        if reserved:
-            _unregister_local_op(my_op_id)
-
-    return WarmPoolActionResult(
-        ok=result_ok,
-        action="cool",
-        slot_id=final_slot.slot_id,
-        device_name=final_slot.device_name,
-        backend=clean_backend,
-        state=final_slot.state,
-        previous_state=previous_state,
-        transition=result_transition,
-        detail=result_detail,
-        slot=final_slot,
-        duration_ms=elapsed_ms(started),
-        warnings=tuple(result_warnings),
-        data=out_data,
-    )
+            driver=resolved_driver,
+            is_default_builtin=is_default_builtin,
+            allow_stop=clean_allow_stop,
+            device_name=clean_name,
+        ),
+    ).run()
 
 
 def acquire_warm_slot(
@@ -7193,15 +6641,7 @@ def _probe_reconcile_slot(
         match_aliases=slot.all_aliases(),
         evaluate_all_stored_uuids=True,
         freeze_index=freeze_index if is_x86sim else None,
-        prior_freeze_record_name=slot.freeze_record_name if is_x86sim else None,
-        prior_freeze_record_basename=slot.freeze_record_basename if is_x86sim else None,
-        prior_tracked_freeze_basenames=(slot.tracked_freeze_record_basenames if is_x86sim else ()),
-        prior_tracked_freeze_owners=(
-            dict(slot.tracked_freeze_record_owners) if is_x86sim else None
-        ),
-        prior_tracked_freeze_overflow=(
-            slot.tracked_freeze_records_overflow if is_x86sim else False
-        ),
+        **_prior_freeze_evidence(slot),
     )
     if is_x86sim and not freeze_lock_ok:
         return replace(

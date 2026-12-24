@@ -30,20 +30,18 @@ def compute_cool_abort_fallback_state(
     probe_live_state: str,
     previous_state: str,
     *,
-    slot_changed_since_probe: bool,
     ambiguous_display_name: bool = False,
 ) -> str:
     """Select the safest slot state when a cooling attempt aborts before dispatch."""
     # CodeRabbit R8 #9, R9 #8, R10 #4 & R11 #2:
     # - Confirmed non-running observations ('cold', 'frozen', 'standby') always win over stale
     #   cached 'warm' state.
-    # - If the row changed after a 'running' probe or the display name is ambiguous, preserve the
-    #   newer committed state instead of fabricating 'warm'.
+    # - If the display name is ambiguous, keep the committed state instead of fabricating 'warm'.
     if probe_live_state == "unready":
         return "cold"
     if probe_live_state in {"cold", "frozen", "standby"}:
         return probe_live_state
-    if slot_changed_since_probe or ambiguous_display_name:
+    if ambiguous_display_name:
         return "cold" if previous_state in {"cooling", "warming"} else previous_state
     if probe_live_state == "running":
         return "warm"
