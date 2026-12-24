@@ -70,6 +70,7 @@ from simbox.turbo.freeze import (
     pid_uuid_binding,
     pidfd_send_signal,
     probe_pid_liveness_independent,
+    process_has_exited,
     read_bounded_json_file,
     read_bounded_json_with_bytes,
     read_proc_uid_state_and_starttime,
@@ -1093,7 +1094,7 @@ def _stop_verified_pids(
                 if pidfd is not None:
                     pending_slot[0] = pidfd
             if pidfd is None:
-                if deadline is not None:
+                if deadline is not None and not process_has_exited(pid, proc_root):
                     raise FreezeIdentityMismatchError(f"Lost identity of late PID {pid}.")
                 continue
             info = read_proc_uid_state_and_starttime(
@@ -1574,7 +1575,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Refusing pinned freeze for native device {clean_dev!r}: "
                         f"could not confirm post-freeze stopped state for PID {cand_pid} ({exc})."
                     ) from exc
-                if post_info is not None and post_info[1] in {"Z", "X"}:
+                if process_has_exited(cand_pid, proc_root):
                     continue
                 # A pre-stopped newcomer is not ours to resume on rollback or thaw.
                 allowed_states = {"T", "t"} if cand_pid in recorded_pids else {"R", "S", "D", "I"}

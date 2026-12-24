@@ -100,6 +100,53 @@ def test_late_stop_survives_interrupted_retry_and_failed_rollback(
     assert device.client.thaw_device("phone", proc_root=device.proc)["resumed_processes"] == 2
 
 
+@pytest.mark.parametrize("probe", ["exited", "live"])
+@pytest.mark.parametrize("moment", ["before_stop", "late_check", "late_stop"])
+def test_helper_that_exits_during_freeze_is_skipped_only_when_confirmed(
+    device: Device, monkeypatch: pytest.MonkeyPatch, moment: str, probe: str
+) -> None:
+    def vanish() -> None:
+        (device.proc / "102").rename(device.proc.parent / "gone")
+
+    def bind(pid: int, *args: Any, **kwargs: Any) -> str:
+        if pid == 102 and moment == "before_stop":
+            vanish()
+            return "unknown"
+        return freeze.pid_uuid_binding(pid, *args, **kwargs)
+
+    def verify(pids: Any, **kwargs: Any) -> frozenset[str]:
+        scopes = freeze.verify_pids_uuid_binding(pids, **kwargs)
+        if moment == "late_check" and (102, 102) in pids:
+            vanish()
+        return scopes
+
+    def open_pid(pid: int, *args: Any, **kwargs: Any) -> int | None:
+        if pid == 102:
+            if moment == "late_stop":
+                vanish()
+            return None
+        return device.open_pid(pid)
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if sig == signal.SIGSTOP and moment != "before_stop":
+            device.process(102)
+
+    if moment == "before_stop":
+        device.process(102)
+    monkeypatch.setattr(freeze, "_probe_pid_liveness_independent", lambda _pid: probe)
+    monkeypatch.setattr(pool, "pid_uuid_binding", bind)
+    monkeypatch.setattr(pool, "verify_pids_uuid_binding", verify)
+    monkeypatch.setattr(pool, "_open_verified_pidfd", open_pid)
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    if probe == "exited":
+        assert device.freeze().pids == ((101, 101),)
+    else:
+        with pytest.raises(freeze.FreezeIdentityMismatchError):
+            device.freeze()
+    assert not (device.proc / "102").exists()
+
+
 def test_name_only_retry_accepts_clean_final_sweep_at_deadline(
     device: Device, monkeypatch: pytest.MonkeyPatch
 ) -> None:

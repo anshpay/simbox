@@ -1391,6 +1391,14 @@ def _is_dead_process(pid: int, root: Path) -> bool:
     ) == "exited"
 
 
+def process_has_exited(pid: int, proc_root: Path | None) -> bool:
+    """True only when procfs has no running entry for the PID and the kernel confirms the exit."""
+    info = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root)
+    if info is not None:
+        return info[1] in {"Z", "X"}
+    return _probe_pid_liveness_independent(pid) == "exited"
+
+
 def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
     """Return True iff ``/proc/<pid>/status`` is readable and proves foreign UID ownership."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
@@ -1853,6 +1861,8 @@ def _verify_pids_uuid_binding(
             "scope membership for runtime helpers."
         )
     for pid in unknown_pids:
+        if process_has_exited(pid, root):
+            continue
         cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
         if cg_rel is None or cg_rel not in verified_scopes:
             raise _FreezeIdentityMismatchError(
