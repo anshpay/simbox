@@ -1576,7 +1576,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                 # It may have left a child behind, so it needs another sweep too.
                 late.append((cand_pid, cand_st))
                 continue
-            if record.method != "sigstop":
+            if record.method != "sigstop" and post_info is not None:
                 continue
             if read_exc is not None:
                 raise FreezeIdentityMismatchError(

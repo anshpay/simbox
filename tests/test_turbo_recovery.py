@@ -184,16 +184,109 @@ def test_freeze_is_refused_when_its_only_process_ends_during_the_check(
         device.freeze()
 
 
+def test_child_of_a_process_that_ends_while_processes_are_listed_is_frozen(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = freeze._read_proc_uid_state_and_starttime
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if device.fd_pid[fd] == 101:
+            device.process(102)
+
+    def end_after_listing(pid: int, *args: Any, **kwargs: Any) -> Any:
+        if pid == 102 and (device.proc / "102").exists():
+            (device.proc / "102").rename(device.proc.parent / "gone")
+            device.process(103)
+        return read(pid, *args, **kwargs)
+
+    set_exited(monkeypatch, 102)
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    monkeypatch.setattr(freeze, "_read_proc_uid_state_and_starttime", end_after_listing)
+    assert device.freeze().pids == ((101, 101), (103, 103))
+
+
+def test_freeze_works_while_other_programs_keep_starting(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = Path.iterdir
+
+    def always_one_more(path: Path) -> Any:
+        if path == device.proc:
+            pid = str(200 + len(list(listed(path))))
+            device.process(int(pid))
+            (path / pid / "cmdline").write_bytes(b"/usr/bin/cc\0")
+            (path / pid / "environ").write_bytes(b"")
+            (path / pid / "cgroup").write_text("0::/build.scope\n")
+        return listed(path)
+
+    monkeypatch.setattr(Path, "iterdir", always_one_more)
+    assert device.freeze().pids == ((101, 101),)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("moment", ["before_membership", "during_check"])
+def test_cgroup_freeze_skips_an_ended_helper_only_when_confirmed(
+    device: Device, monkeypatch: pytest.MonkeyPatch, moment: str, ended: bool
+) -> None:
+    cgroups = device.proc.parent / "cgroup"
+    leaf = cgroups / "simbox" / "x86sim-phone"
+    leaf.mkdir(parents=True)
+    (leaf / "cgroup.procs").write_text("101\n102\n")
+    (leaf / "cgroup.freeze").write_text("0\n")
+    (leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+    device.process(102)
+    for pid in ("101", "102"):
+        (device.proc / pid / "cgroup").write_text("0::/simbox/x86sim-phone\n")
+
+    def end_helper() -> None:
+        if (device.proc / "102").exists() and (leaf / "cgroup.freeze").read_text().strip() == "1":
+            (device.proc / "102").rename(device.proc.parent / "gone")
+            (leaf / "cgroup.procs").write_text("101\n")
+
+    def membership(*args: Any, **kwargs: Any) -> None:
+        if moment == "before_membership":
+            end_helper()
+        freeze.verify_cgroup_frozen_membership(*args, **kwargs)
+
+    def binding(pids: Any, **kwargs: Any) -> frozenset[str]:
+        scopes = freeze.verify_pids_uuid_binding(pids, **kwargs)
+        end_helper()
+        return scopes
+
+    set_exited(monkeypatch, *([102] if ended else []))
+    monkeypatch.setattr(pool, "verify_cgroup_frozen_membership", membership)
+    monkeypatch.setattr(pool, "verify_pids_uuid_binding", binding)
+
+    def run() -> FrozenDeviceRecord:
+        return device.client.freeze_device(
+            "phone",
+            proc_root=device.proc,
+            cgroup_root=cgroups,
+            pin_inventory_uuid=True,
+            exclusive_cgroup=True,
+        )
+
+    if ended:
+        assert run().method == "cgroup_v2"
+    else:
+        with pytest.raises(freeze.FreezeIdentityMismatchError):
+            run()
+        assert not (device.paths.native_freeze_dir / "phone.json").exists()
+    assert (leaf / "cgroup.freeze").read_text().strip() == ("1" if ended else "0")
+    assert not (device.proc / "102").exists()
+
+
 def test_process_with_a_running_thread_has_not_exited() -> None:
     code = """import ctypes, os, threading
-started = threading.Event()
+libc = ctypes.CDLL(None)
+first = ctypes.c_void_p(threading.get_ident())
 def work():
-    started.wait()
+    libc.pthread_join(first, None)
     os.write(1, b"x")
     os.read(0, 1)
 threading.Thread(target=work).start()
-started.set()
-ctypes.CDLL(None).pthread_exit(None)
+libc.pthread_exit(None)
 """
     with subprocess.Popen(
         [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE

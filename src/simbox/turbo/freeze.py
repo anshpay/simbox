@@ -47,6 +47,7 @@ _THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
 _MAX_RETAINED_INTENT_GUARDS = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ADVISORY_LOCK_STATE = threading.local()
+_MAX_PROC_LISTINGS = 10
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -1996,6 +1997,24 @@ def _discover_device_pids(
     def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
         return _is_dead_process(p, root) or _is_verified_foreign_uid(p, my_uid, proc_root=root)
 
+    def _iter_proc_entries() -> Iterator[Path]:
+        # A process that ends mid-scan can leave behind a child the first listing never held.
+        # Unrelated programs starting nonstop, as in a build, must not block the freeze.
+        seen: set[str] = set()
+        try:
+            for _ in range(_MAX_PROC_LISTINGS):
+                fresh = [entry for entry in root.iterdir() if entry.name not in seen]
+                if not fresh:
+                    return
+                seen.update(entry.name for entry in fresh)
+                yield from fresh
+        except OSError as exc:
+            if expected_uuid is not None:
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
+                    f"{root} could not be scanned ({exc})."
+                ) from exc
+
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
         if (
@@ -2052,16 +2071,7 @@ def _discover_device_pids(
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
-    try:
-        entries = list(root.iterdir())
-    except OSError as exc:
-        if expected_uuid is not None:
-            raise _FreezeIdentityMismatchError(
-                f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
-                f"{root} could not be scanned ({exc})."
-            ) from exc
-        entries = []
-    for entry in entries:
+    for entry in _iter_proc_entries():
         scanned_pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
         if scanned_pid is None or scanned_pid in excluded or scanned_pid in found:
             continue
@@ -2511,7 +2521,7 @@ def _verify_cgroup_frozen_membership(
             os.close(cg_dir_fd)
     for cand_pid, _cand_st in post_pids:
         cand_rel = _read_proc_cgroup_v2_relpath(cand_pid, proc_root=proc_root)
-        if cand_rel != expected_cg_relpath:
+        if cand_rel != expected_cg_relpath and not process_has_exited(cand_pid, proc_root):
             raise _FreezeIdentityMismatchError(
                 f"Refusing pinned freeze for native device {device_name!r}: "
                 f"post-freeze PID {cand_pid} moved out of frozen cgroup "
