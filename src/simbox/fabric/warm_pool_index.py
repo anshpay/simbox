@@ -19,6 +19,7 @@ from simbox.core.validate import (
 from simbox.errors import SimboxError
 from simbox.fabric.warm_pool_freeze import (
     X86SIM_FREEZE_LOCK_NAME,
+    FreezeRecordRefs,
     X86SimFreezeCheckResult,
     merge_tracked_freeze_basenames,
     valid_freeze_record_basename,
@@ -750,6 +751,29 @@ def collect_x86sim_uuid_freeze_evidence(
                     tracked_unresolved.append(all_base)
                 record_observed_owner(all_base, exp_uid)
     return has_confirmed, has_unverified, confirmed_name, confirmed_basename
+
+
+def check_prior_freeze(
+    paths: SimboxPaths,
+    names: Iterable[str],
+    uuids: frozenset[str],
+    prior: FreezeRecordRefs,
+    *,
+    index: X86SimFreezeIndex | None = None,
+) -> X86SimFreezeCheckResult:
+    """Check these devices, ignoring earlier references known to belong to any other device."""
+    scoped = prior.scoped(uuids)
+    return check_x86sim_freeze_records(
+        paths,
+        names,
+        uuids,
+        freeze_index=index,
+        prior_freeze_record_name=scoped.name,
+        prior_freeze_record_basename=scoped.basename,
+        prior_tracked_freeze_basenames=scoped.tracked_basenames,
+        prior_tracked_freeze_owners=dict(prior.tracked_owners),
+        prior_tracked_freeze_overflow=scoped.overflow,
+    )
 
 
 def check_x86sim_freeze_records(
