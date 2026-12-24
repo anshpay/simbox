@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from simbox import __version__
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.errors import EngineInstallError
 
 if TYPE_CHECKING:
@@ -485,28 +486,9 @@ def _extract_if_range_validator(resp: Any) -> str | None:
 
 def _read_part_validator(meta_path: Path) -> str | None:
     """Read a previously persisted If-Range validator without following symlinks."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(meta_path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > 1024:
-            return None
-        raw = os.read(fd, 1024)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-    try:
-        validator = raw.decode("utf-8").strip()
-    except UnicodeDecodeError:
+        validator = read_bounded_regular_bytes(meta_path, 1024).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
         return None
     if not _is_valid_if_range_value(validator) or validator.startswith(("W/", "w/")):
         return None

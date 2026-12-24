@@ -24,6 +24,7 @@ from simbox.core.fs import (
     atomic_write_json,
     fsync_dir,
     open_locked,
+    read_bounded_regular_bytes,
     remove_path_force,
     try_atomic_dir_exchange,
     unlock_and_close,
@@ -379,38 +380,14 @@ def _download_x86sim_file(
 
 
 def _read_bounded_manifest_json_optional(path: Path) -> dict[str, Any] | None:
-    """Read a small regular JSON manifest with O_NOFOLLOW|O_NONBLOCK and a strict size cap."""
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
+    """Read a small regular JSON manifest, or None when it is missing, unsafe or invalid."""
     try:
-        fd = os.open(path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_MANIFEST_BYTES:
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        while total <= _MAX_MANIFEST_BYTES:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_MANIFEST_BYTES:
-                return None
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-        parsed = _strict_json_loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        parsed = _strict_json_loads(
+            read_bounded_regular_bytes(path, _MAX_MANIFEST_BYTES).decode("utf-8")
+        )
+    except (OSError, ValueError):
         return None
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:

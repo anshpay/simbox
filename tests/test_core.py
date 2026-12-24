@@ -123,7 +123,7 @@ class TestCoreFs:
         with pytest.raises(ValueError, match=r"NaN|JSON"):
             atomic_write_json(js, {"bad": float("nan")})
 
-    def test_bounded_read_rejects_symlink_by_default(self, tmp_path: Path) -> None:
+    def test_bounded_read_rejects_pipes_and_symlinks_by_default(self, tmp_path: Path) -> None:
         target = tmp_path / "real.txt"
         target.write_text("secret", encoding="utf-8")
         link = tmp_path / "link.txt"
@@ -132,6 +132,10 @@ class TestCoreFs:
         with pytest.raises(OSError, match=r"(?i)too many levels|symlink|loop"):
             read_bounded_regular_bytes(link, 1024)
         assert read_bounded_regular_bytes(link, 1024, follow_symlinks=True) == b"secret"
+        pipe = tmp_path / "pipe"
+        os.mkfifo(pipe)
+        with pytest.raises(OSError, match="Not a regular file"):
+            read_bounded_regular_bytes(pipe, 1024)
 
     def test_ensure_disk_space_guard(self, tmp_path: Path) -> None:
         ensure_free_disk_space(tmp_path, 1)

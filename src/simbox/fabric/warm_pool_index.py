@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.validate import (
     strict_json_loads,
 )
@@ -89,29 +90,10 @@ def inspect_x86sim_freeze_file_with_digest(
     freeze_path: Path,
 ) -> tuple[bool, bool, str | None, bool, str | None, str | None, bool]:
     """Return ``(exists, valid, verified_uuid, read_error, sha256, fingerprint, cleared)``."""
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(freeze_path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return True, False, None, False, None, None, False
-        chunks: list[bytes] = []
-        total = 0
-        max_bytes = MAX_X86SIM_FREEZE_RECORD_BYTES
-        while total <= max_bytes:
-            chunk = os.read(fd, min(4096, (max_bytes + 1) - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
+        raw_bytes = read_bounded_regular_bytes(freeze_path, MAX_X86SIM_FREEZE_RECORD_BYTES)
     except OSError as exc:
-        if exc.errno in {getattr(errno, "ELOOP", -1), errno.EISDIR}:
+        if exc.errno in {errno.ELOOP, errno.EINVAL, errno.EFBIG}:
             return True, False, None, False, None, None, False
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             try:
@@ -124,13 +106,6 @@ def inspect_x86sim_freeze_file_with_digest(
                 pass
             return False, False, None, True, None, None, False
         return False, False, None, False, None, None, False
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-    if total > max_bytes:
-        return True, False, None, False, None, None, False
-    raw_bytes = b"".join(chunks)
     if raw_bytes == b"" and is_trusted_repaired_empty_record(freeze_path.parent, freeze_path):
         return False, False, None, False, None, None, True
     raw_sha256 = hash_freeze_record_bytes(raw_bytes)
@@ -162,45 +137,15 @@ def inspect_x86sim_freeze_file_with_digest(
 
 def read_x86sim_thaw_intent_file(intent_path: Path) -> tuple[dict[str, Any] | None, bool]:
     """Read and parse one thaw-intent journal file; return ``(parsed_or_none, error)``."""
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(intent_path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, True
-        chunks: list[bytes] = []
-        total = 0
-        while total <= 16384:
-            chunk = os.read(fd, 16385 - total)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > 16384:
-            return None, True
-        raw_text = b"".join(chunks).decode("utf-8")
+        raw_text = read_bounded_regular_bytes(intent_path, 16384).decode("utf-8")
         check_json_nesting_depth(raw_text)
-        doc = strict_json_loads(raw_text)
-        parsed = parse_thaw_intent(doc)
-        if parsed is None:
-            return None, True
-        return parsed, False
-    except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
-            return None, False
+        parsed = parse_thaw_intent(strict_json_loads(raw_text))
+    except (FileNotFoundError, NotADirectoryError):
+        return None, False
+    except (OSError, ValueError, RecursionError):
         return None, True
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return None, True
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    return parsed, parsed is None
 
 
 def capture_x86sim_freeze_dir_signature(paths: SimboxPaths) -> tuple[str, FreezeDirSig | None]:

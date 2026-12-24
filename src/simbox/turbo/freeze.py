@@ -25,7 +25,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from simbox.core.fs import LockFileTypeError, open_locked, unlock_and_close
+from simbox.core.fs import (
+    LockFileTypeError,
+    open_locked,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native.models import validate_non_neg_int, validate_path
@@ -557,43 +562,18 @@ def _read_regular_file_bytes_bounded(
     max_bytes: int = _MAX_FREEZE_STATE_BYTES,
 ) -> bytes | None:
     """Read bounded raw bytes from a regular non-symlink file; return None on ENOENT/ENOTDIR."""
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
-        if st.st_size > max_bytes:
+        return read_bounded_regular_bytes(path, max_bytes)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file") from exc
+        if exc.errno == errno.EFBIG:
             raise IphoneBridgeError(
                 f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while total <= max_bytes:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise IphoneBridgeError(
-                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
-                )
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
-            return None
+            ) from exc
         raise
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _parse_retained_intent_records(raw_retained: Any) -> tuple[dict[str, Any], ...] | None:
@@ -824,47 +804,20 @@ def _is_trusted_repaired_empty_record(freeze_dir: Path, state_file: Path) -> boo
 def _read_bounded_json_with_bytes(
     path: Path, *, max_bytes: int, raise_on_io_error: bool = False
 ) -> tuple[dict[str, Any], bytes | None]:
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            if raise_on_io_error:
-                raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
-            return {}, None
-        if st.st_size > max_bytes:
-            return {}, None
-        chunks: list[bytes] = []
-        total = 0
-        while total <= max_bytes:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return {}, None
-            chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
+        raw_bytes = read_bounded_regular_bytes(path, max_bytes)
         raw_text = raw_bytes.decode("utf-8")
         _check_json_nesting_depth(raw_text)
         parsed = _strict_json_loads(raw_text)
         return (parsed, raw_bytes) if isinstance(parsed, dict) else ({}, None)
     except OSError as exc:
-        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+        if raise_on_io_error and exc.errno == errno.EINVAL:
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file") from exc
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.EFBIG}:
             raise
-        return {}, None
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return {}, None
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    except (ValueError, RecursionError):
+        pass
+    return {}, None
 
 
 def _read_bounded_json_file(
@@ -886,51 +839,20 @@ def _read_strict_freeze_json_with_bytes(
     oversized payload, excessive JSON nesting depth, invalid UTF-8/JSON, or non-object JSON
     document.
     """
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(path, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
-        if st.st_size > max_bytes:
-            raise IphoneBridgeError(
-                f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while total <= max_bytes:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise IphoneBridgeError(
-                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
-                )
-            chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
+        raw_bytes = _read_regular_file_bytes_bounded(path, max_bytes=max_bytes)
+        if raw_bytes is None:
+            return None
         raw_text = raw_bytes.decode("utf-8")
         _check_json_nesting_depth(raw_text)
         parsed = _strict_json_loads(raw_text)
-        if not isinstance(parsed, dict):
-            raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
-        return parsed, raw_bytes
     except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
-            return None
         raise IphoneBridgeError(f"Cannot read freeze record {path.name!r}: {exc}") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    if not isinstance(parsed, dict):
+        raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
+    return parsed, raw_bytes
 
 
 def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, Any] | None:

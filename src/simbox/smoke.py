@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import math
 import os
 import plistlib
-import stat
 import struct
 import tempfile
 import time
@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
-from simbox.core.fs import fsync_dir
+from simbox.core.fs import (
+    fsync_dir,
+    read_bounded_regular_bytes,
+)
 from simbox.core.validate import has_control_chars, validate_vm_name
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
@@ -58,45 +61,17 @@ def _expand_local_path(path: Path | str, label: str) -> Path:
 
 
 def _read_bounded_plist_file(path: Path) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        return read_bounded_regular_bytes(path, _MAX_INFO_PLIST_BYTES)
     except OSError as exc:
+        message = f"Failed to open app Info.plist at {path}: {exc}"
+        if exc.errno == errno.EINVAL:
+            message = f"App Info.plist is not a regular file: {path}"
+        elif exc.errno == errno.EFBIG:
+            message = f"App Info.plist exceeds {_MAX_INFO_PLIST_BYTES} bytes: {path}"
         raise IphoneBridgeError(
-            f"Failed to open app Info.plist at {path}: {exc}",
-            hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app.",
+            message, hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app."
         ) from exc
-    try:
-        fstat = os.fstat(fd)
-        if not stat.S_ISREG(fstat.st_mode):
-            raise IphoneBridgeError(
-                f"App Info.plist is not a regular file: {path}",
-                hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app.",
-            )
-        if int(fstat.st_size) > _MAX_INFO_PLIST_BYTES:
-            raise IphoneBridgeError(
-                f"App Info.plist exceeds {_MAX_INFO_PLIST_BYTES} bytes: {path}",
-                hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app.",
-            )
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(_MAX_INFO_PLIST_BYTES + 1)
-        if len(data) > _MAX_INFO_PLIST_BYTES:
-            raise IphoneBridgeError(
-                f"App Info.plist exceeds {_MAX_INFO_PLIST_BYTES} bytes: {path}",
-                hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app.",
-            )
-        return data
-    except IphoneBridgeError:
-        raise
-    except OSError as exc:
-        raise IphoneBridgeError(
-            f"Failed to read app Info.plist at {path}: {exc}",
-            hint="Pass --bundle-id <BUNDLE_ID> explicitly to launch the app.",
-        ) from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _resolve_app_bundle_id(app_bundle: Path) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -13,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.engine.models import (
     BINARY_HASH_CHUNK_SIZE,
     COMPANION_TOOLS,
@@ -42,31 +44,16 @@ _COMPANION_TOOLS = COMPANION_TOOLS
 
 
 def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = -1
     try:
-        fd = os.open(manifest_path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, {}
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            raw = handle.read(_MAX_MANIFEST_BYTES + 1)
-    except OSError:
-        return None, {}
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-    if len(raw) > _MAX_MANIFEST_BYTES:
-        return manifest_path, {}
+        raw = read_bounded_regular_bytes(manifest_path, _MAX_MANIFEST_BYTES)
+    except OSError as exc:
+        return (manifest_path if exc.errno == errno.EFBIG else None), {}
 
     try:
         data = json.loads(raw.decode("utf-8"))
         if isinstance(data, dict):
             return manifest_path, data
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         pass
     return manifest_path, {}
 

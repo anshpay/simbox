@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -19,7 +20,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_bytes, fsync_dir, try_atomic_dir_exchange
+from simbox.core.fs import (
+    atomic_write_bytes,
+    fsync_dir,
+    read_bounded_regular_bytes,
+    try_atomic_dir_exchange,
+)
 from simbox.core.validate import has_control_chars
 from simbox.errors import DriverError
 from simbox.paths import SimboxPaths, atomic_write_json
@@ -491,21 +497,14 @@ def inspect_reims_guest_drivers(reims_src_dir: Path) -> list[DriverArtifact]:
 
 
 def _read_bounded_regular_file(path: Path, *, max_bytes: int = _MAX_METADATA_BYTES) -> bytes:
-    fd, fstat = _open_regular_nofollow(path)
     try:
-        if int(fstat.st_size) > max_bytes:
-            raise DriverError(f"Driver metadata file exceeds {max_bytes} bytes: {path}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise DriverError(f"Driver metadata file exceeds {max_bytes} bytes: {path}")
-        return data
+        return read_bounded_regular_bytes(path, max_bytes)
     except OSError as exc:
-        raise DriverError(f"Failed to read driver metadata file {path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
+        if exc.errno == errno.EINVAL:
+            raise DriverError(f"Unsupported non-regular file in driver artifact: {path}") from exc
+        if exc.errno == errno.EFBIG:
+            raise DriverError(f"Driver metadata file exceeds {max_bytes} bytes: {path}") from exc
+        raise DriverError(f"Failed to open driver file {path}: {exc}") from exc
 
 
 def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:

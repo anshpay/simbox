@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.subproc import run_bounded
 from simbox.core.validate import (
     has_control_chars,
@@ -350,44 +351,14 @@ def _read_x86sim_sim_env_bytes(
     )
     if dir_status != "ok" or dir_fd is None:
         return dir_status, None
-    fd: int | None = None
     try:
-        file_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            fd = os.open("sim.env", file_flags, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return "absent", None
-        except OSError:
-            return "invalid", None
-        try:
-            st = os.fstat(fd)
-        except OSError:
-            return "invalid", None
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SIM_ENV_BYTES:
-            return "invalid", None
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            try:
-                chunk = os.read(fd, _MAX_SIM_ENV_BYTES + 1 - total)
-            except OSError:
-                return "invalid", None
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > _MAX_SIM_ENV_BYTES:
-                return "invalid", None
+        return "ok", read_bounded_regular_bytes("sim.env", _MAX_SIM_ENV_BYTES, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "invalid", None
     finally:
-        if fd is not None:
-            os.close(fd)
         os.close(dir_fd)
-    return "ok", b"".join(chunks)
 
 
 def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:

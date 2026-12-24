@@ -294,13 +294,17 @@ def read_bounded_proc_bytes(path: Path, max_bytes: int) -> bytes:
 
 
 def read_bounded_regular_bytes_with_mode(
-    path: Path, max_bytes: int, *, follow_symlinks: bool = False
+    path: Path | str, max_bytes: int, *, follow_symlinks: bool = False, dir_fd: int | None = None
 ) -> tuple[bytes, int]:
-    """Read a regular file up to max_bytes, returning (bytes, mode) without FD leaks."""
+    """Read a regular file up to max_bytes, returning (bytes, mode) without FD leaks.
+
+    Failures surface as ``OSError``: ``EINVAL`` for a non-regular file, ``EFBIG`` above the limit,
+    ``ELOOP`` for a symlink.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if not follow_symlinks:
         flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = os.open(path, flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -320,10 +324,12 @@ def read_bounded_regular_bytes_with_mode(
 
 
 def read_bounded_regular_bytes(
-    path: Path, max_bytes: int, *, follow_symlinks: bool = False
+    path: Path | str, max_bytes: int, *, follow_symlinks: bool = False, dir_fd: int | None = None
 ) -> bytes:
     """Read a regular file up to max_bytes."""
-    return read_bounded_regular_bytes_with_mode(path, max_bytes, follow_symlinks=follow_symlinks)[0]
+    return read_bounded_regular_bytes_with_mode(
+        path, max_bytes, follow_symlinks=follow_symlinks, dir_fd=dir_fd
+    )[0]
 
 
 def ensure_free_disk_space(
