@@ -10,15 +10,14 @@ permissions: { contents: read, pull-requests: read }
 jobs:
   guardrails:
     runs-on: ubuntu-latest
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - run: python3 scripts/check-invariants.py
-      - run: git diff --check "$BASE_SHA" HEAD
+      # HEAD is the pull request merged into main; its first parent is the only base fetched.
+      - run: git diff --check HEAD^1 HEAD
       - name: Check the pull request's size
         run: python3 scripts/check-pr-size.py
       - name: Check PR headings

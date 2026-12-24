@@ -12,6 +12,7 @@ import logging
 import os
 import platform
 import re
+import select
 import shlex
 import signal
 import stat
@@ -46,6 +47,7 @@ _THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
 _MAX_RETAINED_INTENT_GUARDS = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ADVISORY_LOCK_STATE = threading.local()
+_MAX_PROC_LISTINGS = 50
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -1376,6 +1378,33 @@ def _is_dead_process(pid: int, root: Path) -> bool:
     ) == "exited"
 
 
+def process_has_exited(pid: int, proc_root: Path | None) -> bool:
+    """True only when the kernel confirms every thread ended and procfs shows nothing running."""
+    try:
+        pidfd = _pidfd_open(pid, 0)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        # Without pidfd access, only a zombie with no other thread is known to have ended.
+        info = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root)
+        try:
+            threads = os.listdir((proc_root or _PROC_ROOT) / str(pid) / "task")
+        except OSError:
+            return False
+        return info is not None and info[1] == "Z" and threads == [str(pid)]
+    else:
+        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            # A process whose first thread ended looks like a zombie while its others still run.
+            if not poller.poll(0):
+                return False
+        finally:
+            os.close(pidfd)
+    info = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root)
+    return info is None or info[1] in {"Z", "X"}
+
+
 def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
     """Return True iff ``/proc/<pid>/status`` is readable and proves foreign UID ownership."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
@@ -1838,6 +1867,8 @@ def _verify_pids_uuid_binding(
             "scope membership for runtime helpers."
         )
     for pid in unknown_pids:
+        if process_has_exited(pid, root):
+            continue
         cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
         if cg_rel is None or cg_rel not in verified_scopes:
             raise _FreezeIdentityMismatchError(
@@ -1929,6 +1960,7 @@ def _discover_device_pids(
     found: dict[int, int] = {}
     cmdline_by_pid: dict[int, list[str]] = {}
     deferred_scope_helpers: dict[int, tuple[int, list[str]]] = {}
+    unread_candidates: set[int] = set()
 
     def _read_exe(p: int) -> str:
         try:
@@ -1956,6 +1988,32 @@ def _discover_device_pids(
 
     def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
         return _is_dead_process(p, root) or _is_verified_foreign_uid(p, my_uid, proc_root=root)
+
+    def _iter_proc_entries() -> Iterator[Path]:
+        # A process that ends mid-scan can leave behind a child the first listing never held.
+        # Unrelated programs starting nonstop, as in a build, must not block the freeze.
+        seen: set[str] = set()
+        try:
+            for listing in range(1, _MAX_PROC_LISTINGS + 1):
+                fresh = [entry for entry in root.iterdir() if entry.name not in seen]
+                if not fresh:
+                    return
+                seen.update(entry.name for entry in fresh)
+                unread_candidates.clear()
+                yield from fresh
+                if listing >= 10 and not unread_candidates:
+                    return
+        except OSError as exc:
+            if expected_uuid is not None:
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
+                    f"{root} could not be scanned ({exc})."
+                ) from exc
+        if expected_uuid is not None and unread_candidates:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: its processes kept ending "
+                "before they could be checked."
+            )
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -2013,16 +2071,7 @@ def _discover_device_pids(
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
-    try:
-        entries = list(root.iterdir())
-    except OSError as exc:
-        if expected_uuid is not None:
-            raise _FreezeIdentityMismatchError(
-                f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
-                f"{root} could not be scanned ({exc})."
-            ) from exc
-        entries = []
-    for entry in entries:
+    for entry in _iter_proc_entries():
         scanned_pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
         if scanned_pid is None or scanned_pid in excluded or scanned_pid in found:
             continue
@@ -2054,6 +2103,7 @@ def _discover_device_pids(
             expected_uuid is None or not (is_runtime_helper or in_ps_bound)
         ):
             continue
+        unread_candidates.add(scanned_pid)
         try:
             info = _read_proc_uid_and_starttime(
                 scanned_pid,
@@ -2074,6 +2124,7 @@ def _discover_device_pids(
                     "status/stat unavailable in procfs without confirmed exit or foreign UID."
                 )
             continue
+        unread_candidates.discard(scanned_pid)
         if info[0] != my_uid:
             continue
         if not matches_device_name and expected_uuid is not None:
@@ -2472,7 +2523,7 @@ def _verify_cgroup_frozen_membership(
             os.close(cg_dir_fd)
     for cand_pid, _cand_st in post_pids:
         cand_rel = _read_proc_cgroup_v2_relpath(cand_pid, proc_root=proc_root)
-        if cand_rel != expected_cg_relpath:
+        if cand_rel != expected_cg_relpath and not process_has_exited(cand_pid, proc_root):
             raise _FreezeIdentityMismatchError(
                 f"Refusing pinned freeze for native device {device_name!r}: "
                 f"post-freeze PID {cand_pid} moved out of frozen cgroup "

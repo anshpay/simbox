@@ -118,7 +118,7 @@ def test_atomic_publication_and_invalid_paths(tmp_path: Path) -> None:
 def driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FakeSweepDriver:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
-    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+    monkeypatch.setattr("simbox.fabric.spec.discover_project_spec", lambda *a, **kw: None)
     fake = _FakeSweepDriver()
     manifest = fake.probe_capabilities()
     monkeypatch.setattr(

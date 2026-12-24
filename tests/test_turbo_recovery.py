@@ -8,8 +8,10 @@ import os
 import plistlib
 import signal
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -52,7 +54,10 @@ class Device:
         if not helper:
             (directory / "environ").write_bytes(f"SIMULATOR_UDID={UUID}\0".encode())
 
-    def open_pid(self, pid: int, *_args: Any, **_kw: Any) -> int:
+    def open_pid(self, pid: int, *_args: Any, **_kw: Any) -> int | None:
+        info = freeze.read_proc_uid_state_and_starttime(pid, proc_root=self.proc)
+        if info is None or info[1] == "Z":
+            return None
         fd = os.open(os.devnull, os.O_RDONLY)
         self.fd_pid[fd] = pid
         return fd
@@ -98,6 +103,233 @@ def test_late_stop_survives_interrupted_retry_and_failed_rollback(
     saved = json.loads((device.paths.native_freeze_dir / "phone.json").read_bytes())
     assert [p["pid"] for p in saved["pids"]] == [101, 102]
     assert device.client.thaw_device("phone", proc_root=device.proc)["resumed_processes"] == 2
+
+
+def set_exited(monkeypatch: pytest.MonkeyPatch, *exited: int) -> None:
+    """Make the kernel report only these PIDs as ended."""
+
+    def open_pid(pid: int, _flags: int = 0) -> int:
+        if pid in exited:
+            raise ProcessLookupError
+        return os.eventfd(0)
+
+    monkeypatch.setattr(freeze, "_pidfd_open", open_pid)
+
+    def probe(pid: int) -> str:
+        return "exited" if pid in exited else "live"
+
+    monkeypatch.setattr(freeze, "_probe_pid_liveness_independent", probe)
+    monkeypatch.setattr(pool, "probe_pid_liveness_independent", probe)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("moment", ["before_stop", "late_check", "late_stop"])
+def test_helper_that_exits_during_freeze_is_skipped_only_when_confirmed(
+    device: Device, monkeypatch: pytest.MonkeyPatch, moment: str, ended: bool
+) -> None:
+    def vanish() -> None:
+        (device.proc / "102").rename(device.proc.parent / "gone")
+        device.process(103)  # forked just before the helper ended
+
+    def bind(pid: int, *args: Any, **kwargs: Any) -> str:
+        if pid == 102 and moment == "before_stop":
+            vanish()
+            return "unknown"
+        return freeze.pid_uuid_binding(pid, *args, **kwargs)
+
+    def verify(pids: Any, **kwargs: Any) -> frozenset[str]:
+        scopes = freeze.verify_pids_uuid_binding(pids, **kwargs)
+        if moment == "late_check" and (102, 102) in pids:
+            vanish()
+        return scopes
+
+    def open_pid(pid: int, *args: Any, **kwargs: Any) -> int | None:
+        if pid == 102:
+            if moment == "late_stop":
+                vanish()
+            return None
+        return device.open_pid(pid)
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if sig == signal.SIGSTOP and moment != "before_stop" and device.fd_pid[fd] == 101:
+            device.process(102)
+
+    if moment == "before_stop":
+        device.process(102)
+    set_exited(monkeypatch, *([102] if ended else []))
+    monkeypatch.setattr(pool, "pid_uuid_binding", bind)
+    monkeypatch.setattr(pool, "verify_pids_uuid_binding", verify)
+    monkeypatch.setattr(pool, "_open_verified_pidfd", open_pid)
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    if ended:
+        assert device.freeze().pids == ((101, 101), (103, 103))
+    else:
+        with pytest.raises(freeze.FreezeIdentityMismatchError):
+            device.freeze()
+    assert not (device.proc / "102").exists()
+
+
+def test_freeze_is_refused_when_its_only_process_ends_during_the_check(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def verify(pids: Any, **kwargs: Any) -> frozenset[str]:
+        scopes = freeze.verify_pids_uuid_binding(pids, **kwargs)
+        if device.signals:
+            (device.proc / "101").rename(device.proc.parent / "gone")
+        return scopes
+
+    set_exited(monkeypatch, 101)
+    monkeypatch.setattr(pool, "verify_pids_uuid_binding", verify)
+    with pytest.raises(freeze.FreezeIdentityMismatchError, match="no frozen Linux processes"):
+        device.freeze()
+
+
+def test_child_of_a_process_that_ends_while_processes_are_listed_is_frozen(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = freeze._read_proc_cmdline_args
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if device.fd_pid[fd] == 101:
+            device.process(102)
+
+    def end_after_listing(pid: int, *args: Any, **kwargs: Any) -> Any:
+        if pid == 102 and (device.proc / "102").exists():
+            (device.proc / "102").rename(device.proc.parent / "gone")
+            device.process(103)
+        return read(pid, *args, **kwargs)
+
+    set_exited(monkeypatch, 102)
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    monkeypatch.setattr(freeze, "_read_proc_cmdline_args", end_after_listing)
+    assert device.freeze().pids == ((101, 101), (103, 103))
+
+
+def test_freeze_is_refused_when_its_processes_keep_ending_before_they_are_read(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = freeze._read_proc_uid_and_starttime
+    ended: set[int] = set()
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if device.fd_pid[fd] == 101 and sig == signal.SIGSTOP:
+            device.process(102)
+
+    def replace_when_read(pid: int, *args: Any, **kwargs: Any) -> Any:
+        if pid > 101 and (device.proc / str(pid)).exists():
+            (device.proc / str(pid)).rename(device.proc.parent / f"gone{pid}")
+            device.process(pid + 1)
+            ended.add(pid)
+            set_exited(monkeypatch, *ended)
+        return read(pid, *args, **kwargs)
+
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    monkeypatch.setattr(freeze, "_read_proc_uid_and_starttime", replace_when_read)
+    with pytest.raises(freeze.FreezeIdentityMismatchError, match="kept ending"):
+        device.freeze()
+    assert (device.proc / "101" / "stat").read_text().split()[2] == "S"
+
+
+def test_freeze_works_while_other_programs_keep_starting(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = Path.iterdir
+
+    def always_one_more(path: Path) -> Any:
+        if path == device.proc:
+            pid = str(200 + len(list(listed(path))))
+            device.process(int(pid))
+            (path / pid / "cmdline").write_bytes(b"/usr/bin/cc\0")
+            (path / pid / "environ").write_bytes(b"")
+            (path / pid / "cgroup").write_text("0::/build.scope\n")
+        return listed(path)
+
+    monkeypatch.setattr(Path, "iterdir", always_one_more)
+    assert device.freeze().pids == ((101, 101),)
+
+
+@pytest.mark.parametrize("ended", [True, False])
+@pytest.mark.parametrize("moment", ["before_membership", "during_check"])
+def test_cgroup_freeze_skips_an_ended_helper_only_when_confirmed(
+    device: Device, monkeypatch: pytest.MonkeyPatch, moment: str, ended: bool
+) -> None:
+    cgroups = device.proc.parent / "cgroup"
+    leaf = cgroups / "simbox" / "x86sim-phone"
+    leaf.mkdir(parents=True)
+    (leaf / "cgroup.procs").write_text("101\n102\n")
+    (leaf / "cgroup.freeze").write_text("0\n")
+    (leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+    device.process(102)
+    for pid in ("101", "102"):
+        (device.proc / pid / "cgroup").write_text("0::/simbox/x86sim-phone\n")
+
+    def end_helper() -> None:
+        if (device.proc / "102").exists() and (leaf / "cgroup.freeze").read_text().strip() == "1":
+            (device.proc / "102").rename(device.proc.parent / "gone")
+            (leaf / "cgroup.procs").write_text("101\n")
+
+    def membership(*args: Any, **kwargs: Any) -> None:
+        if moment == "before_membership":
+            end_helper()
+        freeze.verify_cgroup_frozen_membership(*args, **kwargs)
+
+    def binding(pids: Any, **kwargs: Any) -> frozenset[str]:
+        scopes = freeze.verify_pids_uuid_binding(pids, **kwargs)
+        end_helper()
+        return scopes
+
+    set_exited(monkeypatch, *([102] if ended else []))
+    # A group freeze signals no process, so it must work where pidfds are not permitted.
+    monkeypatch.setattr(pool, "_open_verified_pidfd", Mock(side_effect=PermissionError))
+    monkeypatch.setattr(pool, "verify_cgroup_frozen_membership", membership)
+    monkeypatch.setattr(pool, "verify_pids_uuid_binding", binding)
+
+    def run() -> FrozenDeviceRecord:
+        return device.client.freeze_device(
+            "phone",
+            proc_root=device.proc,
+            cgroup_root=cgroups,
+            pin_inventory_uuid=True,
+            exclusive_cgroup=True,
+        )
+
+    if ended:
+        assert run().method == "cgroup_v2"
+    else:
+        with pytest.raises(freeze.FreezeIdentityMismatchError):
+            run()
+        assert not (device.paths.native_freeze_dir / "phone.json").exists()
+    assert (leaf / "cgroup.freeze").read_text().strip() == ("1" if ended else "0")
+    assert not (device.proc / "102").exists()
+
+
+@pytest.mark.parametrize("pidfd_allowed", [True, False])
+def test_process_with_a_running_thread_has_not_exited(
+    monkeypatch: pytest.MonkeyPatch, pidfd_allowed: bool
+) -> None:
+    if not pidfd_allowed:
+        monkeypatch.setattr(freeze, "_pidfd_open", Mock(side_effect=PermissionError))
+    code = """import ctypes, os, threading
+libc = ctypes.CDLL(None)
+first = ctypes.c_void_p(threading.get_ident())
+def work():
+    libc.pthread_join(first, None)
+    os.write(1, b"x")
+    os.read(0, 1)
+threading.Thread(target=work).start()
+libc.pthread_exit(None)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as child:
+        assert child.stdout and child.stdout.read(1) == b"x"
+        assert not freeze.process_has_exited(child.pid, Path("/proc"))
+        child.kill()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert freeze.process_has_exited(child.pid, Path("/proc"))
 
 
 def test_name_only_retry_accepts_clean_final_sweep_at_deadline(
@@ -152,6 +384,7 @@ def test_zombie_exiting_during_post_freeze_verification(
         if device.signals:
             device.process(102, "Z")
 
+    set_exited(monkeypatch, 102)
     monkeypatch.setattr(pool, "verify_pids_uuid_binding", verify)
     assert device.freeze().device_uuid == UUID
 

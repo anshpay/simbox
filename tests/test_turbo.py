@@ -10018,6 +10018,10 @@ def test_reserved_freeze_rechecks_identity_after_cgroup_discovery(
     monkeypatch.setattr(pool, "_find_dedicated_cgroup_freeze_file", discover)
     monkeypatch.setattr(pool, "pid_uuid_binding", lambda *args, **kwargs: "match")
     monkeypatch.setattr(pool, "verify_cgroup_frozen_membership", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pool, "process_has_exited", lambda *args: False)
+    monkeypatch.setattr(
+        pool, "read_proc_uid_state_and_starttime", lambda *args, **kwargs: (os.geteuid(), "S", 17)
+    )
     monkeypatch.setattr(
         pool, "_write_cgroup_freeze_value", lambda path, value, **kw: writes.append(value) or (1, 2)
     )

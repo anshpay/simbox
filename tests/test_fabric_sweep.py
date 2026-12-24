@@ -717,7 +717,7 @@ def test_cli_sweep_dry_run_json(
 ) -> None:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
     monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
-    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+    monkeypatch.setattr("simbox.fabric.spec.discover_project_spec", lambda *a, **kw: None)
     drv = _FakeSweepDriver()
     manifest = drv.probe_capabilities()
     monkeypatch.setattr(
@@ -1020,7 +1020,7 @@ def test_sweep_unrequested_ui_axes_omitted_vs_explicit_light_appearance(
 ) -> None:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
     monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
-    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+    monkeypatch.setattr("simbox.fabric.spec.discover_project_spec", lambda *a, **kw: None)
 
     class _X86LikeSweepDriver(_FakeSweepDriver):
         """Mirrors LinuxX86SimDriver.configure_ui: supports posture, rejects other axes."""
@@ -1533,7 +1533,7 @@ def test_cli_sweep_rejects_kvm_backend_and_prints_cleanup_warnings(
 ) -> None:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
     monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
-    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+    monkeypatch.setattr("simbox.fabric.spec.discover_project_spec", lambda *a, **kw: None)
 
     # 1. --backend linux-kvm-vm is rejected by argparse choices
     with pytest.raises(SystemExit) as exc_info:
