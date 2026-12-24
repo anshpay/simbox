@@ -13,7 +13,7 @@ from pathlib import Path
 LIMIT = 500
 # Tests, documentation, lockfiles, snapshots and recorded sample data do not count.
 NOT_PRODUCT = re.compile(
-    r"(^|/)(tests|docs|__snapshots__)/|(^|/)tests\.rs$"
+    r"(^|/)(tests|docs|__snapshots__)/|(^|/)(\w+_)?tests\.rs$"
     r"|(\.md|\.lock|lock\.json|lock\.yaml|\.snap|\.jsonl)$"
 )
 
@@ -32,13 +32,23 @@ def added_lines(numstat: str) -> dict[str, int]:
     return added
 
 
-def exception_reason(body: str) -> str:
-    """The text under "## Size exception", or "" if there is none."""
-    body = re.sub(r"<!--.*?(-->|\Z)", "", body.replace("\r\n", "\n"), flags=re.DOTALL)
-    found = re.search(
-        r"^## Size exception[ \t]*$(.*?)(?=^#{1,2} |\Z)", body, re.MULTILINE | re.DOTALL
-    )
-    return found[1].strip() if found else ""
+def has_exception(body: str) -> bool:
+    """Whether the text gives a reason under "## Size exception", outside any code block."""
+    body = re.sub(r"<!--.*?(-->|\Z)", "", body, flags=re.DOTALL)
+    fence = ""
+    inside = False
+    for line in body.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif re.match(r" {0,3}#{1,2}\s", line):
+            inside = line.split() == ["##", "Size", "exception"]
+        elif inside and re.search(r"\w", line):
+            return True
+    return False
 
 
 def main() -> int:
@@ -56,9 +66,10 @@ def main() -> int:
     lines = [f"This pull request adds {total} lines of product code. The limit is {LIMIT}."]
     failed = total > LIMIT
     if failed:
-        lines += [f"{n:6} {path}" for path, n in sorted(added.items(), key=lambda item: -item[1])]
-        if reason := exception_reason(event["pull_request"]["body"] or ""):
-            lines.append(f"Allowed by its size exception: {reason}")
+        # Text from the pull request must not start a line: the runner obeys lines like "::error::".
+        lines += [f"{n:6} {path!r}" for path, n in sorted(added.items(), key=lambda item: -item[1])]
+        if has_exception(event["pull_request"]["body"] or ""):
+            lines.append("Allowed: its description gives a size exception.")
             failed = False
         else:
             lines.append(
