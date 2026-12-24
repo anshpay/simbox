@@ -515,20 +515,16 @@ def _terminate_process_group(proc: subprocess.Popen[Any], *, grace_seconds: floa
     return proc.poll() is not None
 
 
-def _run_text_bounded(
-    argv: Sequence[str],
-    *,
+def _capture_pipes(
+    cmd: list[str],
     env: Mapping[str, str],
     timeout: float,
-    max_bytes: int = _MAX_TOOL_OUTPUT_BYTES,
+    limits: tuple[int, int],
+    *,
+    binary: bool,
     stdin_bytes: bytes | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run ``argv`` in a dedicated session with non-blocking bounded text pipe capture."""
-    cmd = list(argv)
-    if not cmd:
-        raise FabricError("Command argv must not be empty")
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be positive")
+) -> tuple[int, tuple[bytearray, bytearray], list[bool]]:
+    """Keep text tails, but stop the process on the first byte past a binary stdout limit."""
     deadline = time.monotonic() + timeout
     buffers = (bytearray(), bytearray())
     truncated = [False, False]
@@ -563,11 +559,19 @@ def _run_text_bounded(
                 proc.stdin = None
 
         with selectors.DefaultSelector() as selector:
-            for index, pipe in enumerate((proc.stdout, proc.stderr)):
-                if pipe is None:
+            if binary:
+                if proc.stdout is None or proc.stderr is None:
                     raise OSError("Missing subprocess pipe")
-                os.set_blocking(pipe.fileno(), False)
-                selector.register(pipe, selectors.EVENT_READ, index)
+                os.set_blocking(proc.stdout.fileno(), False)
+                os.set_blocking(proc.stderr.fileno(), False)
+                selector.register(proc.stdout, selectors.EVENT_READ, 0)
+                selector.register(proc.stderr, selectors.EVENT_READ, 1)
+            else:
+                for index, pipe in enumerate((proc.stdout, proc.stderr)):
+                    if pipe is None:
+                        raise OSError("Missing subprocess pipe")
+                    os.set_blocking(pipe.fileno(), False)
+                    selector.register(pipe, selectors.EVENT_READ, index)
 
             while selector.get_map():
                 remaining = deadline - time.monotonic()
@@ -584,10 +588,16 @@ def _run_text_bounded(
                         continue
                     idx = int(key.data)
                     buf = buffers[idx]
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
+                    limit = limits[idx]
+                    if binary and idx == 0 and len(buf) + len(chunk) > limit:
                         truncated[idx] = True
-                        del buf[:-max_bytes]
+                        _ensure_terminated()
+                        status = proc.poll()
+                        return status if status is not None else -1, buffers, truncated
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        truncated[idx] = True
+                        del buf[:-limit]
 
             rem_wait = max(0.0, deadline - time.monotonic())
             try:
@@ -603,6 +613,27 @@ def _run_text_bounded(
             if pipe is not None:
                 with contextlib.suppress(OSError, ValueError):
                     pipe.close()
+
+    return rc, buffers, truncated
+
+
+def _run_text_bounded(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    max_bytes: int = _MAX_TOOL_OUTPUT_BYTES,
+    stdin_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``argv`` in a dedicated session with non-blocking bounded text pipe capture."""
+    cmd = list(argv)
+    if not cmd:
+        raise FabricError("Command argv must not be empty")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    rc, buffers, truncated = _capture_pipes(
+        cmd, env, timeout, (max_bytes, max_bytes), binary=False, stdin_bytes=stdin_bytes
+    )
 
     def _decode(index: int) -> str:
         prefix = _TRUNCATED_OUTPUT_PREFIX if truncated[index] else ""
@@ -627,90 +658,13 @@ def _capture_binary_stdout_bounded(
     cmd = list(argv)
     if not cmd:
         raise FabricError("Command argv must not be empty")
-    deadline = time.monotonic() + timeout
-    stdout_buf = bytearray()
-    stderr_buf = bytearray()
-    stdout_exceeded = False
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(env),
-        start_new_session=True,
+    rc, (stdout_buf, stderr_buf), truncated = _capture_pipes(
+        cmd, env, timeout, (max_stdout_bytes, max_stderr_bytes), binary=True
     )
-    terminated = False
-
-    def _ensure_terminated() -> None:
-        nonlocal terminated
-        if not terminated:
-            terminated = True
-            _terminate_process_group(proc)
-
-    try:
-        with selectors.DefaultSelector() as selector:
-            if proc.stdout is None or proc.stderr is None:
-                raise OSError("Missing subprocess pipe")
-            os.set_blocking(proc.stdout.fileno(), False)
-            os.set_blocking(proc.stderr.fileno(), False)
-            selector.register(proc.stdout, selectors.EVENT_READ, 0)
-            selector.register(proc.stderr, selectors.EVENT_READ, 1)
-
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    _ensure_terminated()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                for key, _ in selector.select(timeout=min(remaining, 0.2)):
-                    try:
-                        chunk = os.read(key.fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fd)
-                        continue
-                    if key.data == 0:
-                        if len(stdout_buf) + len(chunk) > max_stdout_bytes:
-                            stdout_exceeded = True
-                            _ensure_terminated()
-                            break
-                        stdout_buf.extend(chunk)
-                    else:
-                        stderr_buf.extend(chunk)
-                        if len(stderr_buf) > max_stderr_bytes:
-                            del stderr_buf[:-max_stderr_bytes]
-                if stdout_exceeded:
-                    break
-
-            if stdout_exceeded:
-                rc = proc.poll()
-                return (
-                    rc if rc is not None else -1,
-                    b"",
-                    stderr_buf.decode("utf-8", errors="replace"),
-                    True,
-                )
-
-            rem_wait = max(0.0, deadline - time.monotonic())
-            try:
-                rc = proc.wait(timeout=rem_wait)
-            except subprocess.TimeoutExpired:
-                _ensure_terminated()
-                raise
-    except BaseException:
-        _ensure_terminated()
-        raise
-    finally:
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    pipe.close()
-
-    stderr_text = (
-        stderr_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    )
-    return rc, bytes(stdout_buf), stderr_text, False
+    stderr = stderr_buf.decode("utf-8", errors="replace")
+    if truncated[0]:
+        return rc, b"", stderr, True
+    return rc, bytes(stdout_buf), stderr.replace("\r\n", "\n").replace("\r", "\n"), False
 
 
 def _parse_adb_devices_output(stdout: str) -> list[_AdbDevice]:
