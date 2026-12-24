@@ -383,7 +383,7 @@ def _validate_local_driver_binding(
             kvm_profile_err = _kvm_profile_rejection_reason(device, local_manifest)
             if kvm_profile_err is not None:
                 raise refusal(
-                    f"{kvm_profile_err}",
+                    kvm_profile_err,
                     hint=(
                         "Install the matching QEMU architecture binary or choose a compatible "
                         "macOS VM profile preset."
@@ -3512,7 +3512,7 @@ def teardown_topology(
                 return True
             remaining = [rec for rec in saved["devices"] if _device_record_key(rec) not in released]
             now_ts = utc_now_iso()
-            updated = {k: v for k, v in projects.items() if remaining or v is not saved}
+            updated = {k: v for k, v in projects.items() if k != clean_spec.project_name}
             if remaining:
                 updated[clean_spec.project_name] = {
                     **saved,
@@ -3532,7 +3532,7 @@ def teardown_topology(
                 return False
             return True
 
-        def _stop_or_release(rec: Mapping[str, Any]) -> bool:
+        def _stop_or_release(rec: Mapping[str, Any]) -> None:
             dev_name, target_id, node_id = rec["device_name"], rec["device_id"], rec["node_id"]
             backend = BackendKind(rec["backend"])
             if rec.get("ownership_unconfirmed") is True:
@@ -3554,7 +3554,7 @@ def teardown_topology(
                         "device_id": target_id,
                     },
                 )
-                return False
+                return
             if backend is BackendKind.PHYSICAL_IOS:
                 # Physical iOS devices are non-destructive and externally managed:
                 # release persisted topology ownership without invoking stop_device().
@@ -3579,7 +3579,8 @@ def teardown_topology(
                         },
                     )
                 )
-                return True
+                released.add(_device_record_key(rec))
+                return
 
             driver, _ = bindings[(node_id, backend)]
             if isinstance(driver, RemoteMeshDriver):
@@ -3604,17 +3605,17 @@ def teardown_topology(
                     message=f"stop-device failed for {dev_name!r} on {node_id}: {exc}",
                     data=_failure_data(exc),
                 )
-                return False
+                return
             results.append(stop_res)
             error = _result_error(stop_res, node_id=node_id, action="stop-device", device=dev_name)
-            if error is not None:
+            if error is None:
+                released.add(_device_record_key(rec))
+            else:
                 errors.append(error)
-            return error is None
 
         try:
             for rec in targets:
-                if _stop_or_release(rec):
-                    released.add(_device_record_key(rec))
+                _stop_or_release(rec)
         except BaseException:
             if released:
                 _persist_teardown_state(record_errors=False)
