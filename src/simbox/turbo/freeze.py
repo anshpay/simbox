@@ -47,7 +47,7 @@ _THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
 _MAX_RETAINED_INTENT_GUARDS = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ADVISORY_LOCK_STATE = threading.local()
-_MAX_PROC_LISTINGS = 10
+_MAX_PROC_LISTINGS = 50
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -1400,7 +1400,13 @@ def process_has_exited(pid: int, proc_root: Path | None) -> bool:
     except ProcessLookupError:
         pass
     except OSError:
-        return False
+        # Without pidfd access, only a zombie with no other thread is known to have ended.
+        info = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root)
+        try:
+            threads = os.listdir((proc_root or _PROC_ROOT) / str(pid) / "task")
+        except OSError:
+            return False
+        return info is not None and info[1] == "Z" and threads == [str(pid)]
     else:
         try:
             poller = select.poll()
@@ -1969,6 +1975,7 @@ def _discover_device_pids(
     found: dict[int, int] = {}
     cmdline_by_pid: dict[int, list[str]] = {}
     deferred_scope_helpers: dict[int, tuple[int, list[str]]] = {}
+    unread_candidates: set[int] = set()
 
     def _read_exe(p: int) -> str:
         try:
@@ -2002,18 +2009,26 @@ def _discover_device_pids(
         # Unrelated programs starting nonstop, as in a build, must not block the freeze.
         seen: set[str] = set()
         try:
-            for _ in range(_MAX_PROC_LISTINGS):
+            for listing in range(1, _MAX_PROC_LISTINGS + 1):
                 fresh = [entry for entry in root.iterdir() if entry.name not in seen]
                 if not fresh:
                     return
                 seen.update(entry.name for entry in fresh)
+                unread_candidates.clear()
                 yield from fresh
+                if listing >= 10 and not unread_candidates:
+                    return
         except OSError as exc:
             if expected_uuid is not None:
                 raise _FreezeIdentityMismatchError(
                     f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
                     f"{root} could not be scanned ({exc})."
                 ) from exc
+        if expected_uuid is not None and unread_candidates:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: its processes kept ending "
+                "before they could be checked."
+            )
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -2103,6 +2118,7 @@ def _discover_device_pids(
             expected_uuid is None or not (is_runtime_helper or in_ps_bound)
         ):
             continue
+        unread_candidates.add(scanned_pid)
         try:
             info = _read_proc_uid_and_starttime(
                 scanned_pid,
@@ -2123,6 +2139,7 @@ def _discover_device_pids(
                     "status/stat unavailable in procfs without confirmed exit or foreign UID."
                 )
             continue
+        unread_candidates.discard(scanned_pid)
         if info[0] != my_uid:
             continue
         if not matches_device_name and expected_uuid is not None:

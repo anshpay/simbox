@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -206,6 +207,32 @@ def test_child_of_a_process_that_ends_while_processes_are_listed_is_frozen(
     assert device.freeze().pids == ((101, 101), (103, 103))
 
 
+def test_freeze_is_refused_when_its_processes_keep_ending_before_they_are_read(
+    device: Device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = freeze._read_proc_uid_and_starttime
+    ended: set[int] = set()
+
+    def send(fd: int, sig: int) -> None:
+        device.send(fd, sig)
+        if device.fd_pid[fd] == 101 and sig == signal.SIGSTOP:
+            device.process(102)
+
+    def replace_when_read(pid: int, *args: Any, **kwargs: Any) -> Any:
+        if pid > 101 and (device.proc / str(pid)).exists():
+            (device.proc / str(pid)).rename(device.proc.parent / f"gone{pid}")
+            device.process(pid + 1)
+            ended.add(pid)
+            set_exited(monkeypatch, *ended)
+        return read(pid, *args, **kwargs)
+
+    monkeypatch.setattr(pool, "pidfd_send_signal", send)
+    monkeypatch.setattr(freeze, "_read_proc_uid_and_starttime", replace_when_read)
+    with pytest.raises(freeze.FreezeIdentityMismatchError, match="kept ending"):
+        device.freeze()
+    assert (device.proc / "101" / "stat").read_text().split()[2] == "S"
+
+
 def test_freeze_works_while_other_programs_keep_starting(
     device: Device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -277,7 +304,12 @@ def test_cgroup_freeze_skips_an_ended_helper_only_when_confirmed(
     assert not (device.proc / "102").exists()
 
 
-def test_process_with_a_running_thread_has_not_exited() -> None:
+@pytest.mark.parametrize("pidfd_allowed", [True, False])
+def test_process_with_a_running_thread_has_not_exited(
+    monkeypatch: pytest.MonkeyPatch, pidfd_allowed: bool
+) -> None:
+    if not pidfd_allowed:
+        monkeypatch.setattr(freeze, "_pidfd_open", Mock(side_effect=PermissionError))
     code = """import ctypes, os, threading
 libc = ctypes.CDLL(None)
 first = ctypes.c_void_p(threading.get_ident())
@@ -292,10 +324,10 @@ libc.pthread_exit(None)
         [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as child:
         assert child.stdout and child.stdout.read(1) == b"x"
-        assert not freeze.process_has_exited(child.pid, None)
+        assert not freeze.process_has_exited(child.pid, Path("/proc"))
         child.kill()
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-        assert freeze.process_has_exited(child.pid, None)
+        assert freeze.process_has_exited(child.pid, Path("/proc"))
 
 
 def test_name_only_retry_accepts_clean_final_sweep_at_deadline(
