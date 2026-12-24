@@ -89,7 +89,7 @@ jobs:
       - name: Check local runner and guest scripts
         run: |
           bash -n scripts/check-local.sh
-          shellcheck install.sh scripts/check-local.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh examples/parity-probe/android/build.sh
+          shellcheck install.sh scripts/check-local.sh src/simbox/guest/*.sh examples/physical-ios/android/build.sh examples/parity-probe/android/build.sh examples/parity-probe/ios/build.sh
 
   wheel-smoke:
     runs-on: ubuntu-latest

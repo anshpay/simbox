@@ -765,6 +765,45 @@ def test_the_build_script_reads_its_settings(tmp_path: Path) -> None:
         (tmp_path / name).rename(programs / name)
 
 
+def test_the_iphone_build_script_reads_its_settings(tmp_path: Path) -> None:
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    for name in ("swiftc", "sha256sum", "timeout"):
+        (programs / name).write_text("#!/bin/sh\nexit 1\n")
+        (programs / name).chmod(0o755)
+
+    def build(path: str = f"{programs}:/usr/bin:/bin", sdk: str = "sdk") -> str:
+        result = subprocess.run(
+            ["/bin/bash", str(EXAMPLE / "ios/build.sh"), "phone"],
+            cwd=tmp_path,
+            env={"HOME": str(tmp_path), "PATH": path, "DARWIN_SDK": sdk, "SIMBOX_HOME": "home"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode != 0
+        return result.stderr
+
+    assert "Set DARWIN_SDK" in build()
+    developer = tmp_path / "sdk/Developer"
+    (developer / "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk").mkdir(parents=True)
+    (developer / "Toolchains/XcodeDefault.xctoolchain/usr/lib/swift").mkdir(parents=True)
+    linker = tmp_path / "sdk/toolset/bin/ld64.lld"
+    linker.parent.mkdir(parents=True)
+    linker.symlink_to("/bin/sh")
+    # The fake programs stop the build just after it has made its folder.
+    build()
+    assert (tmp_path / "home/parity-probe").is_dir()
+    assert not (EXAMPLE / "ios/home").exists()
+
+    (programs / "dirname").symlink_to("/usr/bin/dirname")
+    for name in ("sha256sum", "timeout"):
+        (programs / name).rename(tmp_path / name)
+        assert f"Install {name} first." in build(path=str(programs))
+        (tmp_path / name).rename(programs / name)
+
+
 HARNESS = r"""package org.example.simboxparity;
 import java.io.File;
 import java.io.IOException;
@@ -854,3 +893,45 @@ def test_the_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
         "org",
         "out.jsonl",
     ]
+
+
+SWIFT_HARNESS = r"""import Foundation
+
+let place = URL(fileURLWithPath: CommandLine.arguments[1])
+let recording = Recording(source: "simulator", build: String(repeating: "a", count: 64),
+                          id: String(repeating: "b", count: 32), model: "Say \"é\" \\ 😀")
+recording.checkFiles(in: place.deletingLastPathComponent())
+let still = Recording.Motion("still", accelerometer: true, gyroscope: true)
+precondition(still.add("accelerometer", seconds: 5.5, 0.1, -1.0e-10, 1))
+precondition(still.add("gyroscope", seconds: 5.25, 4, 5, 6))
+precondition(!still.add("accelerometer", seconds: 6, .nan, 0, 0))
+// One of the two sensors sent nothing here, so the walk still has to be done.
+let walk = Recording.Motion("walk", accelerometer: true, gyroscope: true)
+precondition(walk.add("accelerometer", seconds: 1, 0, 0, 1))
+recording.motions = [still, walk]
+precondition(recording.missing() == "1. Leave and come back, 3. Tilt, 4. Walk")
+recording.note("resign")
+precondition(walk.add("gyroscope", seconds: 1, 0, 0, 1))
+recording.motions.append(Recording.Motion("tilt", accelerometer: false, gyroscope: false))
+precondition(recording.missing().isEmpty)
+precondition(Recording.getReady("tilt", leaving: true).hasPrefix("Step 1 is not finished"))
+precondition(Recording.getReady("tilt", leaving: false).hasPrefix("Get ready to tilt"))
+try recording.write(to: place)
+"""
+
+
+@pytest.mark.skipif(not shutil.which("swiftc"), reason="needs the Swift toolchain")
+def test_the_iphone_app_writes_what_the_tool_reads(tmp_path: Path) -> None:
+    (tmp_path / "main.swift").write_text(SWIFT_HARNESS, encoding="utf-8")
+    program, output = tmp_path / "harness", tmp_path / "out.jsonl"
+    source = EXAMPLE / "ios/Recording.swift"
+    for command in (["swiftc", tmp_path / "main.swift", source, "-o", program], [program, output]):
+        subprocess.run(command, check=True, timeout=240)
+    recording = parse(output.read_bytes())
+    assert recording.model == 'Say "é" \\ 😀'
+    assert recording.facts["file_round_trip"] == "ok"
+    assert recording.motions["still"].readings == {
+        # The app writes g, which the tool reads as m/s2.
+        "accelerometer": [(250_000_000, 0.1 * 9.80665, -1.0e-10 * 9.80665, 9.80665)],
+        "gyroscope": [(0, 4.0, 5.0, 6.0)],
+    }

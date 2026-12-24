@@ -5,7 +5,9 @@ One small test app runs on a real phone and on a simulator. It records the same 
 matched, differed or were not tested.
 
 **Status:** the Android app has made recordings on one real phone (Android 17) and one emulator
-(Android 15), and the comparison works on them. Tilting and walking have not been recorded yet.
+(Android 15), and the comparison works on them. Tilting and walking have not been compared yet.
+The iPhone app has made a recording on one real iPhone (iOS 27.2.1) and runs on the iPhone simulator
+under x86Sim. The two have not been compared yet, and the app has not been tried on an iPad.
 
 ## What it checks
 
@@ -19,7 +21,7 @@ matched, differed or were not tested.
 The sensor limits are first guesses. Real recordings will be needed to set them properly.
 Both sides must run the same build of the app and the same kind of system. For a fair result,
 use the same system version too: some versions order events differently.
-A simulator on an Intel or AMD computer always differs from a phone in processor type.
+An Android emulator on an Intel or AMD computer always differs from a phone in processor type.
 
 ## Android
 
@@ -53,8 +55,21 @@ compare. Add `--json` for output that other programs can read. Not tested never 
 
 An Android device with an Intel or AMD processor is always recorded as a simulator.
 
+## iPhone and iPad
+
+The app builds on Linux with a Swift toolchain, GNU coreutils and an installed Darwin SDK bundle.
+Review [Apple licensing risks](../../NOTICE.md#apple-licensing-risks) first.
+
+```bash
+bash examples/parity-probe/ios/build.sh phone
+bash examples/parity-probe/ios/build.sh simulator
+```
+
+These apps are unsigned, so a real iPhone or iPad will not run them yet. Signing, installing and
+fetching the recording are not part of this example yet. `compare` reads the same [file format](FORMAT.md).
+
 ## What is recorded
 
 The product name, system version, processor type, screen size, sensor list, check results and
-sensor readings. The app makes no network requests and reads no serial number
+sensor readings. The apps make no network requests and read no serial number
 or account.
