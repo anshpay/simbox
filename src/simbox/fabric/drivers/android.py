@@ -287,6 +287,40 @@ class _AndroidTools:
     avdmanager: Path | None
     sdk_roots: tuple[Path, ...]
 
+    @property
+    def primary_sdk_root(self) -> Path | None:
+        return self.sdk_roots[0] if self.sdk_roots else None
+
+    def require_adb(self) -> Path:
+        return _require_tool(
+            self.adb,
+            "adb",
+            hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
+        )
+
+    def require_emulator(self) -> Path:
+        return _require_tool(
+            self.emulator,
+            "emulator",
+            hint="Install the Android Emulator and set ANDROID_HOME or ANDROID_SDK_ROOT.",
+        )
+
+
+def _require_tool(tool: Path | None, name: str, *, hint: str) -> Path:
+    if tool is None:
+        raise FabricError(f"Required Android SDK tool {name!r} was not found", hint=hint)
+    return tool
+
+
+def _optional_path(value: Path | str | None, name: str) -> Path | None:
+    return validate_driver_path(value, name) if value is not None else None
+
+
+def _timeout(seconds: float, name: str = "timeout") -> float:
+    return validate_positive_timeout(
+        seconds, name, max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+    )
+
 
 def _validate_deadline(deadline: object) -> float | None:
     if deadline is None:
@@ -1292,23 +1326,39 @@ class _SysdirRootEvaluation:
     has_sysdir_entries: bool = True
 
 
-def _default_sdk_roots_from_env(env: Mapping[str, str]) -> tuple[Path, ...]:
+def _sdk_roots_from_env(
+    env: Mapping[str, str],
+    *,
+    explicit: Path | None = None,
+    include_studio: bool = False,
+) -> list[Path]:
     roots: list[Path] = []
     seen: set[str] = set()
-    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        cand = _safe_expand_env_path(env.get(key))
-        if cand is None:
-            continue
+
+    def add(candidate: Path | None) -> None:
+        if candidate is None:
+            return
         try:
-            if not cand.is_dir():
-                continue
-            rkey = str(cand.resolve())
+            if not candidate.is_dir():
+                return
+            key = str(candidate.resolve())
         except (OSError, RuntimeError):
-            continue
-        if rkey not in seen:
-            seen.add(rkey)
-            roots.append(cand)
-    return tuple(roots)
+            return
+        if key not in seen:
+            seen.add(key)
+            roots.append(candidate)
+
+    add(explicit)
+    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        add(_safe_expand_env_path(env.get(key)))
+    if include_studio:
+        home = _safe_expand_env_path(env.get("HOME"))
+        if home is not None:
+            if sys.platform.startswith("linux"):
+                add(home / "Android" / "Sdk")
+            elif sys.platform == "darwin":
+                add(home / "Library" / "Android" / "sdk")
+    return roots
 
 
 def _sanitize_sysdir_config_path(raw_val: str) -> Path | None:
@@ -1541,7 +1591,7 @@ def _read_avd_metadata_from_disk(
     """
     found_data_dir: Path | None = None
     effective_sdk_roots: Sequence[Path] = (
-        sdk_roots if sdk_roots is not None else _default_sdk_roots_from_env(env)
+        sdk_roots if sdk_roots is not None else _sdk_roots_from_env(env)
     )
 
     for avd_home in _avd_home_dirs(env):
@@ -2152,40 +2202,15 @@ class AndroidDriver:
         self._node_id = (
             validate_fabric_slug(node_id, "node_id") if node_id is not None else _DEFAULT_NODE_ID
         )
-        self._sdk_root = (
-            validate_driver_path(sdk_root, "sdk_root") if sdk_root is not None else None
-        )
-        self._adb_override = (
-            validate_driver_path(adb_path, "adb_path") if adb_path is not None else None
-        )
-        self._emulator_override = (
-            validate_driver_path(emulator_path, "emulator_path")
-            if emulator_path is not None
-            else None
-        )
-        self._avdmanager_override = (
-            validate_driver_path(avdmanager_path, "avdmanager_path")
-            if avdmanager_path is not None
-            else None
-        )
-        self._kvm_device = (
-            validate_driver_path(kvm_device, "kvm_device") if kvm_device is not None else None
-        )
-        self._boot_timeout = validate_positive_timeout(
-            boot_timeout, "boot_timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
-        self._stop_timeout = validate_positive_timeout(
-            stop_timeout, "stop_timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
-        self._poll_interval = validate_positive_timeout(
-            poll_interval, "poll_interval", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
-        self._command_timeout = validate_positive_timeout(
-            command_timeout,
-            "command_timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        self._sdk_root = _optional_path(sdk_root, "sdk_root")
+        self._adb_override = _optional_path(adb_path, "adb_path")
+        self._emulator_override = _optional_path(emulator_path, "emulator_path")
+        self._avdmanager_override = _optional_path(avdmanager_path, "avdmanager_path")
+        self._kvm_device = _optional_path(kvm_device, "kvm_device")
+        self._boot_timeout = _timeout(boot_timeout, "boot_timeout")
+        self._stop_timeout = _timeout(stop_timeout, "stop_timeout")
+        self._poll_interval = _timeout(poll_interval, "poll_interval")
+        self._command_timeout = _timeout(command_timeout, "command_timeout")
         clean_env: dict[str, str] | None = None
         if env_overrides is not None:
             if not isinstance(env_overrides, Mapping):
@@ -2364,40 +2389,6 @@ class AndroidDriver:
                         extra[env_key] = sdk_str
         return c_locale_env(extra=extra or None)
 
-    def _configured_sdk_roots(self, env: Mapping[str, str]) -> list[Path]:
-        roots: list[Path] = []
-        seen: set[str] = set()
-
-        def _add(candidate: Path | None) -> None:
-            if candidate is None:
-                return
-            try:
-                if not candidate.is_dir():
-                    return
-                key = str(candidate.resolve())
-            except (OSError, RuntimeError):
-                return
-            if key not in seen:
-                seen.add(key)
-                roots.append(candidate)
-
-        _add(self._sdk_root)
-        _add(_safe_expand_env_path(env.get("ANDROID_HOME")))
-        _add(_safe_expand_env_path(env.get("ANDROID_SDK_ROOT")))
-
-        # OS default Android Studio SDK root derived strictly from env["HOME"] (never global
-        # Path.home()) and added only when that directory actually exists.
-        home_dir = _safe_expand_env_path(env.get("HOME"))
-        if home_dir is not None:
-            os_default: Path | None = None
-            if sys.platform.startswith("linux"):
-                os_default = home_dir / "Android" / "Sdk"
-            elif sys.platform == "darwin":
-                os_default = home_dir / "Library" / "Android" / "sdk"
-            if os_default is not None:
-                _add(os_default)
-        return roots
-
     def _which(self, name: str, env: Mapping[str, str]) -> Path | None:
         search_path = (
             env.get("PATH") if self._env_overrides and "PATH" in self._env_overrides else None
@@ -2414,46 +2405,26 @@ class AndroidDriver:
 
     def _discover_tools(self) -> _AndroidTools:
         env = self._build_env()
-        sdk_roots = self._configured_sdk_roots(env)
+        sdk_roots = _sdk_roots_from_env(env, explicit=self._sdk_root, include_studio=True)
 
-        adb_bin: Path | None = None
-        if self._adb_override is not None:
-            if is_executable_file(self._adb_override):
-                adb_bin = self._adb_override
-        else:
+        def find(name: str, override: Path | None) -> Path | None:
+            if override is not None:
+                return override if is_executable_file(override) else None
             for root in sdk_roots:
-                cand = root / "platform-tools" / "adb"
-                if is_executable_file(cand):
-                    adb_bin = cand
-                    break
-            if adb_bin is None:
-                adb_bin = self._which("adb", env)
+                if name == "avdmanager":
+                    manager = _find_avdmanager_in_sdk_root(root)
+                    if manager is not None:
+                        return manager
+                else:
+                    folder = "platform-tools" if name == "adb" else "emulator"
+                    candidate = root / folder / name
+                    if is_executable_file(candidate):
+                        return candidate
+            return self._which(name, env)
 
-        emulator_bin: Path | None = None
-        if self._emulator_override is not None:
-            if is_executable_file(self._emulator_override):
-                emulator_bin = self._emulator_override
-        else:
-            for root in sdk_roots:
-                cand = root / "emulator" / "emulator"
-                if is_executable_file(cand):
-                    emulator_bin = cand
-                    break
-            if emulator_bin is None:
-                emulator_bin = self._which("emulator", env)
-
-        avdmanager_bin: Path | None = None
-        if self._avdmanager_override is not None:
-            if is_executable_file(self._avdmanager_override):
-                avdmanager_bin = self._avdmanager_override
-        else:
-            for root in sdk_roots:
-                found_mgr = _find_avdmanager_in_sdk_root(root)
-                if found_mgr is not None:
-                    avdmanager_bin = found_mgr
-                    break
-            if avdmanager_bin is None:
-                avdmanager_bin = self._which("avdmanager", env)
+        adb_bin = find("adb", self._adb_override)
+        emulator_bin = find("emulator", self._emulator_override)
+        avdmanager_bin = find("avdmanager", self._avdmanager_override)
 
         # Infer non-generic existing SDK roots from discovered tools if not already listed.
         all_roots = list(sdk_roots)
@@ -2667,7 +2638,7 @@ class AndroidDriver:
         base_env: Mapping[str, str],
     ) -> tuple[Path | None, tuple[str, str] | None]:
         """Resolve launch SDK root and any pre-spawn bootability failure for ``avd_name``."""
-        primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
+        primary_sdk_root = tools.primary_sdk_root
         meta, _avd_identity, recorded_root = self._resolve_avd_metadata_and_root(
             avd_name,
             env=base_env,
@@ -2685,11 +2656,6 @@ class AndroidDriver:
         if recorded_root is not None:
             return recorded_root, None
         return primary_sdk_root, None
-
-    def _require_tool(self, tool: Path | None, name: str, *, hint: str) -> Path:
-        if tool is None:
-            raise FabricError(f"Required Android SDK tool {name!r} was not found", hint=hint)
-        return tool
 
     def _run_cmd(
         self,
@@ -3098,12 +3064,12 @@ class AndroidDriver:
         memory_gb = host_memory_gb()
         probed_at = utc_now_iso()
 
-        def _offline_timeout_manifest(message: str) -> NodeCapabilityManifest:
+        def unavailable(status: NodeStatus, message: str) -> NodeCapabilityManifest:
             return NodeCapabilityManifest(
                 node_id=effective_node_id,
                 backend=self.backend,
                 provenance=self.provenance,
-                status=NodeStatus.OFFLINE,
+                status=status,
                 host_os=host_os,
                 host_arch=host_arch,
                 cpu_cores=cpu_cores,
@@ -3134,34 +3100,14 @@ class AndroidDriver:
                 if emulator_bin is None:
                     missing_tools.append("emulator")
                 missing_str = " and ".join(missing_tools)
-                return NodeCapabilityManifest(
-                    node_id=effective_node_id,
-                    backend=self.backend,
-                    provenance=self.provenance,
-                    status=NodeStatus.UNSUPPORTED,
-                    host_os=host_os,
-                    host_arch=host_arch,
-                    cpu_cores=cpu_cores,
-                    memory_gb=memory_gb,
-                    gpu_available=False,
-                    gpu_name=None,
-                    kvm_available=False,
-                    engine_version=None,
-                    supported_platforms=(),
-                    supported_runtimes=(),
-                    supported_steps=(),
-                    labels=merge_labels(("local", host_os, "android"), caller_labels),
-                    warnings=(
-                        sanitize_warning(
-                            f"Missing required Android SDK tool(s): {missing_str}. "
-                            "Install Android SDK platform-tools and emulator and set "
-                            "ANDROID_HOME or ANDROID_SDK_ROOT."
-                        ),
-                    ),
-                    probed_at=probed_at,
+                return unavailable(
+                    NodeStatus.UNSUPPORTED,
+                    f"Missing required Android SDK tool(s): {missing_str}. "
+                    "Install Android SDK platform-tools and emulator and set "
+                    "ANDROID_HOME or ANDROID_SDK_ROOT.",
                 )
 
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
+            primary_sdk_root = tools.primary_sdk_root
             warnings: list[str] = []
             degraded = False
 
@@ -3361,22 +3307,14 @@ class AndroidDriver:
                 probed_at=probed_at,
             )
         except _DeadlineExpired as exc:
-            return _offline_timeout_manifest(str(exc))
+            return unavailable(NodeStatus.OFFLINE, str(exc))
 
     def list_devices(self) -> list[dict[str, Any]]:
         """Merge ``emulator -list-avds`` with live ``adb devices -l`` serial resolution."""
         tools = self._discover_tools()
-        primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-        emulator_bin = self._require_tool(
-            tools.emulator,
-            "emulator",
-            hint="Install the Android Emulator and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-        )
-        adb_bin = self._require_tool(
-            tools.adb,
-            "adb",
-            hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-        )
+        primary_sdk_root = tools.primary_sdk_root
+        emulator_bin = tools.require_emulator()
+        adb_bin = tools.require_adb()
 
         avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
         by_avd, unresolved = self._resolve_avd_serial_map(adb_bin, sdk_root=primary_sdk_root)
@@ -3682,12 +3620,8 @@ class AndroidDriver:
         prior_state = "unknown"
         try:
             tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            emulator_bin = self._require_tool(
-                tools.emulator,
-                "emulator",
-                hint="Install the Android Emulator and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
+            primary_sdk_root = tools.primary_sdk_root
+            emulator_bin = tools.require_emulator()
 
             host_arch = normalize_host_arch()
             with _avd_create_lock(self.paths.home):
@@ -3719,7 +3653,7 @@ class AndroidDriver:
                     and not inv.incompatible_abi_images
                     and tools.avdmanager is None
                 ):
-                    self._require_tool(
+                    _require_tool(
                         None,
                         "avdmanager",
                         hint=(
@@ -3775,7 +3709,7 @@ class AndroidDriver:
                         state="absent",
                     )
 
-                avdmanager_bin = self._require_tool(
+                avdmanager_bin = _require_tool(
                     mgr_by_root.get(_canonical_path_key(selected.sdk_root)),
                     "avdmanager",
                     hint=(
@@ -4327,17 +4261,9 @@ class AndroidDriver:
 
         try:
             tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            adb_bin = self._require_tool(
-                tools.adb,
-                "adb",
-                hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
-            emulator_bin = self._require_tool(
-                tools.emulator,
-                "emulator",
-                hint="Install the Android Emulator and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
+            primary_sdk_root = tools.primary_sdk_root
+            adb_bin = tools.require_adb()
+            emulator_bin = tools.require_emulator()
 
             # 1. Inspect live attached emulator serials first and snapshot ONLY pre-existing
             # UNRESOLVED emulator-* serials with their ADB transport_id attachment identity.
@@ -4743,12 +4669,8 @@ class AndroidDriver:
         prior_state = "unknown"
         try:
             tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            adb_bin = self._require_tool(
-                tools.adb,
-                "adb",
-                hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
+            primary_sdk_root = tools.primary_sdk_root
+            adb_bin = tools.require_adb()
 
             by_avd, unresolved = self._resolve_avd_serial_map(adb_bin, sdk_root=primary_sdk_root)
             matches = by_avd.get(clean_name, [])
@@ -4908,12 +4830,8 @@ class AndroidDriver:
 
     def _verified_target(self, clean_name: str) -> tuple[Path, str, Path | None]:
         tools = self._discover_tools()
-        primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-        adb_bin = self._require_tool(
-            tools.adb,
-            "adb",
-            hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-        )
+        primary_sdk_root = tools.primary_sdk_root
+        adb_bin = tools.require_adb()
         serial = self._resolve_verified_running_serial(
             adb_bin, clean_name, sdk_root=primary_sdk_root
         )
@@ -4928,9 +4846,7 @@ class AndroidDriver:
     ) -> DriverActionResult:
         """Install a regular ``.apk`` file onto a verified running Android AVD."""
         clean_name = validate_driver_device_name(device_name)
-        clean_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        clean_timeout = _timeout(timeout)
         resolved_apk = _validate_apk_path(app_path)
 
         action = _Action(self, "install-app", clean_name)
@@ -4982,9 +4898,7 @@ class AndroidDriver:
         clean_name = validate_driver_device_name(device_name)
         clean_target, is_component = validate_android_launch_target(bundle_id)
         clean_args = validate_driver_launch_args(args)
-        clean_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        clean_timeout = _timeout(timeout)
         if clean_args:
             raise FabricError(
                 "Android driver does not support forwarding arbitrary launch arguments yet",
@@ -5052,9 +4966,7 @@ class AndroidDriver:
         """Capture a raw binary PNG via ``adb -s <serial> exec-out screencap -p``."""
         clean_name = validate_driver_device_name(device_name)
         clean_out = validate_driver_path(output_path, "output_path")
-        clean_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        clean_timeout = _timeout(timeout)
         if os.path.lexists(clean_out) and (clean_out.is_symlink() or clean_out.is_dir()):
             raise FabricError(
                 f"Refusing to overwrite symlink or directory at output_path: {clean_out}",
