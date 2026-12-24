@@ -1321,7 +1321,11 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
     assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
     assert get_x86sim_status(paths).tag == "v0.12.6"
 
-    # Interrupt after the manifest is saved: the link and the manifest must still agree.
+    # Interrupt after the manifest is saved: the link and the manifest must still agree, even
+    # when the saved manifest is damaged.
+    manifest_v1 = paths.x86sim_manifest_file.read_bytes() + b"damaged"
+    paths.x86sim_manifest_file.write_bytes(manifest_v1)
+
     def interrupt_result(**_kw: object) -> None:
         raise KeyboardInterrupt
 
@@ -1330,7 +1334,8 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
         with pytest.raises(KeyboardInterrupt):
             install_x86sim(paths, tag="v0.12.7")
     assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
-    assert json.loads(paths.x86sim_manifest_file.read_text())["version"] == "0.12.6"
+    assert paths.x86sim_manifest_file.read_bytes() == manifest_v1
+    paths.x86sim_manifest_file.write_bytes(manifest_v1.removesuffix(b"damaged"))
 
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == paths.x86sim_manifest_file:

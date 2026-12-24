@@ -21,6 +21,7 @@ from simbox.core.archive import parse_sha256sums, verify_sha256
 from simbox.core.dirswap import dir_swap
 from simbox.core.fs import (
     LockFileTypeError,
+    atomic_write_bytes,
     atomic_write_json,
     open_locked,
     read_bounded_regular_bytes,
@@ -489,31 +490,18 @@ def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
 
 
 def _rollback_x86sim_manifest(
-    manifest_path: Path,
-    prev_manifest_stat: os.stat_result | None,
-    had_prev_manifest: bool,
-    prev_manifest: dict[str, Any] | None,
+    path: Path, previous_stat: os.stat_result | None, previous: bytes | None
 ) -> None:
-    """Restore or remove install-manifest.json if a failed write actually changed it."""
-    cur_manifest_stat: os.stat_result | None = None
-    try:
-        cur_manifest_stat = os.lstat(manifest_path)
-    except OSError:
-        cur_manifest_stat = None
-    manifest_unchanged = (
-        prev_manifest_stat is not None
-        and cur_manifest_stat is not None
-        and os.path.samestat(prev_manifest_stat, cur_manifest_stat)
-    ) or (prev_manifest_stat is None and cur_manifest_stat is None)
-    if manifest_unchanged:
-        return
-    if had_prev_manifest:
-        if prev_manifest is not None:
-            with contextlib.suppress(OSError):
-                atomic_write_json(manifest_path, prev_manifest)
-    else:
-        with contextlib.suppress(OSError):
-            manifest_path.unlink(missing_ok=True)
+    """Restore or remove install-manifest.json if this install actually changed it."""
+    with contextlib.suppress(OSError):
+        try:
+            current_stat = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if previous_stat is None:
+            path.unlink(missing_ok=True)
+        elif previous is not None and not os.path.samestat(previous_stat, current_stat):
+            atomic_write_bytes(path, previous)
 
 
 def install_x86sim(
@@ -729,27 +717,23 @@ def install_x86sim(
                 before_activate()
 
             prev_manifest_stat: os.stat_result | None = None
-            try:
+            prev_manifest: bytes | None = None
+            with contextlib.suppress(FileNotFoundError):
                 prev_manifest_stat = os.lstat(paths.x86sim_manifest_file)
-            except FileNotFoundError:
-                prev_manifest_stat = None
-            had_prev_manifest = prev_manifest_stat is not None
-            prev_manifest = (
-                _read_bounded_manifest_json_optional(paths.x86sim_manifest_file)
-                if had_prev_manifest
-                else None
-            )
+            with contextlib.suppress(OSError):
+                prev_manifest = read_bounded_regular_bytes(
+                    paths.x86sim_manifest_file, _MAX_MANIFEST_BYTES
+                )
 
-            swap.undo_first = partial(
-                _rollback_x86sim_manifest,
-                paths.x86sim_manifest_file,
-                prev_manifest_stat,
-                had_prev_manifest,
-                prev_manifest,
-            )
             swap.activate(stage_dir, release_dir)
             # A link-parent-relative target keeps relative SIMBOX_HOME paths working.
             swap.point(paths.x86sim_current_link, Path("releases") / release_dir.name)
+            swap.undo_after_link = partial(
+                _rollback_x86sim_manifest,
+                paths.x86sim_manifest_file,
+                prev_manifest_stat,
+                prev_manifest,
+            )
             try:
                 atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
             except OSError as exc:

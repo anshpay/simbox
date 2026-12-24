@@ -1016,21 +1016,28 @@ class TestCoreSubprocAndHost:
         assert parse_mount_fstype(mounts, Path("/home/user/vms")) == "btrfs"
         assert parse_mount_fstype(mounts, Path("/var/lib")) == "ext4"
 
-    def test_remove_tree_writable_never_changes_a_symlink_target(self, tmp_path: Path) -> None:
+    def test_remove_tree_writable_ignores_a_link_swapped_in_before_chmod(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from simbox.core.fs import remove_tree_writable
 
         outside = tmp_path / "outside"
-        outside.mkdir(mode=0o755)
-        (outside / "keep").touch()
-        tree = tmp_path / "tree"
-        (tree / "locked" / "inner").mkdir(parents=True)
-        (tree / "locked" / "link").symlink_to(outside)
-        (tree / "locked").chmod(0o500)
+        outside.mkdir()
+        outside.chmod(0o755)
+        (tmp_path / "tree" / "child").mkdir(parents=True)
+        real_chmod = os.chmod
 
-        remove_tree_writable(tree)
+        def swap_then_chmod(path: Path | str, mode: int, **kwargs: Any) -> None:
+            child = tmp_path / "tree" / "child"
+            if Path(path).name == "child" and not child.is_symlink():
+                child.rmdir()
+                child.symlink_to(outside)
+            real_chmod(path, mode, **kwargs)
 
-        assert not tree.exists()
-        assert (outside / "keep").exists()
+        monkeypatch.setattr(os, "chmod", swap_then_chmod)
+        remove_tree_writable(tmp_path / "tree")
+
+        assert not (tmp_path / "tree").exists()
         assert outside.stat().st_mode & 0o777 == 0o755
 
     def test_review_fixes_long_names_empty_argv_timeout_and_download_cleanup(

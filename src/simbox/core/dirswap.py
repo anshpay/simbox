@@ -32,7 +32,7 @@ class DirSwap:
     def __init__(self, stage: Path, error_cls: type[SimboxError]) -> None:
         self.stage = stage
         self._owned = {_identity(stage)}
-        self.undo_first: Callable[[], None] | None = None
+        self.undo_after_link: Callable[[], None] | None = None
         self._error_cls = error_cls
         self._dest: Path | None = None
         self._link: tuple[Path, Path, Path | None, bool] | None = None
@@ -77,8 +77,6 @@ class DirSwap:
     def undo(self, cause: BaseException) -> None:
         """Restore the link, then the folder; raise saying where things are if that fails."""
         reason = str(cause) or type(cause).__name__
-        if self.undo_first is not None:
-            self.undo_first()
         if self._link is not None:
             link, target, previous_target, unrestorable = self._link
             try:
@@ -99,6 +97,8 @@ class DirSwap:
                     f"to {target}{note}"
                 ) from cause
 
+        if self.undo_after_link is not None:
+            self.undo_after_link()
         dest = self._dest
         if dest is None or _identity(dest) == self._old_id:
             return
