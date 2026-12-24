@@ -1,6 +1,6 @@
 # Native architecture and verification boundaries
 
-Read the [vision](VISION.md) for the user model and the [roadmap](ROADMAP.md) for implementation status. Slice 0 establishes the dependency graph and build contracts. The world operations and proofs below are obligations for the integrating crates.
+Read the [vision](VISION.md) for the user model and the [roadmap](../../ROADMAP.md) for implementation status. Slice 0 establishes the dependency graph and build contracts. The world operations and proofs below are obligations for the integrating crates.
 
 ## Crate graph
 

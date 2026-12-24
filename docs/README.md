@@ -38,5 +38,5 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — set up a dev environment and run all checks.
 - [ARCHITECTURE.md](../ARCHITECTURE.md) — Python CLI and fabric architecture.
 - [COMMON_ISSUES.md](../COMMON_ISSUES.md) — past review guardrails (read before editing code).
-- [v2 specs](v2/ARCHITECTURE.md) — [vision](v2/VISION.md), [roadmap](v2/ROADMAP.md), and [release process](v2/RELEASE_PROCESS.md).
+- [v2 specs](v2/ARCHITECTURE.md) — [vision](v2/VISION.md), [roadmap and release gates](../ROADMAP.md), and [release process](v2/RELEASE_PROCESS.md).
 - [ARM64 research notes](RESEARCH_ARM64_NATIVE_SPEED_MOONSHOT.md) — historical engineering notes.

@@ -1,6 +1,6 @@
 # Simbox v0.3.0 Mobile World Drivers Specification
 
-> **Status** — Active `v0.3.0` design following `v0.2.2` Production. See the [roadmap](ROADMAP.md).
+> **Status** — Active `v0.3.0` design following `v0.2.2` Production. See the [roadmap](../../ROADMAP.md).
 > **Scope:** Implementation-ready Rust architecture and interface contract for Tier 1 mobile world drivers (`android`, `linux-x86sim`, `mac-native`) inside `crates/simbox-world`.
 > The requirements below govern integration. Implementation notes identify gaps in the reviewed branches.
 
@@ -1484,7 +1484,7 @@ Additional L1 and L2 regression cases for the integration requirements
 
 ### 6.2 Live Host Evidence Protocol (Production Gate)
 
-**Non-negotiable rule ([ROADMAP.md](ROADMAP.md)):** *"A skipped hardware test cannot qualify a driver. A bounded check cannot justify an unbounded claim."*
+**Non-negotiable rule ([ROADMAP.md](../../ROADMAP.md#release-gates)):** *"A skipped hardware test cannot qualify a driver. A bounded check cannot justify an unbounded claim."*
 
 Each advertised `v0.3.0` driver requires a recorded live evidence bundle pinned to the candidate `main` commit SHA containing **both** the `simbox_verify::oracle::VerificationReceipt` (`evidence_tier: "snapshot"` or `"local_command"`, `oracle.rs:192-201`) **and** the separate pinned `simbox_kernel::receipt::VerificationReceipt` (`evidence_tier: EvidenceTier::LiveHardware`, `receipt.rs:10-17`):
 

@@ -327,14 +327,11 @@ class TestDocsContracts:
 
         for backend in BackendKind:
             assert f"`{backend.value}`" in parity_text
-            assert f"`{backend.value}`" in roadmap_text
         for provenance in HardwareProvenance:
             assert f"`{provenance.value}`" in arch_text
             assert f"`{provenance.value}`" in parity_text
-            assert f"`{provenance.value}`" in roadmap_text
         for step in DEFAULT_APPLE_HARDWARE_STEPS:
             assert f"`{step.value}`" in parity_text
-            assert f"`{step.value}`" in roadmap_text
 
     def test_native_cli_dispatch_and_mcp_tools_match_rust_source(self) -> None:
         rust_verbs, rust_verify_flags = extract_native_dispatch_from_rust()

@@ -29,7 +29,7 @@ For work that spans multiple agents or sessions, start with [the engineering rec
 
 ## v2 Rust workspace and release gates
 
-Read the [v2 architecture](docs/v2/ARCHITECTURE.md), [milestone gates](docs/v2/ROADMAP.md) and [release process](docs/v2/RELEASE_PROCESS.md) in addition to the Python pre-read above. Keep the MIT and Apple provenance rules across all distributions.
+Read the [v2 architecture](docs/v2/ARCHITECTURE.md), [release gates](ROADMAP.md#release-gates) and [release process](docs/v2/RELEASE_PROCESS.md) in addition to the Python pre-read above. Keep the MIT and Apple provenance rules across all distributions.
 
 - Keep dependencies downward from CLI through verification and world effects to a pure kernel. Use Rust 2024 and inherit workspace lints. Deny production `unwrap`, `expect` and `panic`. Document and isolate any necessary unsafe host boundary. Use typed errors, bounded I/O, explicit deadlines and atomic, path-safe publication.
 - Commit `Cargo.lock`. Run `cargo fmt --all --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` on Linux and macOS. Keep Turmoil deterministic, record failing seeds and retain passing controls. All Python, guest and cloud checks still apply.

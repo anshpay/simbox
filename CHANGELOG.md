@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On x86-64 Linux at `3d0e2811647df719f3c71ab044ceb27d79780b85` before the version bump, 14 coordinated snapshot integration tests, eight unit tests and a rollback control passed. Each participant must fence all writers and new opens. Deadlines are cooperative between filesystem operations. Undrained messages and external services remain outside the snapshot.
 - QEMU 11.1.90 (development build) passed live replay with reflink and forced copy. A fresh process reproduced an injected register mismatch from disk. Replay supports only a diskless x86 PC under TCG, with no network or passthrough. External effects remain uncontrolled. Comparison covers sampled registers and QMP events only. See [reproduction and limits](docs/PARITY.md#qemu-record-and-replay).
-- Rust and Cargo 1.99.1 ran the kernel tests. Kani 0.68.0 with CBMC 6.11.0 verified 9/9 bounded harnesses. Quint 0.35.0 passed 16 directed tests and seeded simulations across five models. **Neither Verus nor Anneal ran.** Deductive verification and the remaining [release gates](docs/v2/ROADMAP.md) stay open.
+- Rust and Cargo 1.99.1 ran the kernel tests. Kani 0.68.0 with CBMC 6.11.0 verified 9/9 bounded harnesses. Quint 0.35.0 passed 16 directed tests and seeded simulations across five models. **Neither Verus nor Anneal ran.** Deductive verification and the remaining [release gates](ROADMAP.md) stay open.
 - [Tier 0 and Android lifecycle and state evidence](docs/PARITY.md#tier-0-control) remains pinned to v0.3.0. Live sign-off is still pending for `linux-x86sim` and `mac-native`.
 
 ## [0.3.0] - 2026-12-21
