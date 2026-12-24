@@ -3949,7 +3949,7 @@ class TestRound10RegressionFixes:
         [
             "results.append(boot_res)",
             "_node_id_mismatch_error(",
-            "_extract_result_udid(",
+            "_extract_scoped_boot_udid(",
             "_should_rollback_boot_result(",
         ],
     )
@@ -4014,7 +4014,7 @@ class TestRound10RegressionFixes:
         [
             "results.append(boot_res)",
             "_node_id_mismatch_error(",
-            "_extract_result_udid(",
+            "_extract_scoped_boot_udid(",
             "_should_rollback_boot_result(",
         ],
     )
@@ -5972,30 +5972,30 @@ def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty
         if mode in {"conflict", "agree"}:
             trans["udid"] = udid_b if mode == "conflict" else udid_a
         fake_drv = SimpleNamespace(last_boot_transition=trans)
-        targets: list[tuple[str, str, BackendKind, str]] = []
-        active: dict[Any, dict[str, Any]] = {}
+        run = topo_mod._ApplyRun(
+            spec=SimboxProjectSpec(
+                project_name="example", devices=(DeviceSpec(name, "ios", "iphone-18-pro"),)
+            ),
+            paths=paths,
+        )
         tracker = topo_mod._BootProvisionalTracker(
+            run,
             dev=DeviceSpec(name=name, platform="ios", preset="iphone-18-pro"),
             act=SimpleNamespace(node_id="local-x86sim", backend=BackendKind.LINUX_X86SIM),  # type: ignore[arg-type]
-            route=None,
-            rollback_targets=targets,
-            active_devices_state=active,
-            executed_routes_by_device={},
         )
         tracker.reconcile_boot_exception(
             driver=fake_drv,  # type: ignore[arg-type]
             clear_if_unknown=False,
             resolved_id=name,
-            other_owners_by_name={},
-            other_owners_by_id={},
-            prior_owned_devices={},
         )
         if mode == "conflict":
-            assert targets == [] and active == {}
+            assert run.rollback_targets == {} and run.active == {}
         else:
             expected_target = name if mode == "name" else udid_a
-            assert targets == [(name, expected_target, BackendKind.LINUX_X86SIM, "local-x86sim")]
-            rows = [(r["device_id"], r["device_id_kind"]) for r in active.values()]
+            [(key, target)] = run.rollback_targets.items()
+            assert key[:3] == (name, "local-x86sim", "linux-x86sim")
+            assert target == (expected_target, True)
+            rows = [(r["device_id"], r["device_id_kind"]) for r in run.active.values()]
             assert rows == [(name, "name") if mode == "name" else (udid_a, "uuid")]
 
     # 3. Empty udid with device_id_kind="uuid" is rejected instead of falling back to device_name.
@@ -6145,9 +6145,11 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
     turbo = Mock(spec=["list_frozen_devices"])
     turbo.list_frozen_devices.return_value = []
     driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
-    targets: list[tuple[str, str, BackendKind, str]] = []
+    run = topo_mod._ApplyRun(
+        spec=Mock(spec=SimboxProjectSpec, project_name="bind-test"), paths=paths
+    )
     ok = topo_mod._execute_apply_boot_step(
-        clean_spec=Mock(spec=SimboxProjectSpec, project_name="bind-test"),
+        run,
         dev=DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),
         act=topo_mod.TopologyAction(
             device_name="phone",
@@ -6157,20 +6159,10 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
             reason="test",
         ),
         driver=driver,
-        route=None,
-        other_owners_by_name={},
-        other_owners_by_id={},
-        prior_owned_devices={},
-        active_devices_state={},
-        resolved_device_ids={},
-        executed_routes_by_device={},
-        rollback_targets=targets,
-        results=[],
-        errors=[],
     )
     assert not ok
     if replacement:
-        assert targets == []
+        assert run.rollback_targets == {}
     assert client.start_device.call_count == (0 if replacement else 1)
     if not replacement:
         kwargs = client.start_device.call_args.kwargs

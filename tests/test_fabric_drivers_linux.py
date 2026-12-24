@@ -78,6 +78,10 @@ _APPLE_ONLY_STEPS: frozenset[StepKind] = frozenset(
     }
 )
 
+_EXAMPLE_PROJECT = SimboxProjectSpec(
+    project_name="example", devices=(DeviceSpec("phone", "ios", "iphone-18-pro"),)
+)
+
 
 def _make_paths(tmp_path: Path) -> SimboxPaths:
     return SimboxPaths(home=tmp_path / "simbox-home")
@@ -2553,17 +2557,16 @@ class TestLinuxX86SimDriver:
         res = driver.boot_device("phone")
         assert res.ok is (not changed)
 
-        targets: list[Any] = []
-        active: dict[Any, Any] = {}
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+        )
         tracker = topology._BootProvisionalTracker(
+            run,
             dev=SimpleNamespace(
                 name="phone", platform="ios", preset=None, runtime=None, paired_with=None
             ),  # type: ignore[arg-type]
             act=SimpleNamespace(node_id=res.node_id, backend=res.backend),  # type: ignore[arg-type]
-            route=None,
-            rollback_targets=targets,
-            active_devices_state=active,
-            executed_routes_by_device={},
         )
         tracker.set_rollback("phone")
         tracker.set_active("phone")
@@ -2571,27 +2574,21 @@ class TestLinuxX86SimDriver:
             tracker.reconcile_boot_exception(
                 driver=driver,
                 resolved_id="phone",
-                other_owners_by_name={},
-                other_owners_by_id={},
-                prior_owned_devices={},
                 clear_if_unknown=False,
             )
         else:
             tracker.reconcile_post_boot_interrupt(
                 boot_res=res,
                 resolved_id="phone",
-                other_owners_by_name={},
-                other_owners_by_id={},
-                prior_owned_devices={},
             )
         if changed:
-            assert targets == []
-            assert active == {}
+            assert run.rollback_targets == {}
+            assert run.active == {}
             assert res.data["partial_boot"] is False
             assert driver.last_boot_transition is not None
             assert driver.last_boot_transition["did_transition"] is False
         else:
-            assert targets and active
+            assert run.rollback_targets and run.active
 
     @pytest.mark.parametrize("kind", ["bound", "legacy", "legacy_extra"])
     @pytest.mark.parametrize("change", [True, False])
@@ -2768,44 +2765,39 @@ class TestLinuxX86SimDriver:
 
         monkeypatch.setattr(turbo, "list_frozen_devices", _rescan_fail)
         driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
-        active: dict[Any, Any] = {}
-        targets: list[tuple[str, str, BackendKind, str]] = []
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+        )
         tracker = topology._BootProvisionalTracker(
+            run,
             dev=SimpleNamespace(  # type: ignore[arg-type]
                 name="phone", platform="ios", preset=None, runtime=None, paired_with=None
             ),
             act=SimpleNamespace(node_id=driver._node_id, backend=driver.backend),  # type: ignore[arg-type]
-            route=None,
-            rollback_targets=targets,
-            active_devices_state=active,
-            executed_routes_by_device={},
         )
         tracker.set_rollback("phone")
         tracker.set_active("phone")
-        common_kw: dict[str, Any] = {
-            "resolved_id": "phone",
-            "other_owners_by_name": {},
-            "other_owners_by_id": {},
-            "prior_owned_devices": {},
-        }
         if failure == "interrupt":
             with pytest.raises(KeyboardInterrupt):
                 driver.boot_device("phone")
-            tracker.reconcile_boot_exception(driver=driver, clear_if_unknown=False, **common_kw)
+            tracker.reconcile_boot_exception(
+                driver=driver, clear_if_unknown=False, resolved_id="phone"
+            )
         else:
             res = driver.boot_device("phone")
             assert res.ok is False
             assert res.data.get("udid") == udid_a
-            tracker.reconcile_post_boot_interrupt(boot_res=res, **common_kw)
+            tracker.reconcile_post_boot_interrupt(boot_res=res, resolved_id="phone")
 
         assert hit is True and write_mock.call_count == 2
         # CR R64 T2: Explicitly verify non-empty UUID-bound rollback & active ownership BEFORE
         # checking stop effects so a mutation dropping tracker entries can never pass vacuously.
-        assert len(targets) == 1 and targets[0][1] == udid_a
-        assert len(active) == 1 and next(iter(active.values()))["device_id"] == udid_a
+        assert [t[0] for t in run.rollback_targets.values()] == [udid_a]
+        assert [rec["device_id"] for rec in run.active.values()] == [udid_a]
         if when == "before_cleanup":
             mock_client.list_devices.return_value = [replace(dev_a, id=udid_b)]
-        for _, selector, _, _ in targets:
+        for selector, _ in run.rollback_targets.values():
             stop_res = driver.stop_device(selector, dry_run=False)
             assert stop_res.ok is True
         stops = [c.args[0] for c in mock_client.stop_device.call_args_list]
@@ -3016,51 +3008,46 @@ class TestLinuxX86SimDriver:
             monkeypatch.setattr(Path, "unlink", _boom)
 
         driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
-        targets: list[tuple[str, str, BackendKind, str]] = []
-        active: dict[Any, Any] = {}
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+        )
         tracker = topology._BootProvisionalTracker(
+            run,
             dev=SimpleNamespace(  # type: ignore[arg-type]
                 name="phone", platform="ios", preset=None, runtime=None, paired_with=None
             ),
             act=SimpleNamespace(node_id=driver._node_id, backend=driver.backend),  # type: ignore[arg-type]
-            route=None,
-            rollback_targets=targets,
-            active_devices_state=active,
-            executed_routes_by_device={},
         )
         tracker.set_rollback("phone")
         tracker.set_active("phone")
-        common_kw: dict[str, Any] = {
-            "resolved_id": "phone",
-            "other_owners_by_name": {},
-            "other_owners_by_id": {},
-            "prior_owned_devices": {},
-        }
         if mode == "legacy_exc":
             with pytest.raises(KeyboardInterrupt):
                 driver.boot_device("phone")
             assert driver.last_boot_transition is not None
             assert driver.last_boot_transition["did_transition"] is False
             assert "udid" not in driver.last_boot_transition
-            tracker.reconcile_boot_exception(driver=driver, clear_if_unknown=False, **common_kw)
+            tracker.reconcile_boot_exception(
+                driver=driver, clear_if_unknown=False, resolved_id="phone"
+            )
         else:
             result = driver.boot_device("phone")
             assert result.ok is False
-            tracker.reconcile_post_boot_interrupt(boot_res=result, **common_kw)
+            tracker.reconcile_post_boot_interrupt(boot_res=result, resolved_id="phone")
             if mode == "legacy_replaced":
                 assert result.data.get("udid") is None
                 assert result.data["partial_boot"] is False
                 assert result.data["lifecycle_transition"] == "identity_unverified"
 
-        for _, selector, _, _ in targets:
+        for selector, _ in run.rollback_targets.values():
             driver.stop_device(selector, dry_run=False)
 
         if mode == "bound":
-            assert len(targets) == 1 and targets[0][1] == udid_a
-            assert len(active) == 1 and next(iter(active.values()))["device_id"] == udid_a
+            assert [t[0] for t in run.rollback_targets.values()] == [udid_a]
+            assert [rec["device_id"] for rec in run.active.values()] == [udid_a]
             assert [c.args[0] for c in client.stop_device.call_args_list] == [udid_a]
         else:
-            assert targets == [] and active == {}
+            assert run.rollback_targets == {} and run.active == {}
             client.stop_device.assert_not_called()
             if mode == "bound_replaced":
                 assert state_file.exists() and write_mock.call_count == 1
@@ -3238,7 +3225,6 @@ class TestLinuxX86SimDriver:
         preserves verified UUID rollback ownership on stable and uncontested-rename outcomes, while
         rejecting competing B holding the display name after ready."""
         from dataclasses import replace
-        from types import SimpleNamespace
 
         from simbox.errors import IphoneBridgeError
         from simbox.fabric import topology
@@ -3296,13 +3282,13 @@ class TestLinuxX86SimDriver:
         client.stop_device = MagicMock(side_effect=_stop)
         driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
 
-        targets: list[tuple[str, str, BackendKind, str]] = []
-        active: dict[Any, Any] = {}
-        results: list[DriverActionResult] = []
-        errors: list[str] = []
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+        )
         try:
             topology._execute_apply_boot_step(
-                clean_spec=SimpleNamespace(project_name="example"),  # type: ignore[arg-type]
+                run,
                 dev=DeviceSpec(name="phone", platform="ios", preset="iPhone"),
                 act=topology.TopologyAction(
                     device_name="phone",
@@ -3312,32 +3298,22 @@ class TestLinuxX86SimDriver:
                     reason="test",
                 ),
                 driver=driver,
-                route=None,
-                other_owners_by_name={},
-                other_owners_by_id={},
-                prior_owned_devices={},
-                active_devices_state=active,
-                resolved_device_ids={},
-                executed_routes_by_device={},
-                rollback_targets=targets,
-                results=results,
-                errors=errors,
             )
         except KeyboardInterrupt:
             assert mode == "interrupt"
 
-        for _, sel, _, _ in targets:
+        for sel, _ in run.rollback_targets.values():
             driver.stop_device(sel, dry_run=False)
 
         assert started == [udid_a]
         assert udid_b not in stopped
         client.start_device.assert_not_called()
         if change == "replaced" and mode == "ready":
-            assert targets == []
+            assert run.rollback_targets == {}
             assert stopped == []
-            assert errors
+            assert run.errors
         else:
-            assert [t[1] for t in targets] == [udid_a]
+            assert [t[0] for t in run.rollback_targets.values()] == [udid_a]
             assert stopped == [udid_a]
 
     @pytest.mark.parametrize("mode", ["bound", "replaced", "legacy", "legacy_unready"])
@@ -3347,7 +3323,6 @@ class TestLinuxX86SimDriver:
         """CR R65 F2: An unbound legacy thaw cannot prove which simulator resumed, so even a
         ready name holder B must never register topology rollback ownership or be stopped."""
         from dataclasses import replace
-        from types import SimpleNamespace
 
         from simbox.fabric import topology
         from simbox.turbo import pool as turbo_pool
@@ -3395,7 +3370,6 @@ class TestLinuxX86SimDriver:
         client.stop_device = MagicMock(side_effect=_stop)
         driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
 
-        spec = SimpleNamespace(project_name="example")
         act = topology.TopologyAction(
             device_name="phone",
             action="boot",
@@ -3403,59 +3377,32 @@ class TestLinuxX86SimDriver:
             backend=driver.backend,
             reason="test",
         )
-        active: dict[Any, Any] = {}
-        targets: list[tuple[str, str, BackendKind, str]] = []
-        results: list[DriverActionResult] = []
-        errors: list[str] = []
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+            bindings={(act.node_id, driver.backend): (driver, MagicMock())},
+            record_provenance=False,
+        )
         applied = topology._execute_apply_boot_step(
-            clean_spec=spec,  # type: ignore[arg-type]
+            run,
             dev=DeviceSpec(name="phone", platform="ios", preset="iPhone"),
             act=act,
             driver=driver,
-            route=None,
-            other_owners_by_name={},
-            other_owners_by_id={},
-            prior_owned_devices={},
-            active_devices_state=active,
-            resolved_device_ids={},
-            executed_routes_by_device={},
-            rollback_targets=targets,
-            results=results,
-            errors=errors,
         )
-        topology._rollback_and_persist_apply_state(
-            clean_spec=spec,  # type: ignore[arg-type]
-            clean_paths=paths,
-            bound_local_drivers={(act.node_id, driver.backend): (driver, None)},
-            rollback_on_error=True,
-            record_provenance=False,
-            rollback_targets=targets,
-            rollback=topology._ApplyRollback(),
-            active_devices_state=active,
-            prior_owned_devices={},
-            prior_owned_initial_keys=set(),
-            existing_projects={},
-            executed_routes_by_device={},
-            appended_provenance_devices=set(),
-            results=results,
-            errors=errors,
-            state_loaded=False,
-            state_publication_attempted=False,
-            record_errors=True,
-        )
+        topology._rollback_and_persist_apply_state(run=run, record_errors=True)
         if mode == "bound":
             assert applied is True
-            assert [t[1] for t in targets] == [udid_a]
+            assert [t[0] for t in run.rollback_targets.values()] == [udid_a]
             # Unattended topology rollback refuses ambiguous x86sim CLI dispatch (F3):
             assert stopped == []
-            assert any(r.data.get("ambiguous_cli_selector") is True for r in results)
+            assert any(r.data.get("ambiguous_cli_selector") is True for r in run.results)
             # Explicit operator stop still reaches A by UUID:
             explicit = driver.stop_device(udid_a, by_uuid=True)
             assert explicit.ok is True
             assert stopped == [udid_a]
         else:
             assert stopped == []
-            assert targets == []
+            assert run.rollback_targets == {}
 
     def test_round65_stop_device_explicit_by_uuid_selector_and_create_collision(
         self, tmp_path: Path
@@ -3533,7 +3480,6 @@ class TestLinuxX86SimDriver:
         or swap UUID-name collisions cannot reach simulator B; explicit operator stop and
         identity-exclusive client stop primitives remain supported."""
         from dataclasses import replace
-        from types import SimpleNamespace
 
         from simbox.fabric import sweep, topology, warm_pool
         from simbox.fabric.protocol import call_driver_stop_device
@@ -3563,35 +3509,21 @@ class TestLinuxX86SimDriver:
         driver = LinuxX86SimDriver(paths=paths, client=client)
 
         # 1. Topology unattended rollback: refuses dispatch, returns actionable error, B untouched.
-        results: list[DriverActionResult] = []
-        errors: list[str] = []
-        active: dict[Any, Any] = {}
-        topology._rollback_and_persist_apply_state(
-            clean_spec=SimpleNamespace(project_name="example"),  # type: ignore[arg-type]
-            clean_paths=paths,
-            bound_local_drivers={(driver._node_id, driver.backend): (driver, None)},
-            rollback_on_error=True,
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+            bindings={(driver._node_id, driver.backend): (driver, MagicMock())},
             record_provenance=False,
-            rollback_targets=[("phone", udid_a, driver.backend, driver._node_id)],
-            rollback=topology._ApplyRollback(),
-            active_devices_state=active,
-            prior_owned_devices={},
-            prior_owned_initial_keys=set(),
-            existing_projects={},
-            executed_routes_by_device={},
-            appended_provenance_devices=set(),
-            results=results,
-            errors=errors,
-            state_loaded=False,
-            state_publication_attempted=False,
-            record_errors=True,
         )
+        key = ("phone", driver._node_id, driver.backend.value, udid_a.upper())
+        run.rollback_targets[key] = (udid_a, True)
+        topology._rollback_and_persist_apply_state(run=run, record_errors=True)
         assert effects == []
         assert client.stop_device.call_count == 0
-        assert len(results) == 1 and results[0].ok is False
-        assert results[0].data["ambiguous_cli_selector"] is True
-        assert results[0].data["manual_recovery_required"] is True
-        assert results[0].data["dispatched"] is False
+        assert len(run.results) == 1 and run.results[0].ok is False
+        assert run.results[0].data["ambiguous_cli_selector"] is True
+        assert run.results[0].data["manual_recovery_required"] is True
+        assert run.results[0].data["dispatched"] is False
 
         # 2. Sweep unattended cleanup: refuses dispatch, records actionable warning, B untouched.
         sweep_warnings = sweep._cleanup_booted_devices(
@@ -3768,7 +3700,6 @@ class TestLinuxX86SimDriver:
         start primitive for UUID-bound records, preserves UUID rollback with an exclusive
         primitive, and withholds rollback for unbound legacy records across all outcomes."""
         from dataclasses import replace
-        from types import SimpleNamespace
 
         from simbox.errors import IphoneBridgeError
         from simbox.fabric import topology
@@ -3813,10 +3744,13 @@ class TestLinuxX86SimDriver:
         else:
             client.supports_exclusive_uuid_start = False
         driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
-        targets: list[tuple[str, str, BackendKind, str]] = []
+        run = topology._ApplyRun(
+            spec=_EXAMPLE_PROJECT,
+            paths=paths,
+        )
         try:
             topology._execute_apply_boot_step(
-                clean_spec=SimpleNamespace(project_name="example"),  # type: ignore[arg-type]
+                run,
                 dev=DeviceSpec(name="phone", platform="ios", preset="iPhone"),
                 act=topology.TopologyAction(
                     device_name="phone",
@@ -3826,16 +3760,6 @@ class TestLinuxX86SimDriver:
                     reason="test",
                 ),
                 driver=driver,
-                route=None,
-                other_owners_by_name={},
-                other_owners_by_id={},
-                prior_owned_devices={},
-                active_devices_state={},
-                resolved_device_ids={},
-                executed_routes_by_device={},
-                rollback_targets=targets,
-                results=[],
-                errors=[],
             )
         except KeyboardInterrupt:
             assert mode == "interrupt" and bound == "exclusive"
@@ -3843,10 +3767,10 @@ class TestLinuxX86SimDriver:
         if bound == "exclusive":
             client.start_device_by_uuid.assert_called_once_with(udid_a)
             client.start_device.assert_not_called()
-            assert [t[1] for t in targets] == [udid_a]
+            assert [t[0] for t in run.rollback_targets.values()] == [udid_a]
         else:
             client.start_device.assert_not_called()
-            assert targets == []
+            assert run.rollback_targets == {}
             assert driver.last_boot_transition is not None
             assert driver.last_boot_transition.get("rollback_unauthorized") is True
             assert driver.last_boot_transition.get("did_transition") is False
