@@ -24,6 +24,8 @@ SAVED = Path(__file__).parent / "data" / "cli-surface.txt"
 
 
 def _argument(action: argparse.Action) -> str:
+    # Older 3.12 releases call these positionals required, though they accept nothing at all.
+    positional_list = not action.option_strings and action.nargs in ("*", "...")
     facts: dict[str, Any] = {
         "action": type(action).__name__.strip("_").removesuffix("Action"),
         "dest": action.dest,
@@ -32,7 +34,7 @@ def _argument(action: argparse.Action) -> str:
         "default": repr(action.default),
         "type": action.type and getattr(action.type, "__name__", type(action.type).__name__),
         "metavar": action.metavar,
-        "required": action.required,
+        "required": action.required and not positional_list,
         "help": action.help,
     }
     if action.choices is not None:
