@@ -534,7 +534,7 @@ class _Action:
         return DriverActionResult(
             ok=ok,
             backend=self.driver.backend,
-            node_id=self.driver.node_id,
+            node_id=self.driver._node_id,
             action=self.action,
             device=self.name,
             detail=detail,
@@ -542,6 +542,30 @@ class _Action:
             artifacts=artifacts,
             data=data,
         )
+
+    def failure(self, exc: Exception, **data: Any) -> DriverActionResult:
+        data["error_type"] = type(exc).__name__
+        return self.result(False, sanitize_detail(str(exc)), data)
+
+    def text_command(
+        self,
+        run: Callable[[], str],
+        fallback: str,
+        fields: dict[str, str],
+        *,
+        artifacts: tuple[str, ...] = (),
+        **success: Any,
+    ) -> DriverActionResult:
+        try:
+            output = sanitize_detail(run())
+            return self.result(
+                True,
+                output or fallback,
+                {**fields, **success, "output": output},
+                artifacts=artifacts,
+            )
+        except (SimboxError, OSError) as exc:
+            return self.failure(exc, **fields)
 
 
 def _unique[T](rows: Sequence[T]) -> T | None:
@@ -2679,15 +2703,10 @@ class LinuxX86SimDriver:
             started = time.monotonic()
             if dry_run:
                 self.last_boot_transition = None
-                return DriverActionResult(
-                    ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=f"Dry-run: would boot x86sim device {clean_name!r}",
-                    duration_ms=self._duration_ms(started),
-                    data={
+                return _Action(self, "boot-device", clean_name, started).result(
+                    True,
+                    f"Dry-run: would boot x86sim device {clean_name!r}",
+                    {
                         "dry_run": True,
                         "preset": clean_preset,
                         "lifecycle_transition": "noop",
@@ -3105,62 +3124,21 @@ class LinuxX86SimDriver:
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
 
-        started = time.monotonic()
+        action = _Action(self, "pair-devices", clean_watch, time.monotonic())
+        pair = {"watch": clean_watch, "phone": clean_phone}
+        target = f"x86sim watch {clean_watch!r} with phone {clean_phone!r}"
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="pair-devices",
-                device=clean_watch,
-                detail=(
-                    f"Dry-run: would pair x86sim watch {clean_watch!r} with phone {clean_phone!r}"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "watch": clean_watch,
-                    "phone": clean_phone,
-                },
-            )
-
+            return action.result(True, f"Dry-run: would pair {target}", {"dry_run": True, **pair})
         try:
-            pair_res = self._get_client().pair_devices(clean_watch, clean_phone)
-            raw_pair_id = pair_res.get("pair_id", "") if isinstance(pair_res, Mapping) else ""
-            pair_id = sanitize_single_line(str(raw_pair_id), max_len=128) if raw_pair_id else ""
-            detail = f"Paired x86sim watch {clean_watch!r} with phone {clean_phone!r}"
-            if pair_id:
-                detail = f"{detail} (pair_id={pair_id})"
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="pair-devices",
-                device=clean_watch,
-                detail=detail,
-                duration_ms=self._duration_ms(started),
-                data={
-                    "watch": clean_watch,
-                    "phone": clean_phone,
-                    "pair_id": pair_id,
-                    "result": sanitize_action_field(pair_res),
-                },
+            result = self._get_client().pair_devices(clean_watch, clean_phone)
+            raw_id = result.get("pair_id", "") if isinstance(result, Mapping) else ""
+            pair_id = sanitize_single_line(str(raw_id), max_len=128) if raw_id else ""
+            detail = f"Paired {target}" + (f" (pair_id={pair_id})" if pair_id else "")
+            return action.result(
+                True, detail, {**pair, "pair_id": pair_id, "result": sanitize_action_field(result)}
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="pair-devices",
-                device=clean_watch,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "watch": clean_watch,
-                    "phone": clean_phone,
-                    "error_type": type(exc).__name__,
-                },
-            )
+            return action.failure(exc, **pair)
 
     def freeze_device(
         self,
@@ -3181,67 +3159,39 @@ class LinuxX86SimDriver:
                     f"Invalid expected_uuid for x86sim freeze {clean_name!r}: {expected_uuid!r}"
                 )
 
-        started = time.monotonic()
+        action = _Action(self, "freeze-device", clean_name, time.monotonic())
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="freeze-device",
-                device=clean_name,
-                detail=f"Dry-run: would freeze x86sim device {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data={"dry_run": True},
+            return action.result(
+                True, f"Dry-run: would freeze x86sim device {clean_name!r}", {"dry_run": True}
             )
-
         try:
-            turbo_client = self._get_turbo_client()
-            freeze_fn = turbo_client.freeze_device
+            freeze = self._get_turbo_client().freeze_device
             if clean_expected_uuid is not None:
-                if not _callable_accepts_kwarg(freeze_fn, "expected_uuid"):
+                if not _callable_accepts_kwarg(freeze, "expected_uuid"):
                     raise FabricError(
                         f"Refusing unbound x86sim freeze for {clean_name!r}: turbo client "
                         "cannot enforce expected_uuid."
                     )
-                record = freeze_fn(clean_name, expected_uuid=clean_expected_uuid)
+                record = freeze(clean_name, expected_uuid=clean_expected_uuid)
             else:
-                record = freeze_fn(clean_name)
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="freeze-device",
-                device=clean_name,
-                detail=f"Frozen x86sim device {clean_name!r} via {record.method}",
-                duration_ms=self._duration_ms(started),
-                data={"record": sanitize_action_field(record.to_dict())},
+                record = freeze(clean_name)
+            return action.result(
+                True,
+                f"Frozen x86sim device {clean_name!r} via {record.method}",
+                {"record": sanitize_action_field(record.to_dict())},
             )
         except FreezeIdentityMismatchError as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="freeze-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
+            return action.result(
+                False,
+                sanitize_detail(str(exc)),
+                {
                     "error_type": type(exc).__name__,
                     "identity_mismatch": True,
                     "expected_uuid": clean_expected_uuid,
                 },
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="freeze-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={"error_type": type(exc).__name__},
-            )
+            return action.failure(exc)
 
     def install_app(
         self, device_name: str, app_path: Path, *, timeout: float = 120.0
@@ -3250,32 +3200,13 @@ class LinuxX86SimDriver:
         clean_path = validate_driver_path(app_path, "app_path")
         clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
 
-        started = time.monotonic()
-        try:
-            output = self._get_client().install_app(clean_name, clean_path, timeout=clean_timeout)
-            clean_out = sanitize_detail(output)
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="install-app",
-                device=clean_name,
-                detail=clean_out or f"Installed {clean_path.name} on {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                artifacts=(str(clean_path),),
-                data={"app_path": str(clean_path), "output": clean_out},
-            )
-        except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="install-app",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={"app_path": str(clean_path), "error_type": type(exc).__name__},
-            )
+        action = _Action(self, "install-app", clean_name, time.monotonic())
+        return action.text_command(
+            lambda: self._get_client().install_app(clean_name, clean_path, timeout=clean_timeout),
+            f"Installed {clean_path.name} on {clean_name!r}",
+            {"app_path": str(clean_path)},
+            artifacts=(str(clean_path),),
+        )
 
     def launch_app(
         self,
@@ -3295,35 +3226,13 @@ class LinuxX86SimDriver:
                 hint="Omit args or run on a mac-native node.",
             )
 
-        started = time.monotonic()
-        try:
-            output = self._get_client().launch_app(clean_name, clean_bundle, timeout=clean_timeout)
-            clean_out = sanitize_detail(output)
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="launch-app",
-                device=clean_name,
-                detail=clean_out or f"Launched {clean_bundle} on {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "bundle_id": clean_bundle,
-                    "args": list(clean_args),
-                    "output": clean_out,
-                },
-            )
-        except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="launch-app",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={"bundle_id": clean_bundle, "error_type": type(exc).__name__},
-            )
+        action = _Action(self, "launch-app", clean_name, time.monotonic())
+        return action.text_command(
+            lambda: self._get_client().launch_app(clean_name, clean_bundle, timeout=clean_timeout),
+            f"Launched {clean_bundle} on {clean_name!r}",
+            {"bundle_id": clean_bundle},
+            args=list(clean_args),
+        )
 
     def screenshot(
         self, device_name: str, output_path: Path, *, timeout: float = 30.0
@@ -3332,32 +3241,14 @@ class LinuxX86SimDriver:
         clean_out = validate_driver_path(output_path, "output_path")
         clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
 
-        started = time.monotonic()
+        action = _Action(self, "screenshot", clean_name, time.monotonic())
         try:
-            saved_path = self._get_client().screenshot(clean_name, clean_out, timeout=clean_timeout)
-            saved_str = str(saved_path)
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="screenshot",
-                device=clean_name,
-                detail=f"Captured screenshot to {saved_str}",
-                duration_ms=self._duration_ms(started),
-                artifacts=(saved_str,),
-                data={"output_path": saved_str},
+            saved = str(self._get_client().screenshot(clean_name, clean_out, timeout=clean_timeout))
+            return action.result(
+                True, f"Captured screenshot to {saved}", {"output_path": saved}, artifacts=(saved,)
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="screenshot",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={"output_path": str(clean_out), "error_type": type(exc).__name__},
-            )
+            return action.failure(exc, output_path=str(clean_out))
 
     def configure_ui(
         self,
@@ -3377,67 +3268,33 @@ class LinuxX86SimDriver:
         clean_posture = validate_ui_posture(posture) if posture is not None else None
         clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
 
-        started = time.monotonic()
+        action = _Action(self, "configure-ui", clean_name, time.monotonic())
         applied: dict[str, str] = {}
-        unsupported_axes: dict[str, str] = {}
-
-        if clean_posture is not None:
-            if clean_posture in {"folded", "unfolded", "half-portrait", "half-landscape"}:
-                try:
-                    self._get_client().fold(
-                        clean_name, posture=clean_posture, timeout=clean_timeout
-                    )
-                except (SimboxError, OSError) as exc:
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="configure-ui",
-                        device=clean_name,
-                        detail=sanitize_detail(str(exc)),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "applied": applied,
-                            "unsupported_axes": unsupported_axes,
-                            "error_type": type(exc).__name__,
-                        },
-                    )
-                applied["posture"] = clean_posture
-            elif clean_posture == "default":
-                unsupported_axes["posture"] = (
-                    "x86sim does not expose a CLI command to reset posture to 'default'"
-                )
-            else:
-                unsupported_axes["posture"] = (
-                    f"posture {clean_posture!r} must be expanded into folded/unfolded cells"
-                )
-
-        if clean_app is not None:
-            unsupported_axes["appearance"] = (
-                f"x86sim does not expose a CLI appearance toggle for {clean_app!r}"
+        unsupported: dict[str, str] = {}
+        axes = {"applied": applied, "unsupported_axes": unsupported}
+        if clean_posture in {"folded", "unfolded", "half-portrait", "half-landscape"}:
+            try:
+                self._get_client().fold(clean_name, posture=clean_posture, timeout=clean_timeout)
+            except (SimboxError, OSError) as exc:
+                return action.failure(exc, **axes)
+            applied["posture"] = clean_posture
+        elif clean_posture == "default":
+            unsupported["posture"] = (
+                "x86sim does not expose a CLI command to reset posture to 'default'"
             )
-        if clean_dt is not None:
-            unsupported_axes["dynamic_type"] = (
-                f"x86sim does not expose a CLI Dynamic Type toggle for {clean_dt!r}"
+        elif clean_posture is not None:
+            unsupported["posture"] = (
+                f"posture {clean_posture!r} must be expanded into folded/unfolded cells"
             )
-        if clean_loc is not None:
-            unsupported_axes["locale"] = (
-                f"x86sim does not expose a CLI locale toggle for {clean_loc!r}"
-            )
-
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="configure-ui",
-            device=clean_name,
-            detail=(
-                f"Configured x86sim UI axes on {clean_name!r}: "
-                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
-            ),
-            duration_ms=self._duration_ms(started),
-            data={"applied": applied, "unsupported_axes": unsupported_axes},
-        )
+        for key, label, value in (
+            ("appearance", "appearance", clean_app),
+            ("dynamic_type", "Dynamic Type", clean_dt),
+            ("locale", "locale", clean_loc),
+        ):
+            if value is not None:
+                unsupported[key] = f"x86sim does not expose a CLI {label} toggle for {value!r}"
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none"
+        return action.result(True, f"Configured x86sim UI axes on {clean_name!r}: {summary}", axes)
 
     def capture_accessibility_tree(
         self,
@@ -3448,7 +3305,7 @@ class LinuxX86SimDriver:
         """Capture the live accessibility tree from ``x86sim snapshot --json --all``."""
         clean_name = validate_driver_device_name(device_name)
         clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
-        started = time.monotonic()
+        action = _Action(self, "capture-a11y", clean_name, time.monotonic())
         try:
             snap = self._get_client().snapshot(
                 clean_name, as_json=True, all_elements=True, timeout=clean_timeout
@@ -3457,37 +3314,22 @@ class LinuxX86SimDriver:
             timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or isinstance(
                 exc.__cause__, (TimeoutError, subprocess.TimeoutExpired)
             )
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="capture-a11y",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "elements": [],
-                    "error_type": type(exc).__name__,
-                    "timed_out": timed_out,
-                },
+            return action.result(
+                False,
+                sanitize_detail(str(exc)),
+                {"elements": [], "error_type": type(exc).__name__, "timed_out": timed_out},
             )
+
         raw_snap = snap.get("snapshot") if isinstance(snap, Mapping) else None
         if not isinstance(raw_snap, (list, Mapping)):
             fallback_text = (
                 sanitize_detail(str(snap.get("text", ""))) if isinstance(snap, Mapping) else ""
             )
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="capture-a11y",
-                device=clean_name,
-                detail=(
-                    f"x86sim snapshot on {clean_name!r} did not return structured JSON"
-                    + (f": {fallback_text[:200]}" if fallback_text else "")
-                ),
-                duration_ms=self._duration_ms(started),
-                data={"elements": [], "parse_failed": True},
+            return action.result(
+                False,
+                f"x86sim snapshot on {clean_name!r} did not return structured JSON"
+                + (f": {fallback_text[:200]}" if fallback_text else ""),
+                {"elements": [], "parse_failed": True},
             )
 
         def _normalize_a11y_frames(obj: Any, *, depth: int = 0) -> Any:
@@ -3512,32 +3354,18 @@ class LinuxX86SimDriver:
                 return [_normalize_a11y_frames(item, depth=depth + 1) for item in obj]
             return obj
 
-        elements: list[dict[str, Any]] = []
-        if isinstance(raw_snap, list):
-            elements = [
-                _normalize_a11y_frames(sanitize_action_field(item))
-                for item in raw_snap
-                if isinstance(item, Mapping)
-            ]
-        else:
-            raw_els = raw_snap.get("elements")
-            if isinstance(raw_els, list):
-                elements = [
-                    _normalize_a11y_frames(sanitize_action_field(item))
-                    for item in raw_els
-                    if isinstance(item, Mapping)
-                ]
-            else:
-                elements = [_normalize_a11y_frames(sanitize_action_field(dict(raw_snap)))]
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="capture-a11y",
-            device=clean_name,
-            detail=f"Captured {len(elements)} accessibility element(s) on {clean_name!r}",
-            duration_ms=self._duration_ms(started),
-            data={
+        items = raw_snap if isinstance(raw_snap, list) else raw_snap.get("elements")
+        if not isinstance(items, list):
+            items = [dict(raw_snap)]
+        elements = [
+            _normalize_a11y_frames(sanitize_action_field(item))
+            for item in items
+            if isinstance(item, Mapping)
+        ]
+        return action.result(
+            True,
+            f"Captured {len(elements)} accessibility element(s) on {clean_name!r}",
+            {
                 "supported": True,
                 "frame_units": "points",
                 "elements": elements,
@@ -3592,7 +3420,7 @@ class LinuxX86SimDriver:
         clean_bundle = validate_driver_bundle_id(bundle_id)
         validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
         stage_root = validate_driver_path(staging_dir, "staging_dir")
-        started = time.monotonic()
+        action = _Action(self, "capture-app-state", clean_name, time.monotonic())
 
         container = self._resolve_x86sim_app_container(clean_name, clean_bundle)
         if not container.exists() or not container.is_dir():
@@ -3606,17 +3434,12 @@ class LinuxX86SimDriver:
             stage_root / "files",
             exclude_rel_paths=exclude_paths,
         )
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="capture-app-state",
-            device=clean_name,
-            detail=(
+        return action.result(
+            True,
+            (
                 f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
                 f"{len(defaults_map)} default key(s) for {clean_bundle!r}"
             ),
-            duration_ms=self._duration_ms(started),
             data={
                 "bundle_id": clean_bundle,
                 "files": copied_files,
@@ -3646,7 +3469,7 @@ class LinuxX86SimDriver:
             raise FabricError("strict_permissions must be a bool")
         clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
         stage_root = validate_driver_path(staging_dir, "staging_dir")
-        started = time.monotonic()
+        action = _Action(self, "restore-app-state", clean_name, time.monotonic())
 
         if strict_permissions and clean_perms:
             raise FabricError(
@@ -3691,13 +3514,9 @@ class LinuxX86SimDriver:
             if unsupported_perms
             else []
         )
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="restore-app-state",
-            device=clean_name,
-            detail=(
+        return action.result(
+            True,
+            (
                 f"Restored {len(copied_files)} file(s) and defaults={defaults_written} "
                 f"for {clean_bundle!r} on x86sim"
                 + (
@@ -3706,7 +3525,6 @@ class LinuxX86SimDriver:
                     else ""
                 )
             ),
-            duration_ms=self._duration_ms(started),
             data={
                 "bundle_id": clean_bundle,
                 "files": copied_files,
