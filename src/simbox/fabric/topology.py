@@ -153,22 +153,10 @@ def _sanitize_reason(reason: str) -> str:
     return cleaned or "Topology reconciliation action"
 
 
-def _validate_spec_arg(spec: object) -> SimboxProjectSpec:
-    if not isinstance(spec, SimboxProjectSpec):
-        raise FabricError(f"spec must be a SimboxProjectSpec, got {type(spec).__name__}")
-    return spec
-
-
-def _validate_paths_arg(paths: object) -> SimboxPaths:
-    if not isinstance(paths, SimboxPaths):
-        raise FabricError(f"paths must be a SimboxPaths, got {type(paths).__name__}")
-    return paths
-
-
-def _validate_registry_arg(registry: object) -> DriverRegistry:
-    if not isinstance(registry, DriverRegistry):
-        raise FabricError(f"registry must be a DriverRegistry, got {type(registry).__name__}")
-    return registry
+def _require_arg[T](value: object, kind: type[T], field_name: str) -> T:
+    if not isinstance(value, kind):
+        raise FabricError(f"{field_name} must be a {kind.__name__}, got {type(value).__name__}")
+    return value
 
 
 def _validate_nodes_arg(
@@ -180,20 +168,10 @@ def _validate_nodes_arg(
         raise FabricError(
             f"{field_name} must be a sequence of NodeCapabilityManifest, got {type(nodes).__name__}"
         )
-    validated: list[NodeCapabilityManifest] = []
-    for idx, item in enumerate(nodes):
-        if not isinstance(item, NodeCapabilityManifest):
-            raise FabricError(
-                f"{field_name}[{idx}] must be a NodeCapabilityManifest, got {type(item).__name__}"
-            )
-        validated.append(item)
-    return tuple(validated)
-
-
-def _validate_bool_arg(value: object, field_name: str) -> bool:
-    if not isinstance(value, bool):
-        raise FabricError(f"{field_name} must be a bool, got {type(value).__name__}")
-    return value
+    return tuple(
+        _require_arg(item, NodeCapabilityManifest, f"{field_name}[{idx}]")
+        for idx, item in enumerate(nodes)
+    )
 
 
 def _ensure_fabric_dir(fabric_dir: Path) -> None:
@@ -666,8 +644,8 @@ def collect_node_manifests(
     Probe local drivers concurrently and merge live mesh workers by node ID. Configured
     nodes without a probe remain offline. Supply a console client or node-keyed executors.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_registry = _validate_registry_arg(registry)
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_registry = _require_arg(registry, DriverRegistry, "registry")
     clean_extras = _validate_nodes_arg(extra_nodes, field_name="extra_nodes")
 
     local_manifests = _probe_registry_parallel(clean_registry)
@@ -714,10 +692,7 @@ def _fallback_node_for_teardown(
     return f"local-{dev.backend.value}", dev.backend
 
 
-def _resolve_validated_pairs(
-    spec: SimboxProjectSpec,
-    routed_by_device: Mapping[str, RouteDecision] | None = None,
-) -> list[tuple[DeviceSpec, DeviceSpec]]:
+def _resolve_validated_pairs(spec: SimboxProjectSpec) -> list[tuple[DeviceSpec, DeviceSpec]]:
     """Validate all ``paired_with`` links (strict 1:1) and normalize to ``(watch, phone)``."""
     device_map = {dev.name: dev for dev in spec.devices}
     assigned_partner: dict[str, str] = {}
@@ -774,21 +749,6 @@ def _resolve_validated_pairs(
                 f"{phone_dev.name!r} (preset={phone_dev.preset!r})",
                 hint="Pair a watchOS device with an iPhone iOS preset.",
             )
-
-        if routed_by_device is not None:
-            watch_node = routed_by_device[watch_dev.name].selected_node
-            phone_node = routed_by_device[phone_dev.name].selected_node
-            if (watch_node.node_id, watch_node.backend) != (phone_node.node_id, phone_node.backend):
-                raise FabricError(
-                    f"Paired devices {watch_dev.name!r} "
-                    f"({watch_node.node_id}/{watch_node.backend.value}) and {phone_dev.name!r} "
-                    f"({phone_node.node_id}/{phone_node.backend.value}) must be placed on the "
-                    "same node and backend",
-                    hint=(
-                        "Pin both paired devices to the same backend/node or adjust "
-                        "routing constraints."
-                    ),
-                )
 
         resolved.append((watch_dev, phone_dev))
 
@@ -868,7 +828,7 @@ def _select_common_node_for_pair(
     executors: _BoundDrivers | None = None,
     mesh: _BoundDrivers,
     remote_ids: Collection[str] = (),
-) -> tuple[int, NodeCapabilityManifest]:
+) -> int:
     """Select the highest-ranked common eligible node satisfying both devices in a pair."""
     if (
         watch_dev.backend is not None
@@ -887,7 +847,7 @@ def _select_common_node_for_pair(
     watch_req = _route_requirements_for_device(watch_dev)
     phone_req = _route_requirements_for_device(phone_dev)
 
-    common_candidates: list[tuple[int, str, int, NodeCapabilityManifest]] = []
+    candidates: list[tuple[int, str, int]] = []
     pairing_rejected: list[tuple[str, str]] = []
     for idx, node in enumerate(nodes):
         watch_ok, watch_score, _ = router.evaluate_node(node, watch_req)
@@ -921,12 +881,10 @@ def _select_common_node_for_pair(
             except FabricError as exc:
                 pairing_rejected.append((node.node_id, exc.message))
                 continue
-        common_candidates.append((-(watch_score + phone_score), node.node_id, idx, node))
+        candidates.append((-(watch_score + phone_score), node.node_id, idx))
 
-    if common_candidates:
-        common_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        _, _, winner_idx, winner_node = common_candidates[0]
-        return winner_idx, winner_node
+    if candidates:
+        return min(candidates)[2]
 
     if pairing_rejected:
         details = "; ".join(f"{node_id}: {reason}" for node_id, reason in pairing_rejected)
@@ -958,35 +916,27 @@ def _select_common_node_for_pair(
 def _route_paired_device_on_node(
     router: PolicyRouter,
     nodes: Sequence[NodeCapabilityManifest],
-    *,
     winner_idx: int,
-    winner_node: NodeCapabilityManifest,
     req: RouteRequirements,
-    partner_req: RouteRequirements,
-    partner_name: str,
-    registry: DriverRegistry | None = None,
+    partner: DeviceSpec,
+    registry: DriverRegistry | None,
 ) -> RouteDecision:
-    decision = router.select_node((winner_node,), req)
+    partner_req = _route_requirements_for_device(partner)
+    decision = router.select_node((nodes[winner_idx],), req)
     rejected: list[tuple[str, str]] = []
     for idx, node in enumerate(nodes):
         if idx == winner_idx:
             continue
-        eligible, _score, reasons = router.evaluate_node(node, req)
+        eligible, _, reasons = router.evaluate_node(node, req)
+        reason: str | None
         if not eligible:
-            rejected.append((node.node_id, reasons[0] if reasons else "ineligible"))
-            continue
-        partner_ok, _partner_score, _partner_reasons = router.evaluate_node(node, partner_req)
-        if not partner_ok:
-            rejected.append(
-                (
-                    node.node_id,
-                    f"node '{node.node_id}' does not satisfy paired companion '{partner_name}'",
-                )
-            )
-            continue
-        pair_reject_reason = _node_pairing_rejection_reason(node, registry)
-        if pair_reject_reason is not None:
-            rejected.append((node.node_id, pair_reject_reason))
+            reason = reasons[0] if reasons else "ineligible"
+        elif not router.evaluate_node(node, partner_req)[0]:
+            reason = f"node '{node.node_id}' does not satisfy paired companion '{partner.name}'"
+        else:
+            reason = _node_pairing_rejection_reason(node, registry)
+        if reason is not None:
+            rejected.append((node.node_id, reason))
     return replace(decision, rejected_nodes=tuple(rejected))
 
 
@@ -1000,159 +950,133 @@ def plan_topology(
     remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> TopologyPlan:
     """Build a declarative :class:`TopologyPlan` for ``action`` (``"up"`` or ``"down"``)."""
-    clean_spec = _validate_spec_arg(spec)
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
     supplied = _validate_nodes_arg(nodes)
     local: Sequence[NodeCapabilityManifest] = ()
     if registry is not None and (remote_client is not None or remote_executors is not None):
-        local = _probe_registry_parallel(_validate_registry_arg(registry))
+        local = _probe_registry_parallel(_require_arg(registry, DriverRegistry, "registry"))
     mesh = _discover_mesh(
         clean_spec, remote_client, remote_executors, local=local, supplied=supplied
     )
     candidates: Sequence[NodeCapabilityManifest] = supplied
     if not supplied and (remote_client is not None or remote_executors is not None):
         candidates = _merge_node_manifests(clean_spec, local)
-    return _plan_topology(
-        clean_spec,
-        nodes=_merge_mesh_nodes(candidates, mesh),
-        action=action,
-        registry=registry,
-        executors=None,
-        mesh=mesh,
-    )
+    plan, _, _ = _plan_topology(clean_spec, candidates, action, registry, mesh)
+    return plan
 
 
 def _plan_topology(
     spec: SimboxProjectSpec,
-    *,
-    nodes: Sequence[NodeCapabilityManifest],
+    candidates: Sequence[NodeCapabilityManifest],
     action: str,
     registry: DriverRegistry | None,
-    executors: _BoundDrivers | None,
     mesh: _BoundDrivers,
-) -> TopologyPlan:
-    clean_spec = _validate_spec_arg(spec)
-    validated_nodes = _validate_nodes_arg(nodes, field_name="nodes")
-    clean_nodes = tuple(_apply_spec_node_policies(clean_spec, validated_nodes))
-    clean_registry = _validate_registry_arg(registry) if registry is not None else None
+    executors: _BoundDrivers | None = None,
+) -> tuple[TopologyPlan, dict[str, RouteDecision], dict[str, str]]:
+    _require_arg(spec, SimboxProjectSpec, "spec")
+    nodes = _validate_nodes_arg(_merge_mesh_nodes(candidates, mesh))
+    nodes = tuple(_apply_spec_node_policies(spec, nodes))
+    if registry is not None:
+        _require_arg(registry, DriverRegistry, "registry")
     if not isinstance(action, str) or action not in _VALID_PLAN_ACTIONS:
         raise FabricError(
             f"Unsupported topology action {action!r}",
             hint="Use action='up' or action='down'.",
         )
 
-    warnings: list[str] = [sanitize_warning(w) for w in validate_project_spec(clean_spec) if w]
-    router = PolicyRouter(clean_spec.policy)
-
+    warnings = [sanitize_warning(w) for w in validate_project_spec(spec) if w]
+    router = PolicyRouter(spec.policy)
     actions: list[TopologyAction] = []
-    routes: list[RouteDecision] = []
+    routes: dict[str, RouteDecision] = {}
+    companions: dict[str, str] = {}
+
+    def add(name: str, verb: str, node: NodeCapabilityManifest, reason: str) -> None:
+        actions.append(
+            TopologyAction(name, verb, node.node_id, node.backend, _sanitize_reason(reason))
+        )
 
     if action == "up":
-        pair_by_device = {
-            member.name: pair for pair in _resolve_validated_pairs(clean_spec) for member in pair
-        }
-        pair_node_by_device: dict[str, tuple[int, NodeCapabilityManifest]] = {}
-        routed_by_device: dict[str, RouteDecision] = {}
-        seen_provenance_payloads: set[str] = set()
-        for dev in clean_spec.devices:
+        pairs = _resolve_validated_pairs(spec)
+        pair_by_device = {member.name: pair for pair in pairs for member in pair}
+        winners: dict[str, int] = {}
+        seen: set[str] = set()
+        for dev in spec.devices:
             req = _route_requirements_for_device(dev)
-            kvm_rejections = [
+            rejected = [
                 (node.node_id, reason)
-                for node in clean_nodes
+                for node in nodes
                 if (reason := _kvm_profile_rejection_reason(dev, node)) is not None
             ]
-            if kvm_rejections:
-                kvm_excluded = tuple(nid for nid, _ in kvm_rejections)
-                req = replace(
-                    req,
-                    exclude_nodes=tuple(dict.fromkeys((*req.exclude_nodes, *kvm_excluded))),
-                )
+            if rejected:
+                excluded = (*req.exclude_nodes, *(nid for nid, _ in rejected))
+                req = replace(req, exclude_nodes=tuple(dict.fromkeys(excluded)))
             pair = pair_by_device.get(dev.name)
             if pair is not None:
-                watch_dev, phone_dev = pair
-                chosen = pair_node_by_device.get(dev.name)
-                if chosen is None:
-                    chosen = _select_common_node_for_pair(
+                watch, phone = pair
+                if watch.name not in winners:
+                    winners[watch.name] = _select_common_node_for_pair(
                         router,
-                        clean_nodes,
-                        watch_dev,
-                        phone_dev,
-                        registry=clean_registry,
+                        nodes,
+                        watch,
+                        phone,
+                        registry=registry,
                         executors=executors,
                         mesh=mesh,
-                        remote_ids=_configured_remote_node_ids(clean_spec),
+                        remote_ids=_configured_remote_node_ids(spec),
                     )
-                    pair_node_by_device[watch_dev.name] = chosen
-                    pair_node_by_device[phone_dev.name] = chosen
-                winner_idx, winner_node = chosen
-                partner_dev = phone_dev if dev.name == watch_dev.name else watch_dev
-                raw_decision = _route_paired_device_on_node(
-                    router,
-                    clean_nodes,
-                    winner_idx=winner_idx,
-                    winner_node=winner_node,
-                    req=req,
-                    partner_req=_route_requirements_for_device(partner_dev),
-                    partner_name=partner_dev.name,
-                    registry=clean_registry,
+                partner = phone if dev.name == watch.name else watch
+                decision = _route_paired_device_on_node(
+                    router, nodes, winners[watch.name], req, partner, registry
                 )
             else:
                 try:
-                    raw_decision = router.select_node(clean_nodes, req)
+                    decision = router.select_node(nodes, req)
                 except FabricError as exc:
-                    if kvm_rejections and not isinstance(exc, PolicyViolationError):
-                        details = "; ".join(reason for _, reason in kvm_rejections)
-                        raise FabricError(
-                            f"{exc.message} (KVM profile constraints: {details})",
-                            hint=exc.hint,
-                        ) from exc
-                    raise
+                    if not rejected or isinstance(exc, PolicyViolationError):
+                        raise
+                    details = "; ".join(reason for _, reason in rejected)
+                    raise FabricError(
+                        f"{exc.message} (KVM profile constraints: {details})", hint=exc.hint
+                    ) from exc
 
-            decision = _ensure_unique_route_provenance(
-                raw_decision,
-                seen_provenance_payloads,
-            )
-            routes.append(decision)
-            routed_by_device[dev.name] = decision
-            actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="boot",
-                    node_id=decision.selected_node.node_id,
-                    backend=decision.selected_node.backend,
-                    reason=_sanitize_reason(
-                        f"Boot {dev.name} ({dev.platform}/{dev.preset}) on "
-                        f"{decision.selected_node.node_id} (score={decision.score})"
-                    ),
-                )
+            decision = _ensure_unique_route_provenance(decision, seen)
+            routes[dev.name] = decision
+            node = decision.selected_node
+            add(
+                dev.name,
+                "boot",
+                node,
+                f"Boot {dev.name} ({dev.platform}/{dev.preset}) on "
+                f"{node.node_id} (score={decision.score})",
             )
 
-        validated_pairs = _resolve_validated_pairs(clean_spec, routed_by_device)
-        for watch_dev, phone_dev in validated_pairs:
-            watch_decision = routed_by_device[watch_dev.name]
-            actions.append(
-                TopologyAction(
-                    device_name=watch_dev.name,
-                    action="pair",
-                    node_id=watch_decision.selected_node.node_id,
-                    backend=watch_decision.selected_node.backend,
-                    reason=_sanitize_reason(
-                        f"Pair {watch_dev.name} with {phone_dev.name} on "
-                        f"{watch_decision.selected_node.node_id}"
+        for watch, phone in pairs:
+            node = routes[watch.name].selected_node
+            other = routes[phone.name].selected_node
+            if (node.node_id, node.backend) != (other.node_id, other.backend):
+                raise FabricError(
+                    f"Paired devices {watch.name!r} ({node.node_id}/{node.backend.value}) and "
+                    f"{phone.name!r} ({other.node_id}/{other.backend.value}) must be placed on "
+                    "the same node and backend",
+                    hint=(
+                        "Pin both paired devices to the same backend/node or adjust "
+                        "routing constraints."
                     ),
                 )
-            )
+            companions[watch.name] = phone.name
+            add(watch.name, "pair", node, f"Pair {watch.name} with {phone.name} on {node.node_id}")
     else:
-        disabled_node_ids = _configured_disabled_node_ids(clean_spec)
-        for dev in reversed(clean_spec.devices):
+        disabled_node_ids = _configured_disabled_node_ids(spec)
+        for dev in reversed(spec.devices):
             req = _route_requirements_for_device(dev)
             try:
-                decision = router.select_node(clean_nodes, req)
+                decision = router.select_node(nodes, req)
             except PolicyViolationError:
                 raise
             except FabricError:
                 fallback = _fallback_node_for_teardown(
                     dev,
-                    clean_nodes,
+                    nodes,
                     disabled_node_ids=disabled_node_ids,
                 )
                 if fallback is None:
@@ -1166,7 +1090,7 @@ def _plan_topology(
                     )
                 )
             else:
-                routes.append(decision)
+                routes[dev.name] = decision
                 node_id = decision.selected_node.node_id
                 backend = decision.selected_node.backend
                 suffix = ""
@@ -1177,22 +1101,13 @@ def _plan_topology(
                 if release_only
                 else f"Stop {dev.name} on {node_id}"
             )
+            verb = "noop" if release_only else "stop"
             actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="noop" if release_only else "stop",
-                    node_id=node_id,
-                    backend=backend,
-                    reason=_sanitize_reason(reason + suffix),
-                )
+                TopologyAction(dev.name, verb, node_id, backend, _sanitize_reason(reason + suffix))
             )
 
-    return TopologyPlan(
-        project_name=clean_spec.project_name,
-        actions=tuple(actions),
-        routes=tuple(routes),
-        warnings=tuple(warnings),
-    )
+    plan = TopologyPlan(spec.project_name, tuple(actions), tuple(routes.values()), tuple(warnings))
+    return plan, routes, companions
 
 
 def _validate_json_values_finite(obj: Any, *, max_depth: int = MAX_JSON_DEPTH) -> None:
@@ -1383,7 +1298,7 @@ def _validate_device_state_entry(
         "state": state_str,
         "updated_at": updated_at,
     }
-    is_remote = _validate_bool_arg(raw_entry.get("is_remote", False), f"{field_prefix}.is_remote")
+    is_remote = _require_arg(raw_entry.get("is_remote", False), bool, f"{field_prefix}.is_remote")
     if is_remote:
         try:
             provenance = HardwareProvenance(raw_entry.get("provenance", ""))
@@ -1555,7 +1470,7 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
     overflow such as ``1e500``), symlinks, oversized files, invalid UTF-8, and schema errors
     as :class:`FabricError`.
     """
-    clean_paths = _validate_paths_arg(paths)
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
     state_path = _topology_state_path(clean_paths)
 
     try:
@@ -3012,16 +2927,16 @@ def _execute_apply_pair_step(
     dev: DeviceSpec,
     act: TopologyAction,
     driver: SimboxDriver,
-    pair_by_watch: Mapping[str, tuple[DeviceSpec, DeviceSpec]],
+    pair_by_watch: Mapping[str, str],
 ) -> bool:
     """Execute one planned ``pair`` action using resolved device IDs; return True on success."""
-    pair_entry = pair_by_watch.get(dev.name)
-    if pair_entry is None:
+    watch = dev.name
+    phone = pair_by_watch.get(watch)
+    if phone is None:
         run.errors.append(
             _sanitize_error_message(f"Planned pair action references unpaired device {dev.name!r}")
         )
         return False
-    watch, phone = (entry.name for entry in pair_entry)
     step = _Step(run, "pair", watch, act.node_id, act.backend, phone)
     result = step.call(
         lambda: _execute_pair_action(
@@ -3060,14 +2975,14 @@ def apply_topology(
       including on provenance, persistence, or ``KeyboardInterrupt`` failure, never stopping
       pre-existing ``already_running`` / ``prior_state == "running"`` devices.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_paths = _validate_paths_arg(paths)
-    _validate_bool_arg(dry_run, "dry_run")
-    _validate_bool_arg(record_provenance, "record_provenance")
-    _validate_bool_arg(rollback_on_error, "rollback_on_error")
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
+    _require_arg(dry_run, bool, "dry_run")
+    _require_arg(record_provenance, bool, "record_provenance")
+    _require_arg(rollback_on_error, bool, "rollback_on_error")
 
     active_registry = (
-        _validate_registry_arg(registry)
+        _require_arg(registry, DriverRegistry, "registry")
         if registry is not None
         else build_default_registry(clean_paths)
     )
@@ -3097,13 +3012,8 @@ def apply_topology(
         paths=clean_paths,
     )
     bindings = _build_bound_local_drivers(active_registry, local_manifests)
-    plan = _plan_topology(
-        clean_spec,
-        nodes=_merge_mesh_nodes(active_nodes, mesh),
-        action="up",
-        registry=active_registry,
-        executors=None if dry_run else bindings,
-        mesh=mesh,
+    plan, route_by_device, pair_by_watch = _plan_topology(
+        clean_spec, active_nodes, "up", active_registry, mesh, None if dry_run else bindings
     )
     if dry_run:
         return TopologyApplyResult(True, True, clean_spec.project_name, plan)
@@ -3113,13 +3023,6 @@ def apply_topology(
     configured_disabled = _configured_disabled_node_ids(clean_spec)
 
     device_map = {dev.name: dev for dev in clean_spec.devices}
-    route_by_device: dict[str, RouteDecision] = {
-        dev.name: route for dev, route in zip(clean_spec.devices, plan.routes, strict=True)
-    }
-    validated_pairs = _resolve_validated_pairs(clean_spec, route_by_device)
-    pair_by_watch: dict[str, tuple[DeviceSpec, DeviceSpec]] = {
-        watch_dev.name: (watch_dev, phone_dev) for watch_dev, phone_dev in validated_pairs
-    }
 
     # Upfront fail-closed validation BEFORE acquiring lock or mutating any driver.
     for act in plan.actions:
@@ -3393,12 +3296,12 @@ def teardown_topology(
     by ``spec.project_name`` on bound operational drivers, retains any device whose stop
     failed, and preserves all unrelated projects untouched.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_paths = _validate_paths_arg(paths)
-    _validate_bool_arg(dry_run, "dry_run")
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
+    _require_arg(dry_run, bool, "dry_run")
 
     active_registry = (
-        _validate_registry_arg(registry)
+        _require_arg(registry, DriverRegistry, "registry")
         if registry is not None
         else build_default_registry(clean_paths)
     )
