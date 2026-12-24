@@ -42,6 +42,7 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     NodeSpec,
     NodeStatus,
+    ProvenanceRecord,
     RouteDecision,
     RouteRequirements,
     SimboxProjectSpec,
@@ -535,46 +536,35 @@ def _apply_spec_node_policies(
         is_remote = _is_configured_remote_node(node_spec) or any(
             label.strip().lower() == "remote" for label in manifest.labels
         )
-        is_disabled = not node_spec.enabled or manifest.backend is not node_spec.backend
+        same_backend = manifest.backend is node_spec.backend
+        is_disabled = not node_spec.enabled or not same_backend
 
-        base_labels = manifest.labels
-        spec_labels = node_spec.labels if manifest.backend is node_spec.backend else ()
+        labels = manifest.labels
+        spec_labels = node_spec.labels if same_backend else ()
+        meta_labels: tuple[str, ...] = ("configured",) if is_disabled else ()
         if is_remote:
-            base_labels = tuple(lbl for lbl in base_labels if lbl.strip().lower() != "local")
+            labels = tuple(lbl for lbl in labels if lbl.strip().lower() != "local")
             spec_labels = tuple(lbl for lbl in spec_labels if lbl.strip().lower() != "local")
-            meta_labels: tuple[str, ...] = ("configured", "remote") if is_disabled else ("remote",)
-            updated_labels = merge_labels(base_labels, spec_labels, meta_labels)
-        elif is_disabled:
-            updated_labels = merge_labels(base_labels, spec_labels, ("configured",))
-        elif spec_labels:
-            updated_labels = merge_labels(base_labels, spec_labels)
-        else:
-            updated_labels = base_labels
+            meta_labels = (*meta_labels, "remote")
+        if spec_labels or meta_labels:
+            labels = merge_labels(labels, spec_labels, meta_labels)
 
-        updated_status = NodeStatus.OFFLINE if is_disabled else manifest.status
-        updated_warnings = manifest.warnings
+        warnings = manifest.warnings
         if is_disabled:
             disabled_warn = sanitize_warning(
                 f"Configured node {node_spec.name!r} is disabled in spec"
             )
-            if disabled_warn not in updated_warnings:
-                updated_warnings = (*updated_warnings, disabled_warn)
+            if disabled_warn not in warnings:
+                warnings = (*warnings, disabled_warn)
 
-        if (
-            updated_status is manifest.status
-            and updated_labels == manifest.labels
-            and updated_warnings == manifest.warnings
-        ):
-            enforced.append(manifest)
-        else:
-            enforced.append(
-                replace(
-                    manifest,
-                    status=updated_status,
-                    labels=updated_labels,
-                    warnings=updated_warnings,
-                )
+        enforced.append(
+            replace(
+                manifest,
+                status=NodeStatus.OFFLINE if is_disabled else manifest.status,
+                labels=labels,
+                warnings=warnings,
             )
+        )
     return enforced
 
 
@@ -716,19 +706,12 @@ def _fallback_node_for_teardown(
     *,
     disabled_node_ids: Collection[str] = (),
 ) -> tuple[str, BackendKind] | None:
-    eligible_nodes = [n for n in nodes if n.node_id not in disabled_node_ids]
-    if dev.backend is not None:
-        for node in eligible_nodes:
-            if node.backend is dev.backend:
-                return node.node_id, node.backend
-        synth_id = f"local-{dev.backend.value}"
-        if synth_id in disabled_node_ids:
-            return None
-        return synth_id, dev.backend
-    if eligible_nodes:
-        first = eligible_nodes[0]
-        return first.node_id, first.backend
-    return None
+    for node in nodes:
+        if node.node_id not in disabled_node_ids and dev.backend in (None, node.backend):
+            return node.node_id, node.backend
+    if dev.backend is None or f"local-{dev.backend.value}" in disabled_node_ids:
+        return None
+    return f"local-{dev.backend.value}", dev.backend
 
 
 def _resolve_validated_pairs(
@@ -737,7 +720,6 @@ def _resolve_validated_pairs(
 ) -> list[tuple[DeviceSpec, DeviceSpec]]:
     """Validate all ``paired_with`` links (strict 1:1) and normalize to ``(watch, phone)``."""
     device_map = {dev.name: dev for dev in spec.devices}
-    emitted_pairs: set[frozenset[str]] = set()
     assigned_partner: dict[str, str] = {}
     resolved: list[tuple[DeviceSpec, DeviceSpec]] = []
 
@@ -762,25 +744,16 @@ def _resolve_validated_pairs(
                 hint="Ensure paired_with references are consistent between paired devices.",
             )
 
-        existing_for_dev = assigned_partner.get(dev.name)
-        if existing_for_dev is not None and existing_for_dev != partner.name:
-            raise FabricError(
-                f"Conflicting pairing declaration: device {dev.name!r} is already paired with "
-                f"{existing_for_dev!r} and cannot also pair with {partner.name!r}",
-                hint="Each watch and phone may belong to at most one pairing in simbox.toml.",
-            )
-        existing_for_partner = assigned_partner.get(partner.name)
-        if existing_for_partner is not None and existing_for_partner != dev.name:
-            raise FabricError(
-                f"Conflicting pairing declaration: device {partner.name!r} is already paired with "
-                f"{existing_for_partner!r} and cannot also pair with {dev.name!r}",
-                hint="Each watch and phone may belong to at most one pairing in simbox.toml.",
-            )
-
-        pair_key = frozenset((dev.name, partner.name))
-        if pair_key in emitted_pairs:
+        for one, other in ((dev, partner), (partner, dev)):
+            existing = assigned_partner.get(one.name)
+            if existing is not None and existing != other.name:
+                raise FabricError(
+                    f"Conflicting pairing declaration: device {one.name!r} is already paired with "
+                    f"{existing!r} and cannot also pair with {other.name!r}",
+                    hint="Each watch and phone may belong to at most one pairing in simbox.toml.",
+                )
+        if dev.name in assigned_partner:
             continue
-        emitted_pairs.add(pair_key)
         assigned_partner[dev.name] = partner.name
         assigned_partner[partner.name] = dev.name
 
@@ -827,32 +800,23 @@ def _ensure_unique_route_provenance(
     seen_payloads: set[str],
 ) -> RouteDecision:
     """Guarantee distinct fixed provenance records across devices in one topology plan."""
+
+    def serialize(prov: ProvenanceRecord) -> str:
+        return json.dumps(prov.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
     prov = decision.provenance
-    serialized = json.dumps(prov.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
-    if serialized not in seen_payloads:
-        seen_payloads.add(serialized)
-        return decision
-
-    recorded_at = prov.recorded_at
-    if recorded_at:
+    payload = serialize(prov)
+    if payload in seen_payloads and prov.recorded_at:
         try:
-            dt = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
+            recorded_at = datetime.fromisoformat(prov.recorded_at.replace("Z", "+00:00"))
         except ValueError:
-            dt = None
-        if dt is not None:
-            while serialized in seen_payloads:
-                dt = dt + timedelta(microseconds=1)
-                prov = replace(
-                    prov,
-                    recorded_at=dt.isoformat().replace("+00:00", "Z"),
-                )
-                serialized = json.dumps(
-                    prov.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
-                )
-            seen_payloads.add(serialized)
-            return replace(decision, provenance=prov)
-
-    seen_payloads.add(serialized)
+            return decision
+        while payload in seen_payloads:
+            recorded_at += timedelta(microseconds=1)
+            prov = replace(prov, recorded_at=recorded_at.isoformat().replace("+00:00", "Z"))
+            payload = serialize(prov)
+        decision = replace(decision, provenance=prov)
+    seen_payloads.add(payload)
     return decision
 
 
@@ -1083,12 +1047,9 @@ def _plan_topology(
     routes: list[RouteDecision] = []
 
     if action == "up":
-        validated_pairs = _resolve_validated_pairs(clean_spec)
-        pair_info_by_device: dict[str, tuple[DeviceSpec, DeviceSpec, str]] = {}
-        for watch_dev, phone_dev in validated_pairs:
-            pair_info_by_device[watch_dev.name] = (watch_dev, phone_dev, phone_dev.name)
-            pair_info_by_device[phone_dev.name] = (watch_dev, phone_dev, watch_dev.name)
-
+        pair_by_device = {
+            member.name: pair for pair in _resolve_validated_pairs(clean_spec) for member in pair
+        }
         pair_node_by_device: dict[str, tuple[int, NodeCapabilityManifest]] = {}
         routed_by_device: dict[str, RouteDecision] = {}
         seen_provenance_payloads: set[str] = set()
@@ -1105,9 +1066,9 @@ def _plan_topology(
                     req,
                     exclude_nodes=tuple(dict.fromkeys((*req.exclude_nodes, *kvm_excluded))),
                 )
-            pair_info = pair_info_by_device.get(dev.name)
-            if pair_info is not None:
-                watch_dev, phone_dev, partner_name = pair_info
+            pair = pair_by_device.get(dev.name)
+            if pair is not None:
+                watch_dev, phone_dev = pair
                 chosen = pair_node_by_device.get(dev.name)
                 if chosen is None:
                     chosen = _select_common_node_for_pair(
@@ -1131,7 +1092,7 @@ def _plan_topology(
                     winner_node=winner_node,
                     req=req,
                     partner_req=_route_requirements_for_device(partner_dev),
-                    partner_name=partner_name,
+                    partner_name=partner_dev.name,
                     registry=clean_registry,
                 )
             else:
@@ -1197,64 +1158,34 @@ def _plan_topology(
                 if fallback is None:
                     raise
                 node_id, backend = fallback
+                suffix = " (fallback)"
                 warnings.append(
                     sanitize_warning(
                         f"No ready node matched {dev.name!r} during teardown; "
                         f"falling back to {node_id} ({backend.value})."
                     )
                 )
-                if backend is BackendKind.PHYSICAL_IOS:
-                    actions.append(
-                        TopologyAction(
-                            device_name=dev.name,
-                            action="noop",
-                            node_id=node_id,
-                            backend=backend,
-                            reason=_sanitize_reason(
-                                f"Release topology ownership of externally managed physical iOS "
-                                f"device {dev.name} on {node_id} without powering it off (fallback)"
-                            ),
-                        )
-                    )
-                else:
-                    actions.append(
-                        TopologyAction(
-                            device_name=dev.name,
-                            action="stop",
-                            node_id=node_id,
-                            backend=backend,
-                            reason=_sanitize_reason(f"Stop {dev.name} on {node_id} (fallback)"),
-                        )
-                    )
-                continue
-
-            routes.append(decision)
-            if decision.selected_node.backend is BackendKind.PHYSICAL_IOS:
-                actions.append(
-                    TopologyAction(
-                        device_name=dev.name,
-                        action="noop",
-                        node_id=decision.selected_node.node_id,
-                        backend=decision.selected_node.backend,
-                        reason=_sanitize_reason(
-                            f"Release topology ownership of externally managed physical iOS "
-                            f"device {dev.name} on {decision.selected_node.node_id} "
-                            "without powering it off"
-                        ),
-                    )
-                )
             else:
-                actions.append(
-                    TopologyAction(
-                        device_name=dev.name,
-                        action="stop",
-                        node_id=decision.selected_node.node_id,
-                        backend=decision.selected_node.backend,
-                        reason=_sanitize_reason(
-                            f"Stop {dev.name} on {decision.selected_node.node_id}"
-                        ),
-                    )
+                routes.append(decision)
+                node_id = decision.selected_node.node_id
+                backend = decision.selected_node.backend
+                suffix = ""
+            release_only = backend is BackendKind.PHYSICAL_IOS
+            reason = (
+                f"Release topology ownership of externally managed physical iOS "
+                f"device {dev.name} on {node_id} without powering it off"
+                if release_only
+                else f"Stop {dev.name} on {node_id}"
+            )
+            actions.append(
+                TopologyAction(
+                    device_name=dev.name,
+                    action="noop" if release_only else "stop",
+                    node_id=node_id,
+                    backend=backend,
+                    reason=_sanitize_reason(reason + suffix),
                 )
+            )
 
     return TopologyPlan(
         project_name=clean_spec.project_name,
