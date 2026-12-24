@@ -66,8 +66,9 @@ def main() -> int:
     lines = [f"This pull request adds {total} lines of product code. The limit is {LIMIT}."]
     failed = total > LIMIT
     if failed:
-        # Text from the pull request must not start a line: the runner obeys lines like "::error::".
-        lines += [f"{n:6} {path!r}" for path, n in sorted(added.items(), key=lambda item: -item[1])]
+        # The runner obeys "::error::" at the start of a line and "##[error]" anywhere in it.
+        names = sorted(added, key=lambda path: -added[path])
+        lines += [f"{added[path]:6} {repr(path).replace('#', '?')}" for path in names]
         if has_exception(event["pull_request"]["body"] or ""):
             lines.append("Allowed: its description gives a size exception.")
             failed = False

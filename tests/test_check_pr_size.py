@@ -101,7 +101,8 @@ def test_an_exception_needs_a_reason(repo: Path, body: str, code: int) -> None:
 
 
 def test_text_from_the_pull_request_cannot_give_the_runner_commands(repo: Path) -> None:
-    write(repo, "src/a\n::warning::name.py", 501)
+    write(repo, "src/a\n::warning::name###[warning].py", 501)
     result = check(repo, "## Size exception\nWhy.\n::warning::reason")
     assert result.returncode == 0, result.stdout + result.stderr
     assert not [line for line in result.stdout.splitlines() if line.lstrip().startswith("::")]
+    assert "##[" not in result.stdout
