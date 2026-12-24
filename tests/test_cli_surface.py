@@ -30,7 +30,7 @@ def _argument(action: argparse.Action) -> str:
         "nargs": action.nargs,
         "const": repr(action.const),
         "default": repr(action.default),
-        "type": getattr(action.type, "__name__", None),
+        "type": action.type and getattr(action.type, "__name__", type(action.type).__name__),
         "metavar": action.metavar,
         "required": action.required,
         "help": action.help,
@@ -45,6 +45,8 @@ def _argument(action: argparse.Action) -> str:
 
 def _settings(parser: argparse.ArgumentParser) -> dict[str, Any]:
     return {
+        "class": type(parser).__name__,
+        "exits_on_error": parser.exit_on_error,
         "prog": parser.prog,
         "usage": parser.usage,
         "description": parser.description,
@@ -64,7 +66,7 @@ def _lines(parser: argparse.ArgumentParser, path: str) -> Iterator[str]:
     children: list[tuple[str, argparse.ArgumentParser]] = []
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
-            facts = {"dest": action.dest, "required": action.required, "help": action.help}
+            facts = {k: getattr(action, k) for k in ("dest", "required", "metavar", "help")}
             yield f"{path}: subcommands {json.dumps(facts)}"
             summaries = {choice.dest: choice.help for choice in action._choices_actions}
             for name, child in action.choices.items():
@@ -72,6 +74,10 @@ def _lines(parser: argparse.ArgumentParser, path: str) -> Iterator[str]:
                 children.append((f"{path} {name}", child))
         else:
             yield f"{path}: {_argument(action)}"
+    for section in parser._action_groups:
+        if (title := section.title) not in ("positional arguments", "options"):
+            members = [action.option_strings or action.dest for action in section._group_actions]
+            yield f"{path}: section {json.dumps([title, section.description, members])}"
     for group in parser._mutually_exclusive_groups:
         names = [action.option_strings or [action.dest] for action in group._group_actions]
         yield f"{path}: only one of {json.dumps(names)} required={group.required}"
