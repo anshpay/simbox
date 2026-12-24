@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -167,10 +167,6 @@ _CALLSTACK_APPLE_PLATFORMS: frozenset[str] = frozenset(
     {"ios", "ipados", "watchos", "tvos", "visionos", "xros"}
 )
 
-VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"dev", "build", "test", "setup", "sdk", "version", "release", "sign", "deploy"}
-)
-
 _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
     "dev": StepKind.BUILD,
     "build": StepKind.BUILD,
@@ -182,6 +178,8 @@ _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
     "release": StepKind.RELEASE,
     "deploy": StepKind.RELEASE,
 }
+
+VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(_XTOOL_SUBCOMMAND_STEPS)
 
 _SEMVER_RE = re.compile(
     r"(?<![\w.])v?([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?(?![\w.]|\.[0-9])"
@@ -253,28 +251,36 @@ def _validate_safe_arg(value: object, label: str, *, max_len: int = 512) -> str:
     return value
 
 
-def _discover_nodes_for_interop(
+def _interop_candidates(
     paths: SimboxPaths,
     *,
-    spec: SimboxProjectSpec | None = None,
-    remote_client: RemoteMeshClient | None = None,
-    registry: DriverRegistry | None = None,
-    executors: Mapping[str, tuple[NodeCapabilityManifest, SimboxDriver]] | None = None,
-    nodes: Sequence[NodeCapabilityManifest] | None = None,
-) -> tuple[dict[str, SimboxDriver], list[NodeCapabilityManifest]]:
-    if executors is not None:
-        executor_map: dict[str, SimboxDriver] = {nid: drv for nid, (_, drv) in executors.items()}
-        raw_manifests = list(nodes) if nodes is not None else [m for m, _ in executors.values()]
-        return executor_map, apply_spec_policies_to_manifests(spec, raw_manifests)
-    executor_map, discovered = discover_fabric_executors(
-        paths,
-        registry=registry,
-        remote_client=remote_client,
-        spec=spec,
+    spec: SimboxProjectSpec | None,
+    policy: PolicyConfig | None,
+    remote_client: RemoteMeshClient | None,
+    registry: DriverRegistry | None,
+    executors: Mapping[str, tuple[NodeCapabilityManifest, SimboxDriver]] | None,
+    nodes: Sequence[NodeCapabilityManifest] | None,
+    target_node_id: str | None,
+) -> tuple[PolicyRouter, dict[str, SimboxDriver], list[NodeCapabilityManifest]]:
+    router = PolicyRouter(
+        policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    if nodes is not None:
-        return executor_map, apply_spec_policies_to_manifests(spec, nodes)
-    return executor_map, discovered
+    if executors is not None:
+        drivers = {nid: drv for nid, (_, drv) in executors.items()}
+        raw = list(nodes) if nodes is not None else [m for m, _ in executors.values()]
+        manifests = apply_spec_policies_to_manifests(spec, raw)
+    else:
+        drivers, manifests = discover_fabric_executors(
+            paths, registry=registry, remote_client=remote_client, spec=spec
+        )
+        if nodes is not None:
+            manifests = apply_spec_policies_to_manifests(spec, nodes)
+    if target_node_id is not None:
+        target = validate_fabric_slug(target_node_id, "target_node_id")
+        manifests = [m for m in manifests if m.node_id == target]
+        if not manifests:
+            raise FabricError(f"Target node {target!r} not found among fabric nodes")
+    return router, drivers, manifests
 
 
 # ---------------------------------------------------------------------------
@@ -357,35 +363,23 @@ def probe_interop_status(
         metadata=simlock_meta,
     )
 
-    ad_bin = shutil.which("agent-device")
-    ad_ver = _probe_tool_version(ad_bin) if ad_bin else None
-    tools["agent-device"] = InteropToolStatus(
-        tool="agent-device",
-        available=ad_bin is not None,
-        binary_path=ad_bin,
-        version=ad_ver,
-        fallback_available=True,
-        detail=(
-            f"agent-device CLI available at {ad_bin}"
-            if ad_bin
-            else "agent-device CLI not installed; session binding and dry-run argv builders work."
-        ),
-    )
-
-    maestro_bin = shutil.which("maestro")
-    maestro_ver = _probe_tool_version(maestro_bin) if maestro_bin else None
-    tools["maestro"] = InteropToolStatus(
-        tool="maestro",
-        available=maestro_bin is not None,
-        binary_path=maestro_bin,
-        version=maestro_ver,
-        fallback_available=True,
-        detail=(
-            f"Maestro CLI available at {maestro_bin}"
-            if maestro_bin
-            else "Maestro CLI not installed; stdlib flow validator & native subset runner active."
-        ),
-    )
+    for tool, label, fallback in (
+        ("agent-device", "agent-device", "session binding and dry-run argv builders work."),
+        ("maestro", "Maestro", "stdlib flow validator & native subset runner active."),
+    ):
+        binary = shutil.which(tool)
+        tools[tool] = InteropToolStatus(
+            tool=tool,
+            available=binary is not None,
+            binary_path=binary,
+            version=_probe_tool_version(binary) if binary else None,
+            fallback_available=True,
+            detail=(
+                f"{label} CLI available at {binary}"
+                if binary
+                else f"{label} CLI not installed; {fallback}"
+            ),
+        )
 
     xt = probe_xtool_status(paths, env_overrides=env_overrides)
     tools["xtool"] = InteropToolStatus(
@@ -3980,26 +3974,18 @@ def bind_agent_device_session(
                 preset = dspec.preset
                 break
 
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
     decision = router.select_node(
-        route_manifests,
+        manifests,
         RouteRequirements(step=StepKind.DEV_RUN, platform=clean_plat),
     )
     selected = decision.selected_node
@@ -4041,19 +4027,7 @@ def bind_agent_device_session(
         ),
     )
     suggested = build_agent_device_command("status", binding=binding)
-    return AgentDeviceBinding(
-        device_name=binding.device_name,
-        node_id=binding.node_id,
-        backend=binding.backend,
-        platform=binding.platform,
-        preset=binding.preset,
-        udid=binding.udid,
-        transport=binding.transport,
-        binary_path=binding.binary_path,
-        available=binding.available,
-        suggested_open_argv=suggested,
-        detail=binding.detail,
-    )
+    return replace(binding, suggested_open_argv=suggested)
 
 
 def run_agent_device_command(
@@ -4068,16 +4042,14 @@ def run_agent_device_command(
     """Execute (or dry-run) an allowlisted ``agent-device`` command against a resolved binding."""
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
     argv = build_agent_device_command(action, binding=binding, app=app, args=args)
+    report = partial(AgentDeviceExecResult, action=action, argv=argv, binding=binding)
     if dry_run:
-        return AgentDeviceExecResult(
+        return report(
             ok=True,
-            action=action,
-            argv=argv,
             exit_code=None,
             stdout="",
             stderr="",
             dry_run=True,
-            binding=binding,
             detail=f"Dry-run prepared agent-device command: {' '.join(argv)}",
         )
     if binding.transport != "local":
@@ -4093,15 +4065,12 @@ def run_agent_device_command(
         )
     proc = run_argv(argv, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
     ok = proc.returncode == 0
-    return AgentDeviceExecResult(
+    return report(
         ok=ok,
-        action=action,
-        argv=argv,
         exit_code=proc.returncode,
         stdout=sanitize_detail(proc.stdout),
         stderr=sanitize_detail(proc.stderr),
         dry_run=False,
-        binding=binding,
         detail=(
             f"agent-device {action} succeeded."
             if ok
@@ -5335,26 +5304,18 @@ def run_maestro_flow(
         else (paths.home / "interop" / "maestro-screenshots")
     )
 
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
     decision = router.select_node(
-        route_manifests,
+        manifests,
         RouteRequirements(step=StepKind.TEST, platform=validate_fabric_slug(platform, "platform")),
     )
     selected = decision.selected_node
@@ -5569,7 +5530,6 @@ def probe_xtool_status(
     env_overrides: Mapping[str, str] | None = None,
 ) -> XtoolProbe:
     """Probe ``xtool`` version (detecting 2.0+), Swift toolchain, and XCTest platform files."""
-    _ = paths
     xtool_bin = shutil.which("xtool")
     raw_ver = _probe_tool_version(xtool_bin) if xtool_bin else None
     semver = _parse_semver(raw_ver)
@@ -5581,16 +5541,15 @@ def probe_xtool_status(
     swift_str = str(swift_path_obj) if swift_path_obj is not None else shutil.which("swift")
 
     xctest = probe_xctest_platform(env_overrides)
-    detail_parts: list[str] = []
-    if xtool_bin:
-        ver_label = raw_ver or "unknown version"
-        detail_parts.append(f"xtool found ({ver_label})")
-        if is_v2:
-            detail_parts.append("v2+ supported")
-    else:
-        detail_parts.append("xtool not installed on PATH")
-    detail_parts.append("swift ready" if swift_str else "swift missing")
-    detail_parts.append(
+    details = [
+        f"xtool found ({raw_ver or 'unknown version'})"
+        if xtool_bin
+        else "xtool not installed on PATH"
+    ]
+    if is_v2:
+        details.append("v2+ supported")
+    details.append("swift ready" if swift_str else "swift missing")
+    details.append(
         "XCTest platform ready" if xctest.available else "XCTest platform not configured"
     )
     return XtoolProbe(
@@ -5603,7 +5562,7 @@ def probe_xtool_status(
         swift_path=swift_str,
         xctest_platform_available=xctest.available,
         xctest_platform_dir=str(xctest.platform_dir) if xctest.platform_dir is not None else None,
-        detail="; ".join(detail_parts) + ".",
+        detail="; ".join(details) + ".",
     )
 
 
@@ -5615,33 +5574,30 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
     if not root.is_dir():
         raise FabricError(f"Workspace directory does not exist: {root}")
 
-    config_path: Path | None = None
-    for name in ("xtool.yml", "xtool.yaml"):
-        cand = root / name
-        if os.path.lexists(cand):
-            if cand.is_symlink():
-                raise FabricError(f"Refusing to read symlink config: {cand}")
-            if cand.is_file():
-                config_path = cand
-                break
+    def find_file(label: str, *names: str) -> Path | None:
+        for name in names:
+            path = root / name
+            if os.path.lexists(path):
+                if path.is_symlink():
+                    raise FabricError(f"Refusing to read symlink {label}: {path}")
+                if path.is_file():
+                    return path
+        return None
 
-    pkg_path = root / "Package.swift"
-    has_pkg = False
-    if os.path.lexists(pkg_path):
-        if pkg_path.is_symlink():
-            raise FabricError(f"Refusing to read symlink Package.swift: {pkg_path}")
-        has_pkg = pkg_path.is_file()
+    def read(path: Path) -> str:
+        return read_bounded_regular_bytes(path, MAX_XTOOL_CONFIG_BYTES).decode(
+            "utf-8", errors="replace"
+        )
 
+    config_path = find_file("config", "xtool.yml", "xtool.yaml")
+    pkg_path = find_file("Package.swift", "Package.swift")
     product_name: str | None = None
     bundle_id: str | None = None
     deployment_target: str | None = None
     warnings: list[str] = []
 
     if config_path is not None:
-        raw_cfg = read_bounded_regular_bytes(config_path, MAX_XTOOL_CONFIG_BYTES).decode(
-            "utf-8", errors="replace"
-        )
-        for line in raw_cfg.splitlines():
+        for line in read(config_path).splitlines():
             clean = _strip_yaml_comment(line).strip()
             match = _YAML_KEY_RE.match(clean)
             if match is None:
@@ -5655,20 +5611,16 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
             elif key in ("deploymentTarget", "deployment_target", "iosVersion") and val:
                 deployment_target = sanitize_detail(val)[:64]
 
-    if has_pkg:
-        raw_pkg = read_bounded_regular_bytes(pkg_path, MAX_XTOOL_CONFIG_BYTES).decode(
-            "utf-8", errors="replace"
-        )
+    if pkg_path is not None:
+        raw_pkg = read(pkg_path)
         if product_name is None:
             m = _SWIFT_PKG_NAME_STRICT_RE.search(raw_pkg)
             if m is not None:
                 product_name = sanitize_detail(m.group(1))[:128]
 
-    if config_path is not None and has_pkg:
-        fmt = "xtool-swiftpm"
-    elif config_path is not None:
-        fmt = "xtool-only"
-    elif has_pkg:
+    if config_path is not None:
+        fmt = "xtool-swiftpm" if pkg_path is not None else "xtool-only"
+    elif pkg_path is not None:
         fmt = "swiftpm-only"
         warnings.append("Found Package.swift without xtool.yml; run 'xtool dev' or add xtool.yml.")
     else:
@@ -5678,7 +5630,7 @@ def inspect_xtool_workspace(workspace_dir: Path | str) -> XtoolWorkspace:
     return XtoolWorkspace(
         root=str(root),
         config_path=str(config_path) if config_path is not None else None,
-        package_swift_path=str(pkg_path) if has_pkg else None,
+        package_swift_path=str(pkg_path) if pkg_path is not None else None,
         product_name=product_name,
         bundle_id=bundle_id,
         deployment_target=deployment_target,
@@ -5721,25 +5673,17 @@ def run_xtool_command(
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
 
     step = _XTOOL_SUBCOMMAND_STEPS[subcommand]
-    router = PolicyRouter(
-        policy if policy is not None else (spec.policy if spec is not None else None)
-    )
-    executor_map, manifests = _discover_nodes_for_interop(
+    router, executor_map, manifests = _interop_candidates(
         paths,
         spec=spec,
+        policy=policy,
         remote_client=remote_client,
         registry=registry,
         executors=executors,
         nodes=nodes,
+        target_node_id=target_node_id,
     )
-    route_manifests = manifests
-    if target_node_id is not None:
-        clean_target = validate_fabric_slug(target_node_id, "target_node_id")
-        route_manifests = [m for m in manifests if m.node_id == clean_target]
-        if not route_manifests:
-            raise FabricError(f"Target node {clean_target!r} not found among fabric nodes")
-
-    decision = router.select_node(route_manifests, RouteRequirements(step=step))
+    decision = router.select_node(manifests, RouteRequirements(step=step))
     selected = decision.selected_node
     if selected is None:
         raise FabricError(f"No policy-compliant node available for xtool {subcommand!r}")
@@ -5750,17 +5694,20 @@ def run_xtool_command(
     xtool_bin = os.path.abspath(raw_xtool_bin) if raw_xtool_bin is not None else None
     xtool_arg = "--version" if subcommand == "version" else subcommand
     argv = (xtool_bin or "xtool", xtool_arg, *clean_extra)
+    report = partial(
+        XtoolRunResult,
+        subcommand=subcommand,
+        step=step,
+        node_id=selected.node_id,
+        backend=selected.backend,
+        provenance=selected.provenance,
+        policy_rule=applied_rule,
+        argv=argv,
+    )
     if dry_run:
-        return XtoolRunResult(
+        return report(
             ok=True,
-            subcommand=subcommand,
-            step=step,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            provenance=selected.provenance,
-            policy_rule=applied_rule,
             dry_run=True,
-            argv=argv,
             exit_code=None,
             detail=(
                 f"Dry-run routed 'xtool {subcommand}' (step={step.value}) to "
@@ -5789,16 +5736,9 @@ def run_xtool_command(
             error_cls=FabricError,
         )
     except SubprocessError as exc:
-        return XtoolRunResult(
+        return report(
             ok=False,
-            subcommand=subcommand,
-            step=step,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            provenance=selected.provenance,
-            policy_rule=applied_rule,
             dry_run=False,
-            argv=argv,
             exit_code=exc.returncode,
             stdout=sanitize_detail(exc.stdout),
             stderr=sanitize_detail(exc.stderr),
@@ -5806,16 +5746,9 @@ def run_xtool_command(
         )
 
     ok = proc.returncode == 0
-    return XtoolRunResult(
+    return report(
         ok=ok,
-        subcommand=subcommand,
-        step=step,
-        node_id=selected.node_id,
-        backend=selected.backend,
-        provenance=selected.provenance,
-        policy_rule=applied_rule,
         dry_run=False,
-        argv=argv,
         exit_code=proc.returncode,
         stdout=sanitize_detail(proc.stdout),
         stderr=sanitize_detail(proc.stderr),
