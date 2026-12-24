@@ -475,7 +475,7 @@ def _open_part_file(
             os.ftruncate(fd, 0)
         elif not stat.S_ISREG(st.st_mode) or st.st_size != resume_at:
             raise EngineInstallError(f"Partial download file changed unexpectedly: {path}")
-        return os.fdopen(fd, "wb")
+        return os.fdopen(fd, "wb" if resume_at is None else "ab")
     except BaseException:
         os.close(fd)
         raise
@@ -581,7 +581,9 @@ def download_https_file(
             with out:
                 if total is None and resume:
                     new_validator = _extract_if_range_validator(resp)
-                    if new_validator is not None:
+                    if new_validator is None:
+                        _discard(part_meta_path)
+                    else:
                         _write_part_validator(part_meta_path, new_validator)
                 read_bounded_stream(
                     resp,
