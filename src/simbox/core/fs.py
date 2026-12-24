@@ -38,6 +38,17 @@ _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
 _DARWIN_RENAME_EXCL = 0x00000004
 
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_DIR_FLAGS = os.O_DIRECTORY | os.O_CLOEXEC
+_ANCHOR_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | _DIR_FLAGS
+_NO_HARDLINK_ERRNOS = frozenset(
+    {errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV, errno.EMLINK}
+)
+
+
+def _file_id(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
 
 def fsync_dir(directory: Path) -> None:
     """Fsync a directory for rename/unlink crash durability where the filesystem allows it."""
@@ -47,10 +58,8 @@ def fsync_dir(directory: Path) -> None:
 
 def fsync_dir_strict(directory: Path, *, follow_symlinks: bool = True) -> None:
     """Strictly fsync a directory fd, propagating open or sync OSErrors."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    if not follow_symlinks:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-    dir_fd = os.open(directory, flags)
+    flags = os.O_RDONLY | _DIR_FLAGS
+    dir_fd = os.open(directory, flags if follow_symlinks else flags | os.O_NOFOLLOW)
     try:
         os.fsync(dir_fd)
     finally:
@@ -111,12 +120,9 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -
     """Atomically write raw bytes via a same-directory temp file and os.replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    effective_mode = mode
-    if effective_mode is None:
-        try:
-            effective_mode = stat.S_IMODE(target.stat().st_mode)
-        except FileNotFoundError:
-            effective_mode = None
+    if mode is None:
+        with contextlib.suppress(FileNotFoundError):
+            mode = stat.S_IMODE(target.stat().st_mode)
 
     tmp_path: Path | None = None
     try:
@@ -131,8 +137,8 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        if effective_mode is not None:
-            os.chmod(tmp_path, effective_mode)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, target)
         tmp_path = None
         fsync_dir(target.parent)
@@ -203,32 +209,31 @@ def remove_tree_writable(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def try_atomic_dir_exchange(path_a: Path, path_b: Path) -> bool:
-    """Atomically exchange two paths via Linux glibc renameat2(RENAME_EXCHANGE) if available."""
+def _rename_with_flag(src: Path, dst: Path, flag: int) -> int | None:
+    """Rename through the C library; return its errno (0 when done), or None if it cannot."""
     import ctypes
 
+    args: tuple[Any, ...]
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
+        if sys.platform == "darwin":
+            rename = ctypes.CDLL("libSystem.B.dylib", use_errno=True).renamex_np
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            args = (os.fsencode(src), os.fsencode(dst), flag)
+        else:
+            rename = ctypes.CDLL(None, use_errno=True).renameat2
+            at_path: list[Any] = [ctypes.c_int, ctypes.c_char_p]
+            rename.argtypes = [*at_path, *at_path, ctypes.c_uint]
+            args = (_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), flag)
     except (OSError, AttributeError):
-        return False
+        return None
+    rename.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    return 0 if rename(*args) == 0 else ctypes.get_errno()
 
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    rc = renameat2(
-        _AT_FDCWD,
-        os.fsencode(path_a),
-        _AT_FDCWD,
-        os.fsencode(path_b),
-        _RENAME_EXCHANGE,
-    )
-    return rc == 0
+
+def try_atomic_dir_exchange(path_a: Path, path_b: Path) -> bool:
+    """Atomically exchange two paths via Linux glibc renameat2(RENAME_EXCHANGE) if available."""
+    return sys.platform != "darwin" and _rename_with_flag(path_a, path_b, _RENAME_EXCHANGE) == 0
 
 
 def try_rename_noreplace(src: Path, dst: Path) -> bool | None:
@@ -239,69 +244,15 @@ def try_rename_noreplace(src: Path, dst: Path) -> bool | None:
     or ``None`` if atomic no-replace rename is unavailable on this host/filesystem.
     Re-raises ``OSError`` for any other rename failure.
     """
-    if sys.platform == "darwin":
-        import ctypes
-
-        try:
-            libsystem = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
-            renamex_np = libsystem.renamex_np
-        except (OSError, AttributeError):
-            return None
-
-        renamex_np.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        renamex_np.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = renamex_np(
-            os.fsencode(src),
-            os.fsencode(dst),
-            _DARWIN_RENAME_EXCL,
-        )
-        if rc == 0:
-            return True
-        err = ctypes.get_errno()
-        if err in (errno.EEXIST, errno.ENOTEMPTY):
-            return False
-        if err in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
-            return None
-        raise OSError(err, os.strerror(err), str(src), None, str(dst))
-
-    if sys.platform != "linux":
+    if sys.platform not in {"darwin", "linux"}:
         return None
-
-    import ctypes
-
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-    except (OSError, AttributeError):
-        return None
-
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    rc = renameat2(
-        _AT_FDCWD,
-        os.fsencode(src),
-        _AT_FDCWD,
-        os.fsencode(dst),
-        _RENAME_NOREPLACE,
-    )
-    if rc == 0:
+    flag = _DARWIN_RENAME_EXCL if sys.platform == "darwin" else _RENAME_NOREPLACE
+    err = _rename_with_flag(src, dst, flag)
+    if err == 0:
         return True
-    err = ctypes.get_errno()
     if err in (errno.EEXIST, errno.ENOTEMPTY):
         return False
-    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+    if err in (None, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
         return None
     raise OSError(err, os.strerror(err), str(src), None, str(dst))
 
@@ -320,9 +271,7 @@ def read_bounded_regular_bytes_with_mode(
     Refusals surface as ``OSError``: ``EINVAL`` for a non-regular file, ``EFBIG`` above the limit,
     ``ELOOP`` for a symlink. A disk fault that reports ``EINVAL`` or ``EFBIG`` becomes ``EIO``.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if not follow_symlinks:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow_symlinks else os.O_NOFOLLOW)
     fd = -1
     data = b""
     try:
@@ -367,11 +316,9 @@ def ensure_free_disk_space(
         probe = probe.parent
     usage = shutil.disk_usage(probe)
     if usage.free < min_bytes:
-        free_gib = usage.free / (1024**3)
-        need_gib = min_bytes / (1024**3)
         raise DiskSpaceError(
-            f"Insufficient free disk space at {probe}: {free_gib:.2f} GiB free, "
-            f"need at least {need_gib:.2f} GiB",
+            f"Insufficient free disk space at {probe}: {usage.free / 1024**3:.2f} GiB free, "
+            f"need at least {min_bytes / 1024**3:.2f} GiB",
             path=probe,
             required_bytes=min_bytes,
             available_bytes=usage.free,
@@ -434,10 +381,8 @@ def open_dir_anchored(
     canonical = target_dir.resolve() if resolve else target_dir
     if not canonical.is_absolute():
         raise OSError(f"Expected absolute directory path, got {canonical}")
-    base_flag = getattr(os, "O_PATH", os.O_RDONLY)
-    root_flags = base_flag | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    step_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
-    cur_fd = os.open("/", root_flags)
+    step_flags = _ANCHOR_FLAGS | os.O_NOFOLLOW
+    cur_fd = os.open("/", _ANCHOR_FLAGS)
     next_fd = -1
     try:
         for part in canonical.parts[1:]:
@@ -455,12 +400,9 @@ def open_dir_anchored(
             os.close(prev_fd)
         return cur_fd
     except BaseException:
-        if next_fd >= 0:
+        for fd in {next_fd, cur_fd} - {-1}:
             with contextlib.suppress(OSError):
-                os.close(next_fd)
-        if cur_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(cur_fd)
+                os.close(fd)
         raise
 
 
@@ -473,14 +415,8 @@ def backup_regular_file_in_dir(
     max_bytes: int = MAX_PNG_FILE_BYTES,
 ) -> tuple[int, int] | None:
     """Preserve an existing regular file at out_name into backup_name without moving out_name."""
-    open_ro_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     try:
-        src_fd = os.open(out_name, open_ro_flags, dir_fd=dir_fd)
+        src_fd = os.open(out_name, _READ_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -488,100 +424,61 @@ def backup_regular_file_in_dir(
             raise OSError(errno.ELOOP, f"Refusing to overwrite symlink: {out_name}") from exc
         raise
 
-    def _pop_recorded_backup() -> None:
-        if created_backups and created_backups[-1] == backup_name:
-            created_backups.pop()
-
     try:
         st = os.fstat(src_fd)
         if stat.S_ISDIR(st.st_mode):
             raise IsADirectoryError(errno.EISDIR, f"Target is a directory: {out_name}")
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Target is not a regular file: {out_name}")
-        orig_id = (int(st.st_dev), int(st.st_ino))
+        orig_id = _file_id(st)
 
+        # Recorded first, so an interrupt cannot leave a backup nobody knows about.
         created_backups.append(backup_name)
-        linked = False
         try:
             os.link(
-                out_name,
-                backup_name,
-                src_dir_fd=dir_fd,
-                dst_dir_fd=dir_fd,
-                follow_symlinks=False,
+                out_name, backup_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False
             )
-            linked = True
         except FileExistsError:
-            _pop_recorded_backup()
+            created_backups.pop()
             raise
-        except OSError as link_exc:
-            if link_exc.errno not in {
-                errno.EPERM,
-                errno.EACCES,
-                errno.EOPNOTSUPP,
-                errno.ENOSYS,
-                errno.EXDEV,
-                errno.EMLINK,
-            }:
+        except OSError as exc:
+            if exc.errno not in _NO_HARDLINK_ERRNOS:
                 raise
-
-        if linked:
-            bak_st = os.lstat(backup_name, dir_fd=dir_fd)
-            if stat.S_ISREG(bak_st.st_mode) and (int(bak_st.st_dev), int(bak_st.st_ino)) == orig_id:
+        else:
+            backup_st = os.lstat(backup_name, dir_fd=dir_fd)
+            if stat.S_ISREG(backup_st.st_mode) and _file_id(backup_st) == orig_id:
                 return orig_id
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(backup_name, dir_fd=dir_fd)
             raise OSError(f"Target changed concurrently during screenshot commit: {out_name}")
 
         if st.st_size > max_bytes:
-            _pop_recorded_backup()
+            created_backups.pop()
             raise OSError(f"Existing file {out_name} exceeds backup size limit ({max_bytes} bytes)")
-        create_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         try:
-            bak_fd = os.open(backup_name, create_flags, 0o600, dir_fd=dir_fd)
+            backup_fd = os.open(backup_name, create_flags, 0o600, dir_fd=dir_fd)
         except FileExistsError:
-            _pop_recorded_backup()
+            created_backups.pop()
             raise
-        try:
+        with os.fdopen(backup_fd, "wb") as backup:
             copied = 0
-            while True:
-                chunk = os.read(src_fd, 65536)
-                if not chunk:
-                    break
+            while chunk := os.read(src_fd, 65536):
                 copied += len(chunk)
                 if copied > max_bytes:
                     raise OSError(
                         f"Existing file {out_name} grew past backup size limit ({max_bytes} bytes)"
                     )
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(bak_fd, view)
-                    if written <= 0:
-                        raise OSError(f"Short write creating screenshot backup {backup_name}")
-                    view = view[written:]
-            os.fchmod(bak_fd, stat.S_IMODE(st.st_mode))
-        finally:
-            os.close(bak_fd)
+                backup.write(chunk)
+            backup.flush()
+            os.fchmod(backup_fd, stat.S_IMODE(st.st_mode))
         return orig_id
     finally:
         os.close(src_fd)
 
 
-class _DirMutex:
-    __slots__ = ("__weakref__", "lock")
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-
-
 _SCREENSHOT_DIR_LOCKS_GUARD = threading.Lock()
-_SCREENSHOT_DIR_LOCKS: weakref.WeakValueDictionary[tuple[int, int], _DirMutex] = (
+_SCREENSHOT_DIR_LOCKS: weakref.WeakValueDictionary[tuple[int, int], threading.Lock] = (
     weakref.WeakValueDictionary()
 )
 
@@ -590,24 +487,18 @@ _SCREENSHOT_DIR_LOCKS: weakref.WeakValueDictionary[tuple[int, int], _DirMutex] =
 def screenshot_dir_lock(dir_fd: int) -> Iterator[None]:
     """Serialize screenshot publication & rollback directly on dir_fd's directory inode."""
     try:
-        dir_st = os.fstat(dir_fd)
+        key = _file_id(os.fstat(dir_fd))
     except OSError as exc:
         raise IphoneBridgeError(f"Failed to inspect screenshot output directory: {exc}") from exc
-    key = (int(dir_st.st_dev), int(dir_st.st_ino))
     with _SCREENSHOT_DIR_LOCKS_GUARD:
-        mutex = _SCREENSHOT_DIR_LOCKS.get(key)
-        if mutex is None:
-            mutex = _DirMutex()
-            _SCREENSHOT_DIR_LOCKS[key] = mutex
+        mutex = _SCREENSHOT_DIR_LOCKS.setdefault(key, threading.Lock())
 
-    with mutex.lock:
+    with mutex:
         lock_fd = -1
         try:
-            open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
-                lock_fd = os.open(".", open_flags, dir_fd=dir_fd)
-                lock_st = os.fstat(lock_fd)
-                if (int(lock_st.st_dev), int(lock_st.st_ino)) != key:
+                lock_fd = os.open(".", os.O_RDONLY | _DIR_FLAGS, dir_fd=dir_fd)
+                if _file_id(os.fstat(lock_fd)) != key:
                     raise OSError("Opened directory lock descriptor does not match target inode")
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
             except OSError as exc:
@@ -620,6 +511,17 @@ def screenshot_dir_lock(dir_fd: int) -> Iterator[None]:
 
 
 @contextlib.contextmanager
+def _warn_unless_gone(log: logging.Logger, message: str, path: Path) -> Iterator[None]:
+    """Log a cleanup failure instead of raising it; a file that is already gone is fine."""
+    try:
+        yield
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning(message, path, exc)
+
+
+@contextlib.contextmanager
 def private_staging_dir(
     dir_fd: int,
     parent_path: Path,
@@ -629,94 +531,66 @@ def private_staging_dir(
     """Create and anchor a private 0o700 staging directory inside dir_fd."""
     active_logger = log if log is not None else logger
     stage_dir_name = f".simbox-stage-{os.getpid()}-{secrets.token_hex(6)}"
-    stage_dir_created = False
+    stage_path = parent_path / stage_dir_name
+    ours = True
     stage_id: tuple[int, int] | None = None
     stage_fd = -1
     allocated_temps: list[str] = []
     uid = os.geteuid()
     try:
         try:
-            stage_dir_created = True
             os.mkdir(stage_dir_name, 0o700, dir_fd=dir_fd)
         except OSError as exc:
-            stage_dir_created = False
+            ours = False
             raise IphoneBridgeError(
                 f"Failed to create private screenshot staging directory: {exc}"
             ) from exc
 
         try:
-            stage_flags = (
-                getattr(os, "O_PATH", os.O_RDONLY)
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            stage_fd = os.open(stage_dir_name, stage_flags, dir_fd=dir_fd)
-            stage_st = os.fstat(stage_fd)
-            if not stat.S_ISDIR(stage_st.st_mode) or stage_st.st_uid != uid:
-                stage_dir_created = False
+            stage_fd = os.open(stage_dir_name, _ANCHOR_FLAGS | os.O_NOFOLLOW, dir_fd=dir_fd)
+            st = os.fstat(stage_fd)
+            if st.st_uid != uid:
+                ours = False
                 raise OSError(
                     f"Unsafe private staging directory {stage_dir_name} "
-                    f"(uid={stage_st.st_uid}, mode={oct(stage_st.st_mode)})"
+                    f"(uid={st.st_uid}, mode={oct(st.st_mode)})"
                 )
-            stage_id = (int(stage_st.st_dev), int(stage_st.st_ino))
-            if (stat.S_IMODE(stage_st.st_mode) & 0o777) != 0o700:
+            stage_id = _file_id(st)
+            if (stat.S_IMODE(st.st_mode) & 0o777) != 0o700:
                 raise OSError(
                     f"Unsafe private staging directory mode for {stage_dir_name}: "
-                    f"{oct(stat.S_IMODE(stage_st.st_mode))} (expected 0o700)"
+                    f"{oct(stat.S_IMODE(st.st_mode))} (expected 0o700)"
                 )
         except OSError as exc:
             raise IphoneBridgeError(
                 f"Failed to open private screenshot staging directory: {exc}"
             ) from exc
 
-        yield parent_path / stage_dir_name, stage_fd, allocated_temps
+        yield stage_path, stage_fd, allocated_temps
     finally:
         if stage_fd >= 0:
             try:
                 for tmp_name in allocated_temps:
-                    try:
+                    message = "Failed to remove temporary local screenshot %s: %s"
+                    with _warn_unless_gone(active_logger, message, stage_path / tmp_name):
                         os.unlink(tmp_name, dir_fd=stage_fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        active_logger.warning(
-                            "Failed to remove temporary local screenshot %s: %s",
-                            parent_path / stage_dir_name / tmp_name,
-                            exc,
-                        )
             finally:
                 with contextlib.suppress(OSError):
                     os.close(stage_fd)
-        if stage_dir_created:
-            cur_st: os.stat_result | None = None
-            try:
-                cur_st = os.lstat(stage_dir_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                cur_st = None
-            except OSError as exc:
-                active_logger.warning(
-                    "Failed to inspect private screenshot staging directory %s before removal: %s",
-                    parent_path / stage_dir_name,
-                    exc,
-                )
-                cur_st = None
+        if ours:
+            left: os.stat_result | None = None
+            message = "Failed to inspect private screenshot staging directory %s before removal: %s"
+            with _warn_unless_gone(active_logger, message, stage_path):
+                left = os.lstat(stage_dir_name, dir_fd=dir_fd)
             if (
-                cur_st is not None
-                and stat.S_ISDIR(cur_st.st_mode)
-                and cur_st.st_uid == uid
-                and (stage_id is None or (int(cur_st.st_dev), int(cur_st.st_ino)) == stage_id)
+                left is not None
+                and stat.S_ISDIR(left.st_mode)
+                and left.st_uid == uid
+                and stage_id in {None, _file_id(left)}
             ):
-                try:
+                message = "Failed to remove private screenshot staging directory %s: %s"
+                with _warn_unless_gone(active_logger, message, stage_path):
                     os.rmdir(stage_dir_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    active_logger.warning(
-                        "Failed to remove private screenshot staging directory %s: %s",
-                        parent_path / stage_dir_name,
-                        exc,
-                    )
 
 
 def verify_staged_identity(
@@ -731,50 +605,37 @@ def verify_staged_identity(
         raise IphoneBridgeError(
             f"Staged screenshot {tmp_name} is no longer accessible before publication: {exc}"
         ) from exc
-    cur_sig = (
-        int(cur_st.st_dev),
-        int(cur_st.st_ino),
-        int(cur_st.st_size),
-        int(cur_st.st_mtime_ns),
-        int(cur_st.st_ctime_ns),
-    )
+    cur_sig = (*_file_id(cur_st), cur_st.st_size, cur_st.st_mtime_ns, cur_st.st_ctime_ns)
     if not stat.S_ISREG(cur_st.st_mode) or cur_sig != expected_sig:
         raise IphoneBridgeError(
             f"Staged screenshot {tmp_name} changed after PNG validation; refusing to publish."
         )
-    return (expected_sig[0], expected_sig[1])
+    return _file_id(cur_st)
+
+
+def _anchored_dir_id(path: Path) -> tuple[int, int]:
+    """Identify the directory at ``path``, refusing any symlink on the way there."""
+    fd = open_dir_anchored(path, create=False, resolve=False)
+    try:
+        return _file_id(os.fstat(fd))
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def resolve_verified_backup_dir(dir_fd: int, resolved_parent: Path) -> Path | None:
     """Return a verified pathname for dir_fd (original or moved), or None if unverifiable."""
     try:
-        dir_st = os.fstat(dir_fd)
+        target_id = _file_id(os.fstat(dir_fd))
     except OSError:
         return None
-    target_id = (int(dir_st.st_dev), int(dir_st.st_ino))
-
-    def _matches_dir_fd(candidate: Path) -> bool:
-        check_fd = -1
-        try:
-            check_fd = open_dir_anchored(candidate, create=False, resolve=False)
-            check_st = os.fstat(check_fd)
-            return (int(check_st.st_dev), int(check_st.st_ino)) == target_id
-        except (OSError, RuntimeError):
-            return False
-        finally:
-            if check_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(check_fd)
-
-    if _matches_dir_fd(resolved_parent):
-        return resolved_parent
-
-    with contextlib.suppress(OSError):
-        raw_link = os.readlink(f"/proc/self/fd/{dir_fd}")
-        if raw_link.startswith("/") and not raw_link.endswith(" (deleted)"):
-            moved_path = Path(raw_link)
-            if _matches_dir_fd(moved_path):
-                return moved_path
+    with contextlib.suppress(OSError, RuntimeError):
+        if _anchored_dir_id(resolved_parent) == target_id:
+            return resolved_parent
+    with contextlib.suppress(OSError, RuntimeError):
+        moved = os.readlink(f"/proc/self/fd/{dir_fd}")
+        if not moved.endswith(" (deleted)") and _anchored_dir_id(Path(moved)) == target_id:
+            return Path(moved)
     return None
 
 
@@ -801,83 +662,50 @@ def rollback_screenshot_commits(
     """Roll back committed/in-flight screenshot renames while preserving concurrent writers."""
     active_logger = log if log is not None else logger
     preserved_backup_list: list[str] = []
+
+    def keep(backup: str, message: str, *args: object) -> None:
+        active_logger.warning(message, *args)
+        preserved_backup_names.add(backup)
+        preserved_backup_list.append(backup)
+
     for out_name, out_path, backup_name, orig_id, tmp_id, confirmed in reversed(commit_log):
         try:
             cur_st = os.lstat(out_name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            if backup_name is not None:
-                active_logger.warning(
-                    "Output %s missing during rollback; preserving backup %s",
-                    out_path,
-                    backup_name,
-                )
-                preserved_backup_names.add(backup_name)
-                preserved_backup_list.append(backup_name)
-            continue
-        except OSError as stat_exc:
-            if backup_name is not None:
-                active_logger.warning(
-                    "Failed to verify rollback state for %s (%s); preserving backup %s",
-                    out_path,
-                    stat_exc,
-                    backup_name,
-                )
-                preserved_backup_names.add(backup_name)
-                preserved_backup_list.append(backup_name)
+        except OSError as exc:
+            if backup_name is None:
+                if not isinstance(exc, FileNotFoundError):
+                    message = "Failed to verify rollback state for %s: %s"
+                    active_logger.warning(message, out_path, exc)
+            elif isinstance(exc, FileNotFoundError):
+                message = "Output %s missing during rollback; preserving backup %s"
+                keep(backup_name, message, out_path, backup_name)
             else:
-                active_logger.warning(
-                    "Failed to verify rollback state for %s: %s",
-                    out_path,
-                    stat_exc,
-                )
+                message = "Failed to verify rollback state for %s (%s); preserving backup %s"
+                keep(backup_name, message, out_path, exc, backup_name)
             continue
 
-        is_reg = stat.S_ISREG(cur_st.st_mode)
-        cur_id = (int(cur_st.st_dev), int(cur_st.st_ino))
-        if is_reg and cur_id == tmp_id:
-            if backup_name is not None:
-                try:
-                    os.replace(
-                        backup_name,
-                        out_name,
-                        src_dir_fd=dir_fd,
-                        dst_dir_fd=dir_fd,
-                    )
-                except OSError as restore_exc:
-                    active_logger.warning(
-                        "Failed to restore screenshot backup %s -> %s: %s",
-                        backup_name,
-                        out_path,
-                        restore_exc,
-                    )
-                    preserved_backup_names.add(backup_name)
-                    preserved_backup_list.append(backup_name)
-                else:
-                    preserved_backup_names.discard(backup_name)
-            else:
-                try:
+        cur_id = _file_id(cur_st) if stat.S_ISREG(cur_st.st_mode) else None
+        if cur_id is not None and cur_id == tmp_id:
+            if backup_name is None:
+                message = "Failed to roll back newly created screenshot %s: %s"
+                with _warn_unless_gone(active_logger, message, out_path):
                     os.unlink(out_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as unlink_exc:
-                    active_logger.warning(
-                        "Failed to roll back newly created screenshot %s: %s",
-                        out_path,
-                        unlink_exc,
-                    )
-        elif is_reg and not confirmed and orig_id is not None and cur_id == orig_id:
-            if backup_name is not None:
+                continue
+            try:
+                os.replace(backup_name, out_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError as exc:
+                message = "Failed to restore screenshot backup %s -> %s: %s"
+                keep(backup_name, message, backup_name, out_path, exc)
+            else:
                 preserved_backup_names.discard(backup_name)
-        else:
-            if backup_name is not None:
-                active_logger.warning(
-                    "Output %s changed concurrently; leaving current file untouched and "
-                    "preserving backup %s",
-                    out_path,
-                    backup_name,
-                )
-                preserved_backup_names.add(backup_name)
-                preserved_backup_list.append(backup_name)
+        elif cur_id is not None and not confirmed and cur_id == orig_id:
+            preserved_backup_names.discard(backup_name)
+        elif backup_name is not None:
+            message = (
+                "Output %s changed concurrently; leaving current file untouched and "
+                "preserving backup %s"
+            )
+            keep(backup_name, message, out_path, backup_name)
     if preserved_backup_list:
         verified_dir = resolve_verified_backup_dir(dir_fd, resolved_parent)
         preserved_locs = [
@@ -902,30 +730,25 @@ def verify_published_paths(
 ) -> None:
     """Verify caller-visible paths still resolve to dir_fd and each pre-rename published inode."""
     try:
-        dir_st = os.fstat(dir_fd)
+        dir_id = _file_id(os.fstat(dir_fd))
     except OSError as exc:
         raise IphoneBridgeError(
             f"Failed to verify published screenshot outputs in {parent_path}: {exc}"
         ) from exc
 
+    moved = (
+        f"Screenshot output directory {parent_path} moved or was replaced during "
+        "capture; refusing to return stale path(s)"
+    )
     check_dir_fd = -1
     try:
         try:
             check_dir_fd = open_dir_anchored(parent_path, create=False, resolve=False)
-            check_dir_st = os.fstat(check_dir_fd)
+            check_dir_id = _file_id(os.fstat(check_dir_fd))
         except (OSError, RuntimeError) as exc:
-            raise IphoneBridgeError(
-                f"Screenshot output directory {parent_path} moved or was replaced during "
-                f"capture; refusing to return stale path(s): {exc}"
-            ) from exc
-        if (int(check_dir_st.st_dev), int(check_dir_st.st_ino)) != (
-            int(dir_st.st_dev),
-            int(dir_st.st_ino),
-        ):
-            raise IphoneBridgeError(
-                f"Screenshot output directory {parent_path} moved or was replaced during "
-                "capture; refusing to return stale path(s)."
-            )
+            raise IphoneBridgeError(f"{moved}: {exc}") from exc
+        if check_dir_id != dir_id:
+            raise IphoneBridgeError(f"{moved}.")
         for out_name, out_path, expected_id in outputs:
             try:
                 cur_st = os.lstat(out_name, dir_fd=check_dir_fd)
@@ -933,10 +756,7 @@ def verify_published_paths(
                 raise IphoneBridgeError(
                     f"Published screenshot path {out_path} is no longer accessible: {exc}"
                 ) from exc
-            if (
-                not stat.S_ISREG(cur_st.st_mode)
-                or (int(cur_st.st_dev), int(cur_st.st_ino)) != expected_id
-            ):
+            if not stat.S_ISREG(cur_st.st_mode) or _file_id(cur_st) != expected_id:
                 raise IphoneBridgeError(
                     f"Published screenshot path {out_path} no longer identifies the saved PNG."
                 )

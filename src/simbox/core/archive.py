@@ -53,16 +53,16 @@ def verify_sha256(file_path: Path, expected_hex: str) -> str:
         )
     expected = expected_hex.lower()
     hasher = hashlib.sha256()
-    with Path(file_path).open("rb") as handle:
+    with file_path.open("rb") as handle:
         while chunk := handle.read(SHA256_CHUNK_SIZE):
             hasher.update(chunk)
-    actual = hasher.hexdigest().lower()
+    actual = hasher.hexdigest()
     if not hmac.compare_digest(actual, expected):
         raise ChecksumMismatchError(
             f"SHA-256 mismatch for {file_path.name}: expected {expected}, got {actual}",
             expected=expected,
             actual=actual,
-            path=Path(file_path),
+            path=file_path,
             hint="Re-download the release archive or check upstream SHA256SUMS.",
         )
     return actual
@@ -78,8 +78,6 @@ def _validate_archive_member_path(name: str, *, label: str) -> PurePosixPath:
     if name.startswith("/"):
         raise UnsafeArchiveError(f"Archive {label} uses an absolute path: {name!r}")
     posix = PurePosixPath(name)
-    if posix.is_absolute():
-        raise UnsafeArchiveError(f"Archive {label} is absolute: {name!r}")
     if ".." in posix.parts:
         raise UnsafeArchiveError(f"Archive {label} contains parent traversal '..': {name!r}")
     return posix
@@ -93,8 +91,6 @@ def _resolve_virtual_path(
     """Resolve rel_path against dest_root while tracking archive-internal symlinks."""
     current = dest_root
     for part in rel_path.parts:
-        if part in ("", "."):
-            continue
         current = (current / part).resolve(strict=False)
         if current in symlinks:
             current = symlinks[current]
@@ -159,7 +155,7 @@ def safe_extract_tar_gz(
             total_uncompressed_bytes = 0
 
             for member in members:
-                if member.ischr() or member.isblk() or member.isfifo():
+                if member.isdev():
                     raise UnsafeArchiveError(
                         f"Archive member {member.name!r} is a disallowed special device/FIFO node"
                     )
@@ -179,7 +175,7 @@ def safe_extract_tar_gz(
                     )
 
                 rel_posix = _validate_archive_member_path(member.name, label="member path")
-                if not rel_posix.parts or rel_posix.parts == (".",):
+                if not rel_posix.parts:
                     if not member.isdir():
                         raise UnsafeArchiveError(
                             f"Archive member {member.name!r} targets archive root "
@@ -193,8 +189,7 @@ def safe_extract_tar_gz(
                     )
                 seen_paths.add(rel_posix)
 
-                parent_posix = rel_posix.parent
-                resolved_parent = _resolve_virtual_path(dest_root, parent_posix, symlinks)
+                resolved_parent = _resolve_virtual_path(dest_root, rel_posix.parent, symlinks)
                 target = (resolved_parent / rel_posix.name).resolve(strict=False)
                 if not target.is_relative_to(dest_root):
                     raise UnsafeArchiveError(
@@ -228,19 +223,12 @@ def safe_extract_tar_gz(
                     link_posix = _validate_archive_member_path(
                         member.linkname, label=f"hardlink target for {member.name!r}"
                     )
-                    link_target = _resolve_virtual_path(dest_root, link_posix, symlinks)
-                    if not link_target.is_relative_to(dest_root):
-                        raise UnsafeArchiveError(
-                            f"Archive hardlink {member.name!r} -> {member.linkname!r} "
-                            "escapes destination"
-                        )
+                    _resolve_virtual_path(dest_root, link_posix, symlinks)
 
                 safe_members.append(member)
 
             tf.extractall(path=dest_root, members=safe_members, filter="data")
             _verify_extracted_symlinks(dest_root)
-    except UnsafeArchiveError:
-        raise
     except tarfile.FilterError as exc:
         raise UnsafeArchiveError(f"Tar safety filter rejected archive: {exc}") from exc
     except (tarfile.TarError, EOFError, OSError) as exc:

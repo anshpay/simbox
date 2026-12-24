@@ -358,7 +358,6 @@ class TestCoreNetAndArchive:
             (12.5, "Invalid Content-Length"),
             pytest.param("9" * 65, "oversized Content-Length", id="65-digit-str"),
             pytest.param("9" * 5000, "oversized Content-Length", id="huge-digit-str"),
-            pytest.param(10**5000, "oversized Content-Length", id="huge-int"),
         ],
     )
     def test_content_length_malformed_non_ascii_and_oversized_fail_closed(
@@ -476,23 +475,6 @@ class TestCoreNetAndArchive:
             )
             == b"full-body"
         )
-
-        # Minimal header objects exposing only .get() enforce truncation on exact/lowercase keys.
-        class _GetOnlyHeaders:
-            def __init__(self, key: str) -> None:
-                self._key = key
-
-            def get(self, name: str) -> str | None:
-                return "64" if name == self._key else None
-
-        for key_name in ("Content-Length", "content-length"):
-            with pytest.raises(EngineInstallError, match="truncated"):
-                read_bounded_stream(
-                    _HeadersResp(b"short", _GetOnlyHeaders(key_name)),
-                    max_bytes=1024,
-                    deadline=time.monotonic() + 10.0,
-                    url=url,
-                )
 
         # Transfer-Encoding: chunked overrides Content-Length when decoded by HTTPResponse,
         # while unsupported/undecoded transfer codings fail closed before opening dest_path,

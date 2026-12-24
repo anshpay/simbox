@@ -22,38 +22,19 @@ from simbox.core.validate import has_control_chars
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _GPU_HEADER_RE = re.compile(r"^(GPU\d+)\s*:\s*$")
 _KV_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$")
+_DISCRETE_GPU = "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
 _HARDWARE_VULKAN_DEVICE_TYPES: frozenset[str] = frozenset(
     {
-        "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+        _DISCRETE_GPU,
         "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU",
         "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU",
     }
 )
 _MAX_CPUINFO_BYTES = 4 * 1024 * 1024  # 4 MiB cap for /proc/cpuinfo
 
-# Linux ext2/btrfs file-attribute ioctl constants (FS_IOC_GETFLAGS / FS_NOCOMP_FL).
-_IOC_SIZEBITS = 14
-_IOC_NRSHIFT = 0
-_IOC_TYPESHIFT = _IOC_NRSHIFT + 8
-_IOC_SIZESHIFT = _IOC_TYPESHIFT + 8
-_IOC_DIRSHIFT = _IOC_SIZESHIFT + _IOC_SIZEBITS
-_IOC_READ = 2
-_IOC_WRITE = 1
-_ULONG_SIZE = ctypes.sizeof(ctypes.c_long)
-
-FS_IOC_GETFLAGS = (
-    (_IOC_READ << _IOC_DIRSHIFT)
-    | (ord("f") << _IOC_TYPESHIFT)
-    | (1 << _IOC_NRSHIFT)
-    | (_ULONG_SIZE << _IOC_SIZESHIFT)
-)
-FS_IOC_SETFLAGS = (
-    (_IOC_WRITE << _IOC_DIRSHIFT)
-    | (ord("f") << _IOC_TYPESHIFT)
-    | (2 << _IOC_NRSHIFT)
-    | (_ULONG_SIZE << _IOC_SIZESHIFT)
-)
-FS_COMPR_FL = 0x00000004
+# Linux ext2/btrfs file attributes: _IOR('f', 1, long), and the "do not compress" flag.
+_LONG_SIZE = ctypes.sizeof(ctypes.c_long)
+FS_IOC_GETFLAGS = 2 << 30 | _LONG_SIZE << 16 | ord("f") << 8 | 1
 FS_NOCOMP_FL = 0x00000400
 
 SW_RENDERER_MARKERS: tuple[str, ...] = ("llvmpipe", "lavapipe", "swiftshader")
@@ -67,16 +48,13 @@ def _normalize_posix_parts(path: Path | str) -> tuple[str, ...]:
     raw = str(path)
     if not raw.startswith("/"):
         raw = str(Path.cwd() / raw)
-    parts: list[str] = ["/"]
+    parts: list[str] = []
     for part in raw.split("/"):
-        if part in ("", "."):
-            continue
         if part == "..":
-            if len(parts) > 1:
-                parts.pop()
-            continue
-        parts.append(part)
-    return tuple(parts)
+            del parts[-1:]
+        elif part not in ("", "."):
+            parts.append(part)
+    return ("/", *parts)
 
 
 MountTableEntry = tuple[tuple[str, ...], str]
@@ -86,35 +64,22 @@ def parse_mounts_table(mounts_content: str) -> tuple[MountTableEntry, ...]:
     """Parse /proc/mounts content once into normalized (mount_parts, fstype) entries."""
     entries: list[MountTableEntry] = []
     for line in mounts_content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        fields = stripped.split()
-        if len(fields) < 3:
-            continue
-        mountpoint = _unescape_mount_path(fields[1])
-        fstype = fields[2]
-        entries.append((_normalize_posix_parts(mountpoint), fstype))
+        fields = line.split()
+        if len(fields) >= 3 and not fields[0].startswith("#"):
+            entries.append((_normalize_posix_parts(_unescape_mount_path(fields[1])), fields[2]))
     return tuple(entries)
 
 
 def lookup_mount_fstype(mounts_table: Sequence[MountTableEntry], target_path: Path) -> str | None:
     """Find the filesystem type for target_path from a pre-parsed mounts table."""
     target_parts = _normalize_posix_parts(target_path)
-    best_len = -1
-    best_fstype: str | None = None
-
-    for mount_parts, fstype in mounts_table:
-        if len(mount_parts) > len(target_parts):
-            continue
-        if target_parts[: len(mount_parts)] != mount_parts:
-            continue
-
-        if len(mount_parts) >= best_len:
-            best_len = len(mount_parts)
-            best_fstype = fstype
-
-    return best_fstype
+    best: MountTableEntry = ((), "")
+    for entry in mounts_table:
+        mount = entry[0]
+        # On a tie the later line wins: it is mounted over the earlier one.
+        if len(mount) >= len(best[0]) and target_parts[: len(mount)] == mount:
+            best = entry
+    return best[1] if best[0] else None
 
 
 def parse_mount_fstype(mounts_content: str, target_path: Path) -> str | None:
@@ -130,20 +95,17 @@ def detect_btrfs_nocomp(path: Path) -> bool | None:
     if not raw or has_control_chars(raw):
         return None
 
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except (OSError, ValueError):
         return None
 
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        buf = bytearray(max(ctypes.sizeof(ctypes.c_long), 4))
+        buf = bytearray(_LONG_SIZE)
         fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
-        flags_val = struct.unpack_from("@I", buf, 0)[0]
-        return bool(flags_val & FS_NOCOMP_FL)
+        return bool(struct.unpack_from("@I", buf)[0] & FS_NOCOMP_FL)
     except OSError:
         return None
     finally:
@@ -160,11 +122,9 @@ def read_host_cpuinfo_flags(cpuinfo_path: Path = Path("/proc/cpuinfo")) -> set[s
         return set()
 
     for line in raw.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        if key.strip().lower() == "flags":
-            return {token.strip().lower() for token in value.split() if token.strip()}
+        key, found, value = line.partition(":")
+        if found and key.strip().lower() == "flags":
+            return set(value.lower().split())
     return set()
 
 
@@ -172,73 +132,39 @@ def is_software_vulkan_gpu(gpu: Mapping[str, str]) -> bool:
     """Return True if a parsed vulkaninfo GPU entry is a software/CPU renderer."""
     if gpu.get("device_type") == "PHYSICAL_DEVICE_TYPE_CPU":
         return True
-    name_lower = gpu.get("device_name", "").lower()
-    driver_lower = gpu.get("driver_name", "").lower()
-    return any(marker in name_lower or marker in driver_lower for marker in SW_RENDERER_MARKERS)
+    names = (gpu.get("device_name", "").lower(), gpu.get("driver_name", "").lower())
+    return any(marker in name for marker in SW_RENDERER_MARKERS for name in names)
 
 
-def _append_valid_gpu(gpus: list[dict[str, str]], candidate: dict[str, str] | None) -> None:
-    if candidate is not None and ("device_name" in candidate or "api_version" in candidate):
-        gpus.append(candidate)
+_VULKANINFO_KEYS = {
+    "deviceName": "device_name",
+    "driverName": "driver_name",
+    "driverInfo": "driver_info",
+    "apiVersion": "api_version",
+    "driverVersion": "driver_version",
+    "deviceType": "device_type",
+    "vendorID": "vendor_id",
+    "deviceID": "device_id",
+}
 
 
 def parse_vulkaninfo_summary(output: str) -> list[dict[str, str]]:
     """Extract GPU device summaries from ``vulkaninfo --summary`` output."""
     gpus: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
     in_devices = False
-
-    key_map = {
-        "deviceName": "device_name",
-        "driverName": "driver_name",
-        "driverInfo": "driver_info",
-        "apiVersion": "api_version",
-        "driverVersion": "driver_version",
-        "deviceType": "device_type",
-        "vendorID": "vendor_id",
-        "deviceID": "device_id",
-    }
-
     for raw_line in output.splitlines():
         stripped = raw_line.strip()
-        is_indented = bool(raw_line) and raw_line[0].isspace()
-
-        if not in_devices:
-            if not is_indented and stripped == "Devices:":
-                in_devices = True
-            continue
-
-        if not stripped:
-            continue
-
-        if not is_indented:
-            # Skip underline separator lines like "========" or "--------".
-            if set(stripped) <= {"=", "-"}:
-                continue
-            header_match = _GPU_HEADER_RE.match(stripped)
-            if header_match:
-                _append_valid_gpu(gpus, current)
-                current = {"id": header_match.group(1)}
-                continue
-            # Any other non-indented section header ends the Devices: section.
-            if stripped.endswith(":"):
-                _append_valid_gpu(gpus, current)
-                current = None
-                break
-            continue
-
-        if current is None:
-            continue
-
-        kv_match = _KV_RE.match(raw_line)
-        if kv_match:
-            raw_key, value = kv_match.group(1), kv_match.group(2)
-            mapped = key_map.get(raw_key)
-            if mapped is not None:
-                current[mapped] = value
-
-    _append_valid_gpu(gpus, current)
-    return gpus
+        if raw_line[:1].isspace():
+            kv_match = _KV_RE.match(raw_line)
+            if gpus and kv_match and kv_match[1] in _VULKANINFO_KEYS:
+                gpus[-1][_VULKANINFO_KEYS[kv_match[1]]] = kv_match[2]
+        elif not in_devices:
+            in_devices = stripped == "Devices:"
+        elif header := _GPU_HEADER_RE.match(stripped):
+            gpus.append({"id": header[1]})
+        elif stripped.endswith(":"):
+            break  # the next section
+    return [gpu for gpu in gpus if "device_name" in gpu or "api_version" in gpu]
 
 
 def is_hardware_vulkan_gpu(gpu: Mapping[str, str]) -> bool:
@@ -271,13 +197,8 @@ def probe_host_vulkan_gpu(*, timeout: float = 5.0) -> HostVulkanGpuProbe:
     """
     vulkaninfo = shutil.which("vulkaninfo")
     if not vulkaninfo:
-        return HostVulkanGpuProbe(
-            gpu_available=False,
-            gpu_name=None,
-            state="unknown",
-            gpus=(),
-            warning="vulkaninfo not found in PATH; unable to verify hardware Vulkan GPU.",
-        )
+        warning = "vulkaninfo not found in PATH; unable to verify hardware Vulkan GPU."
+        return HostVulkanGpuProbe(False, None, "unknown", warning=warning)
 
     try:
         proc = subprocess.run(
@@ -290,76 +211,37 @@ def probe_host_vulkan_gpu(*, timeout: float = 5.0) -> HostVulkanGpuProbe:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return HostVulkanGpuProbe(
-            gpu_available=False,
-            gpu_name=None,
-            state="unknown",
-            gpus=(),
-            warning=f"vulkaninfo --summary failed to run: {exc}",
-        )
+        warning = f"vulkaninfo --summary failed to run: {exc}"
+        return HostVulkanGpuProbe(False, None, "unknown", warning=warning)
 
     if proc.returncode != 0:
         stderr_snippet = " | ".join(proc.stderr.strip().splitlines()[:2])
         detail = f" ({stderr_snippet})" if stderr_snippet else ""
-        return HostVulkanGpuProbe(
-            gpu_available=False,
-            gpu_name=None,
-            state="unknown",
-            gpus=(),
-            warning=f"vulkaninfo --summary exited with status {proc.returncode}{detail}.",
-        )
+        warning = f"vulkaninfo --summary exited with status {proc.returncode}{detail}."
+        return HostVulkanGpuProbe(False, None, "unknown", warning=warning)
 
-    gpus = parse_vulkaninfo_summary(proc.stdout)
+    gpus = tuple(parse_vulkaninfo_summary(proc.stdout))
     if not gpus:
-        return HostVulkanGpuProbe(
-            gpu_available=False,
-            gpu_name=None,
-            state="unavailable",
-            gpus=(),
-            warning="No Vulkan GPUs detected by vulkaninfo --summary.",
-        )
+        warning = "No Vulkan GPUs detected by vulkaninfo --summary."
+        return HostVulkanGpuProbe(False, None, "unavailable", warning=warning)
 
-    hw_gpus = [gpu for gpu in gpus if is_hardware_vulkan_gpu(gpu)]
-    if hw_gpus:
-        primary = next(
-            (
-                gpu
-                for gpu in hw_gpus
-                if gpu.get("device_type") == "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
-            ),
-            hw_gpus[0],
-        )
-        name = primary.get("device_name", "").strip() or None
-        return HostVulkanGpuProbe(
-            gpu_available=True,
-            gpu_name=name,
-            state="hardware",
-            gpus=tuple(gpus),
-            warning=None,
-        )
+    hardware = [gpu for gpu in gpus if is_hardware_vulkan_gpu(gpu)]
+    if hardware:
+        # min() keeps the first of equals, so without a discrete GPU the first one wins.
+        primary = min(hardware, key=lambda gpu: gpu["device_type"] != _DISCRETE_GPU)
+        return HostVulkanGpuProbe(True, primary["device_name"].strip(), "hardware", gpus)
 
-    sw_gpus = [gpu for gpu in gpus if is_software_vulkan_gpu(gpu)]
-    if sw_gpus:
-        sw_primary = sw_gpus[0]
-        sw_name = sw_primary.get("device_name", "").strip() or None
-        return HostVulkanGpuProbe(
-            gpu_available=False,
-            gpu_name=sw_name,
-            state="software",
-            gpus=tuple(gpus),
-            warning=(
-                f"Only software Vulkan renderer detected ({sw_name or 'unknown'}); "
-                "hardware Vulkan GPU unavailable."
-            ),
+    software = [gpu for gpu in gpus if is_software_vulkan_gpu(gpu)]
+    if software:
+        name = software[0].get("device_name", "").strip() or None
+        warning = (
+            f"Only software Vulkan renderer detected ({name or 'unknown'}); "
+            "hardware Vulkan GPU unavailable."
         )
+        return HostVulkanGpuProbe(False, name, "software", gpus, warning)
 
-    return HostVulkanGpuProbe(
-        gpu_available=False,
-        gpu_name=None,
-        state="unknown",
-        gpus=tuple(gpus),
-        warning=(
-            "vulkaninfo --summary returned incomplete GPU metadata; "
-            "unable to verify hardware Vulkan GPU."
-        ),
+    warning = (
+        "vulkaninfo --summary returned incomplete GPU metadata; "
+        "unable to verify hardware Vulkan GPU."
     )
+    return HostVulkanGpuProbe(False, None, "unknown", gpus, warning)

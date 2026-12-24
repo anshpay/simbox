@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from simbox import __version__
 from simbox.core.fs import read_bounded_regular_bytes
@@ -40,10 +41,10 @@ MAX_REDIRECTS = 5
 CONNECT_TIMEOUT_PER_ADDRESS = 5.0
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _ASCII_UINT_RE = re.compile(r"[0-9]+")
+_STRONG_ETAG_RE = re.compile(r'"[ -~]*"')
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+)$")
 _MAX_CONTENT_LENGTH_RAW_CHARS = 256
 _MAX_CONTENT_LENGTH_DIGITS = 64
-_MAX_CONTENT_LENGTH_BITS = 212  # ~6.5e63, safely below CPython's 4300-digit int-to-str limit
 
 
 def validate_https_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
@@ -74,12 +75,9 @@ def validate_https_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
     return url
 
 
+@functools.cache
 def get_redirect_handler_class() -> type[Any]:
     """Lazily define AllowlistedRedirectHandler to avoid eager urllib.request imports."""
-    existing = globals().get("_AllowlistedRedirectHandler")
-    if existing is not None:
-        return existing
-
     import urllib.request
 
     class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -120,7 +118,6 @@ def get_redirect_handler_class() -> type[Any]:
                 raise
             return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
-    globals()["_AllowlistedRedirectHandler"] = _AllowlistedRedirectHandler
     return _AllowlistedRedirectHandler
 
 
@@ -175,31 +172,17 @@ def build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDire
     )
 
 
-def _get_header_values(headers: Any, name: str) -> list[Any]:
-    """Return all non-None values for an HTTP header name from HTTPMessage or mapping headers."""
+def _get_header_values(resp: Any, name: str) -> list[str]:
+    """Return every value sent for a header, from an HTTPMessage or a plain mapping."""
+    headers = getattr(resp, "headers", None)
     if headers is None:
         return []
-    get_all = getattr(headers, "get_all", None)
-    if callable(get_all):
-        values = get_all(name)
-        if values is None:
-            return []
-        if isinstance(values, (list, tuple)):
-            return [v for v in values if v is not None]
-        return [values]
-    items = getattr(headers, "items", None)
-    if callable(items):
-        target = name.lower()
-        return [
-            v for k, v in items() if isinstance(k, str) and k.lower() == target and v is not None
-        ]
-    get = getattr(headers, "get", None)
-    if callable(get):
-        value = get(name)
-        if value is None:
-            value = get(name.lower())
-        return [] if value is None else [value]
-    return []
+    wanted = name.lower()
+    return [str(v) for k, v in headers.items() if k.lower() == wanted and v is not None]
+
+
+def _is_oversized_number(token: str) -> bool:
+    return len(token.lstrip("0")) > _MAX_CONTENT_LENGTH_DIGITS
 
 
 def _declared_content_length(resp: Any, *, url: str) -> int | None:
@@ -213,18 +196,12 @@ def _declared_content_length(resp: Any, *, url: str) -> int | None:
     RFC 9110 §8.6; malformed, negative, non-ASCII, oversized, or conflicting
     Content-Length values fail closed with EngineInstallError per RFC 9112 §6.3.
     """
-    headers = getattr(resp, "headers", None)
-    if headers is None:
-        return None
-
-    te_tokens: list[str] = []
-    for raw_te in _get_header_values(headers, "Transfer-Encoding"):
-        if not isinstance(raw_te, str):
-            raise EngineInstallError(f"Unsupported Transfer-Encoding header received from {url}")
-        for part in raw_te.split(","):
-            token = part.strip(" \t").lower()
-            if token:
-                te_tokens.append(token)
+    te_tokens = [
+        token
+        for value in _get_header_values(resp, "Transfer-Encoding")
+        for part in value.split(",")
+        if (token := part.strip(" \t").lower())
+    ]
     if te_tokens:
         if te_tokens != ["chunked"] or getattr(resp, "chunked", False) is not True:
             raise EngineInstallError(
@@ -232,44 +209,24 @@ def _declared_content_length(resp: Any, *, url: str) -> int | None:
             )
         return None
 
-    raw_values = _get_header_values(headers, "Content-Length")
-    if not raw_values:
-        return None
-
-    parsed_values: set[int] = set()
-    for raw in raw_values:
-        if isinstance(raw, bool):
-            raise EngineInstallError(f"Invalid Content-Length header received from {url}")
-        if isinstance(raw, int):
-            if raw < 0:
-                raise EngineInstallError(f"Invalid Content-Length header received from {url}")
-            if raw.bit_length() > _MAX_CONTENT_LENGTH_BITS:
-                raise EngineInstallError(
-                    f"Response from {url} declared an oversized Content-Length header"
-                )
-            parsed_values.add(raw)
-            continue
-        if not isinstance(raw, str):
-            raise EngineInstallError(f"Invalid Content-Length header received from {url}")
-        for part in raw.split(","):
+    declared: set[int] = set()
+    for value in _get_header_values(resp, "Content-Length"):
+        for part in value.split(","):
             token = part.strip(" \t")
             if _ASCII_UINT_RE.fullmatch(token) is None:
                 raise EngineInstallError(f"Invalid Content-Length header received from {url}")
-            # Guard both significant digit count and raw token length so absurdly padded
-            # headers (including >4300-digit values that exceed CPython's int-to-str
-            # limit in HTTPResponse.begin()) fail closed consistently across Python versions.
-            normalized = token.lstrip("0") or "0"
-            if len(normalized) > _MAX_CONTENT_LENGTH_DIGITS:
+            # int() refuses more than 4300 digits with a bare ValueError.
+            if _is_oversized_number(token):
                 raise EngineInstallError(
                     f"Response from {url} declared an oversized Content-Length header"
                 )
             if len(token) > _MAX_CONTENT_LENGTH_RAW_CHARS:
                 raise EngineInstallError(f"Invalid Content-Length header received from {url}")
-            parsed_values.add(int(normalized))
+            declared.add(int(token))
 
-    if len(parsed_values) > 1:
+    if len(declared) > 1:
         raise EngineInstallError(f"Conflicting Content-Length headers received from {url}")
-    return next(iter(parsed_values))
+    return declared.pop() if declared else None
 
 
 def _validate_declared_content_length(resp: Any, *, max_bytes: int, url: str) -> int | None:
@@ -285,12 +242,7 @@ def _validate_declared_content_length(resp: Any, *, max_bytes: int, url: str) ->
 
 def _extract_response_socket(resp: Any) -> Any:
     """Best-effort lookup of the underlying socket for per-read deadline enforcement."""
-    fp = getattr(resp, "fp", None)
-    raw = getattr(fp, "raw", None) if fp is not None else None
-    sock = getattr(raw, "_sock", None) if raw is not None else None
-    if sock is not None and callable(getattr(sock, "settimeout", None)):
-        return sock
-    return None
+    return getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
 
 
 def _parse_content_range(
@@ -301,22 +253,18 @@ def _parse_content_range(
     url: str,
 ) -> tuple[int, int, int]:
     """Validate RFC 9110 Content-Range for a 206 suffix resume response."""
-    headers = getattr(resp, "headers", None)
-    raw_values = _get_header_values(headers, "Content-Range")
-    if len(raw_values) != 1 or not isinstance(raw_values[0], str):
+    raw_values = _get_header_values(resp, "Content-Range")
+    if len(raw_values) != 1:
         raise EngineInstallError(f"Missing or invalid Content-Range header received from {url}")
     match = _CONTENT_RANGE_RE.fullmatch(raw_values[0].strip())
     if match is None:
         raise EngineInstallError(f"Malformed Content-Range header received from {url}")
-    raw_start, raw_end, raw_total = match.groups()
-    for token in (raw_start, raw_end, raw_total):
-        normalized = token.lstrip("0") or "0"
-        if (
-            len(normalized) > _MAX_CONTENT_LENGTH_DIGITS
-            or len(token) > _MAX_CONTENT_LENGTH_RAW_CHARS
-        ):
-            raise EngineInstallError(f"Oversized Content-Range header received from {url}")
-    start, end, total = int(raw_start), int(raw_end), int(raw_total)
+    if any(
+        _is_oversized_number(token) or len(token) > _MAX_CONTENT_LENGTH_RAW_CHARS
+        for token in match.groups()
+    ):
+        raise EngineInstallError(f"Oversized Content-Range header received from {url}")
+    start, end, total = map(int, match.groups())
     if start != expected_start or start > end or end != total - 1:
         raise EngineInstallError(
             f"Mismatched Content-Range ({start}-{end}/{total}) for resume offset "
@@ -344,11 +292,9 @@ def read_bounded_stream(
 ) -> bytes:
     """Stream from an HTTP response with strict byte limit, deadline, and Content-Length checks."""
     declared = _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
-    expected_total = (
-        total_bytes_override
-        if total_bytes_override is not None
-        else (initial_bytes + declared if declared is not None else None)
-    )
+    expected_total = total_bytes_override
+    if expected_total is None and declared is not None:
+        expected_total = initial_bytes + declared
     # When a server sends repeated identical Content-Length values (e.g. "9, 9"),
     # CPython's HTTPResponse leaves resp.length = None and would read until connection EOF.
     # Bound non-chunked HTTPResponse reads to the validated length before the first read.
@@ -358,11 +304,7 @@ def read_bounded_stream(
         and getattr(resp, "length", -1) is None
     ):
         resp.length = declared
-    active_sock = (
-        sock
-        if (sock is not None and callable(getattr(sock, "settimeout", None)))
-        else _extract_response_socket(resp)
-    )
+    active_sock = sock if sock is not None else _extract_response_socket(resp)
     read_fn = resp.read1 if callable(getattr(resp, "read1", None)) else resp.read
     chunks: list[bytes] = []
     total_bytes = 0
@@ -467,25 +409,11 @@ def fetch_github_releases(
                 url=target_url,
             )
         payload = json_loader(raw_bytes.decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if tag is not None and exc.code == 404:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if tag is not None and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
             raise EngineInstallError(
                 f"Release tag {tag!r} was not found in {product_name} releases"
             ) from exc
-        raise EngineInstallError(
-            f"Failed to fetch {product_name} releases from {target_url}: {exc}"
-        ) from exc
-    except EngineInstallError:
-        raise
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        TimeoutError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-        OSError,
-        ValueError,
-    ) as exc:
         raise EngineInstallError(
             f"Failed to fetch {product_name} releases from {target_url}: {exc}"
         ) from exc
@@ -512,22 +440,12 @@ def _is_valid_if_range_value(value: str) -> bool:
 
 def _extract_if_range_validator(resp: Any) -> str | None:
     """Extract a strong ETag or Last-Modified validator suitable for RFC 9110 If-Range."""
-    headers = getattr(resp, "headers", None)
-    etag_values = _get_header_values(headers, "ETag")
-    if len(etag_values) == 1 and isinstance(etag_values[0], str):
-        etag = etag_values[0].strip()
-        if (
-            len(etag) >= 2
-            and etag.startswith('"')
-            and etag.endswith('"')
-            and _is_valid_if_range_value(etag)
-        ):
-            return etag
-    lm_values = _get_header_values(headers, "Last-Modified")
-    if len(lm_values) == 1 and isinstance(lm_values[0], str):
-        lm = lm_values[0].strip()
-        if len(lm) <= 128 and _is_valid_if_range_value(lm):
-            return lm
+    etags = [value.strip() for value in _get_header_values(resp, "ETag")]
+    if len(etags) == 1 and _STRONG_ETAG_RE.fullmatch(etags[0]) and len(etags[0]) <= 512:
+        return etags[0]
+    dates = [value.strip() for value in _get_header_values(resp, "Last-Modified")]
+    if len(dates) == 1 and len(dates[0]) <= 128 and _is_valid_if_range_value(dates[0]):
+        return dates[0]
     return None
 
 
@@ -542,35 +460,38 @@ def _read_part_validator(meta_path: Path) -> str | None:
     return validator
 
 
-def _write_part_validator(meta_path: Path, validator: str | None) -> None:
-    """Persist or remove the If-Range validator sidecar for a partial download."""
-    if validator is None:
-        with contextlib.suppress(OSError):
-            meta_path.unlink(missing_ok=True)
-        return
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = os.open(meta_path, flags, 0o600)
+def _open_part_file(
+    path: Path, *, resume_at: int | None = None, noun: str = "download"
+) -> IO[bytes]:
+    """Open a regular file for writing: emptied, or appended to if it is ``resume_at`` long."""
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    flags |= os.O_CREAT if resume_at is None else os.O_APPEND
+    fd = os.open(path, flags, 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise EngineInstallError(f"Refusing non-regular partial metadata file: {meta_path}")
-        os.ftruncate(fd, 0)
-        with os.fdopen(fd, "wb") as out:
-            fd = -1
-            out.write(validator.encode("utf-8"))
-            out.flush()
-            os.fsync(out.fileno())
+        if resume_at is None:
+            if not stat.S_ISREG(st.st_mode):
+                raise EngineInstallError(f"Refusing non-regular partial {noun} file: {path}")
+            os.ftruncate(fd, 0)
+        elif not stat.S_ISREG(st.st_mode) or st.st_size != resume_at:
+            raise EngineInstallError(f"Partial download file changed unexpectedly: {path}")
+        return os.fdopen(fd, "wb")
     except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        os.close(fd)
         raise
+
+
+def _write_part_validator(meta_path: Path, validator: str) -> None:
+    """Persist the If-Range validator sidecar for a partial download."""
+    with _open_part_file(meta_path, noun="metadata") as out:
+        out.write(validator.encode("utf-8"))
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _discard(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def download_https_file(
@@ -600,27 +521,24 @@ def download_https_file(
     part_path = dest_path.with_name(f".{dest_path.name}.part")
     meta_digest = hashlib.sha256(dest_path.name.encode("utf-8")).hexdigest()[:24]
     part_meta_path = dest_path.with_name(f".simbox-dl-{meta_digest}.meta")
+    req_headers = {"User-Agent": USER_AGENT}
     resume_offset = 0
-    resume_validator: str | None = None
     try:
         part_stat = os.lstat(part_path)
     except FileNotFoundError:
-        part_stat = None
+        pass
     except OSError as exc:
         raise EngineInstallError(f"Failed to inspect partial file {part_path}: {exc}") from exc
-    if part_stat is not None:
+    else:
         if not stat.S_ISREG(part_stat.st_mode):
             raise EngineInstallError(f"Refusing non-regular partial download file: {part_path}")
         if resume and 0 < part_stat.st_size < max_bytes:
-            saved_validator = _read_part_validator(part_meta_path)
-            if saved_validator is not None:
+            validator = _read_part_validator(part_meta_path)
+            if validator is not None:
                 resume_offset = part_stat.st_size
-                resume_validator = saved_validator
+                req_headers["Range"] = f"bytes={resume_offset}-"
+                req_headers["If-Range"] = validator
 
-    req_headers: dict[str, str] = {"User-Agent": USER_AGENT}
-    if resume_offset > 0 and resume_validator is not None:
-        req_headers["Range"] = f"bytes={resume_offset}-"
-        req_headers["If-Range"] = resume_validator
     req = urllib.request.Request(url, headers=req_headers)  # noqa: S310  # validated above
     opener = (opener_factory or build_url_opener)(allowed_hosts)
     deadline = time.monotonic() + timeout
@@ -631,103 +549,59 @@ def download_https_file(
             status = getattr(resp, "status", None)
             if status is None:
                 status = getattr(resp, "code", None)
+            total: int | None = None
+            limit = max_bytes
             if status == 206:
+                discard_part = True
                 if resume_offset <= 0:
-                    discard_part = True
                     raise EngineInstallError(
                         f"Unexpected HTTP 206 Partial Content from {url} without Range request"
                     )
-                try:
-                    start, end, total = _parse_content_range(
-                        resp, expected_start=resume_offset, max_bytes=max_bytes, url=url
-                    )
-                    expected_chunk = end - start + 1
-                    declared = _validate_declared_content_length(
-                        resp, max_bytes=max_bytes - resume_offset, url=url
-                    )
-                    if declared is not None and declared != expected_chunk:
-                        raise EngineInstallError(
-                            f"Mismatched Content-Length ({declared}) and Content-Range "
-                            f"({expected_chunk}) from {url}"
-                        )
-                except EngineInstallError:
-                    discard_part = True
-                    raise
-                flags = (
-                    os.O_WRONLY
-                    | os.O_APPEND
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
+                start, end, total = _parse_content_range(
+                    resp, expected_start=resume_offset, max_bytes=max_bytes, url=url
                 )
-                fd = os.open(part_path, flags)
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode) or st.st_size != resume_offset:
-                        raise EngineInstallError(
-                            f"Partial download file changed unexpectedly: {part_path}"
-                        )
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with os.fdopen(fd, "ab") as out:
-                    read_bounded_stream(
-                        resp,
-                        max_bytes=expected_chunk,
-                        deadline=deadline,
-                        url=url,
-                        sink=out,
-                        progress=progress,
-                        initial_bytes=resume_offset,
-                        total_bytes_override=total,
+                limit = end - start + 1
+                declared = _validate_declared_content_length(
+                    resp, max_bytes=max_bytes - resume_offset, url=url
+                )
+                if declared is not None and declared != limit:
+                    raise EngineInstallError(
+                        f"Mismatched Content-Length ({declared}) and Content-Range "
+                        f"({limit}) from {url}"
                     )
-                    out.flush()
-                    if out.tell() != total:
-                        raise EngineInstallError(
-                            f"Download from {url} was truncated: received {out.tell()} of "
-                            f"{total} bytes"
-                        )
-                    os.fsync(out.fileno())
+                discard_part = False
+                out = _open_part_file(part_path, resume_at=resume_offset)
             elif status in (None, 200):
                 _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
-                _write_part_validator(part_meta_path, None)
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
-                )
-                fd = os.open(part_path, flags, 0o600)
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise EngineInstallError(
-                            f"Refusing non-regular partial download file: {part_path}"
-                        )
-                    os.ftruncate(fd, 0)
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with os.fdopen(fd, "wb") as out:
-                    if resume:
-                        _write_part_validator(part_meta_path, _extract_if_range_validator(resp))
-                    read_bounded_stream(
-                        resp,
-                        max_bytes=max_bytes,
-                        deadline=deadline,
-                        url=url,
-                        sink=out,
-                        progress=progress,
-                    )
-                    out.flush()
-                    os.fsync(out.fileno())
+                resume_offset = 0
+                _discard(part_meta_path)
+                out = _open_part_file(part_path)
             else:
                 raise EngineInstallError(f"Unexpected HTTP status {status} downloading {url}")
+            with out:
+                if total is None and resume:
+                    new_validator = _extract_if_range_validator(resp)
+                    if new_validator is not None:
+                        _write_part_validator(part_meta_path, new_validator)
+                read_bounded_stream(
+                    resp,
+                    max_bytes=limit,
+                    deadline=deadline,
+                    url=url,
+                    sink=out,
+                    progress=progress,
+                    initial_bytes=resume_offset,
+                    total_bytes_override=total,
+                )
+                out.flush()
+                if total is not None and out.tell() != total:
+                    raise EngineInstallError(
+                        f"Download from {url} was truncated: received {out.tell()} of {total} bytes"
+                    )
+                os.fsync(out.fileno())
         os.replace(part_path, dest_path)
         succeeded = True
-        with contextlib.suppress(OSError):
-            part_meta_path.unlink(missing_ok=True)
+        _discard(part_meta_path)
     except EngineInstallError as exc:
         msg = str(exc)
         if "exceeded size limit" in msg or "exceeded declared Content-Length" in msg:
@@ -742,19 +616,10 @@ def download_https_file(
         raise EngineInstallError(
             f"Failed to download {url} (HTTP {exc.code}: {exc.reason})"
         ) from exc
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        TimeoutError,
-        UnicodeDecodeError,
-        OSError,
-        ValueError,
-    ) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise EngineInstallError(f"Failed to download {url}: {exc}") from exc
     finally:
         if discard_part or (not resume and not succeeded):
-            with contextlib.suppress(OSError):
-                part_path.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                part_meta_path.unlink(missing_ok=True)
+            _discard(part_path)
+            _discard(part_meta_path)
     return dest_path
