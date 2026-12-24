@@ -40,11 +40,9 @@ jobs:
             target: x86_64-unknown-linux-musl
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          - runner: macos-latest
-            target: aarch64-apple-darwin
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -71,8 +69,21 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Pull requests leave out the Apple-chip build and so the bundle of all five:
+  # GitHub often has no Apple-chip Mac free. Every main push runs both.
+  native-apple-chip:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+    steps: *native-steps
+
   bundle:
-    needs: native
+    needs: [native, native-apple-chip]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

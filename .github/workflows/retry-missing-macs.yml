@@ -1,0 +1,49 @@
+name: Retry missing Macs
+
+# GitHub cancels a job after about 15 minutes when it has no machine for it.
+on:
+  workflow_run:
+    workflows: [v2 CI, v2 Nightly]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Restart the run if only missing machines stopped it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          CHECKS: ${{ github.repository }}/check-runs
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          # Restarting an old commit could cancel or overwrite a newer one's run.
+          if ! tip=$(gh api "repos/$HEAD_REPO/git/ref/heads/$HEAD_BRANCH" --jq .object.sha) ||
+            [[ "$tip" != "$HEAD_SHA" ]]; then
+            echo "The branch moved on or was deleted."
+            exit 0
+          fi
+          stopped=$(gh api --paginate "repos/$RUN/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')
+          if [[ -z "$stopped" ]]; then echo "No job stopped."; exit 0; fi
+          for job in $stopped; do
+            notes=$(gh api "repos/$CHECKS/$job/annotations" --jq '.[].message')
+            if [[ "$notes" != *"not acquired by Runner"* ]]; then
+              echo "Job $job stopped for another reason."
+              exit 0
+            fi
+          done
+          gh api --method POST "repos/$RUN/rerun-failed-jobs"

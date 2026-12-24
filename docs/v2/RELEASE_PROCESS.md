@@ -4,11 +4,11 @@
 
 ## 1. Merge a small change
 
-Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. v2 CI leaves out the Mac Rust jobs when a PR stays inside the paths listed in the `scope` job of [its workflow](../../.github/workflows/v2-ci.yml); the push to `main` still runs them. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
+Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. v2 CI leaves out the Mac Rust jobs when a PR stays inside the paths listed in the `scope` job of [its workflow](../../.github/workflows/v2-ci.yml). Other PRs run the Mac jobs on Intel only, because GitHub often has no Apple-chip Mac free. The push to `main` runs every Mac job, and [a retry workflow](../../.github/workflows/retry-missing-macs.yml) restarts jobs that never got a Mac. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
 
 ## 2. Inspect Nightly
 
-[The Nightly workflow](../../.github/workflows/v2-nightly.yml) runs on every main push and daily at 02:23 UTC. PRs touching native packaging also exercise the build without publication rights.
+[The Nightly workflow](../../.github/workflows/v2-nightly.yml) runs on every main push and daily at 02:23 UTC. PRs touching native packaging also exercise the build, except the Apple-chip one, without publication rights.
 
 - Run the Linux and macOS Rust gates. Check Quint models and Kani harnesses when present. An absent model during bootstrap supplies no proof.
 - Build `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin` on matching hosts. Run each binary and install its mixed wheel in a disposable environment outside the checkout. Validate Python module invocation.
