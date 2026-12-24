@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import io
@@ -1216,3 +1217,23 @@ def test_open_locked_refuses_unsafe_files_and_tightens_private_ones(tmp_path: Pa
     finally:
         unlock_and_close(fd)
     unlock_and_close(open_locked(lock, blocking=False))
+
+
+def test_open_locked_locks_the_new_file_when_the_old_one_is_removed_while_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "lock"
+    real_flock = fcntl.flock
+
+    def flock_after_removal(fd: int, operation: int) -> None:
+        monkeypatch.setattr(fcntl, "flock", real_flock)
+        lock.unlink()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock_after_removal)
+    fd = open_locked(lock)
+    try:
+        with pytest.raises(BlockingIOError):
+            open_locked(lock, blocking=False)
+    finally:
+        unlock_and_close(fd)

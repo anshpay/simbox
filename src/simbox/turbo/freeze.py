@@ -961,8 +961,8 @@ def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
         raise HostCheckError(f"Lock path is not a regular file: {lock_path}") from exc
     except OSError as exc:
         raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
-    depths[lock_key] = 1
     try:
+        depths[lock_key] = 1
         yield
     finally:
         depths.pop(lock_key, None)

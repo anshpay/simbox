@@ -61,32 +61,29 @@ class LockFileTypeError(OSError):
     """Something other than a regular file sits at a lock file's path."""
 
 
-def open_locked(
-    path: str | Path,
-    *,
-    dir_fd: int | None = None,
-    private: bool = False,
-    blocking: bool = True,
-) -> int:
+def open_locked(path: str | Path, *, private: bool = False, blocking: bool = True) -> int:
     """Open and exclusively ``flock`` a lock file; release it with ``unlock_and_close``.
 
     Failures surface as ``OSError``: ``ELOOP`` for a symlink, ``LockFileTypeError`` for any other
     non-regular file, ``BlockingIOError`` when not ``blocking`` and the lock is held elsewhere.
     """
-    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    fd = os.open(path, flags, 0o600, dir_fd=dir_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise LockFileTypeError(f"Not a regular file: {path}")
-        if private and stat.S_IMODE(st.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
-    return fd
+    while True:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LockFileTypeError(f"Not a regular file: {path}")
+            if private:
+                os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A lock on a file that was removed or replaced meanwhile excludes nobody.
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(fd), os.lstat(path)):
+                    return fd
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        os.close(fd)
 
 
 def unlock_and_close(fd: int | None) -> None:
