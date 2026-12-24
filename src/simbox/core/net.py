@@ -19,6 +19,7 @@ from simbox.core.fs import read_bounded_regular_bytes
 from simbox.errors import EngineInstallError
 
 if TYPE_CHECKING:
+    import socket
     import urllib.request
 
 USER_AGENT = f"simbox/{__version__}"
@@ -34,6 +35,7 @@ MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_CHECKSUMS_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_REDIRECTS = 5
+CONNECT_TIMEOUT_PER_ADDRESS = 5.0
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _ASCII_UINT_RE = re.compile(r"[0-9]+")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+)$")
@@ -120,12 +122,55 @@ def get_redirect_handler_class() -> type[Any]:
     return _AllowlistedRedirectHandler
 
 
+def _connect(address: tuple[str, int], timeout: Any, source: Any = None) -> socket.socket:
+    """Connect to the first address that answers, so one dead server cannot use up the timeout."""
+    import socket
+
+    # urllib passes a marker object when the caller gave no timeout.
+    given = timeout is None or isinstance(timeout, (int, float))
+    limit = timeout if given else socket.getdefaulttimeout()
+    short = (
+        CONNECT_TIMEOUT_PER_ADDRESS if limit is None else min(limit, CONNECT_TIMEOUT_PER_ADDRESS)
+    )
+    host, port = address
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    # getaddrinfo leaves the network interface out of a link-local IPv6 address's text.
+    scopes = [f"%{info[4][3]}" if len(info[4]) == 4 and info[4][3] else "" for info in found]
+    *others, last = [
+        (f"{info[4][0]}{scope}", port) for info, scope in zip(found, scopes, strict=True)
+    ]
+    for candidate in others:
+        with contextlib.suppress(OSError):
+            sock = socket.create_connection(candidate, short, source)
+            sock.settimeout(limit)
+            return sock
+    return socket.create_connection(last, limit, source)
+
+
+def _https_handler() -> urllib.request.HTTPSHandler:
+    import http.client
+    import urllib.request
+
+    class Connection(http.client.HTTPSConnection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._create_connection = _connect
+
+    class Handler(urllib.request.HTTPSHandler):
+        def do_open(self, http_class: Any, req: urllib.request.Request, **kwargs: Any) -> Any:
+            return super().do_open(Connection, req, **kwargs)
+
+    return Handler()
+
+
 def build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDirector:
     """Build a urllib OpenerDirector protected by strict HTTPS redirect validation."""
     import urllib.request
 
     handler_cls = get_redirect_handler_class()
-    return urllib.request.build_opener(handler_cls(allowed_hosts, max_redirects=MAX_REDIRECTS))
+    return urllib.request.build_opener(
+        handler_cls(allowed_hosts, max_redirects=MAX_REDIRECTS), _https_handler()
+    )
 
 
 def _get_header_values(headers: Any, name: str) -> list[Any]:
