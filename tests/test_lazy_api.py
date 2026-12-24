@@ -16,6 +16,8 @@ FACADES = {
     "simbox.native": "simbox.native",
     "simbox.turbo": "simbox.turbo",
     "simbox.x86sim": "simbox.native",
+    "simbox.fabric": "simbox.fabric",
+    "simbox.fabric.drivers": "simbox.fabric.drivers",
 }
 
 
@@ -50,7 +52,7 @@ def test_importing_a_package_loads_none_of_its_parts(facade: str) -> None:
     code = f"import {facade}\nprint(json.dumps([m for m in sys.modules if m[:7] == 'simbox.']))"
     loaded = _python(code)
     assert isinstance(loaded, list)
-    assert set(loaded) <= {"simbox.core", "simbox.core.lazy", facade}
+    assert set(loaded) <= {"simbox.core", "simbox.core.lazy", facade.rpartition(".")[0], facade}
 
 
 @pytest.mark.parametrize("facade", FACADES)

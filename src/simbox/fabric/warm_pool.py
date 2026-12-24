@@ -20,7 +20,9 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError, SimboxError
-from simbox.fabric.drivers import LinuxKvmVmDriver, LinuxX86SimDriver, build_default_registry
+from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
+from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.interop import (
     SimlockCoolingBarrier,
     SimlockLease,

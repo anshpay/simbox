@@ -20,7 +20,7 @@ from typing import Any
 from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError, PolicyViolationError, ProfileError, SimboxError
-from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.drivers.remote_mesh import (
     RemoteMeshClient,
     RemoteMeshDriver,

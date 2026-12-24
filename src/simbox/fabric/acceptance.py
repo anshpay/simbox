@@ -15,7 +15,7 @@ from simbox.errors import FabricError, SimboxError
 from simbox.fabric.apk_manifest import inspect_apk_package
 from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import materialize_artifact_for_install, resolve_app_artifact
-from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.ios.ipa import check_simulator_probe, validate_identity
 from simbox.fabric.ios.usb import device_action
 from simbox.fabric.models import BackendKind, HardwareProvenance, NodeStatus

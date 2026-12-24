@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from simbox.fabric.drivers import LinuxKvmVmDriver, LinuxX86SimDriver
+from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
+from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
 from simbox.fabric.models import (
     BackendKind,
     is_uuid_identifier,

@@ -14,7 +14,7 @@ from simbox.core.subproc import run_process_group_bounded
 from simbox.core.validate import has_control_chars, has_surrogates
 from simbox.errors import FabricError, PolicyViolationError, SimboxError, SubprocessError
 from simbox.fabric.artifacts import ArtifactStore
-from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.drivers.remote_mesh import (
     RemoteMeshClient,
     RemoteMeshDriver,

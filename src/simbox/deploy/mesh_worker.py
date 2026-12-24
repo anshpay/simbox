@@ -49,7 +49,7 @@ from simbox.fabric.cas_transfer import (
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
 )
-from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.registry import build_default_registry
 from simbox.fabric.mesh_protocol import (
     DEFAULT_EXEC_TIMEOUT_SECONDS,
     DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS,
