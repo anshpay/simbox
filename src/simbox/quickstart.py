@@ -141,20 +141,15 @@ def plan_downloads(plan: SetupPlan) -> tuple[DownloadItem, ...]:
             continue
         if step.key == "engine":
             if step.state is StepState.BLOCKED:
-                continue  # the user has to act first
-            items.append(
-                DownloadItem(
-                    step_key="engine",
-                    component="x86sim simulator engine",
-                    size="~150-250 MB",
-                    reason="Runs Apple simulators natively on Linux without a macOS VM",
-                    involves_apple=False,
-                )
-            )
+                continue
+            component = "x86sim simulator engine"
+            size = "~150-250 MB"
+            reason = "Runs Apple simulators natively on Linux without a macOS VM"
         elif step.key == "apple-parts":
+            component = "Apple simulator parts"
+            reason = "Provides CoreSimulator frameworks and simulator system assets"
             if step.state is StepState.TODO:
                 size = "~1-2 GB unpacked from local Xcode"
-                reason = "Provides CoreSimulator frameworks and simulator system assets"
             elif step.state is StepState.PENDING:
                 if step.detail.startswith("will check whether "):
                     size = "checked after engine install (local --xcode provided)"
@@ -169,38 +164,20 @@ def plan_downloads(plan: SetupPlan) -> tuple[DownloadItem, ...]:
                     )
             else:
                 size = "~7-12 GB Xcode.xip from Apple"
-                reason = "Provides CoreSimulator frameworks and simulator system assets"
-            items.append(
-                DownloadItem(
-                    step_key="apple-parts",
-                    component="Apple simulator parts",
-                    size=size,
-                    reason=reason,
-                    involves_apple=True,
-                )
-            )
         elif step.key == "dev-tools":
-            items.append(
-                DownloadItem(
-                    step_key="dev-tools",
-                    component="Swift, xtool, and iOS SDK",
-                    size="~1.5-2.5 GB",
-                    reason="Compiles Swift/SwiftUI iOS apps on Linux for the simulator",
-                    involves_apple=True,
-                )
-            )
+            component = "Swift, xtool, and iOS SDK"
+            size = "~1.5-2.5 GB"
+            reason = "Compiles Swift/SwiftUI iOS apps on Linux for the simulator"
         elif step.key == "runtime":
             match = _RUNTIME_SIZE_RE.search(step.detail)
             size = f"{match.group(1)} GB" if match is not None else "~7-9 GB"
-            items.append(
-                DownloadItem(
-                    step_key="runtime",
-                    component=f"Apple runtime ({plan.target.runtime_build})",
-                    size=size,
-                    reason=f"OS image required to boot {plan.target.model}",
-                    involves_apple=True,
-                )
-            )
+            component = f"Apple runtime ({plan.target.runtime_build})"
+            reason = f"OS image required to boot {plan.target.model}"
+        else:
+            continue
+        items.append(
+            DownloadItem(step.key, component, size, reason, involves_apple=step.key != "engine")
+        )
     return tuple(items)
 
 
