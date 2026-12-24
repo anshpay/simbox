@@ -1,0 +1,1903 @@
+# simbox {}
+simbox: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox: -V/--version {"action": "LazyVersion", "dest": "version", "default": "'==SUPPRESS=='"}
+simbox: -v/--verbose {"action": "Count", "dest": "verbose", "default": "0"}
+simbox: -q/--quiet {"action": "StoreTrue", "dest": "quiet", "const": "True", "default": "False"}
+simbox: --debug {"action": "StoreTrue", "dest": "debug", "const": "True", "default": "False"}
+simbox: --json {"action": "StoreTrue", "dest": "root_json", "const": "True", "default": "False"}
+simbox: subcommands {"dest": "command", "required": false, "hidden": []}
+simbox: only one of [["-v", "--verbose"], ["-q", "--quiet"], ["--debug"]] required=False
+# simbox setup {"apple_notice": "True"}
+simbox setup: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox setup: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox setup: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+simbox setup: --xcode {"action": "Store", "dest": "xcode", "default": "None", "metavar": "PATH"}
+simbox setup: --dev {"action": "StoreTrue", "dest": "dev", "const": "True", "default": "False"}
+simbox setup: -y/--yes {"action": "StoreTrue", "dest": "yes", "const": "True", "default": "False"}
+simbox setup: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox status {}
+simbox status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox start {}
+simbox start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox start: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox start: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+simbox start: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox stop {}
+simbox stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox stop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox stop: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+simbox stop: --all {"action": "StoreTrue", "dest": "stop_all", "const": "True", "default": "False"}
+# simbox open {}
+simbox open: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox open: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox open: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+# simbox screenshot {}
+simbox screenshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox screenshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox screenshot: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+simbox screenshot: -o/--out {"action": "Store", "dest": "out", "default": "None"}
+# simbox new {}
+simbox new: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox new: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox new: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox run {}
+simbox run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox run: project {"action": "Store", "dest": "project", "nargs": "?", "default": "'.'"}
+simbox run: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox run: --xcode {"action": "Store", "dest": "xcode", "default": "None", "metavar": "PATH"}
+simbox run: -y/--yes {"action": "StoreTrue", "dest": "yes", "const": "True", "default": "False"}
+simbox run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox run: --listen {"action": "Store", "dest": "listen", "default": "'127.0.0.1:7380'"}
+simbox run: --no-browser {"action": "StoreTrue", "dest": "no_browser", "const": "True", "default": "False"}
+simbox run: --release {"action": "StoreTrue", "dest": "release", "const": "True", "default": "False"}
+simbox run: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox version {}
+simbox version: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+# simbox completion {}
+simbox completion: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox completion: shell {"action": "Store", "dest": "shell", "default": "None", "required": true, "choices": ["bash", "zsh", "fish"]}
+# simbox doctor {}
+simbox doctor: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox doctor: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox doctor: --profile {"action": "Store", "dest": "profile", "default": "None", "metavar": "NAME"}
+# simbox profiles {}
+simbox profiles: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox profiles: subcommands {"dest": "profiles_cmd", "required": true, "hidden": []}
+# simbox profiles list {}
+simbox profiles list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox profiles list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox profiles show {}
+simbox profiles show: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox profiles show: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox profiles show: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox profiles presets {}
+simbox profiles presets: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox profiles presets: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox engine {}
+simbox engine: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox engine: subcommands {"dest": "engine_cmd", "required": true, "hidden": []}
+# simbox engine status {}
+simbox engine status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox engine status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox engine status: --backend {"action": "Store", "dest": "backend", "default": "'reims'", "choices": ["reims", "x86sim", "all"]}
+# simbox engine install {"apple_notice": "True"}
+simbox engine install: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox engine install: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox engine install: --backend {"action": "Store", "dest": "backend", "default": "'reims'", "choices": ["reims", "x86sim"]}
+simbox engine install: --tag {"action": "Store", "dest": "tag", "default": "None"}
+simbox engine install: --from-source {"action": "StoreTrue", "dest": "from_source", "const": "True", "default": "False"}
+simbox engine install: --ref {"action": "Store", "dest": "ref", "default": "None"}
+simbox engine install: --disable-spice {"action": "StoreTrue", "dest": "disable_spice", "const": "True", "default": "False"}
+simbox engine install: --native {"action": "StoreTrue", "dest": "native", "const": "True", "default": "False"}
+simbox engine install: --no-optimize-tcg {"action": "StoreTrue", "dest": "no_optimize_tcg", "const": "True", "default": "False"}
+simbox engine install: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox engine install: --prerelease {"action": "StoreTrue", "dest": "prerelease", "const": "True", "default": "False"}
+# simbox engine check-libs {}
+simbox engine check-libs: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox engine check-libs: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox vm {}
+simbox vm: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm: subcommands {"dest": "vm_cmd", "required": true, "hidden": []}
+# simbox vm list {}
+simbox vm list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox vm show {}
+simbox vm show: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm show: name {"action": "Store", "dest": "name", "nargs": "?", "default": "None"}
+# simbox vm create {"apple_notice": "True"}
+simbox vm create: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm create: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm create: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm create: --profile {"action": "Store", "dest": "profile", "default": "None"}
+simbox vm create: --ipsw {"action": "Store", "dest": "ipsw", "default": "None"}
+simbox vm create: --macos {"action": "Store", "dest": "macos", "default": "None"}
+simbox vm create: --disk {"action": "Store", "dest": "disk", "default": "None"}
+simbox vm create: --opencore {"action": "Store", "dest": "opencore", "default": "None"}
+simbox vm create: --offline {"action": "StoreTrue", "dest": "offline", "const": "True", "default": "False"}
+simbox vm create: --no-network {"action": "StoreTrue", "dest": "no_network", "const": "True", "default": "False"}
+simbox vm create: --cpus {"action": "Store", "dest": "cpus", "default": "None", "type": "int"}
+simbox vm create: --memory {"action": "Store", "dest": "memory", "default": "None", "type": "int"}
+simbox vm create: --resolution {"action": "Store", "dest": "resolution", "default": "None"}
+simbox vm create: --ssh-port {"action": "Store", "dest": "ssh_port", "default": "None", "type": "int"}
+simbox vm create: --ssh-user {"action": "Store", "dest": "ssh_user", "default": "None"}
+simbox vm create: --identity {"action": "Store", "dest": "identity", "default": "None"}
+simbox vm create: --start {"action": "StoreTrue", "dest": "start", "const": "True", "default": "False"}
+# simbox vm register {}
+simbox vm register: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm register: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm register: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm register: --profile {"action": "Store", "dest": "profile", "default": "None"}
+simbox vm register: --ssh-port {"action": "Store", "dest": "ssh_port", "default": "None", "type": "int"}
+simbox vm register: --ssh-user {"action": "Store", "dest": "ssh_user", "default": "None"}
+simbox vm register: --identity {"action": "Store", "dest": "identity", "default": "None"}
+simbox vm register: --notes {"action": "Store", "dest": "notes", "default": "None"}
+# simbox vm start {}
+simbox vm start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm start: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm start: --headless {"action": "StoreTrue", "dest": "headless", "const": "True", "default": "False"}
+simbox vm start: --pin {"action": "StoreTrue", "dest": "pin", "const": "True", "default": "False"}
+# simbox vm stop {}
+simbox vm stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm stop: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm stop: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox vm stop: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "int"}
+# simbox vm resume {}
+simbox vm resume: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm resume: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm pause {}
+simbox vm pause: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm pause: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm pause: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm unpause {}
+simbox vm unpause: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm unpause: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm unpause: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm standby {}
+simbox vm standby: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm standby: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm standby: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm wake {}
+simbox vm wake: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm wake: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm wake: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm wake: --headless {"action": "StoreTrue", "dest": "headless", "const": "True", "default": "False"}
+simbox vm wake: --windowed {"action": "StoreTrue", "dest": "windowed", "const": "True", "default": "False"}
+simbox vm wake: --wait-ssh {"action": "StoreTrue", "dest": "wait_ssh", "const": "True", "default": "False"}
+simbox vm wake: --pin {"action": "StoreTrue", "dest": "pin", "const": "True", "default": "False"}
+simbox vm wake: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float"}
+simbox vm wake: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm wake: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm wake: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm wake: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox vm pin {}
+simbox vm pin: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm pin: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm pin: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm standby-bench {}
+simbox vm standby-bench: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm standby-bench: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm standby-bench: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm standby-bench: --no-pin {"action": "StoreTrue", "dest": "no_pin", "const": "True", "default": "False"}
+simbox vm standby-bench: --wait-ssh {"action": "StoreTrue", "dest": "wait_ssh", "const": "True", "default": "False"}
+simbox vm standby-bench: --settle {"action": "Store", "dest": "settle", "default": "1.0", "type": "float"}
+simbox vm standby-bench: --timeout {"action": "Store", "dest": "timeout", "default": "60.0", "type": "float"}
+simbox vm standby-bench: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm standby-bench: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm standby-bench: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm standby-bench: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox vm optimize {}
+simbox vm optimize: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm optimize: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm optimize: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm optimize: --cpus {"action": "Store", "dest": "cpus", "default": "None", "type": "int"}
+simbox vm optimize: --memory {"action": "Store", "dest": "memory", "default": "None", "type": "int"}
+simbox vm optimize: --disk-controller {"action": "Store", "dest": "disk_controller", "default": "None", "choices": ["ahci", "nvme", "virtio"]}
+simbox vm optimize: --defrag {"action": "StoreTrue", "dest": "defrag", "const": "True", "default": "False"}
+simbox vm optimize: --live-only {"action": "StoreTrue", "dest": "live_only", "const": "True", "default": "False"}
+simbox vm optimize: --no-pin {"action": "StoreTrue", "dest": "no_pin", "const": "True", "default": "False"}
+simbox vm optimize: --no-cpuid {"action": "StoreTrue", "dest": "no_cpuid", "const": "True", "default": "False"}
+simbox vm optimize: --keep-log-level {"action": "StoreTrue", "dest": "keep_log_level", "const": "True", "default": "False"}
+simbox vm optimize: --no-shader-cache {"action": "StoreTrue", "dest": "no_shader_cache", "const": "True", "default": "False"}
+simbox vm optimize: --no-jemalloc {"action": "StoreTrue", "dest": "no_jemalloc", "const": "True", "default": "False"}
+simbox vm optimize: --keep-legacy-hda {"action": "StoreTrue", "dest": "keep_legacy_hda", "const": "True", "default": "False"}
+simbox vm optimize: --guest {"action": "StoreTrue", "dest": "guest", "const": "True", "default": "False"}
+simbox vm optimize: --minimal-ui {"action": "StoreTrue", "dest": "minimal_ui", "const": "True", "default": "False"}
+simbox vm optimize: --no-sim-tune {"action": "StoreTrue", "dest": "no_sim_tune", "const": "True", "default": "False"}
+simbox vm optimize: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm optimize: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm optimize: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm optimize: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox vm screendump {}
+simbox vm screendump: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm screendump: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm screendump: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm screendump: --out {"action": "Store", "dest": "out", "default": "None", "required": true}
+simbox vm screendump: --format {"action": "Store", "dest": "format", "default": "'png'", "choices": ["png", "ppm"]}
+# simbox vm jit-stats {}
+simbox vm jit-stats: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm jit-stats: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm jit-stats: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm delete {}
+simbox vm delete: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm delete: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm delete: --keep-files {"action": "StoreTrue", "dest": "keep_files", "const": "True", "default": "False"}
+# simbox vm eject {}
+simbox vm eject: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm eject: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm command {}
+simbox vm command: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm command: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm command: --output {"action": "Store", "dest": "output", "default": "None"}
+# simbox vm finish-eacs {}
+simbox vm finish-eacs: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm finish-eacs: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm finish-eacs: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox vm wait-eacs {}
+simbox vm wait-eacs: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm wait-eacs: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm wait-eacs: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm wait-eacs: --max-attempts {"action": "Store", "dest": "max_attempts", "default": "3", "type": "int"}
+simbox vm wait-eacs: --timeout {"action": "Store", "dest": "timeout", "default": "1800.0", "type": "float"}
+simbox vm wait-eacs: --no-snapshots {"action": "StoreTrue", "dest": "no_snapshots", "const": "True", "default": "False"}
+# simbox vm benchmark {}
+simbox vm benchmark: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm benchmark: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox vm benchmark: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm benchmark: --samples {"action": "Store", "dest": "samples", "default": "3", "type": "int"}
+simbox vm benchmark: --format {"action": "Store", "dest": "format", "default": "'ppm'", "choices": ["ppm", "png"]}
+simbox vm benchmark: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm benchmark: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm benchmark: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm benchmark: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox vm debloat {}
+simbox vm debloat: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm debloat: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm debloat: --minimal-ui {"action": "StoreTrue", "dest": "minimal_ui", "const": "True", "default": "False"}
+simbox vm debloat: --restore-ui {"action": "StoreTrue", "dest": "restore_ui", "const": "True", "default": "False"}
+simbox vm debloat: --no-sim-tune {"action": "StoreTrue", "dest": "no_sim_tune", "const": "True", "default": "False"}
+simbox vm debloat: --sim-udid {"action": "Store", "dest": "sim_udid", "default": "None"}
+simbox vm debloat: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm debloat: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm debloat: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm debloat: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox vm bootstrap {"apple_notice": "True"}
+simbox vm bootstrap: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox vm bootstrap: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox vm bootstrap: --boot {"action": "StoreTrue", "dest": "boot", "const": "True", "default": "False"}
+simbox vm bootstrap: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox vm bootstrap: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox vm bootstrap: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox vm bootstrap: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox snapshot {}
+simbox snapshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox snapshot: subcommands {"dest": "snapshot_cmd", "required": true, "hidden": []}
+# simbox snapshot list {}
+simbox snapshot list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox snapshot list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox snapshot list: name {"action": "Store", "dest": "name", "nargs": "?", "default": "None"}
+# simbox snapshot take {}
+simbox snapshot take: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox snapshot take: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox snapshot take: snapshot {"action": "Store", "dest": "snapshot", "default": "None", "required": true}
+# simbox snapshot restore {}
+simbox snapshot restore: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox snapshot restore: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox snapshot restore: snapshot {"action": "Store", "dest": "snapshot", "default": "None", "required": true}
+# simbox snapshot delete {}
+simbox snapshot delete: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox snapshot delete: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox snapshot delete: snapshot {"action": "Store", "dest": "snapshot", "default": "None", "required": true}
+# simbox iphone {}
+simbox iphone: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone: subcommands {"dest": "iphone_cmd", "required": true, "hidden": []}
+# simbox iphone status {}
+simbox iphone status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone status: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone status: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone status: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone status: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone status: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone list {}
+simbox iphone list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone list: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone list: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone list: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone list: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone list: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone list: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone boot {}
+simbox iphone boot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone boot: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone boot: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone boot: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone boot: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone boot: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone boot: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone boot: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone shutdown {}
+simbox iphone shutdown: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone shutdown: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone shutdown: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone shutdown: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone shutdown: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone shutdown: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone shutdown: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone shutdown: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone install {}
+simbox iphone install: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone install: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone install: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone install: app_path {"action": "Store", "dest": "app_path", "default": "None", "required": true}
+simbox iphone install: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone install: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone install: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone install: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone install: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone launch {}
+simbox iphone launch: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone launch: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone launch: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone launch: bundle_id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox iphone launch: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone launch: --no-auto-unwedge {"action": "StoreTrue", "dest": "no_auto_unwedge", "const": "True", "default": "False"}
+simbox iphone launch: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone launch: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone launch: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone launch: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone open-url {}
+simbox iphone open-url: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone open-url: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone open-url: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone open-url: url {"action": "Store", "dest": "url", "default": "None", "required": true}
+simbox iphone open-url: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone open-url: --no-auto-unwedge {"action": "StoreTrue", "dest": "no_auto_unwedge", "const": "True", "default": "False"}
+simbox iphone open-url: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone open-url: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone open-url: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone open-url: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone unwedge {}
+simbox iphone unwedge: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone unwedge: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone unwedge: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone unwedge: device {"action": "Store", "dest": "device", "nargs": "?", "default": "'booted'"}
+simbox iphone unwedge: --min-age {"action": "Store", "dest": "min_age", "default": "15", "type": "int"}
+simbox iphone unwedge: --max-rss-kb {"action": "Store", "dest": "max_rss_kb", "default": "4096", "type": "int"}
+simbox iphone unwedge: --all-daemons {"action": "StoreTrue", "dest": "all_daemons", "const": "True", "default": "False"}
+simbox iphone unwedge: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone unwedge: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone unwedge: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone unwedge: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone unwedge: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone tunnel {}
+simbox iphone tunnel: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone tunnel: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone tunnel: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone tunnel: --port-forward {"action": "Append", "dest": "port_forwards", "default": "None", "required": true}
+simbox iphone tunnel: --ipv4-only {"action": "StoreTrue", "dest": "ipv4_only", "const": "True", "default": "False"}
+simbox iphone tunnel: --print-cmd {"action": "StoreTrue", "dest": "print_cmd", "const": "True", "default": "False"}
+simbox iphone tunnel: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone tunnel: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone tunnel: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone tunnel: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone screenshot {}
+simbox iphone screenshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone screenshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone screenshot: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone screenshot: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone screenshot: --out {"action": "Store", "dest": "out", "default": "None", "required": true}
+simbox iphone screenshot: --display {"action": "Store", "dest": "display", "default": "None"}
+simbox iphone screenshot: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone screenshot: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone screenshot: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone screenshot: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone screenshot: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone displays {}
+simbox iphone displays: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone displays: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone displays: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone displays: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone displays: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone displays: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone displays: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone displays: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone displays: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone display {}
+simbox iphone display: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone display: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone display: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone display: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox iphone display: --posture {"action": "Store", "dest": "posture", "default": "None", "choices": ["folded", "unfolded", "both"]}
+simbox iphone display: --display {"action": "Store", "dest": "display", "default": "None"}
+simbox iphone display: --power {"action": "Store", "dest": "power", "default": "None", "choices": ["on", "off"]}
+simbox iphone display: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone display: --no-wait-boot {"action": "StoreTrue", "dest": "no_wait_boot", "const": "True", "default": "False"}
+simbox iphone display: --settle {"action": "Store", "dest": "settle", "default": "None", "type": "float"}
+simbox iphone display: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone display: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone display: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone display: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone open-ui {}
+simbox iphone open-ui: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone open-ui: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone open-ui: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone open-ui: device {"action": "Store", "dest": "device", "nargs": "?", "default": "None"}
+simbox iphone open-ui: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone open-ui: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone open-ui: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone open-ui: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone open-ui: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone ssh-config {}
+simbox iphone ssh-config: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone ssh-config: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone ssh-config: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone ssh-config: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone ssh-config: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone ssh-config: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox iphone smoke-test {}
+simbox iphone smoke-test: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox iphone smoke-test: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox iphone smoke-test: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox iphone smoke-test: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox iphone smoke-test: --url {"action": "Store", "dest": "url", "default": "None"}
+simbox iphone smoke-test: --app {"action": "Store", "dest": "app", "default": "None"}
+simbox iphone smoke-test: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox iphone smoke-test: --out {"action": "Store", "dest": "out", "default": "None"}
+simbox iphone smoke-test: --settle {"action": "Store", "dest": "settle", "default": "2.0", "type": "float"}
+simbox iphone smoke-test: --display {"action": "Store", "dest": "display", "default": "None"}
+simbox iphone smoke-test: --boot-timeout {"action": "Store", "dest": "boot_timeout", "default": "None", "type": "float"}
+simbox iphone smoke-test: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox iphone smoke-test: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox iphone smoke-test: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox iphone smoke-test: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox iphone smoke-test: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox physical-ios {}
+simbox physical-ios: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox physical-ios: subcommands {"dest": "device_action", "required": true, "hidden": []}
+# simbox physical-ios probe {}
+simbox physical-ios probe: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios probe: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox physical-ios probe: --python {"action": "Store", "dest": "python", "default": "None"}
+simbox physical-ios probe: --pin {"action": "StoreTrue", "dest": "pin", "const": "True", "default": "False"}
+# simbox physical-ios install {}
+simbox physical-ios install: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios install: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox physical-ios install: --python {"action": "Store", "dest": "python", "default": "None"}
+simbox physical-ios install: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox physical-ios install: --revision {"action": "Store", "dest": "revision", "default": "None", "required": true}
+simbox physical-ios install: --ipa {"action": "Store", "dest": "ipa", "default": "None", "required": true}
+simbox physical-ios install: --sha256 {"action": "Store", "dest": "sha256", "default": "None", "required": true}
+simbox physical-ios install: --confirm-install {"action": "StoreTrue", "dest": "confirm_install", "const": "True", "default": "False"}
+simbox physical-ios install: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox physical-ios install: only one of [["--confirm-install"], ["--dry-run"]] required=True
+# simbox physical-ios run {}
+simbox physical-ios run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox physical-ios run: --python {"action": "Store", "dest": "python", "default": "None"}
+simbox physical-ios run: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox physical-ios run: --revision {"action": "Store", "dest": "revision", "default": "None", "required": true}
+simbox physical-ios run: --ipa {"action": "Store", "dest": "ipa", "default": "None", "required": true}
+simbox physical-ios run: --sha256 {"action": "Store", "dest": "sha256", "default": "None", "required": true}
+simbox physical-ios run: --confirm-install {"action": "StoreTrue", "dest": "confirm_install", "const": "True", "default": "False"}
+simbox physical-ios run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox physical-ios run: only one of [["--confirm-install"], ["--dry-run"]] required=True
+# simbox physical-ios manual {}
+simbox physical-ios manual: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios manual: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox physical-ios manual: --python {"action": "Store", "dest": "python", "default": "None"}
+simbox physical-ios manual: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox physical-ios manual: --revision {"action": "Store", "dest": "revision", "default": "None", "required": true}
+simbox physical-ios manual: --ipa {"action": "Store", "dest": "ipa", "default": "None", "required": true}
+simbox physical-ios manual: --sha256 {"action": "Store", "dest": "sha256", "default": "None", "required": true}
+simbox physical-ios manual: --confirm-install {"action": "StoreTrue", "dest": "confirm_install", "const": "True", "default": "False"}
+simbox physical-ios manual: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox physical-ios manual: only one of [["--confirm-install"], ["--dry-run"]] required=True
+# simbox physical-ios export {"apple_notice": "True"}
+simbox physical-ios export: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox physical-ios export: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox physical-ios export: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox physical-ios export: --revision {"action": "Store", "dest": "revision", "default": "None", "required": true}
+simbox physical-ios export: --mac {"action": "Store", "dest": "mac", "default": "None", "metavar": "USER@HOST"}
+simbox physical-ios export: --project {"action": "Store", "dest": "project", "default": "None", "required": true}
+simbox physical-ios export: --scheme {"action": "Store", "dest": "scheme", "default": "None", "required": true}
+simbox physical-ios export: --team {"action": "Store", "dest": "team", "default": "None", "required": true}
+simbox physical-ios export: --profile {"action": "Store", "dest": "profile", "default": "None", "required": true}
+simbox physical-ios export: --method {"action": "Store", "dest": "method", "default": "None", "required": true, "choices": ["debugging", "app-store-connect"]}
+simbox physical-ios export: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox acceptance {}
+simbox acceptance: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox acceptance: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox acceptance: --revision {"action": "Store", "dest": "revision", "default": "None", "required": true}
+simbox acceptance: --receipt {"action": "Append", "dest": "receipt", "default": "None", "type": "Path"}
+simbox acceptance: --backend {"action": "Store", "dest": "backend", "default": "None", "choices": ["linux-x86sim", "linux-kvm-vm", "mac-native", "physical-ios", "android"]}
+simbox acceptance: --app {"action": "Store", "dest": "app", "default": "None", "type": "Path"}
+simbox acceptance: --digest {"action": "Store", "dest": "digest", "default": "None"}
+simbox acceptance: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox acceptance: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox acceptance: --guest-simulator {"action": "Store", "dest": "guest_simulator", "default": "None"}
+simbox acceptance: --manual {"action": "StoreTrue", "dest": "manual", "const": "True", "default": "False"}
+simbox acceptance: --confirm-install {"action": "StoreTrue", "dest": "confirm_install", "const": "True", "default": "False"}
+# simbox native {}
+simbox native: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native: subcommands {"dest": "native_cmd", "required": true, "hidden": []}
+# simbox native presets {}
+simbox native presets: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native presets: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native presets: --platform {"action": "Store", "dest": "platform", "default": "None", "choices": ["ios", "ipados", "watchos", "tvos", "visionos", "xros", "all"]}
+# simbox native duo-status {}
+simbox native duo-status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native duo-status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native duo-status: --no-url {"action": "StoreTrue", "dest": "no_url", "const": "True", "default": "False"}
+# simbox native dev-status {}
+simbox native dev-status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native dev-status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox native status {}
+simbox native status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native status: --no-aot {"action": "StoreTrue", "dest": "no_aot", "const": "True", "default": "False"}
+# simbox native gpus {}
+simbox native gpus: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native gpus: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native gpus: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox native gpus: --set {"action": "Store", "dest": "gpu_selector", "default": "None"}
+# simbox native setup-xcode {"apple_notice": "True"}
+simbox native setup-xcode: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native setup-xcode: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native setup-xcode: --xip {"action": "Store", "dest": "xip", "default": "None"}
+simbox native setup-xcode: --pkg {"action": "Store", "dest": "pkg", "default": "None"}
+simbox native setup-xcode: --xcode-app {"action": "Store", "dest": "xcode_app", "default": "None"}
+simbox native setup-xcode: --from-vm {"action": "Store", "dest": "from_vm", "default": "None"}
+simbox native setup-xcode: --no-3d-models {"action": "StoreTrue", "dest": "no_3d_models", "const": "True", "default": "False"}
+simbox native setup-xcode: --timeout {"action": "Store", "dest": "timeout", "default": "600.0", "type": "float"}
+simbox native setup-xcode: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox native setup-xcode: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox native setup-xcode: --user {"action": "Store", "dest": "user", "default": "None"}
+simbox native setup-xcode: --identity {"action": "Store", "dest": "identity", "default": "None"}
+# simbox native runtime {}
+simbox native runtime: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native runtime: subcommands {"dest": "native_runtime_cmd", "required": true, "hidden": []}
+# simbox native runtime list {}
+simbox native runtime list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native runtime list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native runtime list: platform {"action": "Store", "dest": "platform", "nargs": "?", "default": "'ios'", "choices": ["ios", "tvos", "watchos", "xros", "visionos", "all"]}
+# simbox native runtime fetch {"apple_notice": "True"}
+simbox native runtime fetch: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native runtime fetch: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native runtime fetch: build {"action": "Store", "dest": "build", "default": "None", "required": true}
+simbox native runtime fetch: --min-free-gb {"action": "Store", "dest": "min_free_gb", "default": "None", "type": "float"}
+simbox native runtime fetch: --timeout {"action": "Store", "dest": "timeout", "default": "3600.0", "type": "float"}
+# simbox native runtime url {}
+simbox native runtime url: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native runtime url: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native runtime url: build {"action": "Store", "dest": "build", "default": "None", "required": true}
+# simbox native runtime delete {}
+simbox native runtime delete: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native runtime delete: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native runtime delete: build {"action": "Store", "dest": "build", "default": "None", "required": true}
+simbox native runtime delete: --all {"action": "StoreTrue", "dest": "delete_all", "const": "True", "default": "False"}
+simbox native runtime delete: --stop {"action": "StoreTrue", "dest": "stop", "const": "True", "default": "False"}
+simbox native runtime delete: --yes {"action": "StoreTrue", "dest": "yes", "const": "True", "default": "False"}
+simbox native runtime delete: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox native models {}
+simbox native models: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native models: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native models: --platform {"action": "Store", "dest": "platform", "default": "None", "choices": ["ios", "iphone", "ipados", "ipad", "tvos", "watchos", "visionos", "xros", "all"]}
+# simbox native devices {}
+simbox native devices: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native devices: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox native create {}
+simbox native create: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native create: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native create: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native create: --model {"action": "Store", "dest": "model", "default": "None"}
+simbox native create: --preset {"action": "Store", "dest": "preset", "default": "None"}
+simbox native create: --gpu {"action": "Store", "dest": "gpu", "default": "None"}
+# simbox native delete {}
+simbox native delete: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native delete: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native delete: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native delete: --stop {"action": "StoreTrue", "dest": "stop", "const": "True", "default": "False"}
+# simbox native boot {}
+simbox native boot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native boot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native boot: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native boot: --no-wait-home {"action": "StoreTrue", "dest": "no_wait_home", "const": "True", "default": "False"}
+simbox native boot: --wait-slot {"action": "Store", "dest": "wait_slot", "default": "0", "type": "int"}
+simbox native boot: --timeout {"action": "Store", "dest": "timeout", "default": "360.0", "type": "float"}
+simbox native boot: --gpu {"action": "Store", "dest": "gpu", "default": "None"}
+# simbox native stop {}
+simbox native stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native stop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native stop: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+# simbox native install {}
+simbox native install: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native install: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native install: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native install: app_path {"action": "Store", "dest": "app_path", "default": "None", "required": true}
+simbox native install: --timeout {"action": "Store", "dest": "timeout", "default": "300.0", "type": "float"}
+# simbox native launch {}
+simbox native launch: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native launch: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native launch: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native launch: bundle_id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox native launch: --terminate {"action": "StoreTrue", "dest": "terminate", "const": "True", "default": "False"}
+simbox native launch: --timeout {"action": "Store", "dest": "timeout", "default": "60.0", "type": "float"}
+# simbox native open-url {}
+simbox native open-url: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native open-url: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native open-url: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native open-url: url {"action": "Store", "dest": "url", "default": "None", "required": true}
+simbox native open-url: --timeout {"action": "Store", "dest": "timeout", "default": "60.0", "type": "float"}
+# simbox native screenshot {}
+simbox native screenshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native screenshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native screenshot: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native screenshot: --out {"action": "Store", "dest": "out", "default": "None", "required": true}
+simbox native screenshot: --scale {"action": "Store", "dest": "scale", "default": "None", "type": "int"}
+simbox native screenshot: --dual {"action": "StoreTrue", "dest": "dual", "const": "True", "default": "False"}
+simbox native screenshot: --settle {"action": "Store", "dest": "settle", "default": "None", "type": "float"}
+simbox native screenshot: --timeout {"action": "Store", "dest": "timeout", "default": "30.0", "type": "float"}
+# simbox native fold {}
+simbox native fold: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native fold: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native fold: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native fold: --posture {"action": "Store", "dest": "posture", "default": "None", "choices": ["folded", "unfolded", "half", "half-portrait", "half-landscape", "closed", "open"]}
+simbox native fold: --angle {"action": "Store", "dest": "angle", "default": "None", "type": "float"}
+simbox native fold: --ms {"action": "Store", "dest": "ms", "default": "600", "type": "int"}
+# simbox native aot {}
+simbox native aot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native aot: subcommands {"dest": "native_aot_cmd", "required": true, "hidden": []}
+# simbox native aot status {}
+simbox native aot status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native aot status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox native aot update {}
+simbox native aot update: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native aot update: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native aot update: --timeout {"action": "Store", "dest": "timeout", "default": "1800.0", "type": "float"}
+# simbox native benchmark {}
+simbox native benchmark: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native benchmark: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native benchmark: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native benchmark: --samples {"action": "Store", "dest": "samples", "default": "3", "type": "int"}
+simbox native benchmark: --fps-seconds {"action": "Store", "dest": "fps_seconds", "default": "3", "type": "int"}
+# simbox native pointer {}
+simbox native pointer: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native pointer: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native pointer: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native pointer: action {"action": "Store", "dest": "action", "default": "None", "required": true, "choices": ["move", "at", "click", "down", "up", "scroll", "remove"]}
+simbox native pointer: --dx {"action": "Store", "dest": "dx", "default": "None", "type": "float"}
+simbox native pointer: --dy {"action": "Store", "dest": "dy", "default": "None", "type": "float"}
+simbox native pointer: --nx {"action": "Store", "dest": "nx", "default": "None", "type": "float"}
+simbox native pointer: --ny {"action": "Store", "dest": "ny", "default": "None", "type": "float"}
+# simbox native trackpad {}
+simbox native trackpad: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native trackpad: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native trackpad: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native trackpad: state {"action": "Store", "dest": "state", "default": "None", "required": true, "choices": ["on", "off"]}
+# simbox native rotate {}
+simbox native rotate: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native rotate: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native rotate: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native rotate: direction {"action": "Store", "dest": "direction", "default": "None", "required": true, "choices": ["left", "right"]}
+# simbox native orientation {}
+simbox native orientation: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native orientation: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native orientation: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native orientation: value {"action": "Store", "dest": "value", "nargs": "?", "default": "None", "choices": ["portrait", "portraitUpsideDown", "landscapeLeft", "landscapeRight", "faceUp", "faceDown"]}
+# simbox native pair {}
+simbox native pair: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native pair: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native pair: watch {"action": "Store", "dest": "watch", "default": "None", "required": true}
+simbox native pair: phone {"action": "Store", "dest": "phone", "default": "None", "required": true}
+# simbox native unpair {}
+simbox native unpair: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native unpair: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native unpair: pair_id {"action": "Store", "dest": "pair_id", "default": "None", "required": true}
+# simbox native pairs {}
+simbox native pairs: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native pairs: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native pairs: --activate {"action": "Store", "dest": "activate", "default": "None", "metavar": "PAIR_ID"}
+simbox native pairs: --set-together {"action": "Store", "dest": "set_together", "nargs": 2, "default": "None", "metavar": ["PAIR_ID", "ON_OFF"]}
+# simbox native crown {}
+simbox native crown: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native crown: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native crown: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native crown: delta {"action": "Store", "dest": "delta", "default": "None", "type": "float", "required": true}
+simbox native crown: --steps {"action": "Store", "dest": "steps", "default": "None", "type": "int"}
+# simbox native gesture {}
+simbox native gesture: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native gesture: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native gesture: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native gesture: gesture_name {"action": "Store", "dest": "gesture_name", "default": "None", "required": true, "choices": ["doubletap", "wristflick"]}
+# simbox native button {}
+simbox native button: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native button: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native button: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native button: button_name {"action": "Store", "dest": "button_name", "default": "None", "required": true, "choices": ["select", "menu", "tv", "playpause", "siri", "home", "lock", "side", "volup", "voldown", "action", "wallet", "back", "mute"]}
+simbox native button: --ms {"action": "Store", "dest": "ms", "default": "None", "type": "int"}
+# simbox native snapshot {}
+simbox native snapshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native snapshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native snapshot: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native snapshot: --diff {"action": "StoreTrue", "dest": "diff", "const": "True", "default": "False"}
+simbox native snapshot: --all {"action": "StoreTrue", "dest": "all_elements", "const": "True", "default": "False"}
+simbox native snapshot: --compact {"action": "StoreTrue", "dest": "compact", "const": "True", "default": "False"}
+simbox native snapshot: --ocr {"action": "StoreTrue", "dest": "ocr", "const": "True", "default": "False"}
+simbox native snapshot: --text {"action": "StoreTrue", "dest": "text", "const": "True", "default": "False"}
+# simbox native tap {}
+simbox native tap: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native tap: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native tap: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native tap: target {"action": "Store", "dest": "target", "nargs": "?", "default": "None"}
+simbox native tap: --x {"action": "Store", "dest": "x", "default": "None", "type": "int"}
+simbox native tap: --y {"action": "Store", "dest": "y", "default": "None", "type": "int"}
+simbox native tap: --long-press-ms {"action": "Store", "dest": "long_press_ms", "default": "None", "type": "int"}
+# simbox native type {}
+simbox native type: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native type: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native type: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native type: text {"action": "Store", "dest": "text", "default": "None", "required": true}
+simbox native type: --into {"action": "Store", "dest": "into", "default": "None"}
+simbox native type: --clear {"action": "StoreTrue", "dest": "clear", "const": "True", "default": "False"}
+simbox native type: --submit {"action": "StoreTrue", "dest": "submit", "const": "True", "default": "False"}
+simbox native type: --keys {"action": "StoreTrue", "dest": "keys", "const": "True", "default": "False"}
+# simbox native swipe {}
+simbox native swipe: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native swipe: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native swipe: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native swipe: direction {"action": "Store", "dest": "direction", "nargs": "?", "default": "None", "choices": ["up", "down", "left", "right", "home", "back"]}
+simbox native swipe: --coords {"action": "Store", "dest": "coords", "nargs": 4, "default": "None", "type": "int", "metavar": ["X1", "Y1", "X2", "Y2"]}
+simbox native swipe: --ms {"action": "Store", "dest": "ms", "default": "None", "type": "int"}
+# simbox native biometric {}
+simbox native biometric: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native biometric: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native biometric: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native biometric: action {"action": "Store", "dest": "action", "default": "None", "required": true, "choices": ["enroll", "unenroll", "match", "nomatch"]}
+simbox native biometric: --kind {"action": "Store", "dest": "kind", "default": "None", "choices": ["face", "touch", "optic"]}
+# simbox native fidelity {}
+simbox native fidelity: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native fidelity: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native fidelity: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox native fidelity: mode {"action": "Store", "dest": "mode", "nargs": "?", "default": "None", "choices": ["fast", "high"]}
+# simbox native open {}
+simbox native open: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native open: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native open: target {"action": "Store", "dest": "target", "nargs": "?", "default": "None"}
+# simbox native serve {}
+simbox native serve: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox native serve: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox native serve: action {"action": "Store", "dest": "action", "nargs": "?", "default": "'status'", "choices": ["status", "start", "stop", "link"]}
+simbox native serve: --listen {"action": "Store", "dest": "listen", "default": "None"}
+simbox native serve: --phone {"action": "Store", "dest": "phone", "default": "None"}
+simbox native serve: --foreground {"action": "StoreTrue", "dest": "foreground", "const": "True", "default": "False"}
+simbox native serve: --ttl {"action": "Store", "dest": "ttl", "default": "None"}
+simbox native serve: --control {"action": "StoreTrue", "dest": "control", "const": "True", "default": "False"}
+simbox native serve: --open {"action": "StoreTrue", "dest": "open_browser", "const": "True", "default": "False"}
+simbox native serve: --tunnel {"action": "Store", "dest": "tunnel", "default": "None", "choices": ["tailscale", "funnel", "cloudflared"]}
+# simbox host {}
+simbox host: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox host: subcommands {"dest": "host_cmd", "required": true, "hidden": []}
+# simbox host tune {}
+simbox host tune: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox host tune: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox host tune: --apply {"action": "StoreTrue", "dest": "apply", "const": "True", "default": "False"}
+# simbox turbo {}
+simbox turbo: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo: subcommands {"dest": "turbo_cmd", "required": true, "hidden": []}
+# simbox turbo pool {}
+simbox turbo pool: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool: subcommands {"dest": "turbo_pool_cmd", "required": true, "hidden": []}
+# simbox turbo pool status {}
+simbox turbo pool status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool status: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+# simbox turbo pool up {}
+simbox turbo pool up: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool up: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool up: count {"action": "Store", "dest": "count", "default": "None", "type": "int", "required": true}
+simbox turbo pool up: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+simbox turbo pool up: --model {"action": "Store", "dest": "model", "default": "None"}
+simbox turbo pool up: --preset {"action": "Store", "dest": "preset", "default": "None", "choices": ["full", "lean", "minimal"]}
+simbox turbo pool up: --from-saved {"action": "Store", "dest": "from_saved", "default": "None"}
+simbox turbo pool up: --watch {"action": "StoreTrue", "dest": "watch", "const": "True", "default": "False"}
+simbox turbo pool up: --watch-model {"action": "Store", "dest": "watch_model", "default": "None"}
+simbox turbo pool up: --reserve-mb {"action": "Store", "dest": "reserve_mb", "default": "None", "type": "int"}
+simbox turbo pool up: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox turbo pool up: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox turbo pool take {}
+simbox turbo pool take: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool take: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool take: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+simbox turbo pool take: --ttl {"action": "Store", "dest": "ttl", "default": "1800", "type": "int"}
+simbox turbo pool take: --reset {"action": "Store", "dest": "reset", "default": "'apps'", "choices": ["none", "apps", "restart", "erase"]}
+simbox turbo pool take: --wait {"action": "Store", "dest": "wait", "default": "0", "type": "int"}
+simbox turbo pool take: --paired-watch {"action": "StoreTrue", "dest": "paired_watch", "const": "True", "default": "False"}
+simbox turbo pool take: --priority {"action": "Store", "dest": "priority", "default": "'normal'", "choices": ["background", "normal", "high"]}
+simbox turbo pool take: --holder {"action": "Store", "dest": "holder", "default": "None"}
+# simbox turbo pool release {}
+simbox turbo pool release: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool release: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool release: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo pool release: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+simbox turbo pool release: --reset {"action": "Store", "dest": "reset", "default": "None", "choices": ["none", "apps", "restart", "erase"]}
+# simbox turbo pool renew {}
+simbox turbo pool renew: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool renew: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool renew: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo pool renew: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+simbox turbo pool renew: --ttl {"action": "Store", "dest": "ttl", "default": "1800", "type": "int"}
+# simbox turbo pool down {}
+simbox turbo pool down: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool down: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool down: --pool {"action": "Store", "dest": "pool", "default": "'pool'"}
+simbox turbo pool down: --delete {"action": "StoreTrue", "dest": "delete", "const": "True", "default": "False"}
+simbox turbo pool down: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+# simbox turbo pool ksm {}
+simbox turbo pool ksm: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo pool ksm: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo pool ksm: mode {"action": "Store", "dest": "mode", "nargs": "?", "default": "None", "choices": ["on", "off", "idle", "boot"]}
+# simbox turbo freeze {}
+simbox turbo freeze: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo freeze: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo freeze: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo thaw {}
+simbox turbo thaw: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo thaw: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo thaw: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo frozen {}
+simbox turbo frozen: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo frozen: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox turbo saved {}
+simbox turbo saved: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo saved: subcommands {"dest": "turbo_saved_cmd", "required": true, "hidden": []}
+# simbox turbo saved list {}
+simbox turbo saved list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo saved list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo saved list: --sizes {"action": "StoreTrue", "dest": "sizes", "const": "True", "default": "False"}
+# simbox turbo saved save {}
+simbox turbo saved save: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo saved save: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo saved save: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo saved save: state_name {"action": "Store", "dest": "state_name", "default": "None", "required": true}
+simbox turbo saved save: --replace {"action": "StoreTrue", "dest": "replace", "const": "True", "default": "False"}
+# simbox turbo saved restore {}
+simbox turbo saved restore: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo saved restore: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo saved restore: state_name {"action": "Store", "dest": "state_name", "default": "None", "required": true}
+simbox turbo saved restore: new_device {"action": "Store", "dest": "new_device", "default": "None", "required": true}
+simbox turbo saved restore: --replace {"action": "StoreTrue", "dest": "replace", "const": "True", "default": "False"}
+# simbox turbo saved delete {}
+simbox turbo saved delete: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo saved delete: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo saved delete: state_name {"action": "Store", "dest": "state_name", "default": "None", "required": true}
+# simbox turbo limits {}
+simbox turbo limits: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo limits: subcommands {"dest": "turbo_limits_cmd", "required": true, "hidden": []}
+# simbox turbo limits status {}
+simbox turbo limits status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo limits status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox turbo limits set {}
+simbox turbo limits set: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo limits set: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo limits set: pairs {"action": "Store", "dest": "pairs", "nargs": "+", "default": "None", "required": true}
+# simbox turbo limits device {}
+simbox turbo limits device: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo limits device: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo limits device: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo limits device: --mem-max {"action": "Store", "dest": "mem_max", "default": "None"}
+simbox turbo limits device: --cpu-quota {"action": "Store", "dest": "cpu_quota", "default": "None"}
+simbox turbo limits device: --cpu-weight {"action": "Store", "dest": "cpu_weight", "default": "None", "type": "int"}
+simbox turbo limits device: --io-max {"action": "Store", "dest": "io_max", "default": "None"}
+simbox turbo limits device: --io-iops {"action": "Store", "dest": "io_iops", "default": "None", "type": "int"}
+# simbox turbo snapshot {}
+simbox turbo snapshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo snapshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo snapshot: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo snapshot: --diff {"action": "StoreTrue", "dest": "diff", "const": "True", "default": "False"}
+simbox turbo snapshot: --all {"action": "StoreTrue", "dest": "all", "const": "True", "default": "False"}
+simbox turbo snapshot: --compact {"action": "StoreTrue", "dest": "compact", "const": "True", "default": "False"}
+simbox turbo snapshot: --ocr {"action": "StoreTrue", "dest": "ocr", "const": "True", "default": "False"}
+simbox turbo snapshot: --text {"action": "StoreTrue", "dest": "text", "const": "True", "default": "False"}
+# simbox turbo tap {}
+simbox turbo tap: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo tap: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo tap: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo tap: target {"action": "Store", "dest": "target", "default": "None", "required": true}
+simbox turbo tap: y {"action": "Store", "dest": "y", "nargs": "?", "default": "None", "type": "int"}
+# simbox turbo type {}
+simbox turbo type: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo type: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo type: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo type: text {"action": "Store", "dest": "text", "default": "None", "required": true}
+simbox turbo type: --into {"action": "Store", "dest": "into", "default": "None"}
+simbox turbo type: --clear {"action": "StoreTrue", "dest": "clear", "const": "True", "default": "False"}
+simbox turbo type: --submit {"action": "StoreTrue", "dest": "submit", "const": "True", "default": "False"}
+simbox turbo type: --keys {"action": "StoreTrue", "dest": "keys", "const": "True", "default": "False"}
+# simbox turbo wait-for {}
+simbox turbo wait-for: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo wait-for: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo wait-for: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo wait-for: target {"action": "Store", "dest": "target", "default": "None", "required": true}
+simbox turbo wait-for: --gone {"action": "StoreTrue", "dest": "gone", "const": "True", "default": "False"}
+simbox turbo wait-for: --value {"action": "Store", "dest": "value", "default": "None"}
+simbox turbo wait-for: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox turbo expect {}
+simbox turbo expect: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo expect: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo expect: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo expect: target {"action": "Store", "dest": "target", "default": "None", "required": true}
+simbox turbo expect: --gone {"action": "StoreTrue", "dest": "gone", "const": "True", "default": "False"}
+simbox turbo expect: --contains {"action": "Store", "dest": "contains", "default": "None"}
+simbox turbo expect: --value {"action": "Store", "dest": "value", "default": "None"}
+simbox turbo expect: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox turbo ax-audit {}
+simbox turbo ax-audit: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo ax-audit: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo ax-audit: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo ax-audit: --dynamic-type {"action": "StoreTrue", "dest": "dynamic_type", "const": "True", "default": "False"}
+simbox turbo ax-audit: --all {"action": "StoreTrue", "dest": "all", "const": "True", "default": "False"}
+# simbox turbo ps {}
+simbox turbo ps: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo ps: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo ps: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo ps: --filter {"action": "Store", "dest": "filter", "default": "None"}
+simbox turbo ps: --sort {"action": "Store", "dest": "sort", "default": "None", "choices": ["pid", "name", "cpu", "rss", "pss"]}
+# simbox turbo logs {}
+simbox turbo logs: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo logs: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo logs: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo logs: target {"action": "Store", "dest": "target", "nargs": "?", "default": "None"}
+simbox turbo logs: --lines {"action": "Store", "dest": "lines", "default": "None", "type": "int"}
+# simbox turbo fidelity {}
+simbox turbo fidelity: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo fidelity: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo fidelity: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo fidelity: mode {"action": "Store", "dest": "mode", "nargs": "?", "default": "None", "choices": ["high", "fast"]}
+# simbox turbo compare {}
+simbox turbo compare: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo compare: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo compare: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo compare: --baseline {"action": "Store", "dest": "baseline", "default": "None", "required": true}
+simbox turbo compare: --tolerance {"action": "Store", "dest": "tolerance", "default": "None", "type": "int"}
+simbox turbo compare: --threshold {"action": "Store", "dest": "threshold", "default": "None"}
+simbox turbo compare: --diff {"action": "Store", "dest": "diff", "default": "None"}
+simbox turbo compare: --record-missing {"action": "StoreTrue", "dest": "record_missing", "const": "True", "default": "False"}
+# simbox turbo record {}
+simbox turbo record: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo record: subcommands {"dest": "turbo_record_cmd", "required": true, "hidden": []}
+# simbox turbo record start {}
+simbox turbo record start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo record start: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo record start: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo record start: --out {"action": "Store", "dest": "out", "default": "None", "required": true}
+simbox turbo record start: --max {"action": "Store", "dest": "max", "default": "300", "type": "int"}
+# simbox turbo record stop {}
+simbox turbo record stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo record stop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo record stop: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo record status {}
+simbox turbo record status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo record status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo record status: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo serve {}
+simbox turbo serve: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo serve: subcommands {"dest": "turbo_serve_cmd", "required": true, "hidden": []}
+# simbox turbo serve start {}
+simbox turbo serve start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo serve start: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo serve start: --listen {"action": "Store", "dest": "listen", "default": "None"}
+simbox turbo serve start: --tailscale {"action": "StoreTrue", "dest": "tailscale", "const": "True", "default": "False"}
+simbox turbo serve start: --funnel {"action": "StoreTrue", "dest": "funnel", "const": "True", "default": "False"}
+simbox turbo serve start: --cloudflared {"action": "StoreTrue", "dest": "cloudflared", "const": "True", "default": "False"}
+simbox turbo serve start: --ttl {"action": "Store", "dest": "ttl", "default": "None"}
+# simbox turbo serve status {}
+simbox turbo serve status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo serve status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox turbo serve stop {}
+simbox turbo serve stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo serve stop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox turbo serve link {}
+simbox turbo serve link: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo serve link: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo serve link: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox turbo serve link: --control {"action": "StoreTrue", "dest": "control", "const": "True", "default": "False"}
+simbox turbo serve link: --ttl {"action": "Store", "dest": "ttl", "default": "None"}
+# simbox turbo translator {}
+simbox turbo translator: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo translator: subcommands {"dest": "turbo_translator_cmd", "required": true, "hidden": []}
+# simbox turbo translator show {}
+simbox turbo translator show: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo translator show: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo translator show: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo translator preset {}
+simbox turbo translator preset: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo translator preset: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo translator preset: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo translator preset: preset {"action": "Store", "dest": "preset", "default": "None", "required": true, "choices": ["balanced", "performance", "aggressive", "debug"]}
+# simbox turbo translator set {}
+simbox turbo translator set: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo translator set: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo translator set: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo translator set: --program {"action": "Store", "dest": "program", "default": "None"}
+simbox turbo translator set: pairs {"action": "Store", "dest": "pairs", "nargs": "+", "default": "None", "required": true}
+# simbox turbo translator clear {}
+simbox turbo translator clear: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo translator clear: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo translator clear: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo aot-config {}
+simbox turbo aot-config: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo aot-config: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox turbo aot-features {}
+simbox turbo aot-features: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo aot-features: subcommands {"dest": "turbo_af_cmd", "required": true, "hidden": []}
+# simbox turbo aot-features list {}
+simbox turbo aot-features list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo aot-features list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo aot-features list: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo aot-features preset {}
+simbox turbo aot-features preset: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo aot-features preset: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo aot-features preset: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo aot-features preset: preset {"action": "Store", "dest": "preset", "default": "None", "required": true, "choices": ["full", "lean", "minimal"]}
+# simbox turbo aot-features set {}
+simbox turbo aot-features set: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo aot-features set: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo aot-features set: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo aot-features set: feature {"action": "Store", "dest": "feature", "default": "None", "required": true}
+simbox turbo aot-features set: state {"action": "Store", "dest": "state", "default": "None", "required": true, "choices": ["on", "off"]}
+# simbox turbo profile {}
+simbox turbo profile: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo profile: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo profile: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo profile: target {"action": "Store", "dest": "target", "default": "None", "required": true}
+simbox turbo profile: --secs {"action": "Store", "dest": "secs", "default": "10", "type": "int"}
+simbox turbo profile: --format {"action": "Store", "dest": "format", "default": "'text'", "choices": ["text", "speedscope", "gecko"]}
+simbox turbo profile: --out {"action": "Store", "dest": "out", "default": "None"}
+# simbox turbo app-cache {}
+simbox turbo app-cache: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo app-cache: subcommands {"dest": "turbo_ac_cmd", "required": true, "hidden": []}
+# simbox turbo app-cache inspect {}
+simbox turbo app-cache inspect: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo app-cache inspect: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo app-cache inspect: app_path {"action": "Store", "dest": "app_path", "default": "None", "required": true}
+# simbox turbo app-cache diff {}
+simbox turbo app-cache diff: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo app-cache diff: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo app-cache diff: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo app-cache diff: app_path {"action": "Store", "dest": "app_path", "default": "None", "required": true}
+# simbox turbo app-cache install {}
+simbox turbo app-cache install: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo app-cache install: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo app-cache install: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo app-cache install: app_path {"action": "Store", "dest": "app_path", "default": "None", "required": true}
+simbox turbo app-cache install: --if-changed {"action": "StoreTrue", "dest": "if_changed", "const": "True", "default": "False"}
+simbox turbo app-cache install: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox turbo app-cache clear {}
+simbox turbo app-cache clear: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo app-cache clear: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo app-cache clear: --device {"action": "Store", "dest": "device", "default": "None"}
+# simbox turbo net {}
+simbox turbo net: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net: subcommands {"dest": "turbo_net_cmd", "required": true, "hidden": []}
+# simbox turbo net capture {}
+simbox turbo net capture: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net capture: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo net capture: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo net capture: bundle_id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox turbo net capture: state {"action": "Store", "dest": "state", "default": "None", "required": true, "choices": ["on", "off"]}
+simbox turbo net capture: --relaunch {"action": "StoreTrue", "dest": "relaunch", "const": "True", "default": "False"}
+# simbox turbo net log {}
+simbox turbo net log: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net log: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo net log: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo net log: --app {"action": "Store", "dest": "app", "default": "None"}
+simbox turbo net log: --filter {"action": "Store", "dest": "filter", "default": "None"}
+# simbox turbo net mock-add {}
+simbox turbo net mock-add: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net mock-add: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo net mock-add: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo net mock-add: url {"action": "Store", "dest": "url", "default": "None", "required": true}
+simbox turbo net mock-add: --status {"action": "Store", "dest": "status", "default": "None", "type": "int"}
+simbox turbo net mock-add: --body {"action": "Store", "dest": "body", "default": "None"}
+simbox turbo net mock-add: --latency {"action": "Store", "dest": "latency", "default": "None", "type": "int"}
+simbox turbo net mock-add: --fail {"action": "Store", "dest": "fail", "default": "None", "choices": ["timeout", "offline", "dns", "reset", "tls", "refused"]}
+# simbox turbo net mock-list {}
+simbox turbo net mock-list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net mock-list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo net mock-list: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo net mock-clear {}
+simbox turbo net mock-clear: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo net mock-clear: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo net mock-clear: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+# simbox turbo env {}
+simbox turbo env: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox turbo env: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox turbo env: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox turbo env: --appearance {"action": "Store", "dest": "appearance", "default": "None", "choices": ["light", "dark"]}
+simbox turbo env: --language {"action": "Store", "dest": "language", "default": "None"}
+simbox turbo env: --locale {"action": "Store", "dest": "locale", "default": "None"}
+simbox turbo env: --timezone {"action": "Store", "dest": "timezone", "default": "None"}
+simbox turbo env: --location {"action": "Store", "dest": "location", "default": "None"}
+simbox turbo env: --grant {"action": "Append", "dest": "grant", "default": "[]"}
+simbox turbo env: --keychain-reset {"action": "StoreTrue", "dest": "keychain_reset", "const": "True", "default": "False"}
+simbox turbo env: --restart {"action": "StoreTrue", "dest": "restart", "const": "True", "default": "False"}
+# simbox dev {}
+simbox dev: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev: subcommands {"dest": "dev_cmd", "required": true, "hidden": []}
+# simbox dev status {}
+simbox dev status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox dev setup {"apple_notice": "True"}
+simbox dev setup: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev setup: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev setup: step {"action": "Store", "dest": "step", "nargs": "?", "default": "'all'", "choices": ["all", "swift", "swift-frontend", "toolchain", "sdk", "repair", "verify", "lldb", "cocoapods", "swiftbuild", "metal", "carthage", "xcodegen", "tuist", "rust", "dotnet", "flutter", "xcode"]}
+simbox dev setup: --mode {"action": "Store", "dest": "mode", "default": "None", "choices": ["full", "no-xcode"]}
+simbox dev setup: --xip {"action": "Store", "dest": "xip", "default": "None"}
+simbox dev setup: --ipsw {"action": "Store", "dest": "ipsw", "nargs": "?", "const": "''", "default": "None"}
+simbox dev setup: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev setup: --bg {"action": "StoreTrue", "dest": "bg", "const": "True", "default": "False"}
+simbox dev setup: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev new {}
+simbox dev new: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev new: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev new: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox dev new: --parent {"action": "Store", "dest": "parent", "default": "None"}
+# simbox dev build {}
+simbox dev build: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev build: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev build: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev build: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev build: --platform {"action": "Store", "dest": "platform", "default": "None", "choices": ["ios", "tvos", "watchos", "xros", "visionos"]}
+simbox dev build: --release {"action": "StoreTrue", "dest": "release", "const": "True", "default": "False"}
+simbox dev build: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev run {}
+simbox dev run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev run: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev run: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev run: --start {"action": "StoreTrue", "dest": "start", "const": "True", "default": "False"}
+simbox dev run: --release {"action": "StoreTrue", "dest": "release", "const": "True", "default": "False"}
+simbox dev run: --no-build {"action": "StoreTrue", "dest": "no_build", "const": "True", "default": "False"}
+simbox dev run: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev test {}
+simbox dev test: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev test: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev test: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev test: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev test: --start {"action": "StoreTrue", "dest": "start", "const": "True", "default": "False"}
+simbox dev test: --xctest {"action": "StoreTrue", "dest": "xctest", "const": "True", "default": "False"}
+simbox dev test: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev xctest {}
+simbox dev xctest: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev xctest: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev xctest: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox dev xctest: --spm {"action": "Store", "dest": "spm", "default": "None"}
+simbox dev xctest: --xctestrun {"action": "Store", "dest": "xctestrun", "default": "None"}
+simbox dev xctest: --app {"action": "Store", "dest": "app", "default": "None"}
+simbox dev xctest: --test-bundle {"action": "Store", "dest": "test_bundle", "default": "None"}
+simbox dev xctest: --only-testing {"action": "Store", "dest": "only_testing", "default": "None"}
+simbox dev xctest: --json-out {"action": "Store", "dest": "json_out", "default": "None"}
+simbox dev xctest: --junit-out {"action": "Store", "dest": "junit_out", "default": "None"}
+simbox dev xctest: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev convert {}
+simbox dev convert: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev convert: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev convert: xcodeproj {"action": "Store", "dest": "xcodeproj", "default": "None", "required": true}
+simbox dev convert: --target {"action": "Store", "dest": "target", "default": "None"}
+simbox dev convert: --out {"action": "Store", "dest": "out", "default": "None"}
+simbox dev convert: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+# simbox dev metro {}
+simbox dev metro: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev metro: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev metro: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev metro: --stop {"action": "StoreTrue", "dest": "stop", "const": "True", "default": "False"}
+# simbox dev reload {}
+simbox dev reload: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev reload: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox dev ship {"apple_notice": "True"}
+simbox dev ship: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev ship: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev ship: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev ship: --upload {"action": "StoreTrue", "dest": "upload", "const": "True", "default": "False"}
+simbox dev ship: --simulator {"action": "StoreTrue", "dest": "simulator", "const": "True", "default": "False"}
+simbox dev ship: --mac {"action": "StoreTrue", "dest": "mac", "const": "True", "default": "False"}
+simbox dev ship: --notarize {"action": "StoreTrue", "dest": "notarize", "const": "True", "default": "False"}
+simbox dev ship: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev device {}
+simbox dev device: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device: subcommands {"dest": "dev_device_cmd", "required": true, "hidden": []}
+# simbox dev device deploy {"apple_notice": "True"}
+simbox dev device deploy: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device deploy: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev device deploy: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev device deploy: --lldb {"action": "StoreTrue", "dest": "lldb", "const": "True", "default": "False"}
+simbox dev device deploy: --attach {"action": "StoreTrue", "dest": "attach", "const": "True", "default": "False"}
+simbox dev device deploy: --sudo {"action": "StoreTrue", "dest": "use_sudo", "const": "True", "default": "False"}
+simbox dev device deploy: --network {"action": "StoreTrue", "dest": "network", "const": "True", "default": "False"}
+simbox dev device deploy: -u/--udid {"action": "Store", "dest": "udid", "default": "None"}
+simbox dev device deploy: --rsd {"action": "Store", "dest": "rsd", "nargs": 3, "default": "None", "metavar": ["HOST", "PORT", "PACKAGE"]}
+simbox dev device deploy: --over-tailnet {"action": "Store", "dest": "over_tailnet", "nargs": 2, "default": "None", "metavar": ["HOST", "PACKAGE"]}
+simbox dev device deploy: --console {"action": "Store", "dest": "console", "nargs": "?", "const": "<object object>", "default": "None"}
+simbox dev device deploy: --symbolicate {"action": "Store", "dest": "symbolicate", "nargs": "?", "const": "<object object>", "default": "None"}
+simbox dev device deploy: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev device symbolicate {}
+simbox dev device symbolicate: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device symbolicate: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev device symbolicate: report {"action": "Store", "dest": "report", "default": "None", "required": true}
+simbox dev device symbolicate: --binary {"action": "Append", "dest": "binary", "default": "[]"}
+simbox dev device symbolicate: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev device tailnet-pair {}
+simbox dev device tailnet-pair: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device tailnet-pair: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev device tailnet-pair: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev device tailnet {}
+simbox dev device tailnet: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device tailnet: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev device tailnet: host {"action": "Store", "dest": "host", "default": "None", "required": true}
+simbox dev device tailnet: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox dev device tailnet: --hold {"action": "Store", "dest": "hold", "default": "None", "type": "int"}
+simbox dev device tailnet: -u/--udid {"action": "Store", "dest": "udid", "default": "None"}
+simbox dev device tailnet: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev device lldb-shadow {}
+simbox dev device lldb-shadow: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev device lldb-shadow: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev device lldb-shadow: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev maui {}
+simbox dev maui: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev maui: subcommands {"dest": "maui_cmd", "required": true, "hidden": []}
+# simbox dev maui setup {"apple_notice": "True"}
+simbox dev maui setup: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev maui setup: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev maui setup: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev maui build {}
+simbox dev maui build: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev maui build: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev maui build: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev maui build: project {"action": "Store", "dest": "project", "nargs": "?", "default": "'.'"}
+simbox dev maui build: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev maui build: --release {"action": "StoreTrue", "dest": "release", "const": "True", "default": "False"}
+# simbox dev maui run {}
+simbox dev maui run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev maui run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev maui run: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev maui run: project {"action": "Store", "dest": "project", "nargs": "?", "default": "'.'"}
+simbox dev maui run: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev maui run: --start {"action": "StoreTrue", "dest": "start", "const": "True", "default": "False"}
+simbox dev maui run: --release {"action": "StoreTrue", "dest": "release", "const": "True", "default": "False"}
+# simbox dev maui test {}
+simbox dev maui test: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev maui test: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev maui test: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev maui test: project {"action": "Store", "dest": "project", "nargs": "?", "default": "'.'"}
+simbox dev maui test: --device {"action": "Store", "dest": "device", "default": "None"}
+simbox dev maui test: --start {"action": "StoreTrue", "dest": "start", "const": "True", "default": "False"}
+# simbox dev flutter {}
+simbox dev flutter: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev flutter: subcommands {"dest": "dev_flutter_cmd", "required": true, "hidden": []}
+# simbox dev flutter build {}
+simbox dev flutter build: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev flutter build: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev flutter build: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev flutter build: --install {"action": "StoreTrue", "dest": "install", "const": "True", "default": "False"}
+simbox dev flutter build: --simulator {"action": "StoreTrue", "dest": "simulator", "const": "True", "default": "False"}
+simbox dev flutter build: --release {"action": "StoreConst", "dest": "flutter_mode", "const": "'release'", "default": "None"}
+simbox dev flutter build: --profile {"action": "StoreConst", "dest": "flutter_mode", "const": "'profile'", "default": "None"}
+simbox dev flutter build: --engine-dir {"action": "Store", "dest": "engine_dir", "default": "None"}
+simbox dev flutter build: --define {"action": "Append", "dest": "define", "default": "[]", "metavar": "KEY=VALUE"}
+simbox dev flutter build: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev flutter build: only one of [["--release"], ["--profile"]] required=False
+# simbox dev flutter ship {"apple_notice": "True"}
+simbox dev flutter ship: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev flutter ship: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev flutter ship: project_dir {"action": "Store", "dest": "project_dir", "nargs": "?", "default": "None"}
+simbox dev flutter ship: --upload {"action": "StoreTrue", "dest": "upload", "const": "True", "default": "False"}
+simbox dev flutter ship: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev pod {}
+simbox dev pod: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev pod: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev pod: --dir {"action": "Store", "dest": "project_dir", "default": "None"}
+simbox dev pod: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev pod: pod_args {"action": "Store", "dest": "pod_args", "nargs": "...", "default": "None"}
+# simbox dev nosdk {}
+simbox dev nosdk: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev nosdk: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev nosdk: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+simbox dev nosdk: nosdk_cmd {"action": "Store", "dest": "nosdk_cmd", "default": "None", "required": true, "choices": ["cc", "rncc", "swiftc", "swiftui-build", "flutter-build", "ship", "rn-build", "rn-js", "chk-undef", "dumpgen", "fixplist", "setmin"]}
+simbox dev nosdk: nosdk_args {"action": "Store", "dest": "nosdk_args", "nargs": "...", "default": "None"}
+# simbox dev auth {"apple_notice": "True"}
+simbox dev auth: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev auth: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox dev auth: --timeout {"action": "Store", "dest": "timeout", "default": "None", "type": "float"}
+# simbox dev env {}
+simbox dev env: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev env: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox dev projects {}
+simbox dev projects: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox dev projects: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox drivers {}
+simbox drivers: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox drivers: subcommands {"dest": "drivers_cmd", "required": true, "hidden": []}
+# simbox drivers inspect {}
+simbox drivers inspect: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox drivers inspect: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox drivers inspect: --reims-src {"action": "Store", "dest": "reims_src", "default": "None"}
+# simbox drivers stage {}
+simbox drivers stage: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox drivers stage: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox drivers stage: --reims-src {"action": "Store", "dest": "reims_src", "default": "None"}
+simbox drivers stage: --out {"action": "Store", "dest": "out", "default": "None", "required": true}
+# simbox serve {}
+simbox serve: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox serve: subcommands {"dest": "serve_cmd", "required": true, "hidden": []}
+# simbox serve worker {}
+simbox serve worker: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox serve worker: --pair {"action": "Store", "dest": "pair", "default": "None", "metavar": "CONSOLE_URL"}
+# simbox serve check {}
+simbox serve check: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox serve check: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox serve check: --export-report {"action": "StoreTrue", "dest": "export_report", "const": "True", "default": "False"}
+# simbox serve start {}
+simbox serve start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox serve start: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox serve start: --host {"action": "Store", "dest": "host", "default": "None"}
+simbox serve start: --port {"action": "Store", "dest": "port", "default": "None", "type": "int"}
+simbox serve start: --upstream-port {"action": "Store", "dest": "upstream_port", "default": "None", "type": "int"}
+simbox serve start: --token {"action": "Store", "dest": "token", "default": "None"}
+simbox serve start: --auto-token {"action": "StoreTrue", "dest": "auto_token", "const": "True", "default": "None"}
+simbox serve start: --allow-unauthenticated {"action": "StoreTrue", "dest": "allow_unauthenticated", "const": "True", "default": "False"}
+simbox serve start: --auto-bootstrap {"action": "StoreTrue", "dest": "auto_bootstrap", "const": "True", "default": "None"}
+simbox serve start: --auto-fetch-runtime {"action": "Store", "dest": "auto_fetch_runtime", "default": "None"}
+simbox serve start: --dev-mode {"action": "Store", "dest": "dev_mode", "default": "None", "choices": ["no-xcode"]}
+simbox serve start: --xcode-url {"action": "Store", "dest": "xcode_url", "default": "None"}
+simbox serve start: --default-device {"action": "Store", "dest": "default_device", "default": "None"}
+simbox serve start: --default-preset {"action": "Store", "dest": "default_preset", "default": "None"}
+simbox serve start: --gpu {"action": "Store", "dest": "gpu", "default": "None"}
+simbox serve start: --trusted-proxies {"action": "Store", "dest": "trusted_proxies", "default": "None"}
+simbox serve start: --max-upload-mb {"action": "Store", "dest": "max_upload_mb", "default": "None", "type": "int"}
+# simbox fabric {}
+simbox fabric: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric: subcommands {"dest": "fabric_cmd", "required": true, "hidden": []}
+# simbox fabric up {}
+simbox fabric up: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric up: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric up: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox fabric up: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox fabric up: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+simbox fabric up: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox fabric up: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox fabric up: --no-rollback {"action": "StoreTrue", "dest": "no_rollback", "const": "True", "default": "False"}
+# simbox fabric down {}
+simbox fabric down: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric down: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric down: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox fabric down: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox fabric down: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+simbox fabric down: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox fabric down: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox fabric plan {}
+simbox fabric plan: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric plan: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric plan: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox fabric plan: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox fabric plan: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox fabric plan: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+# simbox fabric init {}
+simbox fabric init: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric init: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric init: --output {"action": "Store", "dest": "output", "default": "None", "metavar": "PATH"}
+simbox fabric init: --name {"action": "Store", "dest": "name", "default": "None", "metavar": "PROJECT"}
+simbox fabric init: --no-mac-node {"action": "StoreTrue", "dest": "no_mac_node", "const": "True", "default": "False"}
+simbox fabric init: --no-duo {"action": "StoreTrue", "dest": "no_duo", "const": "True", "default": "False"}
+simbox fabric init: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+# simbox fabric validate {}
+simbox fabric validate: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric validate: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric validate: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+# simbox fabric nodes {}
+simbox fabric nodes: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric nodes: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric nodes: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox fabric nodes: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox fabric nodes: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+simbox fabric nodes: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+# simbox fabric route {}
+simbox fabric route: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric route: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric route: step {"action": "Store", "dest": "step", "default": "None", "required": true}
+simbox fabric route: --platform {"action": "Store", "dest": "platform", "default": "None", "metavar": "PLATFORM"}
+simbox fabric route: --runtime {"action": "Store", "dest": "runtime", "default": "None", "metavar": "RUNTIME"}
+simbox fabric route: --arch {"action": "Store", "dest": "arch", "default": "None", "metavar": "ARCH"}
+simbox fabric route: --gpu {"action": "StoreTrue", "dest": "gpu", "const": "True", "default": "False"}
+simbox fabric route: --prefer {"action": "Append", "dest": "prefer", "default": "[]", "metavar": "BACKEND"}
+simbox fabric route: --require-backend {"action": "Append", "dest": "require_backend", "default": "[]", "metavar": "BACKEND"}
+simbox fabric route: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox fabric route: --exclude {"action": "Append", "dest": "exclude", "default": "[]", "metavar": "NODE"}
+simbox fabric route: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+# simbox fabric artifact {}
+simbox fabric artifact: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric artifact: subcommands {"dest": "artifact_cmd", "required": true, "hidden": []}
+# simbox fabric artifact hash {}
+simbox fabric artifact hash: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric artifact hash: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric artifact hash: path {"action": "Store", "dest": "path", "default": "None", "required": true}
+simbox fabric artifact hash: --kind {"action": "Store", "dest": "kind", "default": "None", "metavar": "KIND"}
+simbox fabric artifact hash: --store {"action": "StoreTrue", "dest": "store", "const": "True", "default": "False"}
+# simbox fabric artifact list {}
+simbox fabric artifact list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric artifact list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+# simbox fabric artifact verify {}
+simbox fabric artifact verify: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric artifact verify: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric artifact verify: artifact_id {"action": "Store", "dest": "artifact_id", "default": "None", "required": true}
+# simbox fabric status {}
+simbox fabric status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric status: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox fabric status: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox fabric status: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+# simbox fabric pool {}
+simbox fabric pool: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool: subcommands {"dest": "pool_cmd", "required": true, "hidden": []}
+# simbox fabric pool status {}
+simbox fabric pool status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool status: --backend {"action": "Store", "dest": "backend", "default": "None", "metavar": "BACKEND"}
+# simbox fabric pool warm {}
+simbox fabric pool warm: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool warm: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool warm: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox fabric pool warm: --backend {"action": "Store", "dest": "backend", "default": "None", "metavar": "BACKEND", "required": true}
+simbox fabric pool warm: --preset {"action": "Store", "dest": "preset", "default": "None", "metavar": "PRESET"}
+simbox fabric pool warm: --lease-owner {"action": "Store", "dest": "lease_owner", "default": "None", "metavar": "OWNER"}
+simbox fabric pool warm: --lease-ttl {"action": "Store", "dest": "lease_ttl", "default": "None", "type": "int", "metavar": "SECONDS"}
+simbox fabric pool warm: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox fabric pool cool {}
+simbox fabric pool cool: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool cool: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool cool: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox fabric pool cool: --backend {"action": "Store", "dest": "backend", "default": "None", "metavar": "BACKEND", "required": true}
+simbox fabric pool cool: --allow-stop {"action": "StoreTrue", "dest": "allow_stop", "const": "True", "default": "False"}
+simbox fabric pool cool: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox fabric pool acquire {}
+simbox fabric pool acquire: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool acquire: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool acquire: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox fabric pool acquire: --backend {"action": "Store", "dest": "backend", "default": "None", "metavar": "BACKEND", "required": true}
+simbox fabric pool acquire: --owner {"action": "Store", "dest": "owner", "default": "None", "metavar": "OWNER", "required": true}
+simbox fabric pool acquire: --ttl {"action": "Store", "dest": "ttl", "default": "300", "type": "int", "metavar": "SECONDS"}
+simbox fabric pool acquire: --preset {"action": "Store", "dest": "preset", "default": "None", "metavar": "PRESET"}
+simbox fabric pool acquire: --no-auto-warm {"action": "StoreTrue", "dest": "no_auto_warm", "const": "True", "default": "False"}
+simbox fabric pool acquire: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox fabric pool release {}
+simbox fabric pool release: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool release: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool release: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox fabric pool release: --backend {"action": "Store", "dest": "backend", "default": "None", "metavar": "BACKEND", "required": true}
+simbox fabric pool release: --lease-id {"action": "Store", "dest": "lease_id", "default": "None", "metavar": "LEASE_ID"}
+simbox fabric pool release: --owner {"action": "Store", "dest": "owner", "default": "None", "metavar": "OWNER"}
+simbox fabric pool release: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox fabric pool release: --cool-after {"action": "StoreTrue", "dest": "cool_after", "const": "True", "default": "False"}
+simbox fabric pool release: --allow-stop {"action": "StoreTrue", "dest": "allow_stop", "const": "True", "default": "False"}
+# simbox fabric pool reconcile {}
+simbox fabric pool reconcile: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox fabric pool reconcile: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox fabric pool reconcile: --backend {"action": "Append", "dest": "backend", "default": "[]", "metavar": "BACKEND"}
+# simbox up {}
+simbox up: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox up: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox up: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox up: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox up: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+simbox up: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox up: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox up: --no-rollback {"action": "StoreTrue", "dest": "no_rollback", "const": "True", "default": "False"}
+# simbox down {}
+simbox down: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox down: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox down: --console-url/--console {"action": "Store", "dest": "console_url", "default": "None", "metavar": "URL"}
+simbox down: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'"}
+simbox down: --mesh-timeout {"action": "Store", "dest": "mesh_timeout", "default": "30.0", "type": "float"}
+simbox down: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox down: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+# simbox join {}
+simbox join: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox join: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox join: console_url {"action": "Store", "dest": "console_url", "nargs": "?", "default": "None"}
+simbox join: --resume {"action": "StoreTrue", "dest": "resume", "const": "True", "default": "False"}
+simbox join: --node-id {"action": "Store", "dest": "node_id", "default": "None", "metavar": "ID"}
+simbox join: --backend {"action": "Store", "dest": "backend", "default": "None", "choices": ["linux-x86sim", "linux-kvm-vm", "mac-native", "android", "physical-ios"]}
+simbox join: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox join: --code-env {"action": "Store", "dest": "code_env", "default": "'SIMBOX_JOIN_CODE'", "metavar": "VAR"}
+simbox join: --once {"action": "StoreTrue", "dest": "once", "const": "True", "default": "False"}
+simbox join: --allow-remote-exec {"action": "StoreTrue", "dest": "allow_remote_exec", "const": "True", "default": "False"}
+simbox join: --exec-root {"action": "Store", "dest": "exec_root", "default": "None", "metavar": "DIR"}
+# simbox mesh {}
+simbox mesh: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox mesh: subcommands {"dest": "mesh_cmd", "required": true, "hidden": []}
+# simbox mesh code {}
+simbox mesh code: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox mesh code: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox mesh code: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox mesh code: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox mesh code: --node-id {"action": "Store", "dest": "node_id", "default": "None", "metavar": "ID"}
+simbox mesh code: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox mesh code: --ttl {"action": "Store", "dest": "ttl", "default": "300", "type": "int", "metavar": "SECONDS"}
+# simbox mesh nodes {}
+simbox mesh nodes: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox mesh nodes: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox mesh nodes: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox mesh nodes: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox mesh revoke {}
+simbox mesh revoke: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox mesh revoke: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox mesh revoke: node_id {"action": "Store", "dest": "node_id", "default": "None", "required": true}
+simbox mesh revoke: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox mesh revoke: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox workflow {}
+simbox workflow: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox workflow: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox workflow: subcommands {"dest": "workflow_action", "required": true, "hidden": []}
+# simbox workflow list {}
+simbox workflow list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox workflow list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox workflow list: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+# simbox workflow run {"timeout": "120.0"}
+simbox workflow run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox workflow run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox workflow run: workflow {"action": "Store", "dest": "workflow", "default": "None", "metavar": "NAME", "required": true}
+simbox workflow run: --workspace {"action": "Store", "dest": "workspace", "default": "None", "metavar": "DIR"}
+simbox workflow run: --cwd {"action": "Store", "dest": "cwd", "default": "'.'", "metavar": "REL"}
+simbox workflow run: --output {"action": "Store", "dest": "output", "default": "None", "metavar": "REL"}
+simbox workflow run: --output-kind {"action": "Store", "dest": "output_kind", "default": "None", "metavar": "KIND"}
+simbox workflow run: --source-rev {"action": "Store", "dest": "source_rev", "default": "None", "metavar": "SHA"}
+simbox workflow run: --allow-dirty {"action": "StoreTrue", "dest": "allow_dirty", "const": "True", "default": "False"}
+simbox workflow run: --env {"action": "Append", "dest": "env", "default": "[]", "metavar": "KEY=VALUE"}
+simbox workflow run: --platform {"action": "Store", "dest": "platform", "default": "None"}
+simbox workflow run: --runtime {"action": "Store", "dest": "runtime", "default": "None"}
+simbox workflow run: --arch {"action": "Store", "dest": "arch", "default": "None"}
+simbox workflow run: --gpu {"action": "StoreTrue", "dest": "gpu", "const": "True", "default": "False"}
+simbox workflow run: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native"]}
+simbox workflow run: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox workflow run: --node {"action": "Store", "dest": "node", "default": "None", "metavar": "ID"}
+simbox workflow run: --op-id {"action": "Store", "dest": "op_id", "default": "None", "metavar": "OP_ID"}
+simbox workflow run: --enrollment-id {"action": "Store", "dest": "enrollment_id", "default": "None", "metavar": "ID"}
+simbox workflow run: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+simbox workflow run: --timeout {"action": "Store", "dest": "exec_timeout", "default": "None", "type": "float", "metavar": "SECS"}
+simbox workflow run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox workflow run: --console/--console-url {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox workflow run: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox workflow run: cmd {"action": "Store", "dest": "cmd", "nargs": "*", "default": "None"}
+# simbox build {}
+simbox build: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox build: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox build: --workflow {"action": "Store", "dest": "workflow", "default": "None", "metavar": "NAME"}
+simbox build: --step {"action": "Store", "dest": "step", "default": "'build'", "choices": ["build", "kmp-link", "xcode-asset", "sign", "archive", "release"]}
+simbox build: --workspace {"action": "Store", "dest": "workspace", "default": "None", "metavar": "DIR"}
+simbox build: --cwd {"action": "Store", "dest": "cwd", "default": "'.'", "metavar": "REL"}
+simbox build: --output {"action": "Store", "dest": "output", "default": "None", "metavar": "REL"}
+simbox build: --output-kind {"action": "Store", "dest": "output_kind", "default": "None", "metavar": "KIND"}
+simbox build: --source-rev {"action": "Store", "dest": "source_rev", "default": "None", "metavar": "SHA"}
+simbox build: --allow-dirty {"action": "StoreTrue", "dest": "allow_dirty", "const": "True", "default": "False"}
+simbox build: --env {"action": "Append", "dest": "env", "default": "[]", "metavar": "KEY=VALUE"}
+simbox build: --platform {"action": "Store", "dest": "platform", "default": "None"}
+simbox build: --runtime {"action": "Store", "dest": "runtime", "default": "None"}
+simbox build: --arch {"action": "Store", "dest": "arch", "default": "None"}
+simbox build: --gpu {"action": "StoreTrue", "dest": "gpu", "const": "True", "default": "False"}
+simbox build: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native"]}
+simbox build: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox build: --node {"action": "Store", "dest": "node", "default": "None", "metavar": "ID"}
+simbox build: --op-id {"action": "Store", "dest": "op_id", "default": "None", "metavar": "OP_ID"}
+simbox build: --enrollment-id {"action": "Store", "dest": "enrollment_id", "default": "None", "metavar": "ID"}
+simbox build: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+simbox build: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float", "metavar": "SECS"}
+simbox build: --exec-timeout {"action": "Store", "dest": "exec_timeout", "default": "None", "type": "float", "metavar": "SECS"}
+simbox build: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox build: --console/--console-url {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox build: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox build: cmd {"action": "Store", "dest": "cmd", "nargs": "...", "default": "None"}
+simbox build: only one of [["--workflow"], ["--step"]] required=False
+# simbox test {}
+simbox test: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox test: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox test: --workflow {"action": "Store", "dest": "workflow", "default": "None", "metavar": "NAME"}
+simbox test: --step {"action": "Store", "dest": "step", "default": "'test'", "choices": ["test", "xctest"]}
+simbox test: --workspace {"action": "Store", "dest": "workspace", "default": "None", "metavar": "DIR"}
+simbox test: --cwd {"action": "Store", "dest": "cwd", "default": "'.'", "metavar": "REL"}
+simbox test: --output/--output-artifact {"action": "Store", "dest": "output", "default": "None", "metavar": "REL"}
+simbox test: --output-kind {"action": "Store", "dest": "output_kind", "default": "None", "metavar": "KIND"}
+simbox test: --source-rev {"action": "Store", "dest": "source_rev", "default": "None", "metavar": "SHA"}
+simbox test: --allow-dirty {"action": "StoreTrue", "dest": "allow_dirty", "const": "True", "default": "False"}
+simbox test: --env {"action": "Append", "dest": "env", "default": "[]", "metavar": "KEY=VALUE"}
+simbox test: --platform {"action": "Store", "dest": "platform", "default": "None"}
+simbox test: --runtime {"action": "Store", "dest": "runtime", "default": "None"}
+simbox test: --arch {"action": "Store", "dest": "arch", "default": "None"}
+simbox test: --gpu {"action": "StoreTrue", "dest": "gpu", "const": "True", "default": "False"}
+simbox test: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native"]}
+simbox test: --label {"action": "Append", "dest": "label", "default": "[]", "metavar": "LABEL"}
+simbox test: --node {"action": "Store", "dest": "node", "default": "None", "metavar": "ID"}
+simbox test: --op-id {"action": "Store", "dest": "op_id", "default": "None", "metavar": "OP_ID"}
+simbox test: --enrollment-id {"action": "Store", "dest": "enrollment_id", "default": "None", "metavar": "ID"}
+simbox test: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+simbox test: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float", "metavar": "SECS"}
+simbox test: --exec-timeout {"action": "Store", "dest": "exec_timeout", "default": "None", "type": "float", "metavar": "SECS"}
+simbox test: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox test: --console/--console-url {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox test: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox test: cmd {"action": "Store", "dest": "cmd", "nargs": "...", "default": "None"}
+simbox test: --shards {"action": "Store", "dest": "shards", "default": "None", "type": "int", "metavar": "N"}
+simbox test: --shard-target {"action": "Append", "dest": "shard_target", "default": "None", "metavar": "TARGET"}
+simbox test: --max-concurrency {"action": "Store", "dest": "max_concurrency", "default": "None", "type": "int", "metavar": "N"}
+simbox test: only one of [["--workflow"], ["--step"]] required=False
+# simbox verify {}
+simbox verify: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox verify: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox verify: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox verify: --app {"action": "Store", "dest": "app", "default": "None", "metavar": "PATH"}
+simbox verify: --artifact-id {"action": "Store", "dest": "artifact_id", "default": "None", "metavar": "SHA256"}
+simbox verify: --device {"action": "Store", "dest": "device", "default": "'simbox-verify'"}
+simbox verify: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox verify: --preset {"action": "Store", "dest": "preset", "default": "None"}
+simbox verify: --runtime {"action": "Store", "dest": "runtime", "default": "None"}
+simbox verify: --arg {"action": "Append", "dest": "arg", "default": "[]", "metavar": "ARG"}
+simbox verify: --settle {"action": "Store", "dest": "settle", "default": "0.0", "type": "float", "metavar": "SECS"}
+simbox verify: --max-diff {"action": "Store", "dest": "max_diff", "default": "0.02", "type": "float", "metavar": "RATIO"}
+simbox verify: --tolerance {"action": "Store", "dest": "tolerance", "default": "2", "type": "int", "metavar": "DELTA"}
+simbox verify: --baseline {"action": "Store", "dest": "baseline", "default": "None", "metavar": "NODE_ID"}
+simbox verify: --node {"action": "Append", "dest": "node", "default": "[]", "metavar": "NODE_ID"}
+simbox verify: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native", "android"]}
+simbox verify: --keep-running {"action": "StoreTrue", "dest": "keep_running", "const": "True", "default": "False"}
+simbox verify: --trace-out {"action": "Store", "dest": "trace_out", "default": "None", "metavar": "FILE"}
+simbox verify: --always-trace {"action": "StoreTrue", "dest": "always_trace", "const": "True", "default": "False"}
+simbox verify: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float", "metavar": "SECS"}
+simbox verify: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+simbox verify: --console/--console-url {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox verify: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox replay {}
+simbox replay: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox replay: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox replay: bundle {"action": "Store", "dest": "bundle", "default": "None", "required": true}
+simbox replay: --extract {"action": "Store", "dest": "extract", "default": "None", "metavar": "DIR"}
+simbox replay: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox replay: --re-run {"action": "StoreTrue", "dest": "re_run", "const": "True", "default": "False"}
+simbox replay: --trace-out {"action": "Store", "dest": "trace_out", "default": "None", "metavar": "FILE"}
+simbox replay: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "FILE"}
+simbox replay: --console/--console-url {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox replay: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox sweep {}
+simbox sweep: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox sweep: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox sweep: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox sweep: --name {"action": "Store", "dest": "name", "default": "None"}
+simbox sweep: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox sweep: --app {"action": "Store", "dest": "app", "default": "None", "metavar": "PATH"}
+simbox sweep: --artifact-id {"action": "Store", "dest": "artifact_id", "default": "None"}
+simbox sweep: --device {"action": "Append", "dest": "device", "default": "None"}
+simbox sweep: --platform {"action": "Store", "dest": "platform", "default": "None"}
+simbox sweep: --preset {"action": "Store", "dest": "preset", "default": "None"}
+simbox sweep: --runtime {"action": "Store", "dest": "runtime", "default": "None"}
+simbox sweep: --posture {"action": "Append", "dest": "posture", "default": "None"}
+simbox sweep: --appearance {"action": "Append", "dest": "appearance", "default": "None"}
+simbox sweep: --dynamic-type {"action": "Append", "dest": "dynamic_type", "default": "None"}
+simbox sweep: --locale {"action": "Append", "dest": "locale", "default": "None"}
+simbox sweep: --baselines-dir {"action": "Store", "dest": "baselines_dir", "default": "None", "metavar": "DIR"}
+simbox sweep: --diff-out {"action": "Store", "dest": "diff_out", "default": "None", "metavar": "DIR"}
+simbox sweep: --update-baselines {"action": "StoreTrue", "dest": "update_baselines", "const": "True", "default": "False"}
+simbox sweep: --allow-degraded-baselines {"action": "StoreTrue", "dest": "allow_degraded_baselines", "const": "True", "default": "False"}
+simbox sweep: --max-diff {"action": "Store", "dest": "max_diff", "default": "None", "type": "float"}
+simbox sweep: --channel-tolerance {"action": "Store", "dest": "channel_tolerance", "default": "2", "type": "int"}
+simbox sweep: --launch-budget-ms {"action": "Store", "dest": "launch_budget_ms", "default": "None", "type": "int"}
+simbox sweep: --memory-budget-mb {"action": "Store", "dest": "memory_budget_mb", "default": "None", "type": "int"}
+simbox sweep: --a11y {"action": "StoreTrue", "dest": "a11y", "const": "True", "default": "False"}
+simbox sweep: --a11y-baselines-dir {"action": "Store", "dest": "a11y_baselines_dir", "default": "None", "metavar": "DIR"}
+simbox sweep: --min-touch-target {"action": "Store", "dest": "min_touch_target", "default": "44.0", "type": "float"}
+simbox sweep: --strict-axes {"action": "StoreTrue", "dest": "strict_axes", "const": "True", "default": "False"}
+simbox sweep: --settle {"action": "Store", "dest": "settle", "default": "0.0", "type": "float"}
+simbox sweep: --keep-running {"action": "StoreTrue", "dest": "keep_running", "const": "True", "default": "False"}
+simbox sweep: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox sweep: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox sweep: --backend {"action": "Append", "dest": "backend", "default": "[]", "type": "_sweep_backend", "choices": ["mac-native", "linux-x86sim", "android"]}
+simbox sweep: --label {"action": "Append", "dest": "label", "default": "[]"}
+simbox sweep: --html-report {"action": "Store", "dest": "html_report", "default": "None", "metavar": "PATH"}
+simbox sweep: --trace-out {"action": "Store", "dest": "trace_out", "default": "None", "metavar": "PATH"}
+simbox sweep: --always-write-trace {"action": "StoreTrue", "dest": "always_write_trace", "const": "True", "default": "False"}
+simbox sweep: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float"}
+simbox sweep: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox sweep: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox sweep: launch_args {"action": "Store", "dest": "launch_args", "nargs": "*", "default": "None"}
+# simbox state {}
+simbox state: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox state: subcommands {"dest": "state_cmd", "required": true, "hidden": []}
+# simbox state pack {}
+simbox state pack: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state pack: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state pack: dest {"action": "Store", "dest": "dest", "default": "None", "required": true}
+simbox state pack: --name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox state pack: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox state pack: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox state pack: --files-dir {"action": "Store", "dest": "files_dir", "default": "None", "metavar": "DIR"}
+simbox state pack: --defaults-json {"action": "Store", "dest": "defaults_json", "default": "None", "metavar": "PATH"}
+simbox state pack: --encoded-defaults {"action": "StoreTrue", "dest": "encoded_defaults", "const": "True", "default": "False"}
+simbox state pack: --permission {"action": "Append", "dest": "permission", "default": "[]", "metavar": "SERVICE=ACTION"}
+simbox state pack: --notes {"action": "Store", "dest": "notes", "default": "''"}
+simbox state pack: --no-redact {"action": "StoreTrue", "dest": "no_redact", "const": "True", "default": "False"}
+# simbox state inspect {}
+simbox state inspect: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state inspect: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state inspect: state_file {"action": "Store", "dest": "state_file", "default": "None", "required": true}
+# simbox state verify {}
+simbox state verify: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state verify: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state verify: state_file {"action": "Store", "dest": "state_file", "default": "None", "required": true}
+# simbox state extract {}
+simbox state extract: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state extract: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state extract: state_file {"action": "Store", "dest": "state_file", "default": "None", "required": true}
+simbox state extract: dest_dir {"action": "Store", "dest": "dest_dir", "default": "None", "required": true}
+simbox state extract: --overwrite {"action": "StoreTrue", "dest": "overwrite", "const": "True", "default": "False"}
+# simbox state fork {}
+simbox state fork: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state fork: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state fork: state_file {"action": "Store", "dest": "state_file", "default": "None", "required": true}
+simbox state fork: --name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox state fork: --parent-sha256 {"action": "Store", "dest": "parent_sha256", "default": "None", "required": true}
+# simbox state checkpoint {}
+simbox state checkpoint: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state checkpoint: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state checkpoint: name {"action": "Store", "dest": "name", "default": "None", "required": true}
+simbox state checkpoint: dest {"action": "Store", "dest": "dest", "default": "None", "required": true}
+simbox state checkpoint: --parent {"action": "Store", "dest": "parent", "default": "None", "required": true}
+simbox state checkpoint: --parent-sha256 {"action": "Store", "dest": "parent_sha256", "default": "None", "required": true}
+# simbox state diff {}
+simbox state diff: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state diff: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state diff: left_state {"action": "Store", "dest": "left_state", "default": "None", "required": true}
+simbox state diff: right_state {"action": "Store", "dest": "right_state", "default": "None", "required": true}
+simbox state diff: --require-identical {"action": "StoreTrue", "dest": "require_identical", "const": "True", "default": "False"}
+# simbox state capture {}
+simbox state capture: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state capture: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state capture: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox state capture: bundle_id {"action": "Store", "dest": "bundle_id", "default": "None", "required": true}
+simbox state capture: dest {"action": "Store", "dest": "dest", "default": "None", "required": true}
+simbox state capture: --name {"action": "Store", "dest": "name", "default": "None"}
+simbox state capture: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox state capture: --permission {"action": "Append", "dest": "permission", "default": "[]", "metavar": "SERVICE=ACTION"}
+simbox state capture: --notes {"action": "Store", "dest": "notes", "default": "''"}
+simbox state capture: --no-redact {"action": "StoreTrue", "dest": "no_redact", "const": "True", "default": "False"}
+simbox state capture: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox state capture: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox state capture: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native"]}
+simbox state capture: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float"}
+simbox state capture: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox state capture: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox state restore {}
+simbox state restore: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox state restore: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox state restore: state_file {"action": "Store", "dest": "state_file", "default": "None", "required": true}
+simbox state restore: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox state restore: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox state restore: --strict-permissions {"action": "StoreTrue", "dest": "strict_permissions", "const": "True", "default": "False"}
+simbox state restore: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox state restore: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox state restore: --backend {"action": "Append", "dest": "backend", "default": "[]", "choices": ["linux-x86sim", "mac-native"]}
+simbox state restore: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float"}
+simbox state restore: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox state restore: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox interop {}
+simbox interop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False"}
+simbox interop: subcommands {"dest": "interop_cmd", "required": true, "hidden": []}
+# simbox interop status {}
+simbox interop status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+# simbox interop simlock {}
+simbox interop simlock: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop simlock: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop simlock: subcommands {"dest": "simlock_cmd", "required": true, "hidden": []}
+# simbox interop simlock acquire {}
+simbox interop simlock acquire: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop simlock acquire: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop simlock acquire: resource {"action": "Store", "dest": "resource", "default": "None", "required": true}
+simbox interop simlock acquire: --owner {"action": "Store", "dest": "owner", "default": "None"}
+simbox interop simlock acquire: --ttl {"action": "Store", "dest": "ttl", "default": "300", "type": "int"}
+simbox interop simlock acquire: --reentrant {"action": "StoreTrue", "dest": "reentrant", "const": "True", "default": "False"}
+simbox interop simlock acquire: --process-scoped/--no-process-scoped {"action": "BooleanOptional", "dest": "process_scoped", "default": "None"}
+simbox interop simlock acquire: --owner-pid {"action": "Store", "dest": "owner_pid", "default": "None", "type": "int"}
+simbox interop simlock acquire: --platform {"action": "Store", "dest": "platform", "default": "None"}
+simbox interop simlock acquire: --device-model {"action": "Store", "dest": "device_model", "default": "None"}
+simbox interop simlock acquire: --builtin {"action": "StoreTrue", "dest": "builtin", "const": "True", "default": "False"}
+# simbox interop simlock release {}
+simbox interop simlock release: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop simlock release: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop simlock release: resource {"action": "Store", "dest": "resource", "default": "None", "required": true}
+simbox interop simlock release: --lease-id {"action": "Store", "dest": "lease_id", "default": "None"}
+simbox interop simlock release: --owner {"action": "Store", "dest": "owner", "default": "None"}
+simbox interop simlock release: --force {"action": "StoreTrue", "dest": "force", "const": "True", "default": "False"}
+simbox interop simlock release: --builtin {"action": "StoreTrue", "dest": "builtin", "const": "True", "default": "False"}
+# simbox interop simlock list {}
+simbox interop simlock list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop simlock list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop simlock list: --include-expired {"action": "StoreTrue", "dest": "include_expired", "const": "True", "default": "False"}
+# simbox interop agent-device {}
+simbox interop agent-device: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop agent-device: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop agent-device: subcommands {"dest": "ad_cmd", "required": true, "hidden": []}
+# simbox interop agent-device bind {}
+simbox interop agent-device bind: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop agent-device bind: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop agent-device bind: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox interop agent-device bind: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox interop agent-device bind: --preset {"action": "Store", "dest": "preset", "default": "'iphone-18-pro'"}
+simbox interop agent-device bind: --udid {"action": "Store", "dest": "udid", "default": "None"}
+simbox interop agent-device bind: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox interop agent-device bind: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox interop agent-device bind: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox interop agent-device bind: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox interop agent-device run {}
+simbox interop agent-device run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop agent-device run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop agent-device run: device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox interop agent-device run: action {"action": "Store", "dest": "action", "default": "None", "required": true}
+simbox interop agent-device run: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox interop agent-device run: --udid {"action": "Store", "dest": "udid", "default": "None"}
+simbox interop agent-device run: --app {"action": "Store", "dest": "app", "default": "None"}
+simbox interop agent-device run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox interop agent-device run: --timeout {"action": "Store", "dest": "timeout", "default": "60.0", "type": "float"}
+simbox interop agent-device run: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox interop agent-device run: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox interop agent-device run: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox interop agent-device run: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox interop agent-device run: extra_args {"action": "Store", "dest": "extra_args", "nargs": "*", "default": "None"}
+# simbox interop maestro {}
+simbox interop maestro: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop maestro: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop maestro: subcommands {"dest": "maestro_cmd", "required": true, "hidden": []}
+# simbox interop maestro validate {}
+simbox interop maestro validate: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop maestro validate: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop maestro validate: flow_file {"action": "Store", "dest": "flow_file", "default": "None", "required": true}
+simbox interop maestro validate: --allow-run-script {"action": "StoreTrue", "dest": "allow_run_script", "const": "True", "default": "False"}
+# simbox interop maestro run {}
+simbox interop maestro run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop maestro run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop maestro run: flow_file {"action": "Store", "dest": "flow_file", "default": "None", "required": true}
+simbox interop maestro run: --device {"action": "Store", "dest": "device", "default": "None", "required": true}
+simbox interop maestro run: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None"}
+simbox interop maestro run: --platform {"action": "Store", "dest": "platform", "default": "'ios'"}
+simbox interop maestro run: --allow-run-script {"action": "StoreTrue", "dest": "allow_run_script", "const": "True", "default": "False"}
+simbox interop maestro run: --native {"action": "StoreTrue", "dest": "native", "const": "True", "default": "False"}
+simbox interop maestro run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox interop maestro run: --screenshot-dir {"action": "Store", "dest": "screenshot_dir", "default": "None", "metavar": "DIR"}
+simbox interop maestro run: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float"}
+simbox interop maestro run: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox interop maestro run: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox interop maestro run: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox interop maestro run: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+# simbox interop xtool {}
+simbox interop xtool: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop xtool: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop xtool: subcommands {"dest": "xtool_cmd", "required": true, "hidden": []}
+# simbox interop xtool status {}
+simbox interop xtool status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop xtool status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+# simbox interop xtool inspect {}
+simbox interop xtool inspect: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop xtool inspect: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop xtool inspect: workspace {"action": "Store", "dest": "workspace", "nargs": "?", "default": "'.'"}
+# simbox interop xtool run {}
+simbox interop xtool run: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='"}
+simbox interop xtool run: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "'==SUPPRESS=='"}
+simbox interop xtool run: subcommand {"action": "Store", "dest": "subcommand", "default": "None", "required": true}
+simbox interop xtool run: --workspace {"action": "Store", "dest": "workspace", "default": "'.'", "metavar": "DIR"}
+simbox interop xtool run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False"}
+simbox interop xtool run: --timeout {"action": "Store", "dest": "timeout", "default": "300.0", "type": "float"}
+simbox interop xtool run: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH"}
+simbox interop xtool run: --target-node {"action": "Store", "dest": "target_node", "default": "None"}
+simbox interop xtool run: --console {"action": "Store", "dest": "console", "default": "None", "metavar": "URL"}
+simbox interop xtool run: --token-env {"action": "Store", "dest": "token_env", "default": "'SIMBOX_AUTH_TOKEN'", "metavar": "VAR"}
+simbox interop xtool run: extra_args {"action": "Store", "dest": "extra_args", "nargs": "*", "default": "None"}
