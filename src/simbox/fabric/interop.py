@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 from simbox.core.fs import (
     atomic_write_json,
@@ -4351,23 +4351,31 @@ _YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
 }
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_INVALID_ESCAPE = "Invalid escape in double-quoted Maestro YAML string"
+_TRUSTED_FLOW_HINT = "Pass --allow-run-script only when executing trusted Maestro flows."
+
+
+def _refuse_maestro(message: str, hint: str = _TRUSTED_FLOW_HINT) -> Never:
+    raise FabricError(message, hint=hint)
 
 
 def _decode_yaml_double_quoted(inner: str) -> str:
+    if "\\" not in inner and '"' not in inner:
+        return inner
     out: list[str] = []
     idx = 0
     length = len(inner)
     while idx < length:
         ch = inner[idx]
         if ch == '"':
-            raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+            raise FabricError(_INVALID_ESCAPE)
         if ch != "\\":
             out.append(ch)
             idx += 1
             continue
         idx += 1
         if idx >= length:
-            raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+            raise FabricError(_INVALID_ESCAPE)
         esc = inner[idx]
         if esc in _YAML_DOUBLE_QUOTED_ESCAPES:
             out.append(_YAML_DOUBLE_QUOTED_ESCAPES[esc])
@@ -4377,7 +4385,7 @@ def _decode_yaml_double_quoted(inner: str) -> str:
             width = 2 if esc == "x" else (4 if esc == "u" else 8)
             hex_part = inner[idx + 1 : idx + 1 + width]
             if len(hex_part) != width or any(digit not in _HEX_DIGITS for digit in hex_part):
-                raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+                raise FabricError(_INVALID_ESCAPE)
             codepoint = int(hex_part, 16)
             idx += 1 + width
             if (
@@ -4393,10 +4401,10 @@ def _decode_yaml_double_quoted(inner: str) -> str:
                         codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
                         idx += 6
             if 0xD800 <= codepoint <= 0xDFFF or codepoint > 0x10FFFF:
-                raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+                raise FabricError(_INVALID_ESCAPE)
             out.append(chr(codepoint))
             continue
-        raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+        raise FabricError(_INVALID_ESCAPE)
     return "".join(out)
 
 
@@ -4422,114 +4430,80 @@ def _unquote_yaml_scalar(raw: str) -> Any:
     return text
 
 
-def _strip_yaml_comment(line: str) -> str:
-    in_single = False
-    in_double = False
+def _yaml_punctuation(text: str, *, inline: bool) -> Iterator[tuple[int, str]]:
+    quote = ""
     escaped = False
-    for idx, ch in enumerate(line):
+    for idx, ch in enumerate(text):
         if escaped:
             escaped = False
-            continue
-        if in_double and ch == "\\":
+        elif quote == '"' and ch == "\\":
             escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif (
-            ch == "#" and not in_single and not in_double and (idx == 0 or line[idx - 1].isspace())
-        ):
-            return line[:idx]
+        elif ch == quote:
+            quote = ""
+        elif not quote:
+            if ch in "'\"":
+                quote = ch
+            elif ch in "#,{}[]":
+                yield idx, ch
+    if inline and quote:
+        raise ValueError(_UNBALANCED_YAML)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    if "#" in line:
+        for idx, ch in _yaml_punctuation(line, inline=False):
+            if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx]
     return line
+
+
+_UNBALANCED_YAML = "Unbalanced quotes or brackets in inline YAML collection"
 
 
 def _split_top_level_yaml_csv(inner: str) -> list[str]:
     parts: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    depth_brace = 0
-    depth_bracket = 0
-    escaped = False
-    for ch in inner:
-        if escaped:
-            escaped = False
-            buf.append(ch)
-            continue
-        if in_double and ch == "\\":
-            escaped = True
-            buf.append(ch)
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-        elif not in_single and not in_double:
-            if ch == "{":
-                depth_brace += 1
-                buf.append(ch)
-            elif ch == "}":
-                depth_brace -= 1
-                buf.append(ch)
-            elif ch == "[":
-                depth_bracket += 1
-                buf.append(ch)
-            elif ch == "]":
-                depth_bracket -= 1
-                buf.append(ch)
-            elif ch == "," and depth_brace == 0 and depth_bracket == 0:
-                parts.append("".join(buf).strip())
-                buf = []
-            else:
-                buf.append(ch)
-        else:
-            buf.append(ch)
-    if in_single or in_double or depth_brace != 0 or depth_bracket != 0:
-        raise ValueError("Unbalanced quotes or brackets in inline YAML collection")
-    tail = "".join(buf).strip()
-    if tail:
+    start = braces = brackets = 0
+    for idx, ch in _yaml_punctuation(inner, inline=True):
+        if ch == "{":
+            braces += 1
+        elif ch == "}":
+            braces -= 1
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]":
+            brackets -= 1
+        elif ch == "," and braces == brackets == 0:
+            parts.append(inner[start:idx].strip())
+            start = idx + 1
+    if braces or brackets:
+        raise ValueError(_UNBALANCED_YAML)
+    if tail := inner[start:].strip():
         parts.append(tail)
     return parts
 
 
 def _parse_inline_yaml_value(raw: str, *, depth: int = 0) -> Any:
     text = raw.strip()
-    if not text:
-        return ""
-    if depth > 8:
+    if depth > 8 or not text:
         return text
-    if text.startswith("{") and text.endswith("}"):
-        inner = text[1:-1].strip()
-        if not inner:
-            return {}
-        try:
-            items = _split_top_level_yaml_csv(inner)
-        except ValueError:
-            return text
-        parsed_map: dict[str, Any] = {}
-        for entry in items:
-            colon_idx = entry.find(":")
-            if colon_idx <= 0:
-                return text
-            key = str(_unquote_yaml_scalar(entry[:colon_idx].strip()))
-            if not key or not _YAML_KEY_RE.match(f"{key}:"):
-                return text
-            val_part = entry[colon_idx + 1 :].strip()
-            parsed_map[key] = _parse_inline_yaml_value(val_part, depth=depth + 1)
-        return parsed_map
-    if text.startswith("[") and text.endswith("]"):
-        inner = text[1:-1].strip()
-        if not inner:
-            return []
-        try:
-            items = _split_top_level_yaml_csv(inner)
-        except ValueError:
-            return text
+    if (text[0], text[-1]) not in (("{", "}"), ("[", "]")):
+        return _unquote_yaml_scalar(text)
+    try:
+        items = _split_top_level_yaml_csv(text[1:-1].strip())
+    except ValueError:
+        return text
+    if text[0] == "[":
         return [_parse_inline_yaml_value(item, depth=depth + 1) for item in items]
-    return _unquote_yaml_scalar(text)
+    parsed: dict[str, Any] = {}
+    for entry in items:
+        name, colon, value = entry.partition(":")
+        if not name or not colon:
+            return text
+        key = str(_unquote_yaml_scalar(name))
+        if not key or not _YAML_KEY_RE.match(f"{key}:"):
+            return text
+        parsed[key] = _parse_inline_yaml_value(value, depth=depth + 1)
+    return parsed
 
 
 def _contains_maestro_template_expr(obj: Any, *, depth: int = 0) -> bool:
@@ -4549,315 +4523,316 @@ def _contains_maestro_template_expr(obj: Any, *, depth: int = 0) -> bool:
 
 
 def _resolve_contained_subflow_path(
-    raw_ref: str,
-    *,
-    line: int,
-    current_dir: Path | None,
-    root_dir: Path | None,
-) -> tuple[Path, Path]:
-    if not raw_ref or not raw_ref.strip() or raw_ref != raw_ref.strip():
-        raise FabricError(
+    ref: str, line: int, current_dir: Path | None, root_dir: Path | None
+) -> Path:
+    if not ref.strip() or ref != ref.strip():
+        _refuse_maestro(
             f"Maestro runFlow target at line {line} must be a non-empty relative path",
-            hint="Pass a local relative YAML flow path or --allow-run-script for trusted flows.",
+            "Pass a local relative YAML flow path or --allow-run-script for trusted flows.",
         )
+    target = f"Maestro runFlow target {ref!r} at line {line}"
     if (
-        "\x00" in raw_ref
-        or has_control_chars(raw_ref)
-        or has_surrogates(raw_ref)
-        or "\\" in raw_ref
-        or raw_ref.startswith(("~", "{", "["))
-        or Path(raw_ref).is_absolute()
+        "\x00" in ref
+        or has_control_chars(ref)
+        or has_surrogates(ref)
+        or "\\" in ref
+        or ref.startswith(("~", "{", "["))
+        or Path(ref).is_absolute()
     ):
-        raise FabricError(
-            f"Maestro runFlow target {raw_ref!r} at line {line} is not a verifiable local path",
-            hint="Use a relative path inside the flow directory or pass --allow-run-script.",
+        _refuse_maestro(
+            f"{target} is not a verifiable local path",
+            "Use a relative path inside the flow directory or pass --allow-run-script.",
         )
     if current_dir is None or root_dir is None:
-        raise FabricError(
-            f"Maestro runFlow target {raw_ref!r} at line {line} cannot be verified without "
-            "an on-disk flow directory",
-            hint="Load the flow from disk via load_maestro_flow() or pass --allow-run-script.",
+        _refuse_maestro(
+            f"{target} cannot be verified without an on-disk flow directory",
+            "Load the flow from disk via load_maestro_flow() or pass --allow-run-script.",
         )
     candidate = current_dir
-    for part in Path(raw_ref).parts:
+    for part in Path(ref).parts:
         if part == ".":
             continue
         if part == "..":
             candidate = candidate.parent
             if not candidate.is_relative_to(root_dir):
-                raise FabricError(
-                    f"Maestro runFlow target {raw_ref!r} at line {line} escapes flow root",
-                    hint=(
-                        "Keep referenced sub-flows inside the flow directory or pass "
-                        "--allow-run-script for trusted flows."
-                    ),
+                _refuse_maestro(
+                    f"{target} escapes flow root",
+                    "Keep referenced sub-flows inside the flow directory or pass "
+                    "--allow-run-script for trusted flows.",
                 )
             continue
         candidate = candidate / part
         if not os.path.lexists(candidate):
-            raise FabricError(
-                f"Maestro runFlow target {raw_ref!r} at line {line} does not exist: {candidate}",
-                hint=(
-                    "Ensure the referenced sub-flow file exists locally or pass --allow-run-script."
-                ),
+            _refuse_maestro(
+                f"{target} does not exist: {candidate}",
+                "Ensure the referenced sub-flow file exists locally or pass --allow-run-script.",
             )
         if candidate.is_symlink():
-            raise FabricError(
-                f"Maestro runFlow target {raw_ref!r} at line {line} traverses a symlink: "
-                f"{candidate}",
-                hint="Refusing symlinked runFlow targets unless --allow-run-script is set.",
+            _refuse_maestro(
+                f"{target} traverses a symlink: {candidate}",
+                "Refusing symlinked runFlow targets unless --allow-run-script is set.",
             )
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise FabricError(
-            f"Failed to resolve Maestro runFlow target {raw_ref!r} at line {line}: {exc}",
+            f"Failed to resolve {target}: {exc}",
             hint="Ensure the referenced sub-flow exists locally or pass --allow-run-script.",
         ) from exc
     if not resolved.is_relative_to(root_dir):
-        raise FabricError(
-            f"Maestro runFlow target {raw_ref!r} at line {line} escapes flow root directory",
-            hint="Keep referenced sub-flows inside the flow directory or pass --allow-run-script.",
+        _refuse_maestro(
+            f"{target} escapes flow root directory",
+            "Keep referenced sub-flows inside the flow directory or pass --allow-run-script.",
         )
     if not resolved.is_file():
-        raise FabricError(
-            f"Maestro runFlow target {raw_ref!r} at line {line} is not a regular file: {resolved}",
-            hint="Reference a local YAML flow file or pass --allow-run-script.",
+        _refuse_maestro(
+            f"{target} is not a regular file: {resolved}",
+            "Reference a local YAML flow file or pass --allow-run-script.",
         )
-    return resolved, root_dir
+    return resolved
 
 
-def _verify_subflow_file(
-    subflow_path: Path,
-    *,
-    root_dir: Path,
-    depth: int,
-    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
-    nested_files: set[Path],
-    active_stack: frozenset[Path],
-    visit_counter: list[int],
-) -> None:
-    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
-        raise FabricError(
-            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
-            f"at {subflow_path.name}",
-            hint="Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
-        )
-    if subflow_path in active_stack:
-        return
-    cached = parsed_cache.get(subflow_path)
-    if cached is not None:
-        sub_flow, _raw = cached
-    else:
-        if len(nested_files) >= MAX_MAESTRO_RUNFLOW_FILES:
-            raise FabricError(
-                f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} nested runFlow files",
-                hint=(
-                    "Reduce nested runFlow references or pass --allow-run-script for trusted flows."
-                ),
-            )
-        raw = read_bounded_regular_bytes(subflow_path, MAX_MAESTRO_FLOW_BYTES)
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise FabricError(f"Maestro sub-flow {subflow_path} is not valid UTF-8: {exc}") from exc
-        sub_flow = _parse_maestro_flow_raw(text, path=str(subflow_path), allow_run_script=False)
-        parsed_cache[subflow_path] = (sub_flow, raw)
-        nested_files.add(subflow_path)
-    _verify_flow_runflows(
-        sub_flow,
-        current_dir=subflow_path.parent,
-        root_dir=root_dir,
-        depth=depth,
-        parsed_cache=parsed_cache,
-        nested_files=nested_files,
-        active_stack=active_stack | {subflow_path},
-        visit_counter=visit_counter,
-    )
+def _read_maestro_file(
+    path: Path, kind: str, allow_run_script: bool = False
+) -> tuple[MaestroFlow, bytes]:
+    raw = read_bounded_regular_bytes(path, MAX_MAESTRO_FLOW_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FabricError(f"Maestro {kind} {path} is not valid UTF-8: {exc}") from exc
+    return _parse_maestro_flow_raw(text, path=str(path), allow_run_script=allow_run_script), raw
 
 
-def _verify_runflow_step(
-    args: Any,
-    *,
-    line: int,
-    current_dir: Path | None,
-    root_dir: Path | None,
-    depth: int,
-    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
-    nested_files: set[Path],
-    active_stack: frozenset[Path],
-    visit_counter: list[int],
-) -> None:
-    visit_counter[0] += 1
-    if visit_counter[0] > MAX_MAESTRO_RUNFLOW_VISITS:
-        raise FabricError(
-            f"Maestro runFlow graph exceeds maximum of {MAX_MAESTRO_RUNFLOW_VISITS} "
-            f"traversals at line {line}",
-            hint="Simplify nested runFlow references or pass --allow-run-script for trusted flows.",
-        )
-    next_depth = depth + 1
-    if next_depth > MAX_MAESTRO_RUNFLOW_DEPTH:
-        raise FabricError(
-            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
-            f"at line {line}",
-            hint="Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
-        )
+def _runflow_target(args: Any, line: int) -> str | list[Any]:
+    where = f"Maestro runFlow at line {line}"
     if _contains_maestro_template_expr(args):
-        raise FabricError(
-            f"Maestro runFlow at line {line} contains dynamic/templated expression (${{...}}), "
-            "which is blocked without --allow-run-script",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        _refuse_maestro(
+            f"{where} contains dynamic/templated expression (${{...}}), "
+            "which is blocked without --allow-run-script"
         )
     if isinstance(args, str):
-        resolved, resolved_root = _resolve_contained_subflow_path(
-            args, line=line, current_dir=current_dir, root_dir=root_dir
-        )
-        _verify_subflow_file(
-            resolved,
-            root_dir=resolved_root,
-            depth=next_depth,
-            parsed_cache=parsed_cache,
-            nested_files=nested_files,
-            active_stack=active_stack,
-            visit_counter=visit_counter,
-        )
-        return
+        return args
     if not isinstance(args, Mapping):
-        raise FabricError(
-            f"Maestro runFlow at line {line} has unverifiable form ({type(args).__name__})",
-            hint="Use a local relative flow file, inline commands, or pass --allow-run-script.",
+        _refuse_maestro(
+            f"{where} has unverifiable form ({type(args).__name__})",
+            "Use a local relative flow file, inline commands, or pass --allow-run-script.",
         )
     if "when" in args:
-        raise FabricError(
-            f"Maestro runFlow at line {line} uses conditional 'when' syntax whose executable "
-            "content cannot be statically verified without --allow-run-script",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        _refuse_maestro(
+            f"{where} uses conditional 'when' syntax whose executable "
+            "content cannot be statically verified without --allow-run-script"
         )
-    has_file = "file" in args
-    has_commands = "commands" in args
-    if (has_file and has_commands) or (not has_file and not has_commands):
-        raise FabricError(
-            f"Maestro runFlow at line {line} has unrecognized or ambiguous structure",
-            hint="Specify either static 'file' or inline 'commands', or pass --allow-run-script.",
+    if ("file" in args) == ("commands" in args):
+        _refuse_maestro(
+            f"{where} has unrecognized or ambiguous structure",
+            "Specify either static 'file' or inline 'commands', or pass --allow-run-script.",
         )
-    allowed_keys = (
-        frozenset({"file", "label", "optional", "env"})
-        if has_file
-        else frozenset({"commands", "label", "optional", "env"})
+    unknown_keys = sorted(
+        str(k) for k in args if k not in {"file", "commands", "label", "optional", "env"}
     )
-    unknown_keys = sorted(str(k) for k in args if k not in allowed_keys)
     if unknown_keys:
-        raise FabricError(
-            f"Maestro runFlow at line {line} uses unsupported/unverifiable keys: "
-            f"{', '.join(unknown_keys)}",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-        )
+        _refuse_maestro(f"{where} uses unsupported/unverifiable keys: {', '.join(unknown_keys)}")
     if "optional" in args and not isinstance(args["optional"], bool):
-        raise FabricError(
-            f"Maestro runFlow 'optional' property at line {line} must be a boolean",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-        )
+        _refuse_maestro(f"Maestro runFlow 'optional' property at line {line} must be a boolean")
     if "label" in args and not isinstance(args["label"], str):
-        raise FabricError(
-            f"Maestro runFlow 'label' property at line {line} must be a string",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-        )
+        _refuse_maestro(f"Maestro runFlow 'label' property at line {line} must be a string")
     if "env" in args:
         env_obj = args["env"]
         if not isinstance(env_obj, Mapping) or any(
             not isinstance(k, str) or not isinstance(v, (str, int, float, bool))
             for k, v in env_obj.items()
         ):
-            raise FabricError(
-                f"Maestro runFlow 'env' at line {line} cannot be statically verified",
-                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-            )
-    if has_file:
+            _refuse_maestro(f"Maestro runFlow 'env' at line {line} cannot be statically verified")
+    if "file" in args:
         raw_file = args["file"]
         if not isinstance(raw_file, str):
-            raise FabricError(
-                f"Maestro runFlow 'file' at line {line} must be a static string path",
-                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-            )
-        resolved, resolved_root = _resolve_contained_subflow_path(
-            raw_file, line=line, current_dir=current_dir, root_dir=root_dir
-        )
-        _verify_subflow_file(
-            resolved,
-            root_dir=resolved_root,
-            depth=next_depth,
-            parsed_cache=parsed_cache,
-            nested_files=nested_files,
-            active_stack=active_stack,
-            visit_counter=visit_counter,
-        )
-        return
+            _refuse_maestro(f"Maestro runFlow 'file' at line {line} must be a static string path")
+        return raw_file
     raw_cmds = args["commands"]
     if not isinstance(raw_cmds, list) or not raw_cmds:
-        raise FabricError(
-            f"Maestro inline runFlow 'commands' at line {line} must be a non-empty command list",
-            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        _refuse_maestro(
+            f"Maestro inline runFlow 'commands' at line {line} must be a non-empty command list"
         )
-    for entry in raw_cmds:
-        if isinstance(entry, str):
-            sub_cmd: Any = entry
-            sub_args: Any = None
-        elif isinstance(entry, Mapping) and len(entry) == 1:
-            sub_cmd, sub_args = next(iter(entry.items()))
+    return raw_cmds
+
+
+def _check_runflow_depth(depth: int, location: str) -> None:
+    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
+        _refuse_maestro(
+            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
+            f"at {location}",
+            "Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
+        )
+
+
+@dataclass
+class _MaestroChecker:
+    root_dir: Path | None = None
+    cache: dict[Path, tuple[MaestroFlow, bytes]] = field(default_factory=dict)
+    active: set[Path] = field(default_factory=set)
+    visits: int = 0
+
+    def verify(self, flow: MaestroFlow, path: Path | None = None, depth: int = 0) -> None:
+        if path is not None:
+            self.active.add(path)
+        current_dir = path.parent if path else None
+        for step in flow.steps:
+            if step.command == "runFlow":
+                self.check(step.args, step.raw_line, current_dir, depth + 1)
+        if path is not None:
+            self.active.remove(path)
+
+    def check(self, args: Any, line: int, current_dir: Path | None, depth: int) -> None:
+        self.visits += 1
+        if self.visits > MAX_MAESTRO_RUNFLOW_VISITS:
+            _refuse_maestro(
+                f"Maestro runFlow graph exceeds maximum of {MAX_MAESTRO_RUNFLOW_VISITS} "
+                f"traversals at line {line}",
+                "Simplify nested runFlow references or pass --allow-run-script for trusted flows.",
+            )
+        _check_runflow_depth(depth, f"line {line}")
+        target = _runflow_target(args, line)
+        if isinstance(target, str):
+            path = _resolve_contained_subflow_path(target, line, current_dir, self.root_dir)
+            _check_runflow_depth(depth, path.name)
+            if path in self.active:
+                return
+            if path not in self.cache:
+                # The root occupies one cache entry but does not count as a nested file.
+                if len(self.cache) - 1 >= MAX_MAESTRO_RUNFLOW_FILES:
+                    _refuse_maestro(
+                        f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} "
+                        "nested runFlow files",
+                        "Reduce nested runFlow references or pass --allow-run-script "
+                        "for trusted flows.",
+                    )
+                self.cache[path] = _read_maestro_file(path, "sub-flow")
+            self.verify(self.cache[path][0], path, depth)
+            return
+        for entry in target:
+            if isinstance(entry, str):
+                command: Any = entry
+                value: Any = None
+            elif isinstance(entry, Mapping) and len(entry) == 1:
+                command, value = next(iter(entry.items()))
+            else:
+                _refuse_maestro(
+                    f"Maestro inline runFlow command at line {line} has unverifiable syntax"
+                )
+            if not isinstance(command, str) or command not in VALID_MAESTRO_COMMANDS:
+                _refuse_maestro(
+                    f"Unsupported command {command!r} inside inline runFlow at line {line}",
+                    "Use supported Maestro commands or pass --allow-run-script.",
+                )
+            if command in _MAESTRO_SCRIPT_COMMANDS:
+                _refuse_maestro(
+                    f"Maestro inline runFlow at line {line} uses {command!r}, "
+                    "which is blocked by default"
+                )
+            if command == "runFlow":
+                self.check(value, line, current_dir, depth + 1)
+
+
+def _maestro_lines(lines: list[str], start: int = 1) -> Iterator[tuple[int, int, str]]:
+    for number, raw in enumerate(lines, start):
+        clean = _strip_yaml_comment(raw)
+        if text := clean.strip():
+            yield number, len(clean) - len(clean.lstrip(" ")), text
+
+
+def _yaml_pair(text: str, kind: str, line: int | None = None) -> tuple[str, str]:
+    match = _YAML_KEY_RE.match(text)
+    if match is None:
+        where = f" at line {line}" if line is not None else ""
+        raise FabricError(f"Invalid {kind}{where}: {text!r}")
+    return match[1], match[2].strip()
+
+
+def _maestro_item(item: str, line: int, *, nested: bool = False) -> tuple[str, Any]:
+    kind = "nested Maestro step syntax" if nested else "Maestro step syntax"
+    command, value = _yaml_pair(item, kind, line)
+    return command, _parse_inline_yaml_value(value) if value else {}
+
+
+def _maestro_steps(
+    lines: Iterator[tuple[int, int, str]], allow_run_script: bool
+) -> list[MaestroStep]:
+    steps: list[MaestroStep] = []
+    current = next(lines, None)
+    while current:
+        line, top, text = current
+        if not text.startswith("- "):
+            raise FabricError(f"Unexpected line in Maestro flow at line {line}: {text!r}")
+        item = text[2:].strip()
+        if ":" in item:
+            command, args = _maestro_item(item, line)
         else:
-            raise FabricError(
-                f"Maestro inline runFlow command at line {line} has unverifiable syntax",
-                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-            )
-        if not isinstance(sub_cmd, str) or sub_cmd not in VALID_MAESTRO_COMMANDS:
-            raise FabricError(
-                f"Unsupported command {sub_cmd!r} inside inline runFlow at line {line}",
-                hint="Use supported Maestro commands or pass --allow-run-script.",
-            )
-        if sub_cmd in _MAESTRO_SCRIPT_COMMANDS:
-            raise FabricError(
-                f"Maestro inline runFlow at line {line} uses {sub_cmd!r}, "
-                "which is blocked by default",
-                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-            )
-        if sub_cmd == "runFlow":
-            _verify_runflow_step(
-                sub_args,
-                line=line,
-                current_dir=current_dir,
-                root_dir=root_dir,
-                depth=next_depth,
-                parsed_cache=parsed_cache,
-                nested_files=nested_files,
-                active_stack=active_stack,
-                visit_counter=visit_counter,
-            )
+            command, args = str(_unquote_yaml_scalar(item)), None
 
+        group = None
+        group_indent = item_indent = 0
+        while (current := next(lines, None)) is not None:
+            number, indent, text = current
+            if indent == top and text.startswith("- "):
+                break
+            if indent <= top:
+                raise FabricError(f"Unexpected line in Maestro flow at line {number}: {text!r}")
+            if not isinstance(args, dict):
+                args = {}
+            if group is None or indent <= group_indent:
+                key, val = _yaml_pair(text, "nested Maestro step property", number)
+                args[key] = _parse_inline_yaml_value(val)
+                group = key if not val else None
+                group_indent = indent
+                continue
+            container = args[group]
+            if text.startswith("- "):
+                if container == "":
+                    container = args[group] = []
+                if not isinstance(container, list):
+                    raise FabricError(
+                        f"Invalid nested Maestro list item at line {number}: {text!r}"
+                    )
+                item_indent = indent
+                item = text[2:].strip()
+                if ":" in item:
+                    key, value = _maestro_item(item, number, nested=True)
+                    container.append({key: value})
+                else:
+                    container.append(_parse_inline_yaml_value(item))
+            elif isinstance(container, list) and container and indent > item_indent:
+                key, val = _yaml_pair(text, "nested Maestro step property", number)
+                last = container[-1]
+                if not isinstance(last, dict) or len(last) != 1:
+                    raise FabricError(
+                        f"Invalid nested Maestro step property at line {number}: {text!r}"
+                    )
+                name = next(iter(last))
+                if not isinstance(last[name], dict):
+                    last[name] = {}
+                last[name][key] = _parse_inline_yaml_value(val)
+            else:
+                key, val = _yaml_pair(text, "nested Maestro property", number)
+                if container == "":
+                    container = args[group] = {}
+                if not isinstance(container, dict):
+                    raise FabricError(f"Invalid nested Maestro mapping at line {number}: {text!r}")
+                container[key] = _parse_inline_yaml_value(val)
 
-def _verify_flow_runflows(
-    flow: MaestroFlow,
-    *,
-    current_dir: Path | None,
-    root_dir: Path | None,
-    depth: int = 0,
-    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
-    nested_files: set[Path],
-    active_stack: frozenset[Path],
-    visit_counter: list[int],
-) -> None:
-    for step in flow.steps:
-        if step.command == "runFlow":
-            _verify_runflow_step(
-                step.args,
-                line=step.raw_line,
-                current_dir=current_dir,
-                root_dir=root_dir,
-                depth=depth,
-                parsed_cache=parsed_cache,
-                nested_files=nested_files,
-                active_stack=active_stack,
-                visit_counter=visit_counter,
+        if command not in VALID_MAESTRO_COMMANDS:
+            _refuse_maestro(
+                f"Unsupported Maestro command {command!r} at line {line}",
+                "Use supported Maestro commands "
+                "(launchApp, tapOn, inputText, assertVisible, etc.).",
             )
+        if command in _MAESTRO_SCRIPT_COMMANDS and not allow_run_script:
+            _refuse_maestro(
+                f"Maestro flow uses {command!r} at line {line}, which is blocked by default"
+            )
+        if len(steps) >= MAX_MAESTRO_STEPS:
+            raise FabricError(f"Maestro flow exceeds maximum of {MAX_MAESTRO_STEPS} steps")
+        steps.append(MaestroStep(len(steps), command, args, line))
+    return steps
 
 
 def _parse_maestro_flow_raw(
@@ -4878,34 +4853,18 @@ def _parse_maestro_flow_raw(
         raise FabricError("Maestro flow contains disallowed NUL or surrogate characters")
 
     lines = source.splitlines()
-    sep_idx: int | None = None
-    for idx, line in enumerate(lines):
-        if line.strip() == "---":
-            sep_idx = idx
-            break
-
-    header_lines = lines[:sep_idx] if sep_idx is not None else []
-    body_start = (sep_idx + 1) if sep_idx is not None else 0
-    body_lines = lines[body_start:]
-
+    body_start = next((i for i, line in enumerate(lines, 1) if line.strip() == "---"), 0)
     app_id: str | None = None
     env_map: dict[str, str] = {}
     tags: list[str] = []
     warnings: list[str] = []
 
     section: str | None = None
-    for raw_line in header_lines:
-        clean = _strip_yaml_comment(raw_line).rstrip()
-        if not clean.strip():
-            continue
-        indent = len(clean) - len(clean.lstrip(" "))
-        stripped = clean.strip()
+    header = lines[: body_start - 1] if body_start else []
+    for _, indent, stripped in _maestro_lines(header):
         if indent == 0:
             section = None
-            match = _YAML_KEY_RE.match(stripped)
-            if match is None:
-                raise FabricError(f"Invalid Maestro frontmatter line: {stripped!r}")
-            key, val = match.group(1), match.group(2).strip()
+            key, val = _yaml_pair(stripped, "Maestro frontmatter line")
             if key == "appId":
                 app_id = validate_driver_bundle_id(str(_unquote_yaml_scalar(val)))
             elif key == "env":
@@ -4922,181 +4881,20 @@ def _parse_maestro_flow_raw(
                     tags.extend(str(_unquote_yaml_scalar(t)) for t in inner)
                 else:
                     section = "tags"
-            elif key in ("onFlowStart", "onFlowComplete"):
-                if not allow_run_script:
-                    raise FabricError(
-                        f"Maestro frontmatter hook {key!r} cannot be statically verified without "
-                        "--allow-run-script",
-                        hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-                    )
-                warnings.append(sanitize_warning(f"Ignoring optional Maestro header key {key!r}"))
+            elif key in ("onFlowStart", "onFlowComplete") and not allow_run_script:
+                _refuse_maestro(
+                    f"Maestro frontmatter hook {key!r} cannot be statically verified without "
+                    "--allow-run-script"
+                )
             else:
                 warnings.append(sanitize_warning(f"Ignoring optional Maestro header key {key!r}"))
         elif section == "env":
-            match = _YAML_KEY_RE.match(stripped)
-            if match is None:
-                raise FabricError(f"Invalid Maestro env entry: {stripped!r}")
-            env_map[match.group(1)] = str(_unquote_yaml_scalar(match.group(2)))
+            key, val = _yaml_pair(stripped, "Maestro env entry")
+            env_map[key] = str(_unquote_yaml_scalar(val))
         elif section == "tags" and stripped.startswith("- "):
             tags.append(str(_unquote_yaml_scalar(stripped[2:])))
 
-    steps: list[MaestroStep] = []
-    cur_cmd: str | None = None
-    cur_args: Any = None
-    cur_line = 0
-    cur_indent = 0
-    top_indent: int | None = None
-    cur_nested_key: str | None = None
-    cur_nested_indent: int | None = None
-    cur_nested_item_indent: int | None = None
-
-    def _flush_step() -> None:
-        nonlocal cur_cmd, cur_args, cur_line
-        nonlocal cur_nested_key, cur_nested_indent, cur_nested_item_indent
-        if cur_cmd is None:
-            return
-        if cur_cmd not in VALID_MAESTRO_COMMANDS:
-            raise FabricError(
-                f"Unsupported Maestro command {cur_cmd!r} at line {cur_line}",
-                hint=(
-                    "Use supported Maestro commands "
-                    "(launchApp, tapOn, inputText, assertVisible, etc.)."
-                ),
-            )
-        if cur_cmd in _MAESTRO_SCRIPT_COMMANDS and not allow_run_script:
-            raise FabricError(
-                f"Maestro flow uses {cur_cmd!r} at line {cur_line}, which is blocked by default",
-                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
-            )
-        if len(steps) >= MAX_MAESTRO_STEPS:
-            raise FabricError(f"Maestro flow exceeds maximum of {MAX_MAESTRO_STEPS} steps")
-        steps.append(
-            MaestroStep(index=len(steps), command=cur_cmd, args=cur_args, raw_line=cur_line)
-        )
-        cur_cmd = None
-        cur_args = None
-        cur_line = 0
-        cur_nested_key = None
-        cur_nested_indent = None
-        cur_nested_item_indent = None
-
-    for rel_idx, raw_line in enumerate(body_lines):
-        lineno = body_start + rel_idx + 1
-        clean = _strip_yaml_comment(raw_line).rstrip()
-        if not clean.strip():
-            continue
-        indent = len(clean) - len(clean.lstrip(" "))
-        stripped = clean.strip()
-        if top_indent is None:
-            if not stripped.startswith("- "):
-                raise FabricError(f"Unexpected line in Maestro flow at line {lineno}: {stripped!r}")
-            top_indent = indent
-        if stripped.startswith("- ") and indent == top_indent:
-            _flush_step()
-            item = stripped[2:].strip()
-            cur_indent = indent
-            cur_line = lineno
-            if ":" in item:
-                match = _YAML_KEY_RE.match(item)
-                if match is None:
-                    raise FabricError(f"Invalid Maestro step syntax at line {lineno}: {item!r}")
-                cur_cmd = match.group(1)
-                val_text = match.group(2).strip()
-                cur_args = {} if not val_text else _parse_inline_yaml_value(val_text)
-            else:
-                cur_cmd = str(_unquote_yaml_scalar(item))
-                cur_args = None
-        elif cur_cmd is not None and indent > cur_indent:
-            if not isinstance(cur_args, dict):
-                cur_args = {}
-            if (
-                cur_nested_key is not None
-                and cur_nested_indent is not None
-                and indent > cur_nested_indent
-            ):
-                if stripped.startswith("- "):
-                    if cur_args[cur_nested_key] == "":
-                        cur_args[cur_nested_key] = []
-                    if not isinstance(cur_args[cur_nested_key], list):
-                        raise FabricError(
-                            f"Invalid nested Maestro list item at line {lineno}: {stripped!r}"
-                        )
-                    cur_nested_item_indent = indent
-                    sub_item = stripped[2:].strip()
-                    if ":" in sub_item:
-                        sub_match = _YAML_KEY_RE.match(sub_item)
-                        if sub_match is None:
-                            raise FabricError(
-                                f"Invalid nested Maestro step syntax at line {lineno}: {sub_item!r}"
-                            )
-                        sub_val_text = sub_match.group(2).strip()
-                        sub_entry: Any = {
-                            sub_match.group(1): (
-                                {} if not sub_val_text else _parse_inline_yaml_value(sub_val_text)
-                            )
-                        }
-                    else:
-                        sub_entry = _parse_inline_yaml_value(sub_item)
-                    cur_args[cur_nested_key].append(sub_entry)
-                elif (
-                    isinstance(cur_args[cur_nested_key], list)
-                    and cur_args[cur_nested_key]
-                    and cur_nested_item_indent is not None
-                    and indent > cur_nested_item_indent
-                ):
-                    match = _YAML_KEY_RE.match(stripped)
-                    if match is None:
-                        raise FabricError(
-                            f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
-                        )
-                    last_item = cur_args[cur_nested_key][-1]
-                    if isinstance(last_item, dict) and len(last_item) == 1:
-                        only_key = next(iter(last_item))
-                        if not isinstance(last_item[only_key], dict):
-                            last_item[only_key] = {}
-                        last_item[only_key][match.group(1)] = _parse_inline_yaml_value(
-                            match.group(2)
-                        )
-                    else:
-                        raise FabricError(
-                            f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
-                        )
-                else:
-                    match = _YAML_KEY_RE.match(stripped)
-                    if match is None:
-                        raise FabricError(
-                            f"Invalid nested Maestro property at line {lineno}: {stripped!r}"
-                        )
-                    if cur_args[cur_nested_key] == "":
-                        cur_args[cur_nested_key] = {}
-                    if not isinstance(cur_args[cur_nested_key], dict):
-                        raise FabricError(
-                            f"Invalid nested Maestro mapping at line {lineno}: {stripped!r}"
-                        )
-                    cur_args[cur_nested_key][match.group(1)] = _parse_inline_yaml_value(
-                        match.group(2)
-                    )
-            else:
-                cur_nested_key = None
-                cur_nested_indent = None
-                cur_nested_item_indent = None
-                match = _YAML_KEY_RE.match(stripped)
-                if match is None:
-                    raise FabricError(
-                        f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
-                    )
-                prop_key = match.group(1)
-                prop_val = match.group(2).strip()
-                if not prop_val:
-                    cur_args[prop_key] = ""
-                    cur_nested_key = prop_key
-                    cur_nested_indent = indent
-                else:
-                    cur_args[prop_key] = _parse_inline_yaml_value(prop_val)
-        else:
-            raise FabricError(f"Unexpected line in Maestro flow at line {lineno}: {stripped!r}")
-
-    _flush_step()
+    steps = _maestro_steps(_maestro_lines(lines[body_start:], body_start + 1), allow_run_script)
     if not steps:
         raise FabricError(
             "Maestro flow contains zero executable steps",
@@ -5132,15 +4930,7 @@ def parse_maestro_flow(
     """Parse and security-validate a Maestro YAML flow using pure stdlib."""
     flow = _parse_maestro_flow_raw(source, path=path, allow_run_script=allow_run_script)
     if not allow_run_script:
-        _verify_flow_runflows(
-            flow,
-            current_dir=None,
-            root_dir=None,
-            parsed_cache={},
-            nested_files=set(),
-            active_stack=frozenset(),
-            visit_counter=[0],
-        )
+        _MaestroChecker().verify(flow)
     return flow
 
 
@@ -5151,12 +4941,7 @@ def _load_maestro_flow_bundle(
 ) -> _VerifiedMaestroBundle:
     """Read, validate, and capture exact verified bytes for a flow and its local ``runFlow`` DAG."""
     clean_path = validate_driver_path(flow_path, "flow_path")
-    raw = read_bounded_regular_bytes(clean_path, MAX_MAESTRO_FLOW_BYTES)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise FabricError(f"Maestro flow {clean_path} is not valid UTF-8: {exc}") from exc
-    flow = _parse_maestro_flow_raw(text, path=str(clean_path), allow_run_script=allow_run_script)
+    flow, raw = _read_maestro_file(clean_path, "flow", allow_run_script)
     try:
         resolved_file = clean_path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
@@ -5164,18 +4949,9 @@ def _load_maestro_flow_bundle(
     root_dir = resolved_file.parent
     verified_files: dict[Path, bytes] = {}
     if not allow_run_script:
-        parsed_cache: dict[Path, tuple[MaestroFlow, bytes]] = {resolved_file: (flow, raw)}
-        _verify_flow_runflows(
-            flow,
-            current_dir=root_dir,
-            root_dir=root_dir,
-            depth=0,
-            parsed_cache=parsed_cache,
-            nested_files=set(),
-            active_stack=frozenset({resolved_file}),
-            visit_counter=[0],
-        )
-        verified_files = {p: file_bytes for p, (_, file_bytes) in parsed_cache.items()}
+        checker = _MaestroChecker(root_dir, {resolved_file: (flow, raw)})
+        checker.verify(flow, resolved_file)
+        verified_files = {path: data for path, (_, data) in checker.cache.items()}
     return _VerifiedMaestroBundle(
         flow=flow,
         root_dir=root_dir,
