@@ -37,7 +37,8 @@ def test_every_listed_name_is_public_and_real(facade: str, package: str) -> None
     imports = [n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module != "__future__"]
     module = importlib.import_module(facade)
     listed = {alias.name: node.module for node in imports for alias in node.names}
-    assert module.__all__ == dir(module) == sorted(listed)
+    assert module.__all__ == sorted(listed)
+    assert {*listed, *(home.rpartition(".")[2] for home in listed.values())} <= set(dir(module))
     for name, home in listed.items():
         assert getattr(module, name) is getattr(importlib.import_module(str(home)), name)
     with pytest.raises(AttributeError, match="has no attribute 'missing'"):
@@ -55,3 +56,20 @@ def test_importing_a_package_loads_none_of_its_parts(facade: str) -> None:
 def test_submodules_are_reachable_after_a_plain_import() -> None:
     code = "import simbox.native\nprint(json.dumps(simbox.native.models.__name__))"
     assert _python(code) == "simbox.native.models"
+
+
+def test_a_part_that_fails_to_load_is_reported_as_an_import_error() -> None:
+    code = """
+class Broken:
+    def find_spec(self, name, path=None, target=None):
+        if name == "simbox.native.api":
+            raise AttributeError("api failed")
+sys.meta_path.insert(0, Broken())
+seen = []
+for line in ("from simbox.native import *", "from simbox.native import install_x86sim"):
+    try:
+        exec(line)
+    except ImportError as exc:
+        seen.append(str(exc))
+print(json.dumps(seen))"""
+    assert _python(code) == ["simbox.native could not be loaded: api failed"] * 2

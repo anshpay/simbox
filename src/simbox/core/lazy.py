@@ -10,18 +10,26 @@ from importlib import import_module
 def lazy_api(package: str) -> tuple[Callable[[str], object], Callable[[], list[str]]]:
     """Return ``__getattr__`` and ``__dir__`` that read ``<package>.api`` when first needed."""
 
+    def api() -> dict[str, object]:
+        try:
+            return vars(import_module(f"{package}.api"))
+        except AttributeError as exc:  # else Python reports a missing name, or skips ``__all__``
+            raise ImportError(f"{package} could not be loaded: {exc}") from exc
+
     def names() -> list[str]:
-        found = vars(import_module(f"{package}.api"))
-        return sorted(name for name in found if name[0] != "_" and name != "annotations")
+        return sorted(name for name in api() if name[0] != "_" and name != "annotations")
 
     def load(name: str) -> object:
         if name == "__all__":
             return names()
         if not name.startswith("_"):
             # Loading api.py also loads the submodules, which land on the package itself.
-            for place in (import_module(f"{package}.api"), sys.modules[package]):
-                if name in vars(place):
-                    return vars(place)[name]
+            for place in (api(), vars(sys.modules[package])):
+                if name in place:
+                    return place[name]
         raise AttributeError(f"module {package!r} has no attribute {name!r}")
 
-    return load, names
+    def listing() -> list[str]:
+        return sorted({*names(), *vars(sys.modules[package])})
+
+    return load, listing
