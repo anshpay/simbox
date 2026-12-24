@@ -635,13 +635,13 @@ def init_project_spec(
         if force:
             atomic_write_text(target, content, mode=0o644 if symlink else None)
         else:
-            target.parent.mkdir(parents=True, exist_ok=True)
             staged = target.parent / f".simbox-{secrets.token_hex(8)}.tmp"
             try:
                 atomic_write_text(staged, content, mode=0o600)
-                os.link(staged, target)  # refuses to replace an existing file
-            except FileExistsError as exc:
-                raise exists_error from exc
+                try:
+                    os.link(staged, target)  # refuses to replace an existing file
+                except FileExistsError as exc:
+                    raise exists_error from exc
             finally:
                 with contextlib.suppress(OSError):
                     staged.unlink()
