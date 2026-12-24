@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import fcntl
 import http.client
 import ipaddress
 import logging
@@ -14,17 +12,16 @@ import secrets
 import shutil
 import socket
 import ssl
-import stat
 import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from simbox.core.fs import unlock_and_close
+from simbox.core.fs import open_locked, unlock_and_close
 from simbox.core.net import MAX_REDIRECTS, USER_AGENT, read_bounded_stream
 from simbox.deploy.models import (
     DeployConfig,
@@ -69,59 +66,41 @@ _STAGE_ROOT_LOCK_NAME = ".simbox-stage-root.lock"
 _STAGE_ROOT_LOCK_TIMEOUT = 5.0
 _STAGE_CLEANUP_LOCK_TIMEOUT = 2.0
 _STAGE_LOCK_POLL_SECONDS = 0.02
+_SIMULATOR_MODES = frozenset({"full", "native"})
 _STAGE_PREFIXES = ("xcode-upload-", "xcode-url-", "xcode-boot-")
 
 
 def _acquire_stage_root_lock(
     tmp_root: Path,
     *,
-    timeout: float = _STAGE_ROOT_LOCK_TIMEOUT,
+    timeout: float,
     stop_event: threading.Event | None = None,
 ) -> int:
-    """Acquire exclusive advisory root lock using bounded non-blocking retries + shutdown check."""
+    """Lock the staging root, retrying until ``timeout`` or shutdown."""
     tmp_root.mkdir(parents=True, exist_ok=True)
     lock_path = tmp_root / _STAGE_ROOT_LOCK_NAME
-    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock_path, flags, 0o600)
+    stop = stop_event or threading.Event()
     deadline = time.monotonic() + max(0.0, timeout)
-    try:
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise HostCheckError("Staging cancelled during server shutdown")
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fd
-            except BlockingIOError:
-                pass
-            except OSError as exc:
-                if exc.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
-                    raise
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"Timed out waiting for staging root lock at {lock_path}")
-            if stop_event is not None:
-                if stop_event.wait(timeout=min(_STAGE_LOCK_POLL_SECONDS, rem)):
-                    raise HostCheckError("Staging cancelled during server shutdown")
-            else:
-                time.sleep(min(_STAGE_LOCK_POLL_SECONDS, rem))
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
+    while not stop.is_set():
+        with contextlib.suppress(BlockingIOError):
+            return open_locked(lock_path, blocking=False)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for staging root lock at {lock_path}")
+        stop.wait(min(_STAGE_LOCK_POLL_SECONDS, remaining))
+    raise HostCheckError("Staging cancelled during server shutdown")
 
 
 def acquire_stage_lock(stage_dir: Path) -> int:
     """Create and exclusively flock ``.simbox-stage.lock`` inside a staging directory."""
-    lock_path = stage_dir / _STAGE_LOCK_NAME
-    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock_path, flags, 0o600)
+    return open_locked(stage_dir / _STAGE_LOCK_NAME, blocking=False)
+
+
+def _remove_stage(stage_dir: Path, lock_fd: int | None) -> None:
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
-    return fd
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    finally:
+        unlock_and_close(lock_fd)
 
 
 def create_locked_stage_dir(
@@ -133,11 +112,7 @@ def create_locked_stage_dir(
 ) -> tuple[Path, int]:
     """Create a staging directory and acquire its stage lock atomically under the root lock."""
     try:
-        root_lock_fd = _acquire_stage_root_lock(
-            tmp_root,
-            timeout=timeout,
-            stop_event=stop_event,
-        )
+        root_lock_fd = _acquire_stage_root_lock(tmp_root, timeout=timeout, stop_event=stop_event)
     except TimeoutError as exc:
         raise HostCheckError(
             f"Staging directory lock busy at {tmp_root}",
@@ -146,12 +121,10 @@ def create_locked_stage_dir(
     stage_dir: Path | None = None
     try:
         stage_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
-        stage_lock_fd = acquire_stage_lock(stage_dir)
-        return stage_dir, stage_lock_fd
+        return stage_dir, acquire_stage_lock(stage_dir)
     except BaseException:
         if stage_dir is not None:
-            with contextlib.suppress(OSError):
-                shutil.rmtree(stage_dir)
+            shutil.rmtree(stage_dir, ignore_errors=True)
         raise
     finally:
         unlock_and_close(root_lock_fd)
@@ -174,74 +147,45 @@ def cleanup_abandoned_staging_dirs(
 
     claimed: list[tuple[Path, int]] = []
     try:
-        try:
-            entries = list(tmp_root.iterdir())
-        except OSError:
-            return 0
+        entries = [
+            entry
+            for entry in tmp_root.iterdir()
+            if entry.name.startswith(_STAGE_PREFIXES) and not entry.is_symlink() and entry.is_dir()
+        ]
         for entry in entries:
-            if not entry.name.startswith(_STAGE_PREFIXES):
-                continue
-            try:
-                st = os.lstat(entry)
-            except OSError:
-                continue
-            if not stat.S_ISDIR(st.st_mode):
-                continue
-            lock_path = entry / _STAGE_LOCK_NAME
-            fd = -1
-            try:
-                fd = os.open(
-                    lock_path,
-                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    0o600,
-                )
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                # Held by a live process (EWOULDBLOCK) or unreadable/symlink -> leave untouched.
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-                continue
-            claimed.append((entry, fd))
-    except BaseException:
-        for _entry, fd in claimed:
-            unlock_and_close(fd)
-        raise
+            # A held lock means a live process; an unreadable or symlinked one is left alone too.
+            with contextlib.suppress(OSError):
+                claimed.append((entry, acquire_stage_lock(entry)))
+    except OSError:
+        return 0
     finally:
         # Release the root lock BEFORE recursive rmtree so slow disk I/O never stalls creators.
         unlock_and_close(root_lock_fd)
 
-    removed = 0
     for entry, fd in claimed:
-        try:
-            shutil.rmtree(entry, ignore_errors=True)
-            if not os.path.lexists(entry):
-                removed += 1
-        finally:
-            unlock_and_close(fd)
-    return removed
+        _remove_stage(entry, fd)
+    return sum(not os.path.lexists(entry) for entry, _fd in claimed)
 
 
 def ensure_runtime_dirs(paths: SimboxPaths) -> None:
     """Ensure persistent volume directories exist even on fresh empty ``/data`` mounts."""
-    dirs_to_create: list[Path] = [
+    env_dirs = (
+        os.environ.get(env_key, "").strip()
+        for env_key in (
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "X86SIM_DATA",
+            "X86SIM_DEVICEMODELS",
+            "__GL_SHADER_DISK_CACHE_PATH",
+        )
+    )
+    for directory in (
         paths.home,
         paths.home / "imports",
         paths.home / "tmp",
-    ]
-    for env_key in (
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "X86SIM_DATA",
-        "X86SIM_DEVICEMODELS",
-        "__GL_SHADER_DISK_CACHE_PATH",
+        *(Path(raw) for raw in env_dirs if raw),
     ):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            dirs_to_create.append(Path(raw))
-
-    for directory in dirs_to_create:
         with contextlib.suppress(OSError):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -279,19 +223,13 @@ def validate_public_https_url(url: str) -> tuple[urllib.parse.SplitResult, str, 
     except OSError as exc:
         raise HostCheckError(f"Failed to resolve hostname {hostname!r}: {exc}") from exc
 
-    pinned_ips: list[str] = []
-    seen: set[str] = set()
-    for _family, _socktype, _proto, _canonname, sockaddr in infos:
-        ip_str = str(sockaddr[0])
-        if not _is_public_global_ip(ip_str):
-            raise HostCheckError(
-                f"Refusing URL resolving to non-public IP address ({hostname!r})",
-                hint="Only globally routable public HTTPS hosts are allowed.",
-            )
-        if ip_str not in seen:
-            seen.add(ip_str)
-            pinned_ips.append(ip_str)
-
+    # A dict keeps the resolver's order while dropping repeats.
+    pinned_ips = list(dict.fromkeys(str(info[4][0]) for info in infos))
+    if not all(_is_public_global_ip(ip) for ip in pinned_ips):
+        raise HostCheckError(
+            f"Refusing URL resolving to non-public IP address ({hostname!r})",
+            hint="Only globally routable public HTTPS hosts are allowed.",
+        )
     if not pinned_ips:
         raise HostCheckError(f"Hostname {hostname!r} resolved to no usable IP addresses")
     return parsed, hostname, port, pinned_ips
@@ -329,16 +267,10 @@ class _PinnedHttpsConnection(http.client.HTTPSConnection):
 
 def _infer_xcode_suffix(url_path: str, content_disposition: str | None) -> str:
     """Infer ``.pkg`` or ``.xip`` from Content-Disposition or URL path."""
-    if content_disposition:
-        match = _CONTENT_DISPOSITION_FILENAME_RE.search(content_disposition)
-        if match:
-            candidate = match.group(1).strip()
-            with contextlib.suppress(HostCheckError):
-                return validate_xcode_upload_filename(candidate)
-    basename = url_path.rsplit("/", 1)[-1].strip()
-    if basename:
+    match = _CONTENT_DISPOSITION_FILENAME_RE.search(content_disposition or "")
+    for name in (match.group(1).strip() if match else "", url_path.rsplit("/", 1)[-1].strip()):
         with contextlib.suppress(HostCheckError):
-            return validate_xcode_upload_filename(basename)
+            return validate_xcode_upload_filename(name)
     raise HostCheckError(
         "Could not determine whether URL points to a .pkg or .xip archive",
         hint="Use a URL whose path or Content-Disposition ends with .pkg or .xip.",
@@ -372,40 +304,49 @@ def _parse_response_content_length(resp: http.client.HTTPResponse, hostname: str
     return next(iter(parsed_values))
 
 
+def _has_free_bytes(directory: Path, needed: int) -> bool:
+    try:
+        return shutil.disk_usage(directory).free >= needed
+    except OSError:
+        return True
+
+
+def _check_not_stopping(stop_event: threading.Event | None) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise HostCheckError("BYO download cancelled during server shutdown")
+
+
+def _download_time_left(deadline: float, stop_event: threading.Event | None) -> float:
+    _check_not_stopping(stop_event)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
+    return remaining
+
+
 class _DiskGuardedSink:
     """BinaryIO wrapper enforcing disk-space headroom and shutdown cancellation on streams."""
 
     def __init__(
-        self,
-        inner: BinaryIO,
-        directory: Path,
-        headroom_bytes: int,
-        *,
-        stop_event: threading.Event | None = None,
+        self, inner: BinaryIO, directory: Path, stop_event: threading.Event | None
     ) -> None:
         self._inner = inner
         self._dir = directory
-        self._headroom = headroom_bytes
         self._stop_event = stop_event
         self.written = 0
         self._since_check = 0
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
-        if self._stop_event is not None and self._stop_event.is_set():
-            raise HostCheckError("BYO download cancelled during server shutdown")
+        _check_not_stopping(self._stop_event)
         n = self._inner.write(data)
         self.written += n
         self._since_check += n
         if self._since_check >= _DISK_RECHECK_INTERVAL_BYTES:
             self._since_check = 0
-            try:
-                free_bytes = shutil.disk_usage(self._dir).free
-            except OSError:
-                free_bytes = None
-            if free_bytes is not None and free_bytes < self._headroom:
+            if not _has_free_bytes(self._dir, _MIN_HEADROOM_BYTES):
                 raise DiskSpaceError(
                     f"Low disk space at {self._dir} during BYO download "
-                    f"(< {self._headroom // (1024**2)} MiB headroom remaining)"
+                    f"(< {_MIN_HEADROOM_BYTES // (1024**2)} MiB headroom remaining)"
                 )
         return n
 
@@ -413,16 +354,115 @@ class _DiskGuardedSink:
         self._inner.flush()
 
 
-def _check_disk_headroom(dest_dir: Path, required_bytes: int) -> None:
+def _connect_pinned(
+    hostname: str,
+    port: int,
+    pinned_ips: list[str],
+    *,
+    deadline: float,
+    stop_event: threading.Event | None,
+    context: ssl.SSLContext,
+) -> _PinnedHttpsConnection:
+    """Connect to the first checked address that answers."""
+    last_error: OSError | None = None
+    for ip_addr in pinned_ips:
+        conn = _PinnedHttpsConnection(
+            connect_ip=ip_addr,
+            server_hostname=hostname,
+            port=port,
+            timeout=min(_CONNECT_TIMEOUT, _download_time_left(deadline, stop_event)),
+            context=context,
+        )
+        try:
+            conn.connect()
+            return conn
+        except OSError as exc:
+            last_error = exc
+            with contextlib.suppress(Exception):
+                conn.close()
+    raise HostCheckError(f"Failed to connect to {hostname!r}: {last_error}")
+
+
+@contextlib.contextmanager
+def _tracked_connection(
+    conn: _PinnedHttpsConnection,
+    on_socket_open: Callable[[socket.socket], None] | None,
+    on_socket_close: Callable[[socket.socket], None] | None,
+) -> Iterator[None]:
+    """Tell the owner about the open socket until the connection is closed."""
+    sock = conn.sock
+    pin: Any = None
     try:
-        free_bytes = shutil.disk_usage(dest_dir).free
-    except OSError:
-        return
-    if free_bytes < required_bytes:
-        need_mib = (required_bytes + (1024**2) - 1) // (1024**2)
+        if sock is not None and on_socket_open is not None:
+            if isinstance(sock, socket.socket):
+                # Pin _io_refs >= 1 so http.client cannot close FD before on_socket_close.
+                pin = sock.makefile("rb")
+            on_socket_open(sock)
+        yield
+    finally:
+        try:
+            if sock is not None and on_socket_close is not None:
+                on_socket_close(sock)
+        finally:
+            for opened in (pin, conn):
+                if opened is not None:
+                    with contextlib.suppress(Exception):
+                        opened.close()
+
+
+def _save_archive(
+    resp: http.client.HTTPResponse,
+    dest_dir: Path,
+    *,
+    hostname: str,
+    url_path: str,
+    max_bytes: int,
+    deadline: float,
+    stop_event: threading.Event | None,
+) -> Path:
+    if resp.status != 200:
+        raise HostCheckError(
+            f"Download failed with HTTP {resp.status} from {hostname!r}",
+            hint="Ensure your private pre-signed URL is still valid and readable.",
+        )
+    suffix = _infer_xcode_suffix(url_path, resp.getheader("Content-Disposition"))
+    # A chunked or unknown length needs the headroom up front; the sink checks again as it grows.
+    expected_bytes = _parse_response_content_length(resp, hostname)
+    if expected_bytes == 0:
+        raise HostCheckError(f"Download from {hostname!r} declared 0 bytes")
+    if expected_bytes is not None and expected_bytes > max_bytes:
+        raise HostCheckError(
+            f"Archive size ({expected_bytes} bytes) exceeds configured limit ({max_bytes} bytes)",
+            hint="Increase SIMBOX_MAX_UPLOAD_MB if uploading a full Xcode.xip.",
+        )
+    needed = (expected_bytes or 0) + _MIN_HEADROOM_BYTES
+    if not _has_free_bytes(dest_dir, needed):
+        need_mib = (needed + (1024**2) - 1) // (1024**2)
         raise DiskSpaceError(
             f"Insufficient free disk space at {dest_dir} for BYO archive (need ~{need_mib} MiB)"
         )
+
+    dest_path = dest_dir / f"xcode-import-{secrets.token_hex(6)}{suffix}"
+    fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as raw_sink:
+            guarded = _DiskGuardedSink(raw_sink, dest_dir, stop_event)
+            read_bounded_stream(
+                resp,
+                max_bytes=max_bytes,
+                deadline=deadline,
+                url=f"https://{hostname}{url_path}",
+                sink=guarded,  # type: ignore[arg-type]
+            )
+            if guarded.written <= 0:
+                raise HostCheckError(f"Downloaded BYO archive from {hostname!r} is empty")
+            raw_sink.flush()
+            os.fsync(raw_sink.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            dest_path.unlink(missing_ok=True)
+        raise
+    return dest_path
 
 
 def download_user_xcode_url(
@@ -441,172 +481,59 @@ def download_user_xcode_url(
     ssl_ctx = ssl.create_default_context()
     current_url = url.strip()
 
-    for hop in range(MAX_REDIRECTS + 1):
-        if stop_event is not None and stop_event.is_set():
-            raise HostCheckError("BYO download cancelled during server shutdown")
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
-
+    for _ in range(MAX_REDIRECTS + 1):
+        _download_time_left(deadline, stop_event)
         parsed, hostname, port, pinned_ips = validate_public_https_url(current_url)
-        req_target = parsed.path or "/"
-        if parsed.query:
-            req_target = f"{req_target}?{parsed.query}"
-
-        conn: _PinnedHttpsConnection | None = None
-        last_conn_err: OSError | None = None
-        for ip_addr in pinned_ips:
-            if stop_event is not None and stop_event.is_set():
-                raise HostCheckError("BYO download cancelled during server shutdown")
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
-            attempt_timeout = min(_CONNECT_TIMEOUT, rem)
-            candidate = _PinnedHttpsConnection(
-                connect_ip=ip_addr,
-                server_hostname=hostname,
-                port=port,
-                timeout=attempt_timeout,
-                context=ssl_ctx,
-            )
-            try:
-                candidate.connect()
-                conn = candidate
-                break
-            except OSError as exc:
-                last_conn_err = exc
-                with contextlib.suppress(Exception):
-                    candidate.close()
-
-        if conn is None:
-            raise HostCheckError(f"Failed to connect to {hostname!r}: {last_conn_err}")
-
-        tracked_sock: socket.socket | None = None
-        pin_fp: Any = None
+        conn = _connect_pinned(
+            hostname, port, pinned_ips, deadline=deadline, stop_event=stop_event, context=ssl_ctx
+        )
         try:
-            tracked_sock = conn.sock
-            if tracked_sock is not None and on_socket_open is not None:
-                if isinstance(tracked_sock, socket.socket):
-                    # Pin _io_refs >= 1 so http.client cannot close FD before on_socket_close.
-                    pin_fp = tracked_sock.makefile("rb")
-                on_socket_open(tracked_sock)
-            if stop_event is not None and stop_event.is_set():
-                raise HostCheckError("BYO download cancelled during server shutdown")
-            if conn.sock is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
-                read_timeout = min(_SOCKET_READ_TIMEOUT, rem)
-                conn.sock.settimeout(read_timeout)
-            conn.request(
-                "GET",
-                req_target,
-                headers={
-                    "Host": _format_host_header(hostname, port),
-                    "User-Agent": USER_AGENT,
-                    "Accept": "*/*",
-                },
-            )
-            resp = conn.getresponse()
-
-            if resp.status in _REDIRECT_STATUSES:
+            with _tracked_connection(conn, on_socket_open, on_socket_close):
+                time_left = _download_time_left(deadline, stop_event)
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(_SOCKET_READ_TIMEOUT, time_left))
+                conn.request(
+                    "GET",
+                    (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else ""),
+                    headers={
+                        "Host": _format_host_header(hostname, port),
+                        "User-Agent": USER_AGENT,
+                        "Accept": "*/*",
+                    },
+                )
+                resp = conn.getresponse()
+                if resp.status not in _REDIRECT_STATUSES:
+                    return _save_archive(
+                        resp,
+                        dest_dir,
+                        hostname=hostname,
+                        url_path=parsed.path,
+                        max_bytes=max_bytes,
+                        deadline=deadline,
+                        stop_event=stop_event,
+                    )
                 location = resp.getheader("Location")
-                resp.read(0)
                 if not location:
                     raise HostCheckError(
                         f"Redirect HTTP {resp.status} from {hostname!r} missing Location header"
                     )
-                if hop >= MAX_REDIRECTS:
-                    raise HostCheckError(f"Too many HTTP redirects (>{MAX_REDIRECTS})")
                 current_url = urllib.parse.urljoin(current_url, location.strip())
-                continue
-
-            if resp.status != 200:
-                raise HostCheckError(
-                    f"Download failed with HTTP {resp.status} from {hostname!r}",
-                    hint="Ensure your private pre-signed URL is still valid and readable.",
-                )
-
-            suffix = _infer_xcode_suffix(parsed.path, resp.getheader("Content-Disposition"))
-            expected_bytes = _parse_response_content_length(resp, hostname)
-            if expected_bytes is not None:
-                if expected_bytes == 0:
-                    raise HostCheckError(f"Download from {hostname!r} declared 0 bytes")
-                if expected_bytes > max_bytes:
-                    raise HostCheckError(
-                        f"Archive size ({expected_bytes} bytes) exceeds configured limit "
-                        f"({max_bytes} bytes)",
-                        hint="Increase SIMBOX_MAX_UPLOAD_MB if uploading a full Xcode.xip.",
-                    )
-                _check_disk_headroom(dest_dir, expected_bytes + _MIN_HEADROOM_BYTES)
-            else:
-                # Chunked or unknown length: require at least _MIN_HEADROOM_BYTES upfront
-                # and re-check periodically during streaming.
-                _check_disk_headroom(dest_dir, _MIN_HEADROOM_BYTES)
-
-            dest_path = dest_dir / f"xcode-import-{secrets.token_hex(6)}{suffix}"
-            fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            success = False
-            try:
-                with os.fdopen(fd, "wb") as raw_sink:
-                    fd = -1
-                    guarded = _DiskGuardedSink(
-                        raw_sink,
-                        dest_dir,
-                        _MIN_HEADROOM_BYTES,
-                        stop_event=stop_event,
-                    )
-                    read_bounded_stream(
-                        resp,
-                        max_bytes=max_bytes,
-                        deadline=deadline,
-                        url=f"https://{hostname}{parsed.path}",
-                        sink=guarded,  # type: ignore[arg-type]
-                    )
-                    if guarded.written <= 0:
-                        raise HostCheckError(f"Downloaded BYO archive from {hostname!r} is empty")
-                    raw_sink.flush()
-                    os.fsync(raw_sink.fileno())
-                success = True
-                return dest_path
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-                if not success:
-                    with contextlib.suppress(OSError):
-                        dest_path.unlink(missing_ok=True)
-        except (http.client.HTTPException, OSError, TimeoutError, ValueError, OverflowError) as exc:
-            if isinstance(exc, SimboxError):
-                raise
+        except (http.client.HTTPException, OSError, ValueError, OverflowError) as exc:
             raise HostCheckError(f"BYO Xcode download failed from {hostname!r}: {exc}") from exc
         except EngineInstallError as exc:
             raise HostCheckError(exc.message, hint=exc.hint) from exc
-        finally:
-            try:
-                if tracked_sock is not None and on_socket_close is not None:
-                    on_socket_close(tracked_sock)
-            finally:
-                if pin_fp is not None:
-                    with contextlib.suppress(Exception):
-                        pin_fp.close()
-                with contextlib.suppress(Exception):
-                    conn.close()
 
     raise HostCheckError(f"Too many HTTP redirects (>{MAX_REDIRECTS})")
 
 
 def check_tcp_loopback_open(port: int, *, timeout: float = 0.25) -> bool:
     """Return True if ``127.0.0.1:<port>`` accepts a TCP connection."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.settimeout(timeout)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
     except OSError:
         return False
-    finally:
-        with contextlib.suppress(OSError):
-            sock.close()
 
 
 @dataclass
@@ -624,17 +551,7 @@ class OnboardingJob:
     result: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "job_id": self.job_id,
-            "kind": self.kind,
-            "status": self.status,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "message": self.message,
-            "error": self.error,
-            "hint": self.hint,
-            "result": dict(self.result),
-        }
+        return {**vars(self), "result": dict(self.result)}
 
 
 class OnboardingManager:
@@ -667,10 +584,7 @@ class OnboardingManager:
         # Use base socket.socket.shutdown() on SSLSocket so we never mutate sock._sslobj = None
         # concurrently with the worker thread's SSLSocket.read()/write().
         with contextlib.suppress(OSError):
-            if isinstance(sock, ssl.SSLSocket):
-                socket.socket.shutdown(sock, socket.SHUT_RDWR)
-            else:
-                sock.shutdown(socket.SHUT_RDWR)
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
     def _register_transfer_socket(self, sock: socket.socket) -> None:
         with self._lock:
@@ -727,24 +641,28 @@ class OnboardingManager:
             self._invalidate_native_cache_locked()
             self.state_event.set()
 
+    def _require_idle_locked(
+        self, after_upload: str, after_task: str, *, own_upload: bool = False
+    ) -> None:
+        if self.stop_event.is_set():
+            raise HostCheckError(
+                "Simbox is shutting down", hint="Retry after the gateway restarts."
+            )
+        if self._upload_reserved and not own_upload:
+            raise HostCheckError(
+                "Another Xcode upload is already running",
+                hint=f"Wait for the current upload to complete before {after_upload}.",
+            )
+        if self._active_job is not None:
+            raise HostCheckError(
+                f"Another job is already running: {self._active_job.kind}",
+                hint=f"Wait for the current task to finish before {after_task}.",
+            )
+
     def reserve_upload_slot(self) -> None:
         """Reserve single-flight execution slot BEFORE streaming upload bytes to disk."""
         with self._lock:
-            if self.stop_event.is_set():
-                raise HostCheckError(
-                    "Simbox is shutting down",
-                    hint="Retry after the gateway restarts.",
-                )
-            if self._upload_reserved:
-                raise HostCheckError(
-                    "Another Xcode upload is already running",
-                    hint="Wait for the current upload to complete before starting another.",
-                )
-            if self._active_job is not None and self._active_job.status == "running":
-                raise HostCheckError(
-                    f"Another job is already running: {self._active_job.kind}",
-                    hint="Wait for the current task to finish before uploading.",
-                )
+            self._require_idle_locked("starting another", "uploading")
             self._upload_reserved = True
 
     def release_upload_slot(self) -> None:
@@ -756,29 +674,25 @@ class OnboardingManager:
 
     def list_local_imports(self) -> list[str]:
         """List regular ``.pkg`` / ``.xip`` files under ``SIMBOX_HOME/imports``."""
-        imp_dir = self._imports_dir()
-        if not imp_dir.is_dir():
-            return []
-        found: list[str] = []
         try:
-            for entry in sorted(imp_dir.iterdir(), key=lambda p: p.name):
-                try:
-                    st = os.lstat(entry)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                lower = entry.name.lower()
-                if lower.endswith((".pkg", ".xip")):
-                    found.append(entry.name)
+            return sorted(
+                entry.name
+                for entry in self._imports_dir().iterdir()
+                if entry.name.lower().endswith((".pkg", ".xip"))
+                and not entry.is_symlink()
+                and entry.is_file()
+            )
         except OSError:
             return []
-        return found
 
     def _native_env(self) -> dict[str, str]:
-        if not self.capabilities.fuse_available:
-            return {"APPIMAGE_EXTRACT_AND_RUN": "1"}
-        return {}
+        return {} if self.capabilities.fuse_available else {"APPIMAGE_EXTRACT_AND_RUN": "1"}
+
+    def _native_client(self) -> NativeSimulatorClient:
+        return NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
+
+    def _turbo_client(self) -> NativeTurboClient:
+        return NativeTurboClient(paths=self.paths, env_overrides=self._native_env())
 
     def _probe_native_state(self) -> dict[str, Any]:
         # A cold AppImage extraction can outlast several console polling intervals.
@@ -831,7 +745,7 @@ class OnboardingManager:
         if not status.installed:
             return state
 
-        client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
+        client = self._native_client()
         nonroot_candidate = can_check_nonroot_darling(self.capabilities)
         try:
             readiness = client.status(timeout=45.0 if nonroot_candidate else 15.0)
@@ -845,12 +759,10 @@ class OnboardingManager:
                 ]
             state["native_ready"] = readiness.ready
             state["missing_assets"] = list(readiness.missing_assets)
-            state["xcode_parts_ready"] = any(
-                c.name == "Apple's simulator parts" and c.level == "ok" for c in readiness.checks
-            )
+            ok_checks = {check.name for check in readiness.checks if check.level == "ok"}
+            state["xcode_parts_ready"] = "Apple's simulator parts" in ok_checks
             state["runtimes_ready"] = any(
-                (c.name == "Runtimes" or c.name.startswith("Runtime ")) and c.level == "ok"
-                for c in readiness.checks
+                name == "Runtimes" or name.startswith("Runtime ") for name in ok_checks
             )
             state["can_boot_now"] = readiness.can_boot_now
             state["boot_blockers"] = list(readiness.boot_blockers)
@@ -905,7 +817,7 @@ class OnboardingManager:
                     "Simulator boot checks have not passed",
                     hint="Check simulator setup and resource limits.",
                 )
-        if caps.mode not in {"native", "full"}:
+        if caps.mode not in _SIMULATOR_MODES:
             raise HostCheckError(
                 "Local simulators are unavailable in dev-only mode", hint=caps.mode_reason
             )
@@ -978,64 +890,33 @@ class OnboardingManager:
         )
 
         def _runner() -> None:
+            status, error, hint = "failed", None, None
+            result: dict[str, Any] = {}
             try:
                 result = fn()
+                status = "succeeded"
             except SimboxError as exc:
                 logger.warning("Deploy job %s (%s) failed: %s", job.kind, job.job_id, exc.message)
-                with self._lock:
-                    job.status = "failed"
-                    job.finished_at = time.time()
-                    job.error = exc.message
-                    job.hint = exc.hint
-                    self._last_job = job
-                    self._active_job = None
-                    self._invalidate_native_cache_locked()
-                    self.state_event.set()
+                error, hint = exc.message, exc.hint
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.exception("Unexpected error in deploy job %s", job.kind)
-                with self._lock:
-                    job.status = "failed"
-                    job.finished_at = time.time()
-                    job.error = str(exc)
-                    self._last_job = job
-                    self._active_job = None
-                    self._invalidate_native_cache_locked()
-                    self.state_event.set()
-            else:
-                with self._lock:
-                    job.status = "succeeded"
-                    job.finished_at = time.time()
-                    job.result = result
-                    self._last_job = job
-                    self._active_job = None
-                    self._invalidate_native_cache_locked()
-                    self.state_event.set()
+                error = str(exc)
+            with self._lock:
+                job.status, job.error, job.hint, job.result = status, error, hint, result
+                job.finished_at = time.time()
+                self._last_job, self._active_job = job, None
+                self._invalidate_native_cache_locked()
+                self.state_event.set()
 
         thread = threading.Thread(target=_runner, name=f"simbox-job-{kind}", daemon=True)
         with self._lock:
-            if self.stop_event.is_set():
-                raise HostCheckError(
-                    "Simbox is shutting down",
-                    hint="Retry after the gateway restarts.",
-                )
-            if not consume_upload_slot and self._upload_reserved:
-                raise HostCheckError(
-                    "Another Xcode upload is already running",
-                    hint="Wait for the current upload to complete before starting another task.",
-                )
-            if self._active_job is not None and self._active_job.status == "running":
-                raise HostCheckError(
-                    f"Another job is already running: {self._active_job.kind}",
-                    hint="Wait for the current task to finish before starting another.",
-                )
+            self._require_idle_locked(
+                "starting another task", "starting another", own_upload=consume_upload_slot
+            )
+            # The job cannot finish before this lock is released.
+            thread.start()
             self._active_job = job
             self._invalidate_native_cache_locked()
-            try:
-                thread.start()
-            except BaseException:
-                if self._active_job is job:
-                    self._active_job = None
-                raise
             if consume_upload_slot:
                 self._upload_reserved = False
             self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
@@ -1050,30 +931,53 @@ class OnboardingManager:
 
     def _ensure_upstream_serve(self, caps: HostCapabilityReport | None = None) -> bool:
         """Start ``x86sim serve`` bound strictly to loopback if not already listening."""
-        if (caps or self._startup_capabilities()).mode not in {"full", "native"}:
+        if (caps or self._startup_capabilities()).mode not in _SIMULATOR_MODES:
             return False
         if check_tcp_loopback_open(self.config.upstream_port):
             return True
-        status = get_x86sim_status(self.paths)
-        if not status.installed:
+        if not get_x86sim_status(self.paths).installed:
             return False
-        turbo = NativeTurboClient(paths=self.paths, env_overrides=self._native_env())
-        turbo.serve_start(
+        self._turbo_client().serve_start(
             background=True,
             listen=f"127.0.0.1:{self.config.upstream_port}",
             timeout=30.0,
         )
         return True
 
-    def trigger_install_engine(self) -> dict[str, Any]:
-        def _work() -> dict[str, Any]:
-            result = install_x86sim(paths=self.paths)
-            return result.to_dict()
+    def _extract_xcode_parts(
+        self, archive: Path, *, include_3d_models: bool = False
+    ) -> dict[str, Any]:
+        return setup_x86sim_xcode_parts(
+            archive,
+            include_3d_models=include_3d_models,
+            paths=self.paths,
+            env_overrides=self._native_env(),
+        )
 
+    def _download_xcode_parts(
+        self, url: str, stage_prefix: str, *, include_3d_models: bool = False
+    ) -> dict[str, Any]:
+        stage_dir, stage_lock_fd = create_locked_stage_dir(
+            self.paths.home / "tmp", stage_prefix, stop_event=self.stop_event
+        )
+        try:
+            archive = download_user_xcode_url(
+                url,
+                stage_dir,
+                max_bytes=self.config.max_upload_bytes,
+                stop_event=self.stop_event,
+                on_socket_open=self._register_transfer_socket,
+                on_socket_close=self._unregister_transfer_socket,
+            )
+            return self._extract_xcode_parts(archive, include_3d_models=include_3d_models)
+        finally:
+            _remove_stage(stage_dir, stage_lock_fd)
+
+    def trigger_install_engine(self) -> dict[str, Any]:
         return self.start_job(
             "install-engine",
             "Installing SHA-256-verified x86sim engine into persistent data directory",
-            _work,
+            lambda: install_x86sim(paths=self.paths).to_dict(),
         )
 
     def trigger_fetch_runtime(self, build_id: str) -> dict[str, Any]:
@@ -1081,8 +985,7 @@ class OnboardingManager:
         clean_build = validate_build_id(build_id)
 
         def _work() -> dict[str, Any]:
-            client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
-            runtime_path = client.fetch_runtime(clean_build)
+            runtime_path = self._native_client().fetch_runtime(clean_build)
             return {"build_id": clean_build, "runtime_dir": str(runtime_path)}
 
         return self.start_job(
@@ -1101,36 +1004,12 @@ class OnboardingManager:
         validate_public_https_url(url)
 
         def _work() -> dict[str, Any]:
-            tmp_root = self.paths.home / "tmp"
-            stage_dir, stage_lock_fd = create_locked_stage_dir(
-                tmp_root,
-                "xcode-url-",
-                stop_event=self.stop_event,
+            result = self._download_xcode_parts(
+                url, "xcode-url-", include_3d_models=include_3d_models
             )
-            try:
-                archive_path = download_user_xcode_url(
-                    url,
-                    stage_dir,
-                    max_bytes=self.config.max_upload_bytes,
-                    stop_event=self.stop_event,
-                    on_socket_open=self._register_transfer_socket,
-                    on_socket_close=self._unregister_transfer_socket,
-                )
-                result = setup_x86sim_xcode_parts(
-                    archive_path,
-                    include_3d_models=include_3d_models,
-                    paths=self.paths,
-                    env_overrides=self._native_env(),
-                )
-                with contextlib.suppress(SimboxError):
-                    self._ensure_upstream_serve()
-                return result
-            finally:
-                try:
-                    with contextlib.suppress(OSError):
-                        shutil.rmtree(stage_dir)
-                finally:
-                    unlock_and_close(stage_lock_fd)
+            with contextlib.suppress(SimboxError):
+                self._ensure_upstream_serve()
+            return result
 
         return self.start_job(
             "setup-xcode-url",
@@ -1151,21 +1030,12 @@ class OnboardingManager:
 
         def _work() -> dict[str, Any]:
             try:
-                result = setup_x86sim_xcode_parts(
-                    staged_file,
-                    include_3d_models=include_3d_models,
-                    paths=self.paths,
-                    env_overrides=self._native_env(),
-                )
-                with contextlib.suppress(SimboxError):
-                    self._ensure_upstream_serve()
-                return result
+                result = self._extract_xcode_parts(staged_file, include_3d_models=include_3d_models)
             finally:
-                try:
-                    with contextlib.suppress(OSError):
-                        shutil.rmtree(stage_dir)
-                finally:
-                    unlock_and_close(stage_lock_fd)
+                _remove_stage(stage_dir, stage_lock_fd)
+            with contextlib.suppress(SimboxError):
+                self._ensure_upstream_serve()
+            return result
 
         try:
             return self.start_job(
@@ -1177,11 +1047,7 @@ class OnboardingManager:
         except BaseException:
             if consume_upload_slot:
                 self.release_upload_slot()
-            try:
-                with contextlib.suppress(OSError):
-                    shutil.rmtree(stage_dir)
-            finally:
-                unlock_and_close(stage_lock_fd)
+            _remove_stage(stage_dir, stage_lock_fd)
             raise
 
     def trigger_setup_dev(self, mode: str = "no-xcode") -> dict[str, Any]:
@@ -1192,8 +1058,7 @@ class OnboardingManager:
             )
 
         def _work() -> dict[str, Any]:
-            turbo = NativeTurboClient(paths=self.paths, env_overrides=self._native_env())
-            out = turbo.dev_setup("all", mode=clean_mode)
+            out = self._turbo_client().dev_setup("all", mode=clean_mode)
             return {"mode": clean_mode, "output": str(out)}
 
         return self.start_job(
@@ -1216,17 +1081,11 @@ class OnboardingManager:
         clean_gpu = validate_gpu_selector(gpu or self.config.gpu)
 
         def _work() -> dict[str, Any]:
-            client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
+            client = self._native_client()
             existing = {d.name for d in client.list_devices(timeout=20.0)}
-            created = False
-            if clean_name not in existing:
-                client.create_device(
-                    clean_name,
-                    clean_preset,
-                    gpu=clean_gpu,
-                    strict_preset=True,
-                )
-                created = True
+            created = clean_name not in existing
+            if created:
+                client.create_device(clean_name, clean_preset, gpu=clean_gpu, strict_preset=True)
             boot_res = client.start_device(clean_name, gpu=clean_gpu)
             boot_res.require_ready()
             upstream_started = False
@@ -1253,10 +1112,9 @@ class OnboardingManager:
         verb = "Freezing" if freeze else "Thawing"
 
         def _work() -> dict[str, Any]:
-            turbo = NativeTurboClient(paths=self.paths, env_overrides=self._native_env())
+            turbo = self._turbo_client()
             if freeze:
-                frozen_record = turbo.freeze_device(clean_name)
-                return frozen_record.to_dict()
+                return turbo.freeze_device(clean_name).to_dict()
             return turbo.thaw_device(clean_name)
 
         return self.start_job(kind, f"{verb} simulator {clean_name}", _work)
@@ -1274,8 +1132,8 @@ class OnboardingManager:
                 steps.append("installed x86sim")
 
             caps = self._startup_capabilities()
-            if caps.mode in {"full", "native"} and get_x86sim_status(self.paths).installed:
-                client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
+            if caps.mode in _SIMULATOR_MODES and get_x86sim_status(self.paths).installed:
+                client = self._native_client()
                 if self.config.auto_fetch_runtime:
                     downloaded_builds = {
                         r.build for r in client.list_runtimes("all", timeout=20.0) if r.downloaded
@@ -1286,53 +1144,19 @@ class OnboardingManager:
 
                 readiness = client.status(timeout=20.0)
                 if "Apple's simulator parts" in readiness.missing_assets:
+                    local_imports = self.list_local_imports()
                     if self.config.xcode_url:
-                        tmp_root = self.paths.home / "tmp"
-                        stage_dir, stage_lock_fd = create_locked_stage_dir(
-                            tmp_root,
-                            "xcode-boot-",
-                            stop_event=self.stop_event,
-                        )
-                        try:
-                            archive_path = download_user_xcode_url(
-                                self.config.xcode_url,
-                                stage_dir,
-                                max_bytes=self.config.max_upload_bytes,
-                                stop_event=self.stop_event,
-                                on_socket_open=self._register_transfer_socket,
-                                on_socket_close=self._unregister_transfer_socket,
-                            )
-                            setup_x86sim_xcode_parts(
-                                archive_path,
-                                paths=self.paths,
-                                env_overrides=self._native_env(),
-                            )
-                            steps.append("extracted BYO Xcode parts from SIMBOX_XCODE_URL")
-                        finally:
-                            try:
-                                with contextlib.suppress(OSError):
-                                    shutil.rmtree(stage_dir)
-                            finally:
-                                unlock_and_close(stage_lock_fd)
-                    else:
-                        local_imports = self.list_local_imports()
-                        if local_imports:
-                            chosen = self._imports_dir() / local_imports[0]
-                            setup_x86sim_xcode_parts(
-                                chosen,
-                                paths=self.paths,
-                                env_overrides=self._native_env(),
-                            )
-                            steps.append(
-                                f"extracted BYO Xcode parts from imports/{local_imports[0]}"
-                            )
+                        self._download_xcode_parts(self.config.xcode_url, "xcode-boot-")
+                        steps.append("extracted BYO Xcode parts from SIMBOX_XCODE_URL")
+                    elif local_imports:
+                        self._extract_xcode_parts(self._imports_dir() / local_imports[0])
+                        steps.append(f"extracted BYO Xcode parts from imports/{local_imports[0]}")
 
                 if self._ensure_upstream_serve(caps):
                     steps.append("started loopback x86sim serve")
 
             if self.config.auto_dev_mode == "no-xcode":
-                turbo = NativeTurboClient(paths=self.paths, env_overrides=self._native_env())
-                turbo.dev_setup("all", mode="no-xcode")
+                self._turbo_client().dev_setup("all", mode="no-xcode")
                 steps.append("bootstrapped simbox dev (no-xcode)")
 
             return {"steps": steps}
