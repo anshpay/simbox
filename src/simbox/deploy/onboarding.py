@@ -453,11 +453,10 @@ def _save_archive(
         )
 
     dest_path = dest_dir / f"xcode-import-{secrets.token_hex(6)}{suffix}"
-    with open(
-        dest_path, "xb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600)
-    ) as raw_sink:
-        # Clean up only a file this call created, so opening stays outside the try block.
-        try:
+    fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as raw_sink:
+            fd = -1
             guarded = _DiskGuardedSink(raw_sink, dest_dir, stop_event)
             read_bounded_stream(
                 resp,
@@ -470,10 +469,13 @@ def _save_archive(
                 raise HostCheckError(f"Downloaded BYO archive from {hostname!r} is empty")
             raw_sink.flush()
             os.fsync(raw_sink.fileno())
-        except BaseException:
-            with contextlib.suppress(OSError):
-                dest_path.unlink(missing_ok=True)
-            raise
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if fd != -1:
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            dest_path.unlink(missing_ok=True)
+        raise
     return dest_path
 
 
