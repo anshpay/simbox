@@ -157,6 +157,7 @@ from simbox.fabric.warm_pool_models import (
     VALID_RESULT_STATES,
     VALID_SLOT_STATES,
     WARM_POOL_SCHEMA_VERSION,
+    SlotReply,
     WarmPoolActionResult,
     WarmPoolSlot,
     WarmPoolSnapshot,
@@ -164,6 +165,7 @@ from simbox.fabric.warm_pool_models import (
     validate_slot_id,
 )
 from simbox.fabric.warm_pool_models import LiveDeviceProbe as _LiveDeviceProbe
+from simbox.fabric.warm_pool_models import elapsed_ms as _duration_ms
 from simbox.fabric.warm_pool_models import format_utc_iso as _format_utc_iso
 from simbox.fabric.warm_pool_models import parse_iso_utc as _parse_iso_utc
 from simbox.fabric.warm_pool_models import validate_backend as _validate_backend
@@ -249,10 +251,6 @@ def _load_snapshot_locked(paths: SimboxPaths) -> WarmPoolSnapshot:
 
 def _save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot) -> None:
     save_snapshot_locked(paths, snapshot, max_bytes=MAX_WARM_POOL_STATE_BYTES)
-
-
-def _duration_ms(started: float) -> float:
-    return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -784,30 +782,17 @@ def _check_cooling_barrier_conflict(
     )
     if not barrier_candidates:
         return False, None
+    reply = SlotReply(action, backend, started, slot_id, device_name, existing, previous_state)
     try:
         held_barriers = find_held_simlock_cooling_barriers(paths, barrier_candidates)
     except (SimboxError, OSError) as exc:
-        warn = sanitize_warning(
-            f"Failed to verify cooling barrier state for {device_name!r}: {exc}"
-        )
         return (
             True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
-                state=previous_state,
-                previous_state=previous_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: failed to verify in-flight cooling "
-                    f"barrier state ({exc})."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+            reply(
+                "refused_simlock",
+                f"Cannot {action} {device_name!r}: failed to verify in-flight cooling "
+                f"barrier state ({exc}).",
+                warn=f"Failed to verify cooling barrier state for {device_name!r}: {exc}",
                 data={"error_type": type(exc).__name__},
             ),
         )
@@ -827,27 +812,15 @@ def _check_cooling_barrier_conflict(
         None,
     )
     if blocking_barrier is not None:
-        warn = sanitize_warning(
-            f"Device {device_name!r} has an in-flight cooling stop on {blocking_barrier!r}."
-        )
         return (
             True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
+            reply(
+                "cooling_in_progress",
+                f"Cannot {action} {device_name!r}: an in-flight cooling stop is active "
+                f"for {blocking_barrier!r}; retry after stop completes.",
                 state="cooling",
-                previous_state=previous_state,
-                transition="cooling_in_progress",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: an in-flight cooling stop is active "
-                    f"for {blocking_barrier!r}; retry after stop completes."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Device {device_name!r} has an in-flight cooling stop on "
+                f"{blocking_barrier!r}.",
                 data={"cooling_barrier_resource": blocking_barrier},
             ),
         )
@@ -1137,26 +1110,13 @@ def _physical_ios_refusal(
     started: float,
 ) -> WarmPoolActionResult:
     slot_id = canonical_slot_id(BackendKind.PHYSICAL_IOS, device_name)
-    warn = sanitize_warning(
-        f"Physical iOS device {device_name!r} is externally managed and cannot be managed "
-        "by the warm pool."
-    )
-    return WarmPoolActionResult(
-        ok=False,
-        action=action,
-        slot_id=slot_id,
-        device_name=device_name,
-        backend=BackendKind.PHYSICAL_IOS,
-        state="cold",
-        previous_state=None,
-        transition="unsupported",
-        detail=(
-            f"Refusing warm pool {action!r} for physical-ios device {device_name!r}: "
-            "physical devices are non-destructive and externally managed."
-        ),
-        slot=None,
-        duration_ms=_duration_ms(started),
-        warnings=(warn,),
+    reply = SlotReply(action, BackendKind.PHYSICAL_IOS, started, slot_id, device_name)
+    return reply(
+        "unsupported",
+        f"Refusing warm pool {action!r} for physical-ios device {device_name!r}: "
+        "physical devices are non-destructive and externally managed.",
+        warn=f"Physical iOS device {device_name!r} is externally managed and cannot be managed "
+        "by the warm pool.",
         data={"unsupported_backend": BackendKind.PHYSICAL_IOS.value},
     )
 
@@ -1167,28 +1127,15 @@ def _busy_pending_refusal(
     slot: WarmPoolSlot,
     started: float,
 ) -> WarmPoolActionResult:
+    reply = SlotReply.about(action, slot.backend, started, slot.device_name, slot)
     op = slot.pending_op or "operation"
     transition = f"{op}_in_progress" if op in VALID_PENDING_OPS else "busy"
-    warn = sanitize_warning(
-        f"Slot {slot.slot_id!r} already has an active {op} operation "
-        f"(op_id={slot.pending_op_id or 'unknown'}, pid={slot.pending_op_pid or 'unknown'})."
-    )
-    return WarmPoolActionResult(
-        ok=False,
-        action=action,
-        slot_id=slot.slot_id,
-        device_name=slot.device_name,
-        backend=slot.backend,
-        state=slot.state,
-        previous_state=slot.state,
-        transition=transition,
-        detail=(
-            f"Cannot {action} {slot.device_name!r}: another live {op} operation "
-            f"({slot.pending_op_id or 'unknown'}) currently owns slot {slot.slot_id!r}."
-        ),
-        slot=slot,
-        duration_ms=_duration_ms(started),
-        warnings=(warn,),
+    return reply(
+        transition,
+        f"Cannot {action} {slot.device_name!r}: another live {op} operation "
+        f"({slot.pending_op_id or 'unknown'}) currently owns slot {slot.slot_id!r}.",
+        warn=f"Slot {slot.slot_id!r} already has an active {op} operation "
+        f"(op_id={slot.pending_op_id or 'unknown'}, pid={slot.pending_op_pid or 'unknown'}).",
         data={
             "pending_op": slot.pending_op,
             "pending_op_id": slot.pending_op_id,
@@ -1706,6 +1653,7 @@ def _check_simlock_for_owner(
     ambiguous_names: frozenset[str] = frozenset(),
 ) -> tuple[bool, WarmPoolActionResult | None]:
     """Fail closed if ANY active simlock lease across ALL aliases belongs to a foreign owner."""
+    reply = SlotReply(action, backend, started, slot_id, device_name, existing, previous_state)
     try:
         matching_leases = _find_active_simlock_leases(
             paths,
@@ -1717,24 +1665,12 @@ def _check_simlock_for_owner(
             durable_selector=device_name,
         )
     except (SimboxError, OSError) as exc:
-        warn = sanitize_warning(f"Failed to verify simlock leases for {device_name!r}: {exc}")
         return (
             True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
-                state=previous_state,
-                previous_state=previous_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: failed to verify simlock leases ({exc})."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+            reply(
+                "refused_simlock",
+                f"Cannot {action} {device_name!r}: failed to verify simlock leases ({exc}).",
+                warn=f"Failed to verify simlock leases for {device_name!r}: {exc}",
                 data={"error_type": type(exc).__name__},
             ),
         )
@@ -1759,29 +1695,16 @@ def _check_simlock_for_owner(
         None,
     )
     if foreign_lease is not None:
-        warn = sanitize_warning(
-            f"Device {device_name!r} is leased in simlock by {foreign_lease.owner!r} "
-            f"(resource={foreign_lease.resource!r})."
-        )
         return (
             True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
+            reply(
+                "refused_simlock",
+                f"Cannot {action} {device_name!r}: held by active simlock lease "
+                f"{foreign_lease.lease_id!r} (resource={foreign_lease.resource!r}, "
+                f"owner={foreign_lease.owner!r}, expires_at={foreign_lease.expires_at!r}).",
                 state="leased",
-                previous_state=previous_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: held by active simlock lease "
-                    f"{foreign_lease.lease_id!r} (resource={foreign_lease.resource!r}, "
-                    f"owner={foreign_lease.owner!r}, expires_at={foreign_lease.expires_at!r})."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Device {device_name!r} is leased in simlock by {foreign_lease.owner!r} "
+                f"(resource={foreign_lease.resource!r}).",
                 data={
                     "simlock_lease": foreign_lease.to_dict(),
                     "matching_simlock_leases": [lease.to_dict() for lease in matching_leases],
@@ -1836,52 +1759,22 @@ def _fail_closed_on_probe_error(
         if is_android
         else (_extract_uuid(clean_name) or (existing.canonical_uuid() if existing else None))
     )
-    target_id = (
-        existing.slot_id if existing is not None else canonical_slot_id(clean_backend, clean_name)
-    )
-    target_dev = existing.device_name if existing is not None else clean_name
-    prev_state = existing.state if existing is not None else "cold"
+    reply = SlotReply.about(action, clean_backend, started, clean_name, existing)
 
     if probe.identity_conflict:
-        return WarmPoolActionResult(
-            ok=False,
-            action=action,
-            slot_id=target_id,
-            device_name=target_dev,
-            backend=clean_backend,
-            state=prev_state,
-            previous_state=prev_state,
-            transition="refused_identity",
-            detail=probe_error,
-            slot=existing,
-            duration_ms=_duration_ms(started),
-        )
+        return reply("refused_identity", probe_error)
 
     # Check if any active simlock lease (any owner on cool; foreign owner on acquire/warm)
     # exists on the host whose alias or live Android serial cannot be ruled out.
     try:
         all_simlocks = _list_active_simlock_leases(paths, now=now)
     except (SimboxError, OSError) as exc:
-        warn = sanitize_warning(
-            f"Cannot verify alias safety for {clean_name!r}: list_devices() failed and "
-            f"simlock inspection failed ({exc})."
-        )
-        return WarmPoolActionResult(
-            ok=False,
-            action=action,
-            slot_id=target_id,
-            device_name=target_dev,
-            backend=clean_backend,
-            state="leased" if prev_state == "leased" else prev_state,
-            previous_state=prev_state,
-            transition="refused_simlock",
-            detail=sanitize_detail(
-                f"Refusing to {action} {clean_name!r}: device alias probe failed ({probe_error}) "
-                f"and simlock verification failed ({exc})."
-            ),
-            slot=existing,
-            duration_ms=_duration_ms(started),
-            warnings=(warn,),
+        return reply(
+            "refused_simlock",
+            f"Refusing to {action} {clean_name!r}: device alias probe failed ({probe_error}) "
+            f"and simlock verification failed ({exc}).",
+            warn=f"Cannot verify alias safety for {clean_name!r}: list_devices() failed and "
+            f"simlock inspection failed ({exc}).",
             data={"probe_error": probe_error},
         )
 
@@ -1900,26 +1793,13 @@ def _fail_closed_on_probe_error(
         )
     )
     if risky_simlocks:
-        warn = sanitize_warning(
-            f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while active "
-            "simlock lease(s) exist; cannot verify device aliases."
-        )
-        return WarmPoolActionResult(
-            ok=False,
-            action=action,
-            slot_id=target_id,
-            device_name=target_dev,
-            backend=clean_backend,
+        return reply(
+            "refused_simlock",
+            f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
+            f"({probe_error}) while {len(risky_simlocks)} active simlock lease(s) exist.",
             state="leased",
-            previous_state=prev_state,
-            transition="refused_simlock",
-            detail=sanitize_detail(
-                f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
-                f"({probe_error}) while {len(risky_simlocks)} active simlock lease(s) exist."
-            ),
-            slot=existing,
-            duration_ms=_duration_ms(started),
-            warnings=(warn,),
+            warn=f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while active "
+            "simlock lease(s) exist; cannot verify device aliases.",
             data={
                 "probe_error": probe_error,
                 "active_simlock_count": len(risky_simlocks),
@@ -1942,26 +1822,13 @@ def _fail_closed_on_probe_error(
         if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
             return _busy_pending_refusal(action=action, slot=slot, started=started)
         if action == "cool" and slot.is_protected_from_cooling(now=now):
-            warn = sanitize_warning(
-                f"Refusing to cool {clean_name!r}: driver.list_devices() failed while leased "
-                f"slot {slot.slot_id!r} exists on {clean_backend.value}."
-            )
-            return WarmPoolActionResult(
-                ok=False,
-                action="cool",
-                slot_id=target_id,
-                device_name=target_dev,
-                backend=clean_backend,
+            return reply(
+                "refused_leased",
+                f"Refusing to cool {clean_name!r}: live device alias discovery failed "
+                f"({probe_error}) while leased slot {slot.slot_id!r} exists.",
                 state="leased",
-                previous_state=prev_state,
-                transition="refused_leased",
-                detail=sanitize_detail(
-                    f"Refusing to cool {clean_name!r}: live device alias discovery failed "
-                    f"({probe_error}) while leased slot {slot.slot_id!r} exists."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Refusing to cool {clean_name!r}: driver.list_devices() failed while leased "
+                f"slot {slot.slot_id!r} exists on {clean_backend.value}.",
                 data={"probe_error": probe_error, "conflicting_slot": slot.slot_id},
             )
         # CodeRabbit R3 #2 & R4 #4: Refuse BOTH foreign and same-owner (including reentrant)
@@ -1969,26 +1836,13 @@ def _fail_closed_on_probe_error(
         # second active lease row for the same device!
         if action != "cool" and owner is not None and slot.is_actively_leased(now=now):
             conflict_kind = "foreign leased" if slot.lease_owner != owner else "active leased"
-            warn = sanitize_warning(
-                f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while "
-                f"{conflict_kind} slot {slot.slot_id!r} exists."
-            )
-            return WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=target_id,
-                device_name=target_dev,
-                backend=clean_backend,
+            return reply(
+                "refused_leased",
+                f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
+                f"({probe_error}) while {conflict_kind} slot {slot.slot_id!r} exists.",
                 state="leased",
-                previous_state=prev_state,
-                transition="refused_leased",
-                detail=sanitize_detail(
-                    f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
-                    f"({probe_error}) while {conflict_kind} slot {slot.slot_id!r} exists."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while "
+                f"{conflict_kind} slot {slot.slot_id!r} exists.",
                 data={
                     "probe_error": probe_error,
                     "conflicting_slot": slot.slot_id,
@@ -2022,27 +1876,29 @@ def _check_x86sim_pre_warm_freeze_conflict(
     )
     if target_uuid is None:
         return None
+    previous_state = existing_slot.state if existing_slot is not None else "cold"
+    reply = SlotReply(
+        action,
+        backend,
+        started,
+        target_slot_id,
+        target_device_name,
+        existing_slot,
+        previous_state,
+    )
     with _x86sim_freeze_lock(paths) as lock_ok:
         if not lock_ok:
             if not paths.native_freeze_dir.exists():
                 return None
-            detail_text = sanitize_detail(
+            detail_text = (
                 f"Refusing to {action} x86sim device {target_device_name!r}: could not acquire "
                 "Turbo freeze lock to verify freeze state."
             )
-            return WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=target_slot_id,
-                device_name=target_device_name,
-                backend=backend,
+            return reply(
+                "not_warm",
+                detail_text,
                 state="cold",
-                previous_state=existing_slot.state if existing_slot is not None else "cold",
-                transition="not_warm",
-                detail=detail_text,
-                slot=existing_slot,
-                duration_ms=_duration_ms(started),
-                warnings=(sanitize_warning(detail_text),),
+                warn=detail_text,
                 data={"device_uuid": target_uuid, "freeze_lock_unavailable": True},
             )
         idx = warm_pool_index.build_x86sim_freeze_index(paths)
@@ -2167,24 +2023,17 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 if target_is_frozen
                 else (existing_slot.state if existing_slot is not None else "cold")
             )
-            detail_text = sanitize_detail(
+            detail_text = (
                 f"Refusing to {action} x86sim device {target_device_name!r} (UUID {target_uuid}): "
                 f"freeze record {dispatch_device_name!r} belongs to another UUID ({disp_uuid}); "
                 "resolve the conflicting freeze record first."
             )
-            return WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=target_slot_id,
-                device_name=target_device_name,
-                backend=backend,
+            return reply(
+                "freeze_conflict",
+                detail_text,
                 state=reported_state,
-                previous_state=existing_slot.state if existing_slot is not None else "cold",
-                transition="freeze_conflict",
-                detail=detail_text,
                 slot=persisted,
-                duration_ms=_duration_ms(started),
-                warnings=(sanitize_warning(detail_text),),
+                warn=detail_text,
                 data={
                     "blocking_freeze_uuid": disp_uuid,
                     "device_uuid": target_uuid,
@@ -2199,24 +2048,19 @@ def _check_x86sim_pre_warm_freeze_conflict(
         if target_is_frozen and not disp_matches_target and driver_uses_boot_thaw:
             persisted = _persist_observed_freeze()
             rec_desc = f"{verified_name!r}" if verified_name is not None else "another filename"
-            detail_text = sanitize_detail(
+            if existing_slot is None:
+                reply = replace(reply, previous_state="frozen")
+            detail_text = (
                 f"Refusing to {action} x86sim device {target_device_name!r} (UUID {target_uuid}): "
                 f"device is verified frozen under {rec_desc}, not {dispatch_device_name!r}; "
                 "verify and thaw that freeze record first."
             )
-            return WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=target_slot_id,
-                device_name=target_device_name,
-                backend=backend,
+            return reply(
+                "freeze_conflict",
+                detail_text,
                 state="frozen",
-                previous_state=existing_slot.state if existing_slot is not None else "frozen",
-                transition="freeze_conflict",
-                detail=detail_text,
                 slot=persisted,
-                duration_ms=_duration_ms(started),
-                warnings=(sanitize_warning(detail_text),),
+                warn=detail_text,
                 data={
                     "device_uuid": target_uuid,
                     **({"freeze_record_name": verified_name} if verified_name is not None else {}),
@@ -5825,24 +5669,11 @@ def _evaluate_cool_guards_locked(
     )
     for slot in cool_conflict_slots:
         if slot.is_protected_from_cooling(now=now):
-            warn = sanitize_warning(
-                f"Refusing to cool leased device {slot.device_name!r} "
-                f"(owner={slot.lease_owner or 'unknown'}, "
-                f"lease_id={slot.lease_id or 'none'})."
-            )
-            res_slot_id = (
-                slot.slot_id
-                if slot.backend is clean_backend
-                else (
-                    primary_slot.slot_id
-                    if primary_slot is not None
-                    else canonical_slot_id(clean_backend, clean_name)
-                )
-            )
-            res_device = (
-                slot.device_name
-                if slot.backend is clean_backend
-                else (primary_slot.device_name if primary_slot is not None else clean_name)
+            owner_slot = slot if slot.backend is clean_backend else primary_slot
+            reply = replace(
+                SlotReply.about("cool", clean_backend, started, clean_name, owner_slot),
+                slot=slot,
+                previous_state=slot.state,
             )
             res_data: dict[str, Any] = {
                 "lease_owner": slot.lease_owner,
@@ -5853,24 +5684,16 @@ def _evaluate_cool_guards_locked(
                 res_data["conflicting_slot"] = slot.slot_id
                 res_data["conflicting_backend"] = slot.backend.value
             return (
-                WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=res_slot_id,
-                    device_name=res_device,
-                    backend=clean_backend,
+                reply(
+                    "refused_leased",
+                    f"Refusing to cool {clean_name!r}: device is leased "
+                    f"(slot={slot.slot_id!r}, owner={slot.lease_owner!r}, "
+                    f"lease_id={slot.lease_id!r}, expires_at={slot.lease_expires_at!r}). "
+                    "Release the lease first.",
                     state="leased",
-                    previous_state=slot.state,
-                    transition="refused_leased",
-                    detail=sanitize_detail(
-                        f"Refusing to cool {clean_name!r}: device is leased "
-                        f"(slot={slot.slot_id!r}, owner={slot.lease_owner!r}, "
-                        f"lease_id={slot.lease_id!r}, expires_at={slot.lease_expires_at!r}). "
-                        "Release the lease first."
-                    ),
-                    slot=slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
+                    warn=f"Refusing to cool leased device {slot.device_name!r} "
+                    f"(owner={slot.lease_owner or 'unknown'}, "
+                    f"lease_id={slot.lease_id or 'none'}).",
                     data=res_data,
                 ),
                 slot,
@@ -5890,13 +5713,7 @@ def _evaluate_cool_guards_locked(
             )
 
     # Guard 3: Never cool a device with ANY active non-expired simlock lease on ANY alias.
-    target_slot_id = (
-        primary_slot.slot_id
-        if primary_slot is not None
-        else canonical_slot_id(clean_backend, clean_name)
-    )
-    target_dev = primary_slot.device_name if primary_slot is not None else clean_name
-    prev_state = primary_slot.state if primary_slot is not None else "cold"
+    reply = SlotReply.about("cool", clean_backend, started, clean_name, primary_slot)
     try:
         matching_simlocks = _find_active_simlock_leases(
             clean_paths,
@@ -5904,29 +5721,14 @@ def _evaluate_cool_guards_locked(
             backend=clean_backend,
             now=now,
             extra_live_aliases=extra_live_aliases,
-            durable_selector=target_dev,
+            durable_selector=reply.device_name,
         )
     except (SimboxError, OSError) as exc:
-        warn = sanitize_warning(
-            f"Unable to verify simlock leases before cooling {clean_name!r}: {exc}"
-        )
         return (
-            WarmPoolActionResult(
-                ok=False,
-                action="cool",
-                slot_id=target_slot_id,
-                device_name=target_dev,
-                backend=clean_backend,
-                state="leased" if prev_state == "leased" else prev_state,
-                previous_state=prev_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Refusing to cool {clean_name!r}: failed to verify active simlock leases "
-                    f"({exc})."
-                ),
-                slot=primary_slot,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+            reply(
+                "refused_simlock",
+                f"Refusing to cool {clean_name!r}: failed to verify active simlock leases ({exc}).",
+                warn=f"Unable to verify simlock leases before cooling {clean_name!r}: {exc}",
                 data={"error_type": type(exc).__name__},
             ),
             primary_slot,
@@ -5936,29 +5738,16 @@ def _evaluate_cool_guards_locked(
 
     if matching_simlocks:
         simlock_lease = matching_simlocks[0]
-        warn = sanitize_warning(
-            f"Refusing to cool {clean_name!r}: active simlock lease "
-            f"{simlock_lease.lease_id!r} held by {simlock_lease.owner!r}."
-        )
         return (
-            WarmPoolActionResult(
-                ok=False,
-                action="cool",
-                slot_id=target_slot_id,
-                device_name=target_dev,
-                backend=clean_backend,
+            reply(
+                "refused_simlock",
+                f"Refusing to cool {clean_name!r}: held by active simlock lease "
+                f"{simlock_lease.lease_id!r} (resource={simlock_lease.resource!r}, "
+                f"owner={simlock_lease.owner!r}, expires_at={simlock_lease.expires_at!r}). "
+                "Release the simlock lease first.",
                 state="leased",
-                previous_state=prev_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Refusing to cool {clean_name!r}: held by active simlock lease "
-                    f"{simlock_lease.lease_id!r} (resource={simlock_lease.resource!r}, "
-                    f"owner={simlock_lease.owner!r}, expires_at={simlock_lease.expires_at!r}). "
-                    "Release the simlock lease first."
-                ),
-                slot=primary_slot,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Refusing to cool {clean_name!r}: active simlock lease "
+                f"{simlock_lease.lease_id!r} held by {simlock_lease.owner!r}.",
                 data={
                     "simlock_lease": simlock_lease.to_dict(),
                     "matching_simlock_leases": [lease.to_dict() for lease in matching_simlocks],
@@ -6242,27 +6031,12 @@ def _cool_pool_device_impl(
         if refusal is not None:
             return refusal
 
-        fast_target_dev = initial_slot.device_name if initial_slot is not None else clean_name
-        fast_target_id = (
-            initial_slot.slot_id
-            if initial_slot is not None
-            else canonical_slot_id(clean_backend, fast_target_dev)
-        )
-        fast_prev = initial_slot.state if initial_slot is not None else "cold"
+        reply = SlotReply.about("cool", clean_backend, started, clean_name, initial_slot)
 
         if selected_op in {"unsupported", "unsupported_serial_binding"}:
-            return WarmPoolActionResult(
-                ok=False,
-                action="cool",
-                slot_id=fast_target_id,
-                device_name=fast_target_dev,
-                backend=clean_backend,
-                state=fast_prev,
-                previous_state=fast_prev,
-                transition="unsupported",
-                detail=sanitize_detail(policy_detail),
-                slot=initial_slot,
-                duration_ms=_duration_ms(started),
+            return reply(
+                "unsupported",
+                policy_detail,
                 warnings=policy_warnings,
                 data={
                     "allow_stop": clean_allow_stop,
@@ -6297,26 +6071,17 @@ def _cool_pool_device_impl(
                 kept_state = (
                     initial_slot.state if initial_slot.state in {"warm", "cold"} else "cold"
                 )
-                return WarmPoolActionResult(
-                    ok=True,
-                    action="cool",
-                    slot_id=initial_slot.slot_id,
-                    device_name=initial_slot.device_name,
-                    backend=clean_backend,
-                    state=kept_state,
-                    previous_state=initial_slot.state,
-                    transition="dry_run" if clean_dry_run else "noop",
-                    detail=(
-                        f"Keeping mac-native simulator {initial_slot.device_name!r} "
-                        "pre-booted warm (pass allow_stop=True to shut down)."
-                        if kept_state == "warm"
-                        else (
-                            f"mac-native simulator {initial_slot.device_name!r} is already "
-                            f"{kept_state}; no stop requested."
-                        )
+                return reply(
+                    "dry_run" if clean_dry_run else "noop",
+                    f"Keeping mac-native simulator {initial_slot.device_name!r} "
+                    "pre-booted warm (pass allow_stop=True to shut down)."
+                    if kept_state == "warm"
+                    else (
+                        f"mac-native simulator {initial_slot.device_name!r} is already "
+                        f"{kept_state}; no stop requested."
                     ),
-                    slot=initial_slot,
-                    duration_ms=_duration_ms(started),
+                    ok=True,
+                    state=kept_state,
                     data={
                         "kept_warm": kept_state == "warm",
                         "allow_stop": False,
@@ -6458,15 +6223,9 @@ def _cool_pool_device_impl(
                 if refusal is not None:
                     return refusal
 
-                target_device_name = (
-                    existing_slot.device_name if existing_slot is not None else clean_name
-                )
-                target_slot_id = (
-                    existing_slot.slot_id
-                    if existing_slot is not None
-                    else canonical_slot_id(clean_backend, target_device_name)
-                )
-                previous_state = existing_slot.state if existing_slot is not None else "cold"
+                reply = SlotReply.about("cool", clean_backend, started, clean_name, existing_slot)
+                target_device_name, target_slot_id = reply.device_name, reply.slot_id
+                previous_state = reply.previous_state or "cold"
 
                 # CodeRabbit R10 #3: Do NOT guard a stale serial or reserve cooling when the slot
                 # changed during our unlocked probe! Retry inventory & admission on the newer
@@ -6493,27 +6252,13 @@ def _cool_pool_device_impl(
                         }
                         known_guard = final_guard
                         continue
-                    warn = sanitize_warning(
+                    return reply(
+                        "slot_changed",
                         f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
-                        "changed concurrently during live inventory probing."
-                    )
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=previous_state,
-                        previous_state=previous_state,
-                        transition="slot_changed",
-                        detail=sanitize_detail(
-                            f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
-                            "changed concurrently across inventory probes; retry after concurrent "
-                            "operations settle."
-                        ),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                        "changed concurrently across inventory probes; retry after concurrent "
+                        "operations settle.",
+                        warn=f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
+                        "changed concurrently during live inventory probing.",
                         data={
                             "slot_changed": True,
                             "dispatched": False,
@@ -6529,26 +6274,17 @@ def _cool_pool_device_impl(
                             if existing_slot.state in {"warm", "cold"}
                             else "cold"
                         )
-                        return WarmPoolActionResult(
-                            ok=True,
-                            action="cool",
-                            slot_id=target_slot_id,
-                            device_name=target_device_name,
-                            backend=clean_backend,
-                            state=kept_state,
-                            previous_state=existing_slot.state,
-                            transition="dry_run" if clean_dry_run else "noop",
-                            detail=(
-                                f"Keeping mac-native simulator {target_device_name!r} pre-booted "
-                                "warm (pass allow_stop=True to shut down)."
-                                if kept_state == "warm"
-                                else (
-                                    f"mac-native simulator {target_device_name!r} is already "
-                                    f"{kept_state}; no stop requested."
-                                )
+                        return reply(
+                            "dry_run" if clean_dry_run else "noop",
+                            f"Keeping mac-native simulator {target_device_name!r} pre-booted "
+                            "warm (pass allow_stop=True to shut down)."
+                            if kept_state == "warm"
+                            else (
+                                f"mac-native simulator {target_device_name!r} is already "
+                                f"{kept_state}; no stop requested."
                             ),
-                            slot=existing_slot,
-                            duration_ms=_duration_ms(started),
+                            ok=True,
+                            state=kept_state,
                             data={
                                 "kept_warm": kept_state == "warm",
                                 "allow_stop": False,
@@ -6581,48 +6317,29 @@ def _cool_pool_device_impl(
                             _save_snapshot_locked(
                                 clean_paths, _upsert_slot(snapshot, verified_slot)
                             )
-                        return WarmPoolActionResult(
+                        return replace(reply, previous_state="warm")(
+                            "dry_run" if clean_dry_run else "noop",
+                            f"Verified mac-native simulator {target_device_name!r} is "
+                            "running and kept it warm (pass allow_stop=True to shut down).",
                             ok=True,
-                            action="cool",
-                            slot_id=target_slot_id,
-                            device_name=target_device_name,
-                            backend=clean_backend,
-                            state="warm",
-                            previous_state="warm",
-                            transition="dry_run" if clean_dry_run else "noop",
-                            detail=(
-                                f"Verified mac-native simulator {target_device_name!r} is "
-                                "running and kept it warm (pass allow_stop=True to shut down)."
-                            ),
                             slot=verified_slot,
-                            duration_ms=_duration_ms(started),
                             data={
                                 "kept_warm": True,
                                 "allow_stop": False,
                                 "dry_run": clean_dry_run,
                             },
                         )
-                    return WarmPoolActionResult(
-                        ok=True,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state="cold",
-                        previous_state="cold",
-                        transition="dry_run" if clean_dry_run else "noop",
-                        detail=(
-                            f"Untracked mac-native simulator {target_device_name!r} matches "
-                            "multiple simulators; no-op without caching an ambiguous warm slot."
-                            if probe.ambiguous_display_name
-                            else (
-                                f"Untracked mac-native simulator {target_device_name!r} is not "
-                                "verified running with a unique identity; no-op without "
-                                "recording a warm slot."
-                            )
+                    return reply(
+                        "dry_run" if clean_dry_run else "noop",
+                        f"Untracked mac-native simulator {target_device_name!r} matches "
+                        "multiple simulators; no-op without caching an ambiguous warm slot."
+                        if probe.ambiguous_display_name
+                        else (
+                            f"Untracked mac-native simulator {target_device_name!r} is not "
+                            "verified running with a unique identity; no-op without "
+                            "recording a warm slot."
                         ),
-                        slot=None,
-                        duration_ms=_duration_ms(started),
+                        ok=True,
                         data={
                             "kept_warm": False,
                             "allow_stop": False,
@@ -6634,25 +6351,11 @@ def _cool_pool_device_impl(
 
                 # CodeRabbit R3 #7: Reject missing drivers BEFORE returning a dry-run prediction!
                 if selected_op == "missing_driver" or resolved_driver is None:
-                    warn = sanitize_warning(
-                        f"No driver registered for backend {clean_backend.value!r}."
-                    )
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=previous_state,
-                        previous_state=previous_state,
-                        transition="unsupported",
-                        detail=(
-                            f"Cannot cool {target_device_name!r}: no driver available for backend "
-                            f"{clean_backend.value!r}."
-                        ),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                    return reply(
+                        "unsupported",
+                        f"Cannot cool {target_device_name!r}: no driver available for backend "
+                        f"{clean_backend.value!r}.",
+                        warn=f"No driver registered for backend {clean_backend.value!r}.",
                         data={
                             "missing_driver": clean_backend.value,
                             "dry_run": clean_dry_run,
@@ -6670,20 +6373,10 @@ def _cool_pool_device_impl(
                     existing_slot=existing_slot,
                 )
                 if dispatch_refusal is not None:
-                    warn = sanitize_warning(dispatch_refusal)
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=previous_state,
-                        previous_state=previous_state,
-                        transition="name_mismatch",
-                        detail=sanitize_detail(dispatch_refusal),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                    return reply(
+                        "name_mismatch",
+                        dispatch_refusal,
+                        warn=dispatch_refusal,
                         data={
                             "canonical_uuid": probe.raw_canonical_uuid,
                             "dry_run": clean_dry_run,
@@ -6705,21 +6398,12 @@ def _cool_pool_device_impl(
                     target_uuid=probe.canonical_uuid,
                     raw_target_uuid=probe.raw_canonical_uuid,
                 )
+                reply = replace(reply, slot_id=target_slot_id, device_name=target_device_name)
                 if storage_conflict is not None:
-                    warn = sanitize_warning(storage_conflict)
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=previous_state,
-                        previous_state=previous_state,
-                        transition="slot_conflict",
-                        detail=sanitize_detail(storage_conflict),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                    return reply(
+                        "slot_conflict",
+                        storage_conflict,
+                        warn=storage_conflict,
                         data={
                             "canonical_uuid": probe.raw_canonical_uuid,
                             "dry_run": clean_dry_run,
@@ -6756,21 +6440,11 @@ def _cool_pool_device_impl(
                     return pin_support_refusal
 
                 if clean_dry_run:
-                    return WarmPoolActionResult(
+                    return reply(
+                        "dry_run",
+                        f"Dry-run: would cool {clean_backend.value} device {target_device_name!r}",
                         ok=True,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
                         state=predicted_state,
-                        previous_state=previous_state,
-                        transition="dry_run",
-                        detail=(
-                            f"Dry-run: would cool {clean_backend.value} device "
-                            f"{target_device_name!r}"
-                        ),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
                         data={
                             "dry_run": True,
                             "allow_stop": clean_allow_stop,
@@ -6830,25 +6504,13 @@ def _cool_pool_device_impl(
                         cooling_barrier,
                     )
                     cooling_barrier = None
-                    warn = sanitize_warning(
-                        f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
-                    )
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
+                    return reply(
+                        "refused_simlock",
+                        f"Refusing to cool {target_device_name!r}: device is leased in "
+                        f"simlock ({exc}).",
                         state="leased",
-                        previous_state=previous_state,
-                        transition="refused_simlock",
-                        detail=sanitize_detail(
-                            f"Refusing to cool {target_device_name!r}: device is leased in "
-                            f"simlock ({exc})."
-                        ),
-                        slot=existing_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                        warn=f"Refusing to cool {target_device_name!r}: simlock guard rejected "
+                        f"({exc}).",
                         data={"error_type": type(exc).__name__, "selected_op": selected_op},
                     )
 
@@ -6952,18 +6614,11 @@ def _cool_pool_device_impl(
                 sanitize_warning(f"Cooling guard pre-dispatch check failed: {msg}")
                 for msg in (abort_failures or ("guard expired",))
             )
-            return WarmPoolActionResult(
-                ok=False,
-                action="cool",
-                slot_id=target_slot_id,
-                device_name=target_device_name,
-                backend=clean_backend,
+            return reply(
+                "guard_lost",
+                pre_detail,
                 state=saved_slot.state if saved_slot is not None else resolved_abort_state,
-                previous_state=previous_state,
-                transition="guard_lost",
-                detail=pre_detail,
                 slot=saved_slot,
-                duration_ms=_duration_ms(started),
                 warnings=pre_warnings,
                 data={
                     "guard_exclusivity_lost": True,
@@ -6986,26 +6641,13 @@ def _cool_pool_device_impl(
                         cooling_barrier,
                     )
                     cooling_barrier = None
-                    warn = sanitize_warning(
-                        f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded "
-                        "before dispatch."
-                    )
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="cool",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=pre_slot.state if pre_slot is not None else "cold",
-                        previous_state=previous_state,
-                        transition="reservation_lost",
-                        detail=(
-                            f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
-                            "slot reservation before dispatch."
-                        ),
+                    return reply(
+                        "reservation_lost",
+                        f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
+                        "slot reservation before dispatch.",
                         slot=pre_slot,
-                        duration_ms=_duration_ms(started),
-                        warnings=(warn,),
+                        warn=f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded "
+                        "before dispatch.",
                         data={"pending_op_id": my_op_id, "dispatched": False},
                     )
 
@@ -7215,25 +6857,13 @@ def _cool_pool_device_impl(
                     cooling_barrier,
                 )
                 cooling_barrier = None
-                warn = sanitize_warning(
-                    f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded."
-                )
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=cur_slot.state if cur_slot is not None else "cold",
-                    previous_state=previous_state,
-                    transition="reservation_lost",
-                    detail=(
-                        f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
-                        "slot reservation before commit."
-                    ),
+                return reply(
+                    "reservation_lost",
+                    f"Cool operation {my_op_id!r} for {target_device_name!r} lost its "
+                    "slot reservation before commit.",
                     slot=cur_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn, *result_warnings),
+                    warn=f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded.",
+                    warnings=tuple(result_warnings),
                     data={"pending_op_id": my_op_id, **out_data},
                 )
             # CodeRabbit R20 #3 & R55 #1: Clear UUID-bound cooldown markers ONLY when the
@@ -7453,13 +7083,10 @@ def release_warm_slot(
     slot_id = canonical_slot_id(clean_backend, clean_name)
 
     released_now = False
-    target_device_name = clean_name
-    target_slot_id = slot_id
-    previous_state = "cold"
     prev_lease_id: str | None = None
     prev_owner: str | None = None
     released_slot: WarmPoolSlot | None = None
-    cool_target_slot: WarmPoolSlot | None = None
+    cool_target_slot: WarmPoolSlot | None
 
     with warm_pool_lock(clean_paths):
         snapshot = _load_snapshot_locked(clean_paths)
@@ -7513,6 +7140,7 @@ def release_warm_slot(
             cool_after=clean_cool_after,
         )
         if choice.ambiguous:
+            reply = SlotReply("release", clean_backend, started, slot_id, clean_name)
             matching_ids = sorted(s.slot_id for s in choice.ambiguous)
             if clean_lease_id is not None:
                 claimant_uuid_sets = [
@@ -7538,18 +7166,10 @@ def release_warm_slot(
                         max_len=MAX_DETAIL_LENGTH,
                     )
                 )
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="release",
-                    slot_id=slot_id,
-                    device_name=clean_name,
-                    backend=clean_backend,
+                return reply(
+                    "identity_unresolved",
+                    ambig_detail,
                     state="unknown",
-                    previous_state=None,
-                    transition="identity_unresolved",
-                    detail=ambig_detail,
-                    slot=None,
-                    duration_ms=_duration_ms(started),
                     data={
                         "released": False,
                         "dispatched": False,
@@ -7558,22 +7178,13 @@ def release_warm_slot(
                     },
                 )
             if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
-                return WarmPoolActionResult(
+                return reply(
+                    "noop",
+                    f"No warm pool lease held for {clean_name!r}; no stop requested for "
+                    f"{len(matching_ids)} matching mac-native simulator row(s) "
+                    "(allow_stop=False).",
                     ok=True,
-                    action="release",
-                    slot_id=slot_id,
-                    device_name=clean_name,
-                    backend=clean_backend,
                     state="unknown",
-                    previous_state=None,
-                    transition="noop",
-                    detail=(
-                        f"No warm pool lease held for {clean_name!r}; no stop requested for "
-                        f"{len(matching_ids)} matching mac-native simulator row(s) "
-                        "(allow_stop=False)."
-                    ),
-                    slot=None,
-                    duration_ms=_duration_ms(started),
                     data={
                         "released": False,
                         "kept_warm": False,
@@ -7584,28 +7195,17 @@ def release_warm_slot(
                         "matching_slot_ids": matching_ids,
                     },
                 )
-            warn = sanitize_warning(
-                f"Ambiguous pending cooling retry for {clean_name!r}: "
-                f"{len(matching_ids)} pending rows match."
-            )
             raw_ambig = (
                 f"Refused ambiguous pending cooling retry for {clean_name!r}: "
                 f"{len(matching_ids)} matching pending rows ({', '.join(matching_ids)}); "
                 "specify an exact lease_id or device UUID."
             )
-            return WarmPoolActionResult(
-                ok=False,
-                action="release",
-                slot_id=slot_id,
-                device_name=clean_name,
-                backend=clean_backend,
+            return reply(
+                "identity_unresolved",
+                raw_ambig,
                 state="unknown",
-                previous_state=None,
-                transition="identity_unresolved",
-                detail=sanitize_detail(raw_ambig, max_len=MAX_DETAIL_LENGTH),
-                slot=None,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
+                warn=f"Ambiguous pending cooling retry for {clean_name!r}: "
+                f"{len(matching_ids)} pending rows match.",
                 data={
                     "released": False,
                     "cool_failed": True,
@@ -7616,15 +7216,13 @@ def release_warm_slot(
                 },
             )
         existing = choice.target
+        reply = SlotReply.about("release", clean_backend, started, clean_name, existing)
+        target_device_name, target_slot_id = reply.device_name, reply.slot_id
         if existing is None or (
             existing.state != "leased"
             and existing.lease_owner is None
             and existing.lease_id is None
         ):
-            cur_state = existing.state if existing is not None else "cold"
-            target_device_name = existing.device_name if existing is not None else clean_name
-            target_slot_id = existing.slot_id if existing is not None else slot_id
-            previous_state = cur_state
             is_mac_keep_warm_noop = clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop
             owner_matches_release = _owner_matches_released_slot(
                 existing, owner=clean_owner, force=clean_force
@@ -7649,18 +7247,10 @@ def release_warm_slot(
             # completed a cooldown. Never allow completed cooldowns, UUID-less/rebound simulator
             # rows, or unqualified callers without a matching lease_id to arm late cooling.
             if not (clean_cool_after and (can_retry_pending_cool or can_arm_late_cool)):
-                return WarmPoolActionResult(
+                return reply(
+                    "noop",
+                    f"No warm pool lease held for {target_slot_id!r}.",
                     ok=True,
-                    action="release",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=cur_state,
-                    previous_state=cur_state,
-                    transition="noop",
-                    detail=f"No warm pool lease held for {target_slot_id!r}.",
-                    slot=existing,
-                    duration_ms=_duration_ms(started),
                     data={"released": False},
                 )
             if existing is not None and can_arm_late_cool and not is_mac_keep_warm_noop:
@@ -7675,28 +7265,16 @@ def release_warm_slot(
                         clean_backend, existing.all_aliases()
                     )
                     if bound_uuid is None or current_uuid != bound_uuid or has_ambig:
-                        warn = sanitize_warning(
-                            f"Refusing late cool for {target_slot_id!r}: release "
-                            f"{clean_lease_id!r} has no unique canonical UUID bound at release."
-                        )
                         raw_refuse = (
                             f"Refused late cooling for {target_slot_id!r}: lease "
                             f"{clean_lease_id!r} was not bound to a unique canonical UUID at "
                             "release time."
                         )
-                        return WarmPoolActionResult(
-                            ok=False,
-                            action="release",
-                            slot_id=target_slot_id,
-                            device_name=target_device_name,
-                            backend=clean_backend,
-                            state=existing.state,
-                            previous_state=previous_state,
-                            transition="identity_unresolved",
-                            detail=sanitize_detail(raw_refuse, max_len=MAX_DETAIL_LENGTH),
-                            slot=existing,
-                            duration_ms=_duration_ms(started),
-                            warnings=(warn,),
+                        return reply(
+                            "identity_unresolved",
+                            raw_refuse,
+                            warn=f"Refusing late cool for {target_slot_id!r}: release "
+                            f"{clean_lease_id!r} has no unique canonical UUID bound at release.",
                             data={
                                 "released": False,
                                 "cool_failed": True,
@@ -7730,47 +7308,22 @@ def release_warm_slot(
             else:
                 cool_target_slot = existing
         else:
-            target_device_name = existing.device_name
-            target_slot_id = existing.slot_id
             if not clean_force:
                 if clean_lease_id is not None and existing.lease_id != clean_lease_id:
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="release",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=existing.state,
-                        previous_state=existing.state,
-                        transition="lease_mismatch",
-                        detail=(
-                            f"Lease ID mismatch for {target_slot_id!r}: held by "
-                            f"{existing.lease_id!r}, not {clean_lease_id!r}."
-                        ),
-                        slot=existing,
-                        duration_ms=_duration_ms(started),
+                    return reply(
+                        "lease_mismatch",
+                        f"Lease ID mismatch for {target_slot_id!r}: held by "
+                        f"{existing.lease_id!r}, not {clean_lease_id!r}.",
                         data={"expected_lease_id": existing.lease_id},
                     )
                 if clean_owner is not None and existing.lease_owner != clean_owner:
-                    return WarmPoolActionResult(
-                        ok=False,
-                        action="release",
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state=existing.state,
-                        previous_state=existing.state,
-                        transition="owner_mismatch",
-                        detail=(
-                            f"Lease owner mismatch for {target_slot_id!r}: held by "
-                            f"{existing.lease_owner!r}, not {clean_owner!r}."
-                        ),
-                        slot=existing,
-                        duration_ms=_duration_ms(started),
+                    return reply(
+                        "owner_mismatch",
+                        f"Lease owner mismatch for {target_slot_id!r}: held by "
+                        f"{existing.lease_owner!r}, not {clean_owner!r}.",
                         data={"expected_owner": existing.lease_owner},
                     )
 
-            previous_state = existing.state
             prev_lease_id = existing.lease_id
             prev_owner = existing.lease_owner
             released_slot = plan_lease_release(
@@ -7785,6 +7338,11 @@ def release_warm_slot(
             released_now = True
 
     if clean_cool_after:
+        lease_outcome = (
+            f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}"
+            if released_now
+            else f"Lease already released for {target_slot_id!r}"
+        )
         cool_dispatch_name = target_device_name
         # CodeRabbit R18 #5 & R19 #5: Require a unique canonical UUID from the released simulator
         # row ONLY when the cooling policy permits stopping (allow_stop=True on mac-native); allow
@@ -7814,36 +7372,16 @@ def release_warm_slot(
                 # CodeRabbit R18 #5: Require a unique canonical UUID from the released row before
                 # dispatching a simulator release-driven stop, preventing a reused display name
                 # from stopping a different simulator while preserving cooling_pending!
-                warn = sanitize_warning(
-                    f"Refusing to cool {target_slot_id!r} after release: released simulator row "
-                    "has no unique canonical UUID."
-                )
                 raw_refuse = (
-                    f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                    "but refused release-driven cooling because the simulator row has no "
-                    "unique canonical UUID."
-                    if released_now
-                    else (
-                        f"Lease already released for {target_slot_id!r}, but refused "
-                        "release-driven cooling because the simulator row has no unique "
-                        "canonical UUID."
-                    )
+                    f"{lease_outcome}, but refused release-driven cooling because the simulator "
+                    "row has no unique canonical UUID."
                 )
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="release",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=(
-                        cool_target_slot.state if cool_target_slot is not None else previous_state
-                    ),
-                    previous_state=previous_state,
-                    transition="identity_unresolved",
-                    detail=sanitize_detail(raw_refuse, max_len=MAX_DETAIL_LENGTH),
+                return reply(
+                    "identity_unresolved",
+                    raw_refuse,
                     slot=cool_target_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
+                    warn=f"Refusing to cool {target_slot_id!r} after release: released simulator "
+                    "row has no unique canonical UUID.",
                     data={
                         "released": released_now,
                         "cool_failed": True,
@@ -7899,94 +7437,40 @@ def release_warm_slot(
                 else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
             )
         elif is_intentional_no_stop:
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}; "
-                f"no stop requested: {cool_res.detail}"
-                if released_now
-                else (
-                    f"Lease already released for {target_slot_id!r}; "
-                    f"no stop requested: {cool_res.detail}"
-                )
-            )
+            raw_detail = f"{lease_outcome}; no stop requested: {cool_res.detail}"
         elif cool_res.ok:
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} and cooled: {cool_res.detail}"
                 if released_now
                 else f"Lease already released; cooled {target_slot_id!r}: {cool_res.detail}"
             )
-        elif cool_res.data.get("identity_unconfirmed"):
-            if manual_recovery_required:
-                raw_detail = (
-                    f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                    f"but cooling target identity was not confirmed ({cool_res.detail}); "
-                    "manual recovery required (verify device identity before running "
-                    f"'simbox turbo thaw {cool_dispatch_name}')."
-                    if released_now
-                    else (
-                        f"Lease already released for {target_slot_id!r}, but cooling target "
-                        f"identity was not confirmed ({cool_res.detail}); manual recovery "
-                        "required (verify device identity before running "
-                        f"'simbox turbo thaw {cool_dispatch_name}')."
-                    )
-                )
-            else:
-                raw_detail = (
-                    f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                    f"but cooling target identity was not confirmed ({cool_res.detail}); "
-                    "cooldown remains pending."
-                    if released_now
-                    else (
-                        f"Lease already released for {target_slot_id!r}, but cooling target "
-                        f"identity was not confirmed ({cool_res.detail}); cooldown remains pending."
-                    )
-                )
-        elif cool_completed:
+        elif cool_completed and not cool_res.data.get("identity_unconfirmed"):
             raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}; "
-                f"cooling completed, but guard verification failed ({cool_res.detail})."
-                if released_now
-                else (
-                    f"Lease already released for {target_slot_id!r}; "
-                    f"cooling completed, but guard verification failed ({cool_res.detail})."
-                )
-            )
-        elif manual_recovery_required:
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                f"but cooling failed ({cool_res.detail}); manual recovery required "
-                "(verify device identity before running "
-                f"'simbox turbo thaw {cool_dispatch_name}')."
-                if released_now
-                else (
-                    f"Lease already released for {target_slot_id!r}, but cooling failed "
-                    f"({cool_res.detail}); manual recovery required (verify device identity "
-                    f"before running 'simbox turbo thaw {cool_dispatch_name}')."
-                )
-            )
-        elif cool_res.data.get("unrelated_freeze_record"):
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                f"but cooling is blocked by an unrelated freeze record ({cool_res.detail}); "
-                "an operator must resolve the conflicting record before cooling can proceed."
-                if released_now
-                else (
-                    f"Lease already released for {target_slot_id!r}, but cooling is blocked "
-                    f"by an unrelated freeze record ({cool_res.detail}); an operator must "
-                    "resolve the conflicting record before cooling can proceed."
-                )
-            )
-        elif released_now:
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                f"but cooling failed ({cool_res.detail}); retry cool_pool_device() "
-                "to complete cooling."
+                f"{lease_outcome}; cooling completed, but guard verification failed "
+                f"({cool_res.detail})."
             )
         else:
-            raw_detail = (
-                f"Lease already released for {target_slot_id!r}, but cooling failed "
-                f"({cool_res.detail}); retry cool_pool_device() to complete cooling."
+            identity_unconfirmed = cool_res.data.get("identity_unconfirmed")
+            problem = (
+                f"cooling target identity was not confirmed ({cool_res.detail})"
+                if identity_unconfirmed
+                else f"cooling failed ({cool_res.detail})"
             )
-        bounded_detail = sanitize_detail(raw_detail, max_len=MAX_DETAIL_LENGTH)
+            if manual_recovery_required:
+                next_step = (
+                    "manual recovery required (verify device identity before running "
+                    f"'simbox turbo thaw {cool_dispatch_name}')"
+                )
+            elif identity_unconfirmed:
+                next_step = "cooldown remains pending"
+            elif cool_res.data.get("unrelated_freeze_record"):
+                problem = f"cooling is blocked by an unrelated freeze record ({cool_res.detail})"
+                next_step = (
+                    "an operator must resolve the conflicting record before cooling can proceed"
+                )
+            else:
+                next_step = "retry cool_pool_device() to complete cooling"
+            raw_detail = f"{lease_outcome}, but {problem}; {next_step}."
         rel_data: dict[str, Any] = {
             "released": released_now,
             "cool_failed": not cool_res.ok and not cool_completed,
@@ -8001,36 +7485,23 @@ def release_warm_slot(
             rel_data["unrelated_freeze_record"] = True
             if cool_res.data.get("blocking_freeze_uuid") is not None:
                 rel_data["blocking_freeze_uuid"] = cool_res.data["blocking_freeze_uuid"]
-        return WarmPoolActionResult(
+        return reply(
+            cool_res.transition,
+            raw_detail,
             ok=cool_res.ok,
-            action="release",
-            slot_id=target_slot_id,
-            device_name=target_device_name,
-            backend=clean_backend,
             state=cool_res.state,
-            previous_state=previous_state,
-            transition=cool_res.transition,
-            detail=bounded_detail,
             slot=cool_res.slot,
-            duration_ms=_duration_ms(started),
             warnings=cool_res.warnings,
             data=rel_data,
         )
 
     if released_slot is None:
         raise FabricError(f"Internal error: missing released slot state for {target_slot_id!r}")
-    return WarmPoolActionResult(
+    return reply(
+        "released",
+        f"Released warm pool lease {prev_lease_id or 'none'} for {target_slot_id!r}.",
         ok=True,
-        action="release",
-        slot_id=target_slot_id,
-        device_name=target_device_name,
-        backend=clean_backend,
-        state=released_slot.state,
-        previous_state=previous_state,
-        transition="released",
-        detail=f"Released warm pool lease {prev_lease_id or 'none'} for {target_slot_id!r}.",
         slot=released_slot,
-        duration_ms=_duration_ms(started),
         data={
             "released": True,
             "previous_lease_id": prev_lease_id,

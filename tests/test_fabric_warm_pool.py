@@ -872,6 +872,7 @@ class TestWarmPoolLeaseProtectionAndSimlock:
         )
         assert cool_refused.ok is False
         assert cool_refused.state == "leased"
+        assert cool_refused.previous_state == "leased"
         assert cool_refused.transition == "refused_leased"
         assert cool_refused.warnings
         assert "leased" in cool_refused.detail.lower()
@@ -896,6 +897,7 @@ class TestWarmPoolLeaseProtectionAndSimlock:
         )
         assert bad_rel.ok is False
         assert bad_rel.transition == "owner_mismatch"
+        assert (bad_rel.previous_state, bad_rel.state) == ("leased", "leased")
 
         bad_id = release_warm_slot(
             paths,
@@ -905,6 +907,7 @@ class TestWarmPoolLeaseProtectionAndSimlock:
         )
         assert bad_id.ok is False
         assert bad_id.transition == "lease_mismatch"
+        assert (bad_id.previous_state, bad_id.state) == ("leased", "leased")
 
         # Proper release transitions back to warm and unlocks cooling.
         rel = release_warm_slot(

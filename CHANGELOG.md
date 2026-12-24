@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A helper process ending no longer stops a freeze.** A freeze tied to one simulator was refused when one of that simulator's short-lived helper processes ended while Simbox was checking it. Once the system confirms such a helper has ended, Simbox now checks the simulator again, and still refuses if it cannot confirm that everything is paused.
+- **Stopping an engine install part-way keeps the version you had.** If you press Ctrl-C or the install fails while `simbox engine install` is switching versions, Simbox puts the previous version back.
 
 ## [0.5.0] - 2026-12-24
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import EllipsisType
 from typing import Any
 
 from simbox.core.validate import (
@@ -21,7 +23,9 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    sanitize_detail,
     sanitize_json_data,
+    sanitize_warning,
     utc_now_iso,
     validate_driver_device_name,
     validate_driver_preset,
@@ -181,6 +185,10 @@ def validate_non_negative_ms(value: object, field_name: str = "duration_ms") -> 
     if not math.isfinite(num) or num < 0.0:
         raise FabricError(f"{field_name} must be a non-negative finite number")
     return num
+
+
+def elapsed_ms(started: float) -> float:
+    return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
 
 def canonical_slot_id(backend: BackendKind, device_name: str) -> str:
@@ -793,6 +801,68 @@ class WarmPoolActionResult:
             duration_ms=validate_non_negative_ms(data.get("duration_ms", 0.0)),
             warnings=tuple(raw_warnings),
             data=dict(raw_extra),
+        )
+
+
+@dataclass(frozen=True)
+class SlotReply:
+    """Builds the results of one request about one slot, filling in what every result repeats."""
+
+    action: str
+    backend: BackendKind
+    started: float
+    slot_id: str
+    device_name: str
+    slot: WarmPoolSlot | None = None
+    previous_state: str | None = None
+
+    @classmethod
+    def about(
+        cls,
+        action: str,
+        backend: BackendKind,
+        started: float,
+        requested_name: str,
+        slot: WarmPoolSlot | None,
+    ) -> SlotReply:
+        """Name the tracked slot, or the requested device while it has none."""
+        if slot is None:
+            slot_id = canonical_slot_id(backend, requested_name)
+            return cls(action, backend, started, slot_id, requested_name, None, "cold")
+        return cls(action, backend, started, slot.slot_id, slot.device_name, slot, slot.state)
+
+    def __call__(
+        self,
+        transition: str,
+        detail: str,
+        *,
+        ok: bool = False,
+        state: str | None = None,
+        slot: WarmPoolSlot | EllipsisType | None = ...,
+        warn: str | None = None,
+        warnings: tuple[str, ...] = (),
+        data: dict[str, Any] | None = None,
+    ) -> WarmPoolActionResult:
+        """Refuse unless ``ok``. A newer ``slot`` also sets the state, else it has not changed."""
+        if slot is ...:
+            slot = self.slot
+            state = state or self.previous_state
+        elif slot is not None:
+            state = state or slot.state
+        return WarmPoolActionResult(
+            ok=ok,
+            action=self.action,
+            slot_id=self.slot_id,
+            device_name=self.device_name,
+            backend=self.backend,
+            state=state or "cold",
+            previous_state=self.previous_state,
+            transition=transition,
+            detail=sanitize_detail(detail),
+            slot=slot,
+            duration_ms=elapsed_ms(self.started),
+            warnings=((sanitize_warning(warn),) if warn is not None else ()) + warnings,
+            data=data or {},
         )
 
 
