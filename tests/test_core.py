@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -16,6 +17,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -136,6 +138,12 @@ class TestCoreFs:
         os.mkfifo(pipe)
         with pytest.raises(OSError, match="Not a regular file"):
             read_bounded_regular_bytes(pipe, 1024)
+        with (
+            patch("os.fstat", side_effect=OSError(errno.EINVAL, "disk fault")),
+            pytest.raises(OSError, match="disk fault") as fault,
+        ):
+            read_bounded_regular_bytes(target, 1024)
+        assert fault.value.errno == errno.EIO
 
     def test_ensure_disk_space_guard(self, tmp_path: Path) -> None:
         ensure_free_disk_space(tmp_path, 1)

@@ -298,29 +298,33 @@ def read_bounded_regular_bytes_with_mode(
 ) -> tuple[bytes, int]:
     """Read a regular file up to max_bytes, returning (bytes, mode) without FD leaks.
 
-    Failures surface as ``OSError``: ``EINVAL`` for a non-regular file, ``EFBIG`` above the limit,
-    ``ELOOP`` for a symlink.
+    Refusals surface as ``OSError``: ``EINVAL`` for a non-regular file, ``EFBIG`` above the limit,
+    ``ELOOP`` for a symlink. A disk fault that reports ``EINVAL`` or ``EFBIG`` becomes ``EIO``.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if not follow_symlinks:
         flags |= getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, dir_fd=dir_fd)
+    fd = -1
+    data = b""
     try:
+        fd = os.open(path, flags, dir_fd=dir_fd)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, f"Not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise OSError(errno.EFBIG, f"File exceeds {max_bytes} bytes: {path}")
-        mode = stat.S_IMODE(st.st_mode)
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise OSError(errno.EFBIG, f"File exceeds {max_bytes} bytes: {path}")
-        return data, mode
+        if stat.S_ISREG(st.st_mode) and st.st_size <= max_bytes:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(max_bytes + 1)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EFBIG}:
+            raise OSError(errno.EIO, f"Cannot read {path}: {exc.strerror}") from exc
+        raise
     finally:
         if fd >= 0:
             os.close(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Not a regular file: {path}")
+    if st.st_size > max_bytes or len(data) > max_bytes:
+        raise OSError(errno.EFBIG, f"File exceeds {max_bytes} bytes: {path}")
+    return data, stat.S_IMODE(st.st_mode)
 
 
 def read_bounded_regular_bytes(
