@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -284,10 +284,8 @@ def _classify_device_state(
         return "unpaired"
     if raw_tunnel_state in _DISCONNECTED_TUNNEL_STATES:
         return "disconnected"
-    if raw_tunnel_state == "connected":
-        return "connected"
-    if raw_tunnel_state == "available":
-        return "available"
+    if raw_tunnel_state in _READY_DEVICE_STATES:
+        return raw_tunnel_state
     if tunnel_absent and raw_transport_lower in _REACHABLE_TRANSPORTS:
         return "available"
     return "disconnected"
@@ -355,6 +353,10 @@ def _validate_devicectl_envelope(payload: object, *, operation: str) -> dict[str
     return payload
 
 
+def _mapping(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
 def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Parse an already-validated ``xcrun devicectl list devices`` JSON envelope."""
     result = payload.get("result")
@@ -372,12 +374,9 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
         if not _is_safe_coredevice_id(identifier):
             continue
 
-        hw_raw = item.get("hardwareProperties")
-        hw_props: Mapping[str, Any] = hw_raw if isinstance(hw_raw, Mapping) else {}
-        dev_raw = item.get("deviceProperties")
-        dev_props: Mapping[str, Any] = dev_raw if isinstance(dev_raw, Mapping) else {}
-        conn_raw = item.get("connectionProperties")
-        conn_props: Mapping[str, Any] = conn_raw if isinstance(conn_raw, Mapping) else {}
+        hw_props = _mapping(item.get("hardwareProperties"))
+        dev_props = _mapping(item.get("deviceProperties"))
+        conn_props = _mapping(item.get("connectionProperties"))
 
         udid = _clean_optional_text(hw_props.get("udid"))
         marketing_name = _clean_optional_text(hw_props.get("marketingName"))
@@ -408,9 +407,8 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
 
         cpu_raw = hw_props.get("cpuType")
         if isinstance(cpu_raw, Mapping):
-            arch = _clean_optional_text(cpu_raw.get("name")) or "arm64"
-        else:
-            arch = _clean_optional_text(cpu_raw) or "arm64"
+            cpu_raw = cpu_raw.get("name")
+        arch = _clean_optional_text(cpu_raw) or "arm64"
 
         record: dict[str, Any] = {
             "name": name,
@@ -496,18 +494,12 @@ def _match_devices_by_explicit_id(
 def _match_devices_by_name(
     target: str,
     devices: Sequence[dict[str, Any]],
-) -> tuple[str, list[dict[str, Any]]]:
-    """Match ``target`` against ``devices`` by case-sensitive then case-insensitive name."""
-    exact_name = [d for d in devices if d.get("name") == target]
-    if exact_name:
-        return "name", exact_name
-
-    target_cf = target.casefold()
-    ci_name = [d for d in devices if str(d.get("name") or "").casefold() == target_cf]
-    if ci_name:
-        return "name_ci", ci_name
-
-    return "none", []
+) -> list[dict[str, Any]]:
+    exact = [d for d in devices if d.get("name") == target]
+    if exact:
+        return exact
+    folded = target.casefold()
+    return [d for d in devices if str(d.get("name") or "").casefold() == folded]
 
 
 def _raise_device_not_ready(target: str, dev: Mapping[str, Any]) -> None:
@@ -555,7 +547,7 @@ def _resolve_target_in_inventory(
     ready = [d for d in devices if _is_ready_device(d)]
     unavailable = [d for d in devices if not _is_ready_device(d)]
 
-    _name_kind, ready_matches = _match_devices_by_name(target, ready)
+    ready_matches = _match_devices_by_name(target, ready)
     if len(ready_matches) == 1:
         return ready_matches[0]
     if len(ready_matches) > 1:
@@ -565,7 +557,7 @@ def _resolve_target_in_inventory(
             hint="Specify the exact CoreDevice identifier or hardware UDID instead of the name.",
         )
 
-    _unavail_kind, unavail_matches = _match_devices_by_name(target, unavailable)
+    unavail_matches = _match_devices_by_name(target, unavailable)
     if unavail_matches:
         _raise_device_not_ready(target, unavail_matches[0])
 
@@ -583,6 +575,27 @@ def _resolve_ready_device_from_list(
     raise FabricError(
         f"Physical iOS device {target!r} not found among paired, reachable devices",
         hint="Verify the device is connected and paired via 'xcrun devicectl list devices'.",
+    )
+
+
+def _identity(dev: Mapping[str, Any]) -> dict[str, Any]:
+    # Topology treats device_id and udid as aliases. Keep the hardware UDID separate.
+    return {"device_id": dev["device_id"], "hardware_udid": dev["udid"], "device_name": dev["name"]}
+
+
+def _ready_fields(dev: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        **_identity(dev),
+        "platform": dev["platform"],
+        "runtime": dev["runtime"],
+        "state": dev["state"],
+        "transport": dev["transport"],
+    }
+
+
+def _action_timeout(timeout: float) -> float:
+    return validate_positive_timeout(
+        timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
     )
 
 
@@ -741,13 +754,18 @@ class PhysicalIosDriver:
 
     def _run_devicectl_json(
         self,
-        argv_builder: Callable[[Path], list[str]],
+        xcrun: str,
+        command: tuple[str, ...],
         *,
         json_filename: str,
-        operation: str,
         timeout: float,
+        deadline: float | None,
+        device_id: str | None = None,
+        tail: tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """Run a ``devicectl --json-output`` command in a private ``0o700`` temp directory."""
+        """Run devicectl under the caller's deadline with a private JSON output file."""
+        operation = " ".join(("xcrun", "devicectl", *command))
+        timeout = _remaining_timeout(timeout, deadline, operation=operation)
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="simbox-devicectl-"))
         except OSError as exc:
@@ -764,7 +782,8 @@ class PhysicalIosDriver:
                 ) from exc
 
             tmp_json = tmp_dir / json_filename
-            argv = argv_builder(tmp_json)
+            selector = ("--device", device_id) if device_id is not None else ()
+            argv = [xcrun, "devicectl", *command, *selector, "--json-output", str(tmp_json), *tail]
             proc = self._run_tool(argv, timeout=timeout, max_bytes=_MAX_TOOL_OUTPUT_BYTES)
 
             if proc.returncode != 0:
@@ -826,25 +845,38 @@ class PhysicalIosDriver:
         *,
         deadline: float | None = None,
     ) -> list[dict[str, Any]]:
-        effective_timeout = _remaining_timeout(
-            self._devicectl_timeout,
-            deadline,
-            operation="xcrun devicectl list devices",
-        )
         payload = self._run_devicectl_json(
-            lambda tmp_json: [
-                xcrun_bin,
-                "devicectl",
-                "list",
-                "devices",
-                "--json-output",
-                str(tmp_json),
-            ],
+            xcrun_bin,
+            ("list", "devices"),
             json_filename="devices.json",
-            operation="xcrun devicectl list devices",
-            timeout=effective_timeout,
+            timeout=self._devicectl_timeout,
+            deadline=deadline,
         )
         return _parse_devicectl_devices_payload(payload)
+
+    def _app_command(
+        self,
+        name: str,
+        started: float,
+        timeout: float,
+        command: tuple[str, str],
+        json_filename: str,
+        tail: tuple[str, ...],
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        deadline = started + timeout
+        xcrun = self._require_darwin_xcrun(deadline=deadline)
+        devices = self._list_devices_with_xcrun(xcrun, deadline=deadline)
+        dev = _resolve_ready_device_from_list(name, devices)
+        payload = self._run_devicectl_json(
+            xcrun,
+            ("device", *command),
+            device_id=dev["device_id"],
+            json_filename=json_filename,
+            timeout=timeout,
+            deadline=deadline,
+            tail=tail,
+        )
+        return dev, _mapping(payload.get("result"))
 
     def probe_capabilities(
         self,
@@ -873,30 +905,38 @@ class PhysicalIosDriver:
         host_arch = normalize_host_arch()
         cpu_cores = host_cpu_cores()
 
-        # Non-Darwin hosts MUST fail closed as UNSUPPORTED with zero subprocess calls.
-        if sys.platform != "darwin":
-            with self._host_check_lock:
-                self._verified_apple_hardware = False
+        base_labels: tuple[str, ...] = ("local",)
+        memory_gb = 0.0
+        probe_warnings: list[str] = []
+
+        def unavailable(
+            status: NodeStatus,
+            warning: str,
+            provenance: HardwareProvenance,
+            host_os: str = "darwin",
+        ) -> NodeCapabilityManifest:
             return NodeCapabilityManifest(
                 node_id=effective_node_id,
                 backend=self.backend,
-                provenance=HardwareProvenance.EXTERNAL_PROVIDER,
-                status=NodeStatus.UNSUPPORTED,
-                host_os=normalize_host_os(),
+                provenance=provenance,
+                status=status,
+                host_os=host_os,
                 host_arch=host_arch,
                 cpu_cores=cpu_cores,
-                memory_gb=0.0,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(("local",), caller_labels),
-                warnings=("physical-ios driver requires a macOS (darwin) host",),
+                memory_gb=memory_gb,
+                labels=merge_labels(base_labels, caller_labels),
+                warnings=(*probe_warnings, warning),
                 probed_at=probed_at,
+            )
+
+        if sys.platform != "darwin":
+            with self._host_check_lock:
+                self._verified_apple_hardware = False
+            return unavailable(
+                NodeStatus.UNSUPPORTED,
+                "physical-ios driver requires a macOS (darwin) host",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+                normalize_host_os(),
             )
 
         hw_check = probe_darwin_hardware_provenance(
@@ -917,27 +957,8 @@ class PhysicalIosDriver:
                     "failing closed"
                 )
             )
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=hw_check.provenance,
-                status=NodeStatus.UNSUPPORTED,
-                host_os="darwin",
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=0.0,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(("local", "physical-ios", "physical-device"), caller_labels),
-                warnings=(warn,),
-                probed_at=probed_at,
-            )
+            base_labels = ("local", "physical-ios", "physical-device")
+            return unavailable(NodeStatus.UNSUPPORTED, warn, hw_check.provenance)
 
         with self._host_check_lock:
             self._verified_apple_hardware = True
@@ -947,7 +968,6 @@ class PhysicalIosDriver:
             timeout=_SYSCTL_TIMEOUT_SECONDS,
             deadline=effective_deadline,
         )
-        probe_warnings: list[str] = []
         if not memory_measured:
             memory_gb = 0.0
             probe_warnings.append(
@@ -958,55 +978,20 @@ class PhysicalIosDriver:
         base_labels = ("local", "physical-ios", "physical-device", "apple-hardware")
         xcrun_bin = shutil.which("xcrun")
         if not xcrun_bin:
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=HardwareProvenance.PHYSICAL_DEVICE,
-                status=NodeStatus.UNSUPPORTED,
-                host_os="darwin",
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(base_labels, caller_labels),
-                warnings=(
-                    *probe_warnings,
-                    "xcrun not found on PATH; install Xcode 15+ or Command Line Tools "
-                    "for physical iOS device orchestration",
-                ),
-                probed_at=probed_at,
+            return unavailable(
+                NodeStatus.UNSUPPORTED,
+                "xcrun not found on PATH; install Xcode 15+ or Command Line Tools "
+                "for physical iOS device orchestration",
+                HardwareProvenance.PHYSICAL_DEVICE,
             )
 
         try:
             devices = self._list_devices_with_xcrun(xcrun_bin, deadline=effective_deadline)
         except FabricError as exc:
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=HardwareProvenance.PHYSICAL_DEVICE,
-                status=NodeStatus.DEGRADED,
-                host_os="darwin",
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(base_labels, caller_labels),
-                warnings=(*probe_warnings, sanitize_warning(str(exc))),
-                probed_at=probed_at,
+            return unavailable(
+                NodeStatus.DEGRADED,
+                sanitize_warning(str(exc)),
+                HardwareProvenance.PHYSICAL_DEVICE,
             )
 
         ready_devices = [
@@ -1024,44 +1009,15 @@ class PhysicalIosDriver:
                 offline_warning = (
                     "No paired, reachable physical Apple devices detected via xcrun devicectl"
                 )
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=HardwareProvenance.PHYSICAL_DEVICE,
-                status=NodeStatus.OFFLINE,
-                host_os="darwin",
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(base_labels, caller_labels),
-                warnings=(*probe_warnings, offline_warning),
-                probed_at=probed_at,
+            return unavailable(
+                NodeStatus.OFFLINE,
+                offline_warning,
+                HardwareProvenance.PHYSICAL_DEVICE,
             )
 
-        platforms = tuple(
-            sorted(
-                {
-                    str(d["platform"])
-                    for d in ready_devices
-                    if d.get("platform") in PHYSICAL_IOS_SUPPORTED_PLATFORMS
-                }
-            )
-        )
-        runtimes_seen: set[str] = set()
-        runtimes_ordered: list[str] = []
-        for dev in ready_devices:
-            rt = str(dev.get("runtime") or "")
-            if rt and _is_safe_runtime_token(rt) and rt not in runtimes_seen:
-                runtimes_seen.add(rt)
-                runtimes_ordered.append(rt)
+        platforms = tuple(sorted({str(d["platform"]) for d in ready_devices}))
+        runtimes = (str(dev.get("runtime") or "") for dev in ready_devices)
+        runtimes_ordered = dict.fromkeys(rt for rt in runtimes if rt and _is_safe_runtime_token(rt))
 
         detected_transports = {str(d.get("transport") or "") for d in ready_devices}
         transport_labels = tuple(t for t in ("usb", "wifi") if t in detected_transports)
@@ -1077,8 +1033,6 @@ class PhysicalIosDriver:
             memory_gb=memory_gb,
             gpu_available=True,
             gpu_name="Apple Device Metal",
-            kvm_available=False,
-            xcode_version=None,
             engine_version="devicectl",
             supported_platforms=platforms,
             supported_runtimes=tuple(runtimes_ordered),
@@ -1093,19 +1047,24 @@ class PhysicalIosDriver:
         xcrun_bin = self._require_darwin_xcrun()
         return self._list_devices_with_xcrun(xcrun_bin)
 
+    @staticmethod
+    def _requested_platform(spec: DeviceSpec) -> str:
+        platform = spec.platform.strip().lower()
+        if platform not in PHYSICAL_IOS_SUPPORTED_PLATFORMS:
+            allowed = ", ".join(sorted(PHYSICAL_IOS_SUPPORTED_PLATFORMS))
+            raise FabricError(
+                f"Physical iOS driver does not support platform {spec.platform!r}",
+                hint=f"Supported physical Apple device platforms: {allowed}.",
+            )
+        return platform
+
     def _resolve_device_for_spec(
         self,
         spec: DeviceSpec,
         devices: Sequence[dict[str, Any]],
     ) -> dict[str, Any]:
         """Resolve a paired+available physical device matching ``spec`` without mutating devices."""
-        req_platform = spec.platform.strip().lower()
-        if req_platform not in PHYSICAL_IOS_SUPPORTED_PLATFORMS:
-            allowed = ", ".join(sorted(PHYSICAL_IOS_SUPPORTED_PLATFORMS))
-            raise FabricError(
-                f"Physical iOS driver does not support platform {spec.platform!r}",
-                hint=f"Supported physical Apple device platforms: {allowed}.",
-            )
+        req_platform = self._requested_platform(spec)
 
         def _verify_platform_and_runtime(dev: dict[str, Any]) -> dict[str, Any]:
             if dev["platform"] != req_platform:
@@ -1130,19 +1089,11 @@ class PhysicalIosDriver:
                     )
             return dev
 
-        # 1. Try explicit match by spec.name (CoreDevice ID / hardware UDID across full inventory,
-        # then unique display name).
-        name_match = _resolve_target_in_inventory(spec.name, devices, label="name")
-        if name_match is not None:
-            return _verify_platform_and_runtime(name_match)
+        for label, target in (("name", spec.name), ("preset", spec.preset)):
+            matched = _resolve_target_in_inventory(target, devices, label=label)
+            if matched is not None:
+                return _verify_platform_and_runtime(matched)
 
-        # 2. Try matching spec.preset by CoreDevice ID / hardware UDID across full inventory,
-        # then unique display name.
-        preset_match = _resolve_target_in_inventory(spec.preset, devices, label="preset")
-        if preset_match is not None:
-            return _verify_platform_and_runtime(preset_match)
-
-        # 3. Try matching spec.preset against hardware marketingName / productType.
         ready = [d for d in devices if _is_ready_device(d)]
         preset_cf = spec.preset.casefold()
         model_ready = [
@@ -1195,74 +1146,76 @@ class PhysicalIosDriver:
             ),
         )
 
+    def _result(
+        self,
+        action: str,
+        device: str,
+        ok: bool,
+        detail: str,
+        duration_ms: float,
+        data: dict[str, Any],
+        *,
+        artifacts: tuple[str, ...] = (),
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action=action,
+            device=device,
+            detail=detail,
+            duration_ms=duration_ms,
+            artifacts=artifacts,
+            data=data,
+        )
+
+    def _record_readiness(self, device: str, prior_state: str) -> None:
+        with self._transition_lock:
+            self._last_boot_transition = {
+                "device": device,
+                "prior_state": prior_state,
+                "attempted": False,
+                "did_transition": False,
+                "cleanup_attempted": False,
+                "cleanup_succeeded": None,
+            }
+
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Verify an existing paired+available physical device matches ``spec`` (never mutates)."""
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-        if spec.platform.strip().lower() not in PHYSICAL_IOS_SUPPORTED_PLATFORMS:
-            allowed = ", ".join(sorted(PHYSICAL_IOS_SUPPORTED_PLATFORMS))
-            raise FabricError(
-                f"Physical iOS driver does not support platform {spec.platform!r}",
-                hint=f"Supported physical Apple device platforms: {allowed}.",
-            )
+        self._requested_platform(spec)
 
         started = time.monotonic()
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=(
-                    f"[dry-run] Would verify paired physical {spec.platform} device matching "
-                    f"{spec.name!r} (preset={spec.preset!r}, runtime={spec.runtime!r})"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "action": "verified",
-                    "created": False,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "running",
-                    "already_booted": True,
-                    "platform": spec.platform,
-                    "preset": spec.preset,
-                    "runtime": spec.runtime,
-                },
+            detail = (
+                f"[dry-run] Would verify paired physical {spec.platform} device matching "
+                f"{spec.name!r} (preset={spec.preset!r}, runtime={spec.runtime!r})"
             )
-
-        devices = self.list_devices()
-        dev = self._resolve_device_for_spec(spec, devices)
-        # Note: topology._extract_result_udid rejects differing data['udid'] vs data['device_id'].
-        # Emit the CoreDevice identifier in 'device_id' and the hardware ECID UDID in
-        # 'hardware_udid' so topology state tracking remains single-identity and consistent.
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="ensure-device",
-            device=spec.name,
-            detail=(
+            fields = {"platform": spec.platform, "preset": spec.preset, "runtime": spec.runtime}
+        else:
+            dev = self._resolve_device_for_spec(spec, self.list_devices())
+            detail = (
                 f"Verified paired physical {dev['platform']} device {dev['name']!r} "
                 f"({dev['device_id']}, transport={dev['transport']}, state={dev['state']})"
-            ),
-            duration_ms=self._duration_ms(started),
-            data={
+            )
+            fields = _ready_fields(dev)
+        return self._result(
+            "ensure-device",
+            spec.name,
+            True,
+            detail,
+            self._duration_ms(started),
+            {
+                **({"dry_run": True} if dry_run else {}),
                 "action": "verified",
                 "created": False,
-                "lifecycle_transition": "already_exists",
+                "lifecycle_transition": "noop" if dry_run else "already_exists",
                 "prior_state": "running",
                 "already_booted": True,
-                "device_id": dev["device_id"],
-                "hardware_udid": dev["udid"],
-                "device_name": dev["name"],
-                "platform": dev["platform"],
-                "runtime": dev["runtime"],
-                "state": dev["state"],
-                "transport": dev["transport"],
+                **fields,
             },
         )
 
@@ -1274,16 +1227,7 @@ class PhysicalIosDriver:
         dry_run: bool = False,
     ) -> DriverActionResult:
         """Verify target physical device is paired+available without claiming boot ownership."""
-        with self._transition_lock:
-            self._last_boot_transition = {
-                "device": device_name if isinstance(device_name, str) else "",
-                "prior_state": "unknown",
-                "attempted": False,
-                "did_transition": False,
-                "cleanup_attempted": False,
-                "cleanup_succeeded": None,
-            }
-
+        self._record_readiness(device_name if isinstance(device_name, str) else "", "unknown")
         validated_name = _validate_device_identifier(device_name)
         with self._transition_lock:
             if self._last_boot_transition is not None:
@@ -1295,66 +1239,35 @@ class PhysicalIosDriver:
 
         started = time.monotonic()
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=_to_result_device_slug(validated_name),
-                detail=(
-                    f"[dry-run] Would verify physical iOS device {validated_name!r} "
-                    "is paired and reachable (non-destructive; no power/boot mutation)"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "action": "already_running",
-                    "lifecycle_transition": "noop",
-                    "prior_state": "running",
-                    "already_booted": True,
-                    "partial_boot": False,
-                    "device_name": validated_name,
-                    "preset": validated_preset,
-                },
+            slug = _to_result_device_slug(validated_name)
+            detail = (
+                f"[dry-run] Would verify physical iOS device {validated_name!r} "
+                "is paired and reachable (non-destructive; no power/boot mutation)"
             )
-
-        devices = self.list_devices()
-        dev = _resolve_ready_device_from_list(validated_name, devices)
-
-        with self._transition_lock:
-            self._last_boot_transition = {
-                "device": dev["device_id"],
-                "prior_state": "running",
-                "attempted": False,
-                "did_transition": False,
-                "cleanup_attempted": False,
-                "cleanup_succeeded": None,
-            }
-
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="boot-device",
-            device=_to_result_device_slug(validated_name, dev["device_id"]),
-            detail=(
+            fields = {"device_name": validated_name, "preset": validated_preset}
+        else:
+            dev = _resolve_ready_device_from_list(validated_name, self.list_devices())
+            self._record_readiness(dev["device_id"], "running")
+            slug = _to_result_device_slug(validated_name, dev["device_id"])
+            detail = (
                 f"Physical {dev['platform']} device {dev['name']!r} ({dev['device_id']}) "
                 f"is paired and {dev['state']} (already running; non-destructive)"
-            ),
-            duration_ms=self._duration_ms(started),
-            data={
+            )
+            fields = _ready_fields(dev)
+        return self._result(
+            "boot-device",
+            slug,
+            True,
+            detail,
+            self._duration_ms(started),
+            {
+                **({"dry_run": True} if dry_run else {}),
                 "action": "already_running",
-                "lifecycle_transition": "already_running",
+                "lifecycle_transition": "noop" if dry_run else "already_running",
                 "prior_state": "running",
                 "already_booted": True,
                 "partial_boot": False,
-                "device_id": dev["device_id"],
-                "hardware_udid": dev["udid"],
-                "device_name": dev["name"],
-                "platform": dev["platform"],
-                "runtime": dev["runtime"],
-                "state": dev["state"],
-                "transport": dev["transport"],
+                **fields,
             },
         )
 
@@ -1365,18 +1278,14 @@ class PhysicalIosDriver:
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
 
         started = time.monotonic()
-        return DriverActionResult(
-            ok=False,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="stop-device",
-            device=_to_result_device_slug(validated_name),
-            detail=(
-                f"Refusing to stop or power off physical iOS device {validated_name!r}: "
-                "physical devices are non-destructive and externally managed"
-            ),
-            duration_ms=self._duration_ms(started),
-            data={
+        return self._result(
+            "stop-device",
+            _to_result_device_slug(validated_name),
+            False,
+            f"Refusing to stop or power off physical iOS device {validated_name!r}: "
+            "physical devices are non-destructive and externally managed",
+            self._duration_ms(started),
+            {
                 "supported": False,
                 "non_destructive": True,
                 "dry_run": dry_run,
@@ -1393,12 +1302,7 @@ class PhysicalIosDriver:
     ) -> DriverActionResult:
         """Install a signed ``.app`` directory or ``.ipa`` file via ``xcrun devicectl``."""
         validated_name = _validate_device_identifier(device_name)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        validated_timeout = _action_timeout(timeout)
         expanded_app = _validate_raw_path(app_path, "app_path")
 
         # Validate suffix BEFORE resolving symlinks (COMMON_ISSUES §8 & §9).
@@ -1430,69 +1334,32 @@ class PhysicalIosDriver:
             )
 
         started = time.monotonic()
-        deadline = started + validated_timeout
-        xcrun_bin = self._require_darwin_xcrun(deadline=deadline)
-        devices = self._list_devices_with_xcrun(xcrun_bin, deadline=deadline)
-        dev = _resolve_ready_device_from_list(validated_name, devices)
-        identifier = dev["device_id"]
-
-        install_timeout = _remaining_timeout(
+        dev, result = self._app_command(
+            validated_name,
+            started,
             validated_timeout,
-            deadline,
-            operation="xcrun devicectl device install app",
+            ("install", "app"),
+            "install.json",
+            ("--", str(resolved_app)),
         )
-        payload = self._run_devicectl_json(
-            lambda tmp_json: [
-                xcrun_bin,
-                "devicectl",
-                "device",
-                "install",
-                "app",
-                "--device",
-                identifier,
-                "--json-output",
-                str(tmp_json),
-                "--",
-                str(resolved_app),
-            ],
-            json_filename="install.json",
-            operation="xcrun devicectl device install app",
-            timeout=install_timeout,
-        )
+        identifier = dev["device_id"]
+        data = _identity(dev)
+        data["app_path"] = str(resolved_app)
+        apps = result.get("installedApplications")
+        if isinstance(apps, list) and apps and isinstance(apps[0], Mapping):
+            bundle_id = _clean_optional_text(apps[0].get("bundleID"))
+            if bundle_id:
+                data["bundle_id"] = bundle_id
 
-        installed_bundle_id: str | None = None
-        result = payload.get("result")
-        if isinstance(result, Mapping):
-            installed_apps = result.get("installedApplications")
-            if isinstance(installed_apps, list) and installed_apps:
-                first_app = installed_apps[0]
-                if isinstance(first_app, Mapping):
-                    bid = _clean_optional_text(first_app.get("bundleID"))
-                    if bid:
-                        installed_bundle_id = bid
-
-        data: dict[str, Any] = {
-            "device_id": identifier,
-            "hardware_udid": dev["udid"],
-            "device_name": dev["name"],
-            "app_path": str(resolved_app),
-        }
-        if installed_bundle_id is not None:
-            data["bundle_id"] = installed_bundle_id
-
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="install-app",
-            device=_to_result_device_slug(validated_name, identifier),
-            detail=(
-                f"Installed {resolved_app.name} on physical {dev['platform']} device "
-                f"{dev['name']!r} ({identifier})"
-            ),
-            duration_ms=self._duration_ms(started),
+        return self._result(
+            "install-app",
+            _to_result_device_slug(validated_name, identifier),
+            True,
+            f"Installed {resolved_app.name} on physical {dev['platform']} device "
+            f"{dev['name']!r} ({identifier})",
+            self._duration_ms(started),
+            data,
             artifacts=(str(resolved_app),),
-            data=data,
         )
 
     def launch_app(
@@ -1512,59 +1379,20 @@ class PhysicalIosDriver:
                 hint="Pass a valid bundle identifier such as com.example.app.",
             )
         validated_args = validate_driver_launch_args(args)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        validated_timeout = _action_timeout(timeout)
 
         started = time.monotonic()
-        deadline = started + validated_timeout
-        xcrun_bin = self._require_darwin_xcrun(deadline=deadline)
-        devices = self._list_devices_with_xcrun(xcrun_bin, deadline=deadline)
-        dev = _resolve_ready_device_from_list(validated_name, devices)
+        tail = (validated_bundle, "--", *validated_args) if validated_args else (validated_bundle,)
+        dev, result = self._app_command(
+            validated_name, started, validated_timeout, ("process", "launch"), "launch.json", tail
+        )
         identifier = dev["device_id"]
-
-        launch_timeout = _remaining_timeout(
-            validated_timeout,
-            deadline,
-            operation="xcrun devicectl device process launch",
+        raw_pid = _mapping(result.get("process")).get("processIdentifier")
+        launched_pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            else None
         )
-
-        def _build_launch_argv(tmp_json: Path) -> list[str]:
-            cmd = [
-                xcrun_bin,
-                "devicectl",
-                "device",
-                "process",
-                "launch",
-                "--device",
-                identifier,
-                "--json-output",
-                str(tmp_json),
-                validated_bundle,
-            ]
-            if validated_args:
-                cmd.append("--")
-                cmd.extend(validated_args)
-            return cmd
-
-        payload = self._run_devicectl_json(
-            _build_launch_argv,
-            json_filename="launch.json",
-            operation="xcrun devicectl device process launch",
-            timeout=launch_timeout,
-        )
-
-        launched_pid: int | None = None
-        result = payload.get("result")
-        if isinstance(result, Mapping):
-            proc_info = result.get("process")
-            if isinstance(proc_info, Mapping):
-                raw_pid = proc_info.get("processIdentifier")
-                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
-                    launched_pid = raw_pid
 
         detail = (
             f"Launched {validated_bundle} on physical {dev['platform']} device "
@@ -1573,18 +1401,14 @@ class PhysicalIosDriver:
         if launched_pid is not None:
             detail = f"{detail} (pid={launched_pid})"
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="launch-app",
-            device=_to_result_device_slug(validated_name, identifier),
-            detail=detail,
-            duration_ms=self._duration_ms(started),
-            data={
-                "device_id": identifier,
-                "hardware_udid": dev["udid"],
-                "device_name": dev["name"],
+        return self._result(
+            "launch-app",
+            _to_result_device_slug(validated_name, identifier),
+            True,
+            detail,
+            self._duration_ms(started),
+            {
+                **_identity(dev),
                 "bundle_id": validated_bundle,
                 "pid": launched_pid,
                 "args": list(validated_args),
@@ -1601,26 +1425,17 @@ class PhysicalIosDriver:
         """Fail closed: direct host screenshot capture is unsupported via ``xcrun devicectl``."""
         validated_name = _validate_device_identifier(device_name)
         _validate_raw_path(output_path, "output_path")
-        validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        _action_timeout(timeout)
 
         started = time.monotonic()
-        return DriverActionResult(
-            ok=False,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="screenshot",
-            device=_to_result_device_slug(validated_name),
-            detail=(
-                "Direct host screenshot capture is unsupported for physical iOS devices "
-                "via xcrun devicectl"
-            ),
-            duration_ms=self._duration_ms(started),
-            data={
+        return self._result(
+            "screenshot",
+            _to_result_device_slug(validated_name),
+            False,
+            "Direct host screenshot capture is unsupported for physical iOS devices "
+            "via xcrun devicectl",
+            self._duration_ms(started),
+            {
                 "supported": False,
                 "device_name": validated_name,
                 "output_path": str(output_path),
