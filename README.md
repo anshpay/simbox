@@ -60,7 +60,7 @@ Use `driver_route` to check eligibility and `driver_devices` to get an exact ide
 `driver_capture`, `driver_restore` and `driver_teardown` act on that device.
 `driver_reconcile` checks recovery after an interruption.
 Android passed live lifecycle and state checks on v0.3.0. Live sign-off is pending for
-`linux-x86sim` and `mac-native`. See [driver limits](docs/PARITY.md).
+`linux-x86sim` and `mac-native`. See [driver limits](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md).
 
 **Register MCP manually**
 
@@ -451,7 +451,7 @@ Every clip below was captured live at 1080p60 on one `x86_64` Linux laptop (AMD 
 
 ### Deploy with an AI agent
 
-Paste this prompt into your coding agent. It follows [`deploy/AGENT_SETUP.md`](deploy/AGENT_SETUP.md) even without a local checkout:
+Paste this prompt into your coding agent. It follows [`deploy/AGENT_SETUP.md`](https://github.com/anshpay/simbox/blob/main/deploy/AGENT_SETUP.md) even without a local checkout:
 
 ```text
 Set up Simbox for me. Follow the one-click deployment guide at
@@ -463,7 +463,7 @@ works on this host, and show me how to stop any charges.
 
 ### Run simulators from a restricted console
 
-If a cloud host reports `dev-only`, keep its isolation settings and [pair your own Linux worker](deploy/README.md#remote-worker) over outbound HTTPS. The console handles login and relays commands and live frames without opening inbound ports on your worker.
+If a cloud host reports `dev-only`, keep its isolation settings and [pair your own Linux worker](https://github.com/anshpay/simbox/blob/main/deploy/README.md#remote-worker) over outbound HTTPS. The console handles login and relays commands and live frames without opening inbound ports on your worker.
 
 ### Choose a provider
 
@@ -471,13 +471,13 @@ Check provider pricing before confirming — hosted buttons can create billable 
 
 | Provider | What to expect |
 | --- | --- |
-| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console + persistent storage verified; simulator boot unverified (see [nonroot trial](deploy/railway/README.md)). Grab `SIMBOX_AUTH_TOKEN` from **Simbox → Variables**. [Details](deploy/README.md#railway). |
+| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console + persistent storage verified; simulator boot unverified (see [nonroot trial](https://github.com/anshpay/simbox/blob/main/deploy/railway/README.md)). Grab `SIMBOX_AUTH_TOKEN` from **Simbox → Variables**. [Details](https://github.com/anshpay/simbox/blob/main/deploy/README.md#railway). |
 | [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service + 40 GB disk. Copy `SIMBOX_AUTH_TOKEN` from service environment. |
 | [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only (ephemeral disk). Set `SIMBOX_AUTH_TOKEN` before launch. |
-| [Coolify](deploy/coolify/README.md) | Restricted Compose template with persistent storage. |
-| [Helm](deploy/helm/simbox/README.md) / [Kubernetes](deploy/kubernetes/README.md) | Single-writer console chart with optional outbound workers. |
-| [Docker, Dokploy, or Linux VM](deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
-| [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
+| [Coolify](https://github.com/anshpay/simbox/blob/main/deploy/coolify/README.md) | Restricted Compose template with persistent storage. |
+| [Helm](https://github.com/anshpay/simbox/blob/main/deploy/helm/simbox/README.md) / [Kubernetes](https://github.com/anshpay/simbox/blob/main/deploy/kubernetes/README.md) | Single-writer console chart with optional outbound workers. |
+| [Docker, Dokploy, or Linux VM](https://github.com/anshpay/simbox/blob/main/deploy/README.md#self-hosted) | Compose or Ubuntu cloud-init on a host you control. |
+| [Fly.io or RunPod](https://github.com/anshpay/simbox/blob/main/deploy/README.md#other-providers) | Manual setup — check storage and permissions first. |
 
 Run the web console locally on loopback (explicitly passing `--host 127.0.0.1` so a `$PORT` or `SIMBOX_LISTEN_HOST` environment variable cannot expose it outside localhost):
 
@@ -488,7 +488,7 @@ simbox serve start --host 127.0.0.1 --port 8080 --auto-token
 
 Read the generated sign-in token privately from `$SIMBOX_HOME/deploy-token` (default `~/.local/share/simbox/deploy-token`) in your own terminal — never print it in a shared agent chat. If `SIMBOX_AUTH_TOKEN` is already set in your environment, it takes precedence over `--auto-token`, so the generated token file may be absent or stale.
 
-See [`deploy/README.md`](deploy/README.md) for all providers, environment variables, and the security model.
+See [`deploy/README.md`](https://github.com/anshpay/simbox/blob/main/deploy/README.md) for all providers, environment variables, and the security model.
 
 ## Credits & Built On
 
@@ -499,7 +499,7 @@ Simbox builds on outstanding open-source systems work:
 - **[`xtool`](https://github.com/xtool-org/xtool)** & **[`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev)** — cross-platform Swift/Darwin SDK tooling and Linux Apple dev workflows.
 - **[`Darling`](https://www.darlinghq.org/)** & **[`QEMU`](https://www.qemu.org/)** — rootless Darwin userland execution and KVM/TCG virtualization.
 
-See [when to use upstream or peer tools directly](docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly).
+See [when to use upstream or peer tools directly](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#ecosystem-boundaries--when-to-use-upstream-or-peer-tools-directly).
 
 ---
 

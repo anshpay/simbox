@@ -14,7 +14,7 @@ LIMIT = 500
 # Tests, documentation, lockfiles, snapshots and recorded sample data do not count.
 NOT_PRODUCT = re.compile(
     r"(^|/)(tests|docs|__snapshots__)/|(^|/)(\w+_)?tests\.rs$"
-    r"|(\.md|\.lock|lock\.json|lock\.yaml|\.snap|\.jsonl)$"
+    r"|(\.md|\.lock|(^|[/.-])lock\.(json|yaml)|\.snap|\.jsonl)$"
 )
 
 

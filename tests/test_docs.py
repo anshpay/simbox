@@ -82,6 +82,16 @@ def test_local_links_resolve(path: Path) -> None:
     assert broken == []
 
 
+def test_readme_links_work_on_pypi() -> None:
+    """PyPI shows the README without the repository, so a relative link leads nowhere there."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    links = re.findall(r"""\]\(\s*<?([^)\s>]+)|(?:href|src)\s*=\s*["']([^"']+)""", readme)
+    links += re.findall(r"^ {0,3}(\[[^\]]+\]):\s*<?([^\s>]+)", readme, flags=re.MULTILINE)
+    targets = [last or first for first, last in links]
+    assert len(targets) > 20
+    assert [t for t in targets if not t.startswith(("https://", "#", "mailto:"))] == []
+
+
 def test_command_reference_is_current() -> None:
     script = REPO_ROOT / "scripts" / "gen_command_docs.py"
     spec = importlib.util.spec_from_file_location("gen_command_docs", script)
