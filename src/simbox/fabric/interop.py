@@ -4656,15 +4656,6 @@ def _runflow_target(args: Any, line: int) -> str | list[Any]:
     return raw_cmds
 
 
-def _check_runflow_depth(depth: int, location: str) -> None:
-    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
-        _refuse_maestro(
-            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
-            f"at {location}",
-            "Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
-        )
-
-
 @dataclass
 class _MaestroChecker:
     root_dir: Path | None = None
@@ -4690,11 +4681,15 @@ class _MaestroChecker:
                 f"traversals at line {line}",
                 "Simplify nested runFlow references or pass --allow-run-script for trusted flows.",
             )
-        _check_runflow_depth(depth, f"line {line}")
+        if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
+            _refuse_maestro(
+                f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
+                f"at line {line}",
+                "Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
+            )
         target = _runflow_target(args, line)
         if isinstance(target, str):
             path = _resolve_contained_subflow_path(target, line, current_dir, self.root_dir)
-            _check_runflow_depth(depth, path.name)
             if path in self.active:
                 return
             if path not in self.cache:
