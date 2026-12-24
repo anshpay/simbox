@@ -6,7 +6,7 @@ import contextlib
 import errno
 import json
 import os
-import tempfile
+import secrets
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import StrEnum
@@ -515,120 +515,90 @@ def load_project_spec(
     return parse_project_spec_toml(text, source_path=str(found))
 
 
+_TEMPLATE = """\
+# Simbox Open Execution Fabric project specification
+schema_version = {version}
+
+[project]
+name = {name}
+
+# Hardware-provenance compliance policy.
+# Signing, archiving, release, KMP linking, and Xcode asset compilation
+# always require genuine Apple hardware. Add other steps below.
+[policy]
+default_rule = "any"
+require_apple_hardware_for = [{apple_steps}]
+allow_linux_emulation = true
+allow_linux_kvm = true
+require_provenance_audit = true
+
+# Declarative target devices
+[devices.iphone18]
+platform = "ios"
+preset = "iphone-18-pro"
+appearance = "dark"
+locale = "en_US"
+permissions = ["camera", "notifications"]
+{duo}
+# Declared execution fabric nodes.
+# [nodes.*] entries are declared targets only; they remain offline until
+# probed locally or joined via a live worker before routing or executing.
+{mac}[nodes.local-linux]
+backend = "linux-x86sim"
+labels = ["linux", "fast-loop"]
+enabled = true
+
+# Visual and performance regression sweep matrix
+[sweeps.pr-visual]
+{matrix}
+appearances = ["light", "dark"]
+dynamic_types = ["L", "AX3"]
+locales = ["en_US", "ar_SA"]
+max_diff_ratio = 0.01
+launch_budget_ms = 2500
+memory_budget_mb = 512
+
+# Validate this project and count planned sweep cases offline.
+# Use simbox verify with an app and two live nodes for actual comparison.
+[workflows.verify-pr]
+kind = "preflight"
+"""
+_DUO = """
+# Foldable dual-screen device target with posture angles (degrees)
+[devices.duo]
+platform = "ios"
+preset = "iphone-duo"
+appearance = "light"
+locale = "en_US"
+postures = ["0", "90", "180"]
+"""
+_MAC = """\
+[nodes.local-mac]
+backend = "mac-native"
+labels = ["apple-silicon", "signing"]
+enabled = true
+
+"""
+
+
 def render_default_simbox_toml(
-    project_name: str = "my-apple-app",
-    *,
-    include_mac_node: bool = True,
-    include_duo: bool = True,
+    project_name: str = "my-apple-app", *, include_mac_node: bool = True, include_duo: bool = True
 ) -> str:
-    """Render a clean, commented ``simbox.toml`` starter template that round-trips cleanly."""
+    """Render a commented starter ``simbox.toml``."""
     with _hint(_NAME_HINT.format("project_name")):
-        clean_name = validate_fabric_slug(project_name, "project_name")
+        validate_fabric_slug(project_name, "project_name")
     _bool(include_mac_node, "include_mac_node")
     _bool(include_duo, "include_duo")
-
-    apple_steps = ", ".join(json.dumps(step.value) for step in DEFAULT_APPLE_HARDWARE_STEPS)
-    lines: list[str] = [
-        "# Simbox Open Execution Fabric project specification",
-        f"schema_version = {SUPPORTED_SCHEMA_VERSION}",
-        "",
-        "[project]",
-        f"name = {json.dumps(clean_name)}",
-        "",
-        "# Hardware-provenance compliance policy.",
-        "# Signing, archiving, release, KMP linking, and Xcode asset compilation",
-        "# always require genuine Apple hardware. Add other steps below.",
-        "[policy]",
-        'default_rule = "any"',
-        f"require_apple_hardware_for = [{apple_steps}]",
-        "allow_linux_emulation = true",
-        "allow_linux_kvm = true",
-        "require_provenance_audit = true",
-        "",
-        "# Declarative target devices",
-        "[devices.iphone18]",
-        'platform = "ios"',
-        'preset = "iphone-18-pro"',
-        'appearance = "dark"',
-        'locale = "en_US"',
-        'permissions = ["camera", "notifications"]',
-    ]
-
-    if include_duo:
-        lines.extend(
-            [
-                "",
-                "# Foldable dual-screen device target with posture angles (degrees)",
-                "[devices.duo]",
-                'platform = "ios"',
-                'preset = "iphone-duo"',
-                'appearance = "light"',
-                'locale = "en_US"',
-                'postures = ["0", "90", "180"]',
-            ]
-        )
-
-    lines.extend(
-        [
-            "",
-            "# Declared execution fabric nodes.",
-            "# [nodes.*] entries are declared targets only; they remain offline until",
-            "# probed locally or joined via a live worker before routing or executing.",
-        ]
+    return _TEMPLATE.format(
+        version=SUPPORTED_SCHEMA_VERSION,
+        name=json.dumps(project_name),
+        apple_steps=", ".join(json.dumps(step.value) for step in DEFAULT_APPLE_HARDWARE_STEPS),
+        duo=_DUO if include_duo else "",
+        mac=_MAC if include_mac_node else "",
+        matrix='devices = ["iphone18", "duo"]\npostures = ["0", "90", "180"]'
+        if include_duo
+        else 'devices = ["iphone18"]\npostures = ["default"]',
     )
-    if include_mac_node:
-        lines.extend(
-            [
-                "[nodes.local-mac]",
-                'backend = "mac-native"',
-                'labels = ["apple-silicon", "signing"]',
-                "enabled = true",
-                "",
-            ]
-        )
-
-    lines.extend(
-        [
-            "[nodes.local-linux]",
-            'backend = "linux-x86sim"',
-            'labels = ["linux", "fast-loop"]',
-            "enabled = true",
-            "",
-            "# Visual and performance regression sweep matrix",
-            "[sweeps.pr-visual]",
-        ]
-    )
-    if include_duo:
-        lines.extend(
-            [
-                'devices = ["iphone18", "duo"]',
-                'postures = ["0", "90", "180"]',
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                'devices = ["iphone18"]',
-                'postures = ["default"]',
-            ]
-        )
-    lines.extend(
-        [
-            'appearances = ["light", "dark"]',
-            'dynamic_types = ["L", "AX3"]',
-            'locales = ["en_US", "ar_SA"]',
-            "max_diff_ratio = 0.01",
-            "launch_budget_ms = 2500",
-            "memory_budget_mb = 512",
-            "",
-            "# Validate this project and count planned sweep cases offline.",
-            "# Use simbox verify with an app and two live nodes for actual comparison.",
-            "[workflows.verify-pr]",
-            'kind = "preflight"',
-            "",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def init_project_spec(
@@ -639,92 +609,46 @@ def init_project_spec(
     include_mac_node: bool = True,
     include_duo: bool = True,
 ) -> Path:
-    """Atomically scaffold a starter ``simbox.toml`` at ``target_path``."""
-    validated_target = _clean_path(target_path, "target_path")
+    """Atomically write a starter ``simbox.toml``; replace an existing file only with ``force``."""
+    target = _clean_path(target_path, "target_path")
     _bool(force, "force")
-
     content = render_default_simbox_toml(
-        project_name=project_name,
-        include_mac_node=include_mac_node,
-        include_duo=include_duo,
+        project_name, include_mac_node=include_mac_node, include_duo=include_duo
     )
-
-    try:
-        exists = os.path.lexists(validated_target)
-    except (OSError, ValueError) as exc:
-        raise FabricError(
-            f"Failed to inspect target path {validated_target}: {exc}",
-            hint="Verify parent directory permissions and path validity.",
-        ) from exc
-
-    if exists and not force:
-        raise FabricError(
-            f"Spec file already exists at {validated_target}",
-            hint="Pass force=True (or --force) to overwrite the existing file.",
-        )
-
-    try:
-        is_symlink = validated_target.is_symlink()
-        if validated_target.is_dir() and not is_symlink:
+    exists_error = FabricError(
+        f"Spec file already exists at {target}",
+        hint="Pass force=True (or --force) to overwrite the existing file.",
+    )
+    hint = "Verify directory permissions and path validity."
+    with _wrap(f"Failed to inspect target path {target}", hint, OSError):
+        if os.path.lexists(target) and not force:
+            raise exists_error
+        symlink = target.is_symlink()
+        if target.is_dir() and not symlink:
             raise FabricError(
-                f"Target path is a directory: {validated_target}",
-                hint=f"Pass a file path such as {validated_target / DEFAULT_SPEC_FILENAME}.",
+                f"Target path is a directory: {target}",
+                hint=f"Pass a file path such as {target / DEFAULT_SPEC_FILENAME}.",
             )
-    except OSError as exc:
-        raise FabricError(
-            f"Failed to inspect target path {validated_target}: {exc}",
-            hint="Verify directory permissions and path validity.",
-        ) from exc
 
-    if force:
-        try:
-            atomic_write_text(validated_target, content, mode=0o644 if is_symlink else None)
-        except OSError as exc:
-            raise FabricError(
-                f"Failed to write {validated_target}: {exc}",
-                hint="Check directory permissions and available disk space.",
-            ) from exc
-    else:
-        tmp_path: Path | None = None
-        linked = False
-        try:
-            validated_target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=validated_target.parent,
-                prefix=".simbox-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                tmp_path = Path(handle.name)
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
+    hint = "Check directory permissions and available disk space."
+    with _wrap(f"Failed to write {target}", hint, OSError):
+        if force:
+            atomic_write_text(target, content, mode=0o644 if symlink else None)
+        else:
+            staged = target.parent / f".simbox-{secrets.token_hex(8)}.tmp"
             try:
-                os.link(tmp_path, validated_target)
-            except FileExistsError as exc:
-                raise FabricError(
-                    f"Spec file already exists at {validated_target}",
-                    hint="Pass force=True (or --force) to overwrite the existing file.",
-                ) from exc
-            linked = True
-        except OSError as exc:
-            raise FabricError(
-                f"Failed to write {validated_target}: {exc}",
-                hint="Check directory permissions and available disk space.",
-            ) from exc
-        finally:
-            if tmp_path is not None:
+                atomic_write_text(staged, content, mode=0o600)
+                try:
+                    os.link(staged, target)  # refuses to replace an existing file
+                except FileExistsError as exc:
+                    raise exists_error from exc
+            finally:
                 with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-        if linked:
-            fsync_dir(validated_target.parent)
-
-    try:
-        return validated_target.resolve()
-    except OSError:
-        return validated_target
+                    staged.unlink()
+            fsync_dir(target.parent)
+    with contextlib.suppress(OSError):
+        return target.resolve()
+    return target
 
 
 __all__ = [
