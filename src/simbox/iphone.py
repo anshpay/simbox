@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from simbox._png import MAX_PNG_FILE_BYTES, validate_png_file_with_identity
 from simbox.core.fs import (
@@ -1470,15 +1470,22 @@ class IphoneBridge:
     def __init__(self, ssh: GuestSshClient) -> None:
         self.ssh = ssh
 
+    def _probe(self, command: str, timeout: float) -> str:
+        return self.ssh.run(
+            _wrap_guest_timeout(command, timeout),
+            timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            retry_on_stale_mux=True,
+        ).stdout
+
+    def _run_guest(self, command: str, timeout: float) -> str:
+        return self.ssh.run(
+            _wrap_guest_timeout(command, timeout), timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS
+        ).stdout
+
     def check_environment(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_ENV_PROBE_CMD, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_guest_environment(proc.stdout)
+        timeout = _validate_timeout_float(timeout, "timeout")
+        return parse_guest_environment(self._probe(_ENV_PROBE_CMD, timeout))
 
     def probe_environment_and_devices(
         self,
@@ -1486,23 +1493,21 @@ class IphoneBridge:
         timeout: float = _SIMCTL_LIST_TIMEOUT,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_guest_environment_and_devices(proc.stdout)
+        timeout = _validate_timeout_float(timeout, "timeout")
+        return parse_guest_environment_and_devices(self._probe(_ENV_AND_DEVICES_PROBE_CMD, timeout))
 
     def list_devices(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(_simctl_cmd("list devices --json"), clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
+        timeout = _validate_timeout_float(timeout, "timeout")
+        return parse_simctl_devices(self._probe(_simctl_cmd("list devices --json"), timeout))
+
+    def _lookup_udid(self, target: str, timeout: float) -> str:
+        devices = (
+            self.list_devices()
+            if timeout == _SIMCTL_LIST_TIMEOUT
+            else self.list_devices(timeout=timeout)
         )
-        return parse_simctl_devices(proc.stdout)
+        return validate_udid(resolve_simulator_device(devices, target).udid)
 
     def _resolve_target(
         self,
@@ -1516,57 +1521,36 @@ class IphoneBridge:
         if _UUID_RE.match(target) or (target == "booted" and not resolve_booted):
             return validate_udid(target)
 
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        devices = (
-            self.list_devices()
-            if clean_timeout == _SIMCTL_LIST_TIMEOUT
-            else self.list_devices(timeout=clean_timeout)
-        )
-        resolved = resolve_simulator_device(devices, target)
-        return validate_udid(resolved.udid)
+        lookup = _validate_timeout_float(max(_SIMCTL_LIST_TIMEOUT, timeout), "timeout")
+        return self._lookup_udid(target, lookup)
 
     def boot(self, target: str, *, timeout: float = 180.0) -> str:
         """Boot an iOS Simulator by UDID, exact name, or friendly device alias."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"boot {shlex.quote(udid)}")
+        return self._change_state(target, timeout, boot=True)
+
+    def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
+        """Shut down an iOS Simulator by UDID, 'booted', name, or friendly alias."""
+        return self._change_state(target, timeout, boot=False)
+
+    def _change_state(self, target: str, timeout: float, *, boot: bool) -> str:
+        timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=timeout)
+        action, state = ("boot", "booted") if boot else ("shutdown", "shutdown")
+        cmd = _simctl_cmd(f"{action} {shlex.quote(udid)}")
         try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Booted simulator {udid}"
+            output = self._run_guest(cmd, timeout).strip()
+            return output or f"{'Booted' if boot else 'Shut down'} simulator {udid}"
         except SshError as exc:
-            if "current state: booted" in exc.message.lower():
-                return f"Simulator {udid} is already booted"
+            if f"current state: {state}" in exc.message.lower():
+                return f"Simulator {udid} is already {'booted' if boot else 'shut down'}"
             raise
 
     def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return proc.stdout.strip() or f"Simulator {udid} boot completed"
-
-    def shutdown(self, target: str, *, timeout: float = 60.0) -> str:
-        """Shut down an iOS Simulator by UDID, 'booted', name, or friendly alias."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        raw_cmd = _simctl_cmd(f"shutdown {shlex.quote(udid)}")
-        try:
-            proc = self.ssh.run(
-                _wrap_guest_timeout(raw_cmd, clean_timeout),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Shut down simulator {udid}"
-        except SshError as exc:
-            if "current state: shutdown" in exc.message.lower():
-                return f"Simulator {udid} is already shut down"
-            raise
+        timeout = _validate_timeout_float(timeout, "timeout")
+        udid = self._resolve_target(target, timeout=timeout)
+        cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
+        return self._run_guest(cmd, timeout).strip() or f"Simulator {udid} boot completed"
 
     def unwedge_launchers(
         self,
@@ -1589,7 +1573,7 @@ class IphoneBridge:
             raise IphoneBridgeError(f"include_daemons must be a boolean, got {include_daemons!r}")
         udid = self._resolve_target(
             target,
-            timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout),
+            timeout=clean_timeout,
             resolve_booted=True,
         )
         raw_cmd = _build_unwedge_shell_script(
@@ -1598,11 +1582,7 @@ class IphoneBridge:
             include_daemons=include_daemons,
             udid=udid,
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return parse_unwedge_output(proc.stdout, udid)
+        return parse_unwedge_output(self._run_guest(raw_cmd, clean_timeout), udid)
 
     def install_app(
         self,
@@ -1642,7 +1622,7 @@ class IphoneBridge:
 
         snapshot = _validate_app_bundle_tree(app_path)
 
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"  # noqa: S108  # remote macOS guest staging dir created with umask 077
         remote_bundle = f"{remote_tmp}/app.app"
         q_tmp = shlex.quote(remote_tmp)
@@ -1691,41 +1671,20 @@ class IphoneBridge:
             raise
 
     def _resolve_action_target(
-        self,
-        target: str,
-        *,
-        timeout: float,
-        auto_unwedge: bool,
+        self, target: str, timeout: float, auto_unwedge: bool
     ) -> tuple[str, bool]:
-        """Resolve an action target, degrading gracefully on discovery failures for 'booted'."""
-        if target == "booted" and auto_unwedge:
-            lookup_timeout = min(_SIMCTL_LIST_TIMEOUT, timeout)
-            try:
-                devices = (
-                    self.list_devices()
-                    if lookup_timeout == _SIMCTL_LIST_TIMEOUT
-                    else self.list_devices(timeout=lookup_timeout)
-                )
-                resolved = resolve_simulator_device(devices, "booted")
-                return validate_udid(resolved.udid), True
-            except IphoneBridgeError as exc:
-                if "multiple booted" in exc.message.lower():
-                    raise
-                logger.warning(
-                    "Skipping auto-unwedge for 'booted': device discovery unavailable (%s)",
-                    exc.message,
-                )
-                return "booted", False
-            except SshError as exc:
-                logger.warning(
-                    "Skipping auto-unwedge for 'booted': device discovery failed (%s)",
-                    exc.message,
-                )
-                return "booted", False
-        return (
-            self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, timeout)),
-            auto_unwedge,
-        )
+        if target != "booted" or not auto_unwedge:
+            return self._resolve_target(target, timeout=timeout), auto_unwedge
+        try:
+            return self._lookup_udid("booted", min(_SIMCTL_LIST_TIMEOUT, timeout)), True
+        except (IphoneBridgeError, SshError) as exc:
+            if isinstance(exc, IphoneBridgeError) and "multiple booted" in exc.message.lower():
+                raise
+            reason = "unavailable" if isinstance(exc, IphoneBridgeError) else "failed"
+            logger.warning(
+                "Skipping auto-unwedge for 'booted': device discovery %s (%s)", reason, exc.message
+            )
+            return "booted", False
 
     def launch_app(
         self,
@@ -1737,77 +1696,7 @@ class IphoneBridge:
         auto_unwedge: bool = True,
     ) -> str:
         """Launch an installed app by bundle ID inside the target simulator."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        if not isinstance(auto_unwedge, bool):
-            raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        clean_bundle = validate_bundle_id(bundle_id)
-        for arg in args:
-            if not isinstance(arg, str) or "\x00" in arg:
-                raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
-        udid, effective_unwedge = self._resolve_action_target(
-            target,
-            timeout=clean_timeout,
-            auto_unwedge=auto_unwedge,
-        )
-        simctl_args = " ".join(
-            [
-                "launch",
-                shlex.quote(udid),
-                shlex.quote(clean_bundle),
-                *(shlex.quote(arg) for arg in args),
-            ]
-        )
-        launch_cmd = _simctl_cmd(simctl_args)
-        wrapped_launch = _wrap_guest_timeout(launch_cmd, clean_timeout)
-        if effective_unwedge:
-            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
-            pre_unwedge = _build_unwedge_shell_script(
-                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
-                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
-                include_daemons=False,
-                udid=udid,
-            )
-            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
-            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_launch}"
-            host_timeout = min(
-                _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout
-                + pre_budget
-                + _GUEST_TIMEOUT_GRACE_SECONDS
-                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
-            )
-        else:
-            remote_cmd = wrapped_launch
-            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
-
-        try:
-            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
-            return proc.stdout.strip()
-        except SshError as exc:
-            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
-                raise
-            try:
-                recovered = self.unwedge_launchers(
-                    udid,
-                    min_age_seconds=10,
-                    include_daemons=True,
-                    timeout=min(30.0, clean_timeout),
-                )
-            except (SshError, IphoneBridgeError):
-                raise exc from None
-            if not recovered.killed_pids:
-                raise
-            logger.info(
-                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying launch of %s",
-                len(recovered.killed_pids),
-                udid,
-                clean_bundle,
-            )
-            proc = self.ssh.run(
-                wrapped_launch,
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip()
+        return self._action("launch", target, bundle_id, args, timeout, auto_unwedge)
 
     def open_url(
         self,
@@ -1818,84 +1707,86 @@ class IphoneBridge:
         auto_unwedge: bool = True,
     ) -> str:
         """Open an HTTP/HTTPS/Expo/custom-scheme URL in the target simulator."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        return self._action("openurl", target, url, (), timeout, auto_unwedge)
+
+    def _action(
+        self,
+        verb: Literal["launch", "openurl"],
+        target: str,
+        value: str,
+        args: Sequence[str],
+        timeout: float,
+        auto_unwedge: bool,
+    ) -> str:
+        timeout = _validate_timeout_float(timeout, "timeout")
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
-        clean_url = validate_open_url(url)
-        udid, effective_unwedge = self._resolve_action_target(
-            target,
-            timeout=clean_timeout,
-            auto_unwedge=auto_unwedge,
-        )
-        open_cmd = _simctl_cmd(f"openurl {shlex.quote(udid)} {shlex.quote(clean_url)}")
-        wrapped_open = _wrap_guest_timeout(open_cmd, clean_timeout)
-        if effective_unwedge:
-            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, clean_timeout))
-            pre_unwedge = _build_unwedge_shell_script(
-                min_age_seconds=_DEFAULT_UNWEDGE_MIN_AGE_SECONDS,
-                max_rss_kb=_DEFAULT_UNWEDGE_MAX_RSS_KB,
-                include_daemons=False,
-                udid=udid,
-            )
-            wrapped_pre = _wrap_guest_timeout(pre_unwedge, pre_budget)
-            remote_cmd = f"( {wrapped_pre} ) >/dev/null 2>&1 || true; {wrapped_open}"
+        if verb == "launch":
+            value = validate_bundle_id(value)
+            for arg in args:
+                if not isinstance(arg, str) or "\x00" in arg:
+                    raise IphoneBridgeError(f"Invalid launch argument: {arg!r}")
+        else:
+            value = validate_open_url(value)
+        udid, unwedge = self._resolve_action_target(target, timeout, auto_unwedge)
+        command = _simctl_cmd(shlex.join([verb, udid, value, *args]))
+        wrapped = _wrap_guest_timeout(command, timeout)
+        action_timeout = timeout + _GUEST_TIMEOUT_GRACE_SECONDS
+        remote_cmd, host_timeout = wrapped, action_timeout
+        if unwedge:
+            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, timeout))
+            pre = _wrap_guest_timeout(_build_unwedge_shell_script(udid=udid), pre_budget)
+            remote_cmd = f"( {pre} ) >/dev/null 2>&1 || true; {wrapped}"
             host_timeout = min(
                 _MAX_HOST_SSH_TIMEOUT_SECS,
-                clean_timeout
+                timeout
                 + pre_budget
                 + _GUEST_TIMEOUT_GRACE_SECONDS
                 + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
             )
-        else:
-            remote_cmd = wrapped_open
-            host_timeout = clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS
 
         try:
-            proc = self.ssh.run(remote_cmd, timeout=host_timeout)
-            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+            output = self.ssh.run(remote_cmd, timeout=host_timeout).stdout.strip()
         except SshError as exc:
-            if not (effective_unwedge and _is_guest_timeout_error(exc.message)):
+            if not (unwedge and _is_guest_timeout_error(exc.message)):
                 raise
             try:
                 recovered = self.unwedge_launchers(
                     udid,
                     min_age_seconds=10,
                     include_daemons=True,
-                    timeout=min(30.0, clean_timeout),
+                    timeout=min(30.0, timeout),
                 )
             except (SshError, IphoneBridgeError):
                 raise exc from None
             if not recovered.killed_pids:
                 raise
             logger.info(
-                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying openurl",
+                "Cleared %d wedged xpcproxy_sim launcher(s) on %s; retrying %s",
                 len(recovered.killed_pids),
                 udid,
+                f"launch of {value}" if verb == "launch" else verb,
             )
-            proc = self.ssh.run(
-                wrapped_open,
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            )
-            return proc.stdout.strip() or f"Opened {clean_url} on {udid}"
+            output = self.ssh.run(wrapped, timeout=action_timeout).stdout.strip()
+        return output if verb == "launch" else output or f"Opened {value} on {udid}"
 
     def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
         """Enumerate connected screens for a simulator via `simctl io <udid> enumerate`."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         raw_cmd = _simctl_cmd(f"io {shlex.quote(udid)} enumerate")
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-            retry_on_stale_mux=True,
-        )
-        return parse_simctl_io_displays(proc.stdout)
+        return parse_simctl_io_displays(self._probe(raw_cmd, clean_timeout))
+
+    def _screens(self, udid: str, timeout: float) -> list[SimulatorDisplay]:
+        if timeout == 60.0:
+            return self.list_displays(udid)
+        return self.list_displays(udid, timeout=timeout)
 
     def _resolve_display_selector(
         self,
         udid: str,
         display: str,
         *,
-        displays: Sequence[SimulatorDisplay] | None = None,
         timeout: float = 60.0,
     ) -> str:
         clean_display = validate_display_selector(display)
@@ -1907,12 +1798,7 @@ class IphoneBridge:
             )
         if lowered in {"cover", "inner"}:
             clean_timeout = _validate_timeout_float(timeout, "timeout")
-            if displays is not None:
-                screen_list = list(displays)
-            elif clean_timeout == 60.0:
-                screen_list = self.list_displays(udid)
-            else:
-                screen_list = self.list_displays(udid, timeout=clean_timeout)
+            screen_list = self._screens(udid, clean_timeout)
             matched = next((d for d in screen_list if d.role == lowered), None)
             if matched is None:
                 integrated = [d for d in screen_list if d.screen_type.lower() == "integrated"]
@@ -1936,18 +1822,17 @@ class IphoneBridge:
         if not isinstance(power, bool):
             raise IphoneBridgeError(f"power must be a boolean, got {power!r}")
         clean_timeout = _validate_timeout_float(timeout, "timeout")
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         resolved_display = self._resolve_display_selector(udid, display, timeout=clean_timeout)
         power_arg = "on" if power else "off"
         raw_cmd = _simctl_cmd(
             f"io {shlex.quote(udid)} screenConfig "
             f"--display={shlex.quote(resolved_display)} power {power_arg}"
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+        return (
+            self._run_guest(raw_cmd, clean_timeout).strip()
+            or f"Set display {resolved_display} power {power_arg} on {udid}"
         )
-        return proc.stdout.strip() or f"Set display {resolved_display} power {power_arg} on {udid}"
 
     def set_posture(
         self,
@@ -1974,14 +1859,10 @@ class IphoneBridge:
         clean_settle = _validate_posture_settle(settle_seconds)
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         clean_posture = posture.lower()
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         if wait_booted:
             self.wait_booted(udid, timeout=clean_timeout)
-        displays = (
-            self.list_displays(udid)
-            if clean_timeout == 60.0
-            else self.list_displays(udid, timeout=clean_timeout)
-        )
+        displays = self._screens(udid, clean_timeout)
         cover = next((d for d in displays if d.role == "cover"), None)
         inner = next((d for d in displays if d.role == "inner"), None)
         if cover is None or inner is None:
@@ -2141,7 +2022,7 @@ class IphoneBridge:
         )
         if display is not None:
             validate_display_selector(display)
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+        udid = self._resolve_target(target, timeout=clean_timeout)
         resolved_display = (
             self._resolve_display_selector(udid, display, timeout=clean_timeout)
             if display is not None
@@ -2169,11 +2050,7 @@ class IphoneBridge:
                     raise
                 fallback_display: str | None = None
                 try:
-                    displays = (
-                        self.list_displays(udid)
-                        if clean_timeout == 60.0
-                        else self.list_displays(udid, timeout=clean_timeout)
-                    )
+                    displays = self._screens(udid, clean_timeout)
                 except (SshError, IphoneBridgeError):
                     displays = []
                 cover = next((d for d in displays if d.role == "cover"), None)
@@ -2227,12 +2104,8 @@ class IphoneBridge:
         if not stem or stem in {".", ".."} or "/" in stem or "\\" in stem:
             raise IphoneBridgeError(f"Invalid screenshot output filename: {base_dest.name!r}")
 
-        udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
-        displays = (
-            self.list_displays(udid)
-            if clean_timeout == 60.0
-            else self.list_displays(udid, timeout=clean_timeout)
-        )
+        udid = self._resolve_target(target, timeout=clean_timeout)
+        displays = self._screens(udid, clean_timeout)
         integrated = [d for d in displays if d.screen_type.lower() == "integrated"]
         if not integrated:
             raise IphoneBridgeError(
@@ -2280,7 +2153,7 @@ class IphoneBridge:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid: str | None = None
         if target is not None:
-            udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
+            udid = self._resolve_target(target, timeout=clean_timeout)
 
         udid_args = (
             f" --args -CurrentDeviceUDID {shlex.quote(udid)}"
@@ -2321,11 +2194,7 @@ class IphoneBridge:
             "fi; "
             "printf 'Opened %s\\n' \"$APP\""
         )
-        proc = self.ssh.run(
-            _wrap_guest_timeout(raw_cmd, clean_timeout),
-            timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
-        )
-        return proc.stdout.strip() or "Opened simulator UI"
+        return self._run_guest(raw_cmd, clean_timeout).strip() or "Opened simulator UI"
 
     def run_guest_script(
         self,
