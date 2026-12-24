@@ -12,7 +12,7 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any
 
 from simbox import __version__
 from simbox.core.fs import read_bounded_regular_bytes
@@ -21,6 +21,8 @@ from simbox.errors import EngineInstallError
 if TYPE_CHECKING:
     import socket
     import urllib.request
+
+    from _typeshed import SupportsWrite
 
 USER_AGENT = f"simbox/{__version__}"
 ALLOWED_API_HOSTS = frozenset({"api.github.com"})
@@ -334,7 +336,7 @@ def read_bounded_stream(
     max_bytes: int,
     deadline: float,
     url: str,
-    sink: BinaryIO | None = None,
+    sink: SupportsWrite[bytes] | None = None,
     sock: Any = None,
     progress: Callable[[int, int | None], None] | None = None,
     initial_bytes: int = 0,

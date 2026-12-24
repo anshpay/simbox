@@ -42,7 +42,6 @@ crates/simbox-world/tests/qemu_rr.rs sleep 2161ae629b d513220f8c d513220f8c d513
 src/simbox/_png.py suppression da3e3584bc
 src/simbox/cli/iphone.py missing-timeout de681c3c3f
 src/simbox/config.py suppression ade8871bf2
-src/simbox/deploy/onboarding.py suppression 193d9cf143
 src/simbox/deploy/onboarding.py unused-definition refresh_capabilities
 src/simbox/engine/prebuilt.py unused-definition select_linux_x86_64_release
 src/simbox/engine/source_build.py suppression a133d698ef

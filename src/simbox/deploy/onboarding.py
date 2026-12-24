@@ -325,7 +325,7 @@ def _download_time_left(deadline: float, stop_event: threading.Event | None) -> 
 
 
 class _DiskGuardedSink:
-    """BinaryIO wrapper enforcing disk-space headroom and shutdown cancellation on streams."""
+    """Writer enforcing disk-space headroom and shutdown cancellation on streams."""
 
     def __init__(
         self, inner: BinaryIO, directory: Path, stop_event: threading.Event | None
@@ -349,9 +349,6 @@ class _DiskGuardedSink:
                     f"(< {_MIN_HEADROOM_BYTES // (1024**2)} MiB headroom remaining)"
                 )
         return n
-
-    def flush(self) -> None:
-        self._inner.flush()
 
 
 def _connect_pinned(
@@ -452,7 +449,7 @@ def _save_archive(
                 max_bytes=max_bytes,
                 deadline=deadline,
                 url=f"https://{hostname}{url_path}",
-                sink=guarded,  # type: ignore[arg-type]
+                sink=guarded,
             )
             if guarded.written <= 0:
                 raise HostCheckError(f"Downloaded BYO archive from {hostname!r} is empty")
