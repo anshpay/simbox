@@ -36,7 +36,6 @@ from simbox.fabric.models import (
     is_apple_hardware_provenance,
     validate_android_serials,
     validate_fabric_slug,
-    validate_tart_identity,
 )
 from simbox.fabric.protocol import (
     is_uuid_identifier,
@@ -882,11 +881,7 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             raise FabricError(f"Invalid params for 'boot_device': {sorted(keys)}")
         dev = validate_driver_device_name(raw_params["device_name"])
         preset_raw = raw_params.get("preset")
-        preset = (
-            validate_driver_preset(preset_raw, allow_oci_ref=True)
-            if preset_raw is not None
-            else None
-        )
+        preset = validate_driver_preset(preset_raw) if preset_raw is not None else None
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
         out_boot: dict[str, Any] = {"device_name": dev, "preset": preset, "dry_run": dry_run}
         expected_uuid_raw = raw_params.get("expected_uuid")
@@ -912,7 +907,6 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             "by_uuid",
             "allow_ambiguous_cli",
             "expected_serials",
-            "expected_tart_identity",
         }
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
@@ -931,10 +925,6 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             if serials is None or len(serials) > 64:
                 raise FabricError("expected_serials must contain at most 64 ADB serials")
             out_stop["expected_serials"] = sorted(serials)
-        if "expected_tart_identity" in raw_params:
-            out_stop["expected_tart_identity"] = validate_tart_identity(
-                raw_params["expected_tart_identity"]
-            )
         return out_stop
 
     if op == "launch_app":

@@ -613,7 +613,7 @@ def register_fabric_parsers(
         "--backend",
         required=True,
         metavar="BACKEND",
-        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).",
+        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android).",
     )
     pool_warm.add_argument(
         "--preset",
@@ -643,19 +643,19 @@ def register_fabric_parsers(
     pool_cool = pool_sub.add_parser(
         "cool",
         parents=[json_parent],
-        help="Cool (freeze/standby/suspend/Quick Boot stop) an unleased warm pool slot.",
+        help="Cool (freeze/standby/Quick Boot stop) an unleased warm pool slot.",
     )
     pool_cool.add_argument("device", help="Device or VM name.")
     pool_cool.add_argument(
         "--backend",
         required=True,
         metavar="BACKEND",
-        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).",
+        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android).",
     )
     pool_cool.add_argument(
         "--allow-stop",
         action="store_true",
-        help="Allow shutting down mac-native or non-suspendable mac-tart-vm slots.",
+        help="Allow shutting down mac-native slots.",
     )
     pool_cool.add_argument(
         "--dry-run",
@@ -742,7 +742,7 @@ def register_fabric_parsers(
     pool_release.add_argument(
         "--allow-stop",
         action="store_true",
-        help="Allow shutting down mac-native or mac-tart-vm when used with --cool-after.",
+        help="Allow shutting down mac-native when used with --cool-after.",
     )
 
     pool_reconcile = pool_sub.add_parser(

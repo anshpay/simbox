@@ -12,7 +12,6 @@ pub enum BackendKind {
     LinuxX86Sim,
     LinuxKvmVm,
     MacNative,
-    MacTartVm,
     PhysicalIos,
     Android,
     ExternalInterop,
@@ -36,7 +35,7 @@ impl BackendKind {
         match self {
             Self::LinuxX86Sim => LinuxEmulated,
             Self::LinuxKvmVm => LinuxKvm,
-            Self::MacNative | Self::MacTartVm => AppleHardware,
+            Self::MacNative => AppleHardware,
             Self::PhysicalIos => PhysicalDevice,
             Self::Android => AndroidHost,
             Self::ExternalInterop => ExternalProvider,
@@ -146,7 +145,7 @@ mod proofs {
         use StepKind::*;
         let restricted = extra || matches!(step, Sign | Archive | Release | KmpLink | XcodeAsset);
         let permitted = match (node.backend, node.provenance) {
-            (MacNative | MacTartVm, AppleHardware) | (PhysicalIos, PhysicalDevice) => true,
+            (MacNative, AppleHardware) | (PhysicalIos, PhysicalDevice) => true,
             (LinuxX86Sim, LinuxEmulated)
             | (LinuxKvmVm, LinuxKvm)
             | (Android, AndroidHost)

@@ -192,12 +192,11 @@ const STEPS: [StepKind; 13] = {
     ]
 };
 
-const BINDINGS: [(BackendKind, HardwareProvenance); 7] = {
+const BINDINGS: [(BackendKind, HardwareProvenance); 6] = {
     use BackendKind::*;
     use HardwareProvenance::*;
     [
         (MacNative, AppleHardware),
-        (MacTartVm, AppleHardware),
         (PhysicalIos, PhysicalDevice),
         (LinuxKvmVm, LinuxKvm),
         (LinuxX86Sim, LinuxEmulated),

@@ -21,7 +21,6 @@ STOP_BACKENDS = (
     *MOBILE,
     BackendKind.LINUX_X86SIM,
     BackendKind.LINUX_KVM_VM,
-    BackendKind.MAC_TART_VM,
     BackendKind.EXTERNAL_INTEROP,
 )
 

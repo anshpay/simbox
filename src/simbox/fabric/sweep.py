@@ -81,7 +81,7 @@ from simbox.fabric.protocol import (
     validate_ui_locale,
     validate_ui_posture,
 )
-from simbox.fabric.router import PolicyRouter, parse_runtime_token
+from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
@@ -120,7 +120,6 @@ VALID_SWEEP_AXES: frozenset[str] = frozenset({"posture", "appearance", "dynamic_
 _STRICT_SWEEP_BACKENDS: frozenset[BackendKind] = frozenset(
     {
         BackendKind.PHYSICAL_IOS,
-        BackendKind.MAC_TART_VM,
         BackendKind.ANDROID,
     }
 )
@@ -234,10 +233,7 @@ class SweepCell:
                 "SweepCell.preferred_backend must be BackendKind or None, "
                 f"got {type(self.preferred_backend).__name__}"
             )
-        clean_preset = validate_driver_preset(
-            self.preset,
-            allow_oci_ref=self.preferred_backend is BackendKind.MAC_TART_VM,
-        )
+        clean_preset = validate_driver_preset(self.preset)
         clean_posture = validate_ui_posture(self.posture)
         if clean_posture == "both":
             raise FabricError(
@@ -313,7 +309,6 @@ class SweepPlan:
     always_write_trace: bool = False
     spec_toml_text: str | None = None
     timeout_seconds: float = DEFAULT_SWEEP_TIMEOUT_SECONDS
-    preset_backend: BackendKind | None = field(default=None, kw_only=True)
     include_report_images: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -331,23 +326,8 @@ class SweepPlan:
         )
         clean_devices = _dedupe_tuple(tuple(validate_driver_device_name(d) for d in self.devices))
         clean_plat = validate_fabric_slug(self.platform, "SweepPlan.platform")
-        clean_preset_backend: BackendKind | None = None
-        if self.preset_backend is not None:
-            if not isinstance(self.preset_backend, BackendKind):
-                raise FabricError(
-                    "SweepPlan.preset_backend must be a BackendKind or None, "
-                    f"got {type(self.preset_backend).__name__}"
-                )
-            clean_preset_backend = self.preset_backend
-        allow_plan_oci_preset = clean_preset_backend is BackendKind.MAC_TART_VM or (
-            bool(self.preferred_backends)
-            and all(b is BackendKind.MAC_TART_VM for b in self.preferred_backends)
-        )
         fallback = "default" if clean_plat == "android" else "iphone-18-pro"
-        clean_preset = validate_driver_preset(
-            self.preset if self.preset is not None else fallback,
-            allow_oci_ref=allow_plan_oci_preset,
-        )
+        clean_preset = validate_driver_preset(self.preset if self.preset is not None else fallback)
         clean_runtime: str | None = None
         if self.runtime is not None:
             if (
@@ -544,7 +524,6 @@ class SweepPlan:
         object.__setattr__(self, "min_touch_target_pt", clean_touch_min)
         object.__setattr__(self, "settle_seconds", clean_settle)
         object.__setattr__(self, "target_node_id", clean_target)
-        object.__setattr__(self, "preset_backend", clean_preset_backend)
         object.__setattr__(self, "required_labels", clean_labels)
         object.__setattr__(self, "timeout_seconds", clean_timeout)
 
@@ -881,9 +860,6 @@ def sweep_plan_from_spec(
         dry_run=dry_run,
         target_node_id=target_node_id,
         preferred_backends=preferred_backends,
-        preset_backend=(
-            first_dev.backend if default_preset is None and first_dev is not None else None
-        ),
         required_labels=required_labels,
         trace_out=trace_out,
         always_write_trace=always_write_trace,
@@ -961,22 +937,7 @@ def expand_sweep_matrix(
             runtime = dspec.runtime
         else:
             runtime = plan.runtime
-        tart_only_plan = bool(plan.preferred_backends) and all(
-            b is BackendKind.MAC_TART_VM for b in plan.preferred_backends
-        )
-        preset_is_oci_source = isinstance(preset, str) and "/" in preset
-        preferred_backend = (
-            dspec.backend
-            if dspec is not None
-            else (
-                BackendKind.MAC_TART_VM
-                if (
-                    plan.preset_backend is BackendKind.MAC_TART_VM
-                    or (tart_only_plan and preset_is_oci_source)
-                )
-                else None
-            )
-        )
+        preferred_backend = dspec.backend if dspec is not None else None
         for posture in postures:
             for appearance in appearances:
                 for dynamic_type in dynamic_types:
@@ -2656,19 +2617,10 @@ def run_visual_sweep(
                     f"Target node {plan.target_node_id!r} not found in discovered fabric nodes",
                     hint="Inspect nodes with 'simbox fabric nodes' or 'simbox mesh nodes'.",
                 )
-        req_rt_parsed = parse_runtime_token(cell.runtime) if cell.runtime is not None else None
         req = RouteRequirements(
             step=StepKind.SWEEP,
             platform=cell.platform,
             runtime=cell.runtime,
-            source_preset=(
-                cell.preset
-                if (
-                    cell.preferred_backend is BackendKind.MAC_TART_VM
-                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
-                )
-                else None
-            ),
             preferred_backends=preferred,
             required_backends=(
                 (cell.preferred_backend,)
@@ -2712,7 +2664,6 @@ def run_visual_sweep(
         if plan.launch_args and chosen_manifest.backend in {
             BackendKind.LINUX_X86SIM,
             BackendKind.ANDROID,
-            BackendKind.MAC_TART_VM,
             BackendKind.LINUX_KVM_VM,
         }:
             raise FabricError(

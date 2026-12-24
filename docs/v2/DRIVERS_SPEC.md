@@ -1213,7 +1213,7 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
      - `arm64`/`aarch64` requires `"apple"` in `cpu_brand` (and not `"intel"`).
      - `x86_64` requires `"intel"` in `cpu_brand` (and not `"apple"`).
    - `kern.hv_vmm_present == "1"` (virtualized):
-     - Accepted ONLY if `hw.model` matches `^VirtualMac(?:[0-9]+,[0-9]+)?$`, arch is `arm64`/`aarch64`, and `"apple"` (not `"intel"`) is in `cpu_brand` (verified Apple Virtualization.framework / Tart Apple Silicon VM).
+     - Accepted ONLY if `hw.model` matches `^VirtualMac(?:[0-9]+,[0-9]+)?$`, arch is `arm64`/`aarch64`, and `"apple"` (not `"intel"`) is in `cpu_brand` (verified Apple Virtualization.framework VM).
    - Any other combination fails closed (`ExternalProvider`, `provenance_verified = false`, `ready = false`, `supported_steps = []`). Because `route_step` also checks `node.provenance == node.backend.provenance()`, a spoofed or non-genuine `MacNative` node is **double-fenced** at both driver probe and kernel routing.
 4. **Two distinct receipt contracts (never conflate):**
    - **`simbox_verify::oracle::VerificationReceipt`** (`crates/simbox-verify/src/oracle.rs:16-26, 192-201`): evaluates a pinned `.simspec` against a snapshot or local command run and keeps its existing `evidence_tier: &'static str` strictly as `"snapshot"` or `"local_command"`.

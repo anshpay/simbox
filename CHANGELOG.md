@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The `mac-tart-vm` backend.** Simbox no longer runs macOS virtual machines on a Mac through Tart. It had only been tested with mocks. A `simbox.toml` or saved record that still names it gets an error that says so and what to do, and your Tart virtual machines are not touched. macOS virtual machines on Linux (`linux-kvm-vm`), simulators on a Mac (`mac-native`) and real iPhones (`physical-ios`) stay.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

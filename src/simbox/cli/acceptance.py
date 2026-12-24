@@ -37,7 +37,6 @@ def register_acceptance(
             "linux-x86sim",
             "linux-kvm-vm",
             "mac-native",
-            "mac-tart-vm",
             "physical-ios",
             "android",
         ),
@@ -53,7 +52,6 @@ def register_acceptance(
         "--device", help="Dedicated simulator, AVD or running VM name. Omit for pinned USB."
     )
     parser.add_argument("--guest-simulator", help="Booted simulator UUID inside the named VM.")
-    parser.add_argument("--tart-user", help="SSH user inside the running Tart guest.")
     parser.add_argument("--manual", action="store_true", help="Use the USB Documents challenge.")
     parser.add_argument(
         "--confirm-install",
@@ -85,14 +83,13 @@ def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
                     args.digest,
                     args.bundle_id,
                     args.guest_simulator,
-                    args.tart_user,
                 )
             )
             or args.confirm_install
             or args.manual
         ):
             raise FabricError("Select a backend for probe options")
-        if args.receipt and len(args.receipt) > 6:
+        if args.receipt and len(args.receipt) > 5:
             raise FabricError("Provide at most one receipt per backend")
         try:
             receipts = [
@@ -116,7 +113,6 @@ def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
         args.bundle_id,
         args.device,
         args.guest_simulator,
-        args.tart_user,
         args.manual,
     )
     paths.home.mkdir(parents=True, mode=0o700, exist_ok=True)

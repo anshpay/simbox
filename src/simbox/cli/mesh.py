@@ -24,7 +24,6 @@ _BACKEND_CHOICES: tuple[str, ...] = (
     "mac-native",
     "android",
     "physical-ios",
-    "mac-tart-vm",
 )
 _CODE_ENV_VAR = "SIMBOX_JOIN_CODE"
 _AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"

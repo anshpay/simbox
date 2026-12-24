@@ -532,7 +532,7 @@ class TestMeshCompletionAndLazyImports:
         from simbox.cli import build_parser
 
         parser = build_parser()
-        for backend in ("android", "physical-ios", "mac-tart-vm"):
+        for backend in ("android", "physical-ios"):
             ns = parser.parse_args(
                 ["join", "https://console.example.com", "--backend", backend, "--once"]
             )

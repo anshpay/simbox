@@ -105,24 +105,14 @@ def test_revision_probe(
     monkeypatch.setattr(acceptance, "build_default_registry", lambda _: registry)
     monkeypatch.setattr(acceptance.time, "sleep", lambda _: None)
     png = frame()
-    guest = backend in (BackendKind.LINUX_KVM_VM, BackendKind.MAC_TART_VM)
+    guest = backend is BackendKind.LINUX_KVM_VM
     if guest:
-        target = replace(
-            target,
-            guest_simulator=UUID,
-            tart_user="dev" if backend is BackendKind.MAC_TART_VM else None,
-        )
+        target = replace(target, guest_simulator=UUID)
         driver.list_devices.return_value = [dict(name="tester", running=True)]
         monkeypatch.setattr(
             acceptance,
             "get_vm_record",
             lambda *_: SimpleNamespace(ssh_port=2222, ssh_user="dev", ssh_identity=None),
-        )
-        monkeypatch.setattr(acceptance.shutil, "which", lambda *a, **kw: "/usr/bin/tart")
-        monkeypatch.setattr(
-            acceptance,
-            "run_process_group_bounded",
-            lambda *a, **kw: (0, "192.0.2.1", "", False, False),
         )
         bridge = Mock()
         bridge.list_devices.return_value = [
@@ -192,7 +182,7 @@ def test_matrix_and_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert matrix["android"]["status"] == "mocked"
     assert matrix["linux-kvm-vm"]["status"] == "unavailable"
     assert matrix["linux-kvm-vm"]["apple_signing"] == "legally-unsupported"
-    assert len(matrix) == 6
+    assert len(matrix) == 5
     for records in ([mock, mock], [dict(mock, revision="0" * 40)], [dict(mock, status="live")]):
         with pytest.raises(FabricError):
             acceptance_matrix(REV, records)

@@ -1363,7 +1363,6 @@ def _execute_backend_warm(
     if backend in (
         BackendKind.MAC_NATIVE,
         BackendKind.ANDROID,
-        BackendKind.MAC_TART_VM,
         BackendKind.EXTERNAL_INTEROP,
     ):
         raw = driver.boot_device(device_name, preset=preset)
@@ -1602,22 +1601,6 @@ def _execute_backend_cool(
             raw,
             default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
             default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
-        )
-        return (
-            ok,
-            ("standby" if ok else previous_state),
-            ("standby" if ok else "failed"),
-            detail,
-            (),
-            data,
-        )
-
-    if op_kind == "suspend":
-        raw = driver.suspend_device(device_name)
-        ok, detail, data = _interpret_driver_outcome(
-            raw,
-            default_ok_detail=f"Suspended Tart VM {device_name!r}",
-            default_fail_detail=f"Failed to suspend Tart VM {device_name!r}",
         )
         return (
             ok,
@@ -3866,14 +3849,7 @@ def _validate_warm_request(
     clean_paths = _validate_paths(paths)
     clean_backend = _validate_backend(backend)
     clean_name = validate_driver_device_name(device_name)
-    clean_preset = (
-        validate_driver_preset(
-            preset,
-            allow_oci_ref=(clean_backend is BackendKind.MAC_TART_VM),
-        )
-        if preset is not None
-        else None
-    )
+    clean_preset = validate_driver_preset(preset) if preset is not None else None
     clean_dry_run = _validate_bool(dry_run, "dry_run")
     clean_reentrant = _validate_bool(reentrant, "reentrant")
     clean_auto_warm = _validate_bool(auto_warm, "auto_warm")
@@ -6114,7 +6090,7 @@ def cool_pool_device(
     allow_stop: bool = False,
     dry_run: bool = False,
 ) -> WarmPoolActionResult:
-    """Cool (freeze, QMP standby, suspend, or stop) an unleased warm pool device slot."""
+    """Cool (freeze, QMP standby, or stop) an unleased warm pool device slot."""
     return _cool_pool_device_impl(
         paths,
         device_name=device_name,
@@ -6273,7 +6249,7 @@ def _cool_pool_device_impl(
         )
         fast_prev = initial_slot.state if initial_slot is not None else "cold"
 
-        if selected_op in {"unsupported", "unsupported_serial_binding", "noop_no_suspend"}:
+        if selected_op in {"unsupported", "unsupported_serial_binding"}:
             return WarmPoolActionResult(
                 ok=False,
                 action="cool",
@@ -6282,7 +6258,7 @@ def _cool_pool_device_impl(
                 backend=clean_backend,
                 state=fast_prev,
                 previous_state=fast_prev,
-                transition="noop" if selected_op == "noop_no_suspend" else "unsupported",
+                transition="unsupported",
                 detail=sanitize_detail(policy_detail),
                 slot=initial_slot,
                 duration_ms=_duration_ms(started),

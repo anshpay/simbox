@@ -1152,14 +1152,7 @@ class RemoteMeshDriver:
         expected_device_path: Path | str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
-        clean_preset = (
-            validate_driver_preset(
-                preset,
-                allow_oci_ref=(self._backend is BackendKind.MAC_TART_VM),
-            )
-            if preset is not None
-            else None
-        )
+        clean_preset = validate_driver_preset(preset) if preset is not None else None
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
@@ -1206,7 +1199,6 @@ class RemoteMeshDriver:
         by_uuid: bool | None = None,
         allow_ambiguous_cli: bool | None = None,
         expected_serials: Collection[str] | None = None,
-        expected_tart_identity: str | None = None,
         op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
@@ -1222,8 +1214,6 @@ class RemoteMeshDriver:
         params: dict[str, Any] = {"device_name": clean_name, "dry_run": dry_run}
         if expected_serials is not None:
             params["expected_serials"] = expected_serials
-        if expected_tart_identity is not None:
-            params["expected_tart_identity"] = expected_tart_identity
         if by_uuid is not None:
             params["by_uuid"] = by_uuid
         if allow_ambiguous_cli is not None:

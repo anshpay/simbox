@@ -106,7 +106,6 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
         monkeypatch.delenv("SIMBOX_JOIN_CODE", raising=False)
         monkeypatch.delenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", raising=False)
-        monkeypatch.delenv("TART_HOME", raising=False)
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", tmp_path / "_isolated_proc")
         monkeypatch.setattr(
             "simbox.turbo.host_tune._PROC_CPUINFO", tmp_path / "_isolated_proc_cpuinfo"

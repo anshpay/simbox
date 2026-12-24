@@ -554,7 +554,7 @@ class TestProbeCapabilities:
         assert StepKind.BUILD in manifest_empty.supported_steps
         assert any("No available CoreSimulator runtimes" in w for w in manifest_empty.warnings)
 
-    def test_darwin_provenance_bare_metal_and_tart_virtualmac_accepted(
+    def test_darwin_provenance_bare_metal_and_virtual_mac_accepted(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         which_map = {
@@ -598,13 +598,13 @@ class TestProbeCapabilities:
         )
         assert decision.selected_node.node_id == bare_manifest.node_id
 
-        # (b) Tart / Apple Virtualization.framework VirtualMac2,1 on arm64 -> APPLE_HARDWARE
-        for tart_cpu_brand in ("Apple Virtualization Generic CPU", "Apple M3"):
+        # (b) Apple Virtualization.framework VirtualMac2,1 on arm64 -> APPLE_HARDWARE
+        for virtual_cpu_brand in ("Apple Virtualization Generic CPU", "Apple M3"):
 
-            def _fake_tart_vm(
+            def _fake_virtual_mac(
                 argv: list[str],
                 *,
-                _brand: str = tart_cpu_brand,
+                _brand: str = virtual_cpu_brand,
                 **_kwargs: Any,
             ) -> subprocess.CompletedProcess[str]:
                 sysctl_resp = _sysctl_apple_hardware_response(
@@ -621,18 +621,18 @@ class TestProbeCapabilities:
                     return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
                 raise AssertionError(f"Unexpected cmd: {argv}")
 
-            monkeypatch.setattr(mac_native, "run_bounded", _fake_tart_vm)
-            tart_driver = MacNativeDriver()
-            tart_manifest = tart_driver.probe_capabilities()
-            assert tart_manifest.provenance is HardwareProvenance.APPLE_HARDWARE
-            assert tart_driver.provenance is HardwareProvenance.APPLE_HARDWARE
-            assert "apple-hardware" in tart_manifest.labels
-            assert "apple-silicon" in tart_manifest.labels
-            assert tart_manifest.warnings == ()
-            tart_decision = router.select_node(
-                [tart_manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
+            monkeypatch.setattr(mac_native, "run_bounded", _fake_virtual_mac)
+            virtual_driver = MacNativeDriver()
+            virtual_manifest = virtual_driver.probe_capabilities()
+            assert virtual_manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+            assert virtual_driver.provenance is HardwareProvenance.APPLE_HARDWARE
+            assert "apple-hardware" in virtual_manifest.labels
+            assert "apple-silicon" in virtual_manifest.labels
+            assert virtual_manifest.warnings == ()
+            virtual_decision = router.select_node(
+                [virtual_manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
             )
-            assert tart_decision.selected_node.node_id == tart_manifest.node_id
+            assert virtual_decision.selected_node.node_id == virtual_manifest.node_id
 
         # (c) Bare-metal Intel Mac (x86_64) -> APPLE_HARDWARE (without apple-silicon label)
         monkeypatch.setattr(mac_native.platform, "machine", lambda: "x86_64")

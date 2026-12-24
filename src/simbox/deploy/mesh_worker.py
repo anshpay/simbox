@@ -125,7 +125,6 @@ _BACKEND_PREFERENCE: tuple[BackendKind, ...] = (
     BackendKind.LINUX_X86SIM,
     BackendKind.LINUX_KVM_VM,
     BackendKind.ANDROID,
-    BackendKind.MAC_TART_VM,
     BackendKind.PHYSICAL_IOS,
 )
 _BACKEND_RANK: dict[BackendKind, int] = {b: i for i, b in enumerate(_BACKEND_PREFERENCE)}
@@ -155,23 +154,13 @@ _SAFE_PASSTHROUGH_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
 _SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 
 
-_NON_INSTALLABLE_BACKENDS: frozenset[BackendKind] = frozenset({BackendKind.MAC_TART_VM})
-
-
 def compute_worker_mesh_features(
     *,
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
-    backend: BackendKind | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical mesh feature flags advertised by this worker.
-
-    Omits ``cas-install`` for backends whose ``install_app()`` is unsupported
-    (such as ``mac-tart-vm``).
-    """
-    features: list[str] = []
-    if backend is None or backend not in _NON_INSTALLABLE_BACKENDS:
-        features.append("cas-install")
+    """Return canonical mesh feature flags advertised by this worker."""
+    features = ["cas-install"]
     if allow_remote_exec and exec_root is not None:
         features.append("run-step")
     return validate_mesh_features(features)
@@ -1610,7 +1599,6 @@ def execute_mesh_job(
                     by_uuid=params.get("by_uuid"),
                     allow_ambiguous_cli=params.get("allow_ambiguous_cli"),
                     expected_serials=params.get("expected_serials"),
-                    expected_tart_identity=params.get("expected_tart_identity"),
                 ),
             )
         if op == "launch_app":
@@ -2233,7 +2221,7 @@ def pair_mesh_worker(
     clean_features = (
         validate_mesh_features(mesh_features)
         if mesh_features is not None
-        else compute_worker_mesh_features(backend=manifest.backend)
+        else compute_worker_mesh_features()
     )
     explicit_id = validate_fabric_slug(node_id, "node_id") if node_id is not None else None
     req_id = (
@@ -3020,7 +3008,6 @@ def serve_mesh_worker(
     advertised_features = compute_worker_mesh_features(
         allow_remote_exec=allow_remote_exec,
         exec_root=resolved_exec_root,
-        backend=driver.backend,
     )
     explicit_session = validate_session_id(session_id) if session_id is not None else None
     refresh_interval = validate_mesh_timeout(
@@ -3301,7 +3288,6 @@ def run_mesh_worker(
         advertised_features = compute_worker_mesh_features(
             allow_remote_exec=config.allow_remote_exec,
             exec_root=config.exec_root,
-            backend=driver.backend,
         )
         record = pair_mesh_worker(
             paths,
@@ -3346,7 +3332,6 @@ def run_mesh_worker(
             compute_worker_mesh_features(
                 allow_remote_exec=config.allow_remote_exec,
                 exec_root=config.exec_root,
-                backend=driver.backend,
             )
         ),
         "resumed": config.resume,

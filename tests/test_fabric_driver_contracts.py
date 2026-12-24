@@ -586,9 +586,9 @@ def test_route_arch_remains_host_cpu_filter() -> None:
 
 
 class _ConcurrentTransitionFakeDriver:
-    node_id = "local-mac-tart-vm"
-    backend = BackendKind.MAC_TART_VM
-    provenance = HardwareProvenance.APPLE_HARDWARE
+    node_id = "local-linux-kvm-vm"
+    backend = BackendKind.LINUX_KVM_VM
+    provenance = HardwareProvenance.LINUX_KVM
 
     def __init__(
         self,
@@ -768,21 +768,21 @@ def test_topology_apply_reconcile_boot_exception_uses_scoped_exception_context(
 schema_version = 1
 
 [project]
-name = "tart-exc-demo"
+name = "vm-exc-demo"
 
 [devices.mac_a]
 platform = "macos"
-runtime = "macos-26"
-preset = "macos-26-base"
+runtime = "macos26-x64"
+preset = "macos26-x64"
 """
     )
     paths = SimboxPaths(home=tmp_path / "home")
     stopped: list[str] = []
 
     class _ScopedExcDriver:
-        node_id = "local-mac-tart-vm"
-        backend = BackendKind.MAC_TART_VM
-        provenance = HardwareProvenance.APPLE_HARDWARE
+        node_id = "local-linux-kvm-vm"
+        backend = BackendKind.LINUX_KVM_VM
+        provenance = HardwareProvenance.LINUX_KVM
 
         def __init__(self) -> None:
             self.last_boot_transition: dict[str, object] | None = None
@@ -793,12 +793,12 @@ preset = "macos-26-base"
                 backend=self.backend,
                 provenance=self.provenance,
                 status=NodeStatus.READY,
-                host_os="darwin",
-                host_arch="arm64",
+                host_os="linux",
+                host_arch="x86_64",
                 cpu_cores=8,
                 memory_gb=16.0,
                 supported_platforms=("macos",),
-                supported_runtimes=("macos", "macos-26"),
+                supported_runtimes=("macos", "macos26-x64"),
                 supported_steps=(StepKind.BOOT,),
                 labels=("local",),
                 probed_at="2026-12-13T00:00:00Z",
@@ -840,7 +840,7 @@ preset = "macos-26-base"
                 "attempted": False,
                 "cleanup_succeeded": None,
             }
-            exc = FabricError(f"tart ip timeout for {device_name}")
+            exc = FabricError(f"no address for for {device_name}")
             object.__setattr__(exc, "boot_op_id", "op-a")
             object.__setattr__(
                 exc,
@@ -852,7 +852,6 @@ preset = "macos-26-base"
                     "did_transition": True,
                     "attempted": True,
                     "cleanup_succeeded": False,
-                    "tart_identity": "a" * 64,
                 },
             )
             raise exc
@@ -862,9 +861,7 @@ preset = "macos-26-base"
             device_name: str,
             *,
             dry_run: bool = False,
-            expected_tart_identity: str | None = None,
         ) -> DriverActionResult:
-            assert expected_tart_identity == "a" * 64
             stopped.append(device_name)
             return DriverActionResult(
                 ok=True,
@@ -915,12 +912,12 @@ def test_topology_apply_and_reconcile_honor_cleanup_succeeded_on_failed_partial_
 schema_version = 1
 
 [project]
-name = "tart-cleanup-demo"
+name = "vm-cleanup-demo"
 
 [devices.mac_a]
 platform = "macos"
-runtime = "macos-26"
-preset = "macos-26-base"
+runtime = "macos26-x64"
+preset = "macos26-x64"
 """
     )
     paths = SimboxPaths(home=tmp_path / "home")
@@ -928,9 +925,9 @@ preset = "macos-26-base"
     returned_boot_results: list[DriverActionResult] = []
 
     class _PartialBootCleanupDriver:
-        node_id = "local-mac-tart-vm"
-        backend = BackendKind.MAC_TART_VM
-        provenance = HardwareProvenance.APPLE_HARDWARE
+        node_id = "local-linux-kvm-vm"
+        backend = BackendKind.LINUX_KVM_VM
+        provenance = HardwareProvenance.LINUX_KVM
 
         def __init__(self) -> None:
             self.last_boot_transition: dict[str, object] | None = None
@@ -941,12 +938,12 @@ preset = "macos-26-base"
                 backend=self.backend,
                 provenance=self.provenance,
                 status=NodeStatus.READY,
-                host_os="darwin",
-                host_arch="arm64",
+                host_os="linux",
+                host_arch="x86_64",
                 cpu_cores=8,
                 memory_gb=16.0,
                 supported_platforms=("macos",),
-                supported_runtimes=("macos", "macos-26"),
+                supported_runtimes=("macos", "macos26-x64"),
                 supported_steps=(StepKind.BOOT,),
                 labels=("local",),
                 probed_at="2026-12-13T00:00:00Z",
@@ -979,7 +976,6 @@ preset = "macos-26-base"
                 "lifecycle_transition": "partial_boot",
                 "partial_boot": True,
                 "cleanup_attempted": True,
-                "tart_identity": "a" * 64,
             }
             if nested_only:
                 data["boot_transition"] = {
@@ -1010,9 +1006,7 @@ preset = "macos-26-base"
             device_name: str,
             *,
             dry_run: bool = False,
-            expected_tart_identity: str | None = None,
         ) -> DriverActionResult:
-            assert expected_tart_identity == "a" * 64
             stopped.append(device_name)
             return DriverActionResult(
                 ok=True,
@@ -1070,139 +1064,6 @@ preset = "macos-26-base"
         boot_exc=None,
         created_by_ensure=False,
     ) == (expect_stopped, False, False, False)
-
-
-@pytest.mark.parametrize("flag_key", ["preserve_saved_state", "published_live"])
-def test_reconcile_boot_ownership_suppresses_stop_for_failed_or_interrupted_protected_boots(
-    flag_key: str,
-) -> None:
-    """CR R16 #4 + #5: failed/exceptional boots with preserve_saved_state or published_live
-    never claim stop-rollback ownership, while normal ok=True boots retain ownership."""
-
-    class _MinimalDriver:
-        def __init__(self) -> None:
-            self.last_boot_transition: dict[str, object] | None = None
-
-    drv = _MinimalDriver()
-    protected_transition: dict[str, object] = {
-        "op_id": "op-prot",
-        "did_transition": True,
-        "partial_boot": True,
-        "attempted": True,
-        "cleanup_succeeded": False,
-        flag_key: True,
-    }
-    drv.last_boot_transition = dict(protected_transition)
-
-    # 1) Failed DriverActionResult with nested boot_transition flag -> no stop ownership.
-    failed_res = DriverActionResult(
-        ok=False,
-        backend=BackendKind.MAC_TART_VM,
-        node_id="local-mac-tart-vm",
-        action="boot-device",
-        device="mac_a",
-        data={
-            "boot_op_id": "op-prot",
-            "boot_transition": dict(protected_transition),
-            "partial_boot": True,
-            "cleanup_succeeded": False,
-            flag_key: True,
-        },
-    )
-    assert reconcile_boot_ownership(
-        drv,  # type: ignore[arg-type]
-        boot_res=failed_res,
-        boot_exc=None,
-        created_by_ensure=False,
-    ) == (False, False, False, False)
-
-    # 2) Flat fallback (no last_boot_transition / did_transition) on failed result -> no stop.
-    drv.last_boot_transition = None
-    flat_failed = DriverActionResult(
-        ok=False,
-        backend=BackendKind.MAC_TART_VM,
-        node_id="local-mac-tart-vm",
-        action="boot-device",
-        device="mac_a",
-        data={"partial_boot": True, "cleanup_succeeded": False, flag_key: True},
-    )
-    assert reconcile_boot_ownership(
-        drv,  # type: ignore[arg-type]
-        boot_res=flat_failed,
-        boot_exc=None,
-        created_by_ensure=False,
-    ) == (False, False, False, False)
-
-    # 3) Escaping exception carrying protected boot_transition -> no stop ownership.
-    ki = KeyboardInterrupt("interrupted")
-    object.__setattr__(ki, "boot_op_id", "op-prot")
-    object.__setattr__(ki, "boot_transition", dict(protected_transition))
-    assert reconcile_boot_ownership(
-        drv,  # type: ignore[arg-type]
-        boot_res=None,
-        boot_exc=ki,
-        created_by_ensure=False,
-    ) == (False, False, False, False)
-
-    # 4) CR R17 #1: outer veto in `boot_res.data` MUST win even when embedded `boot_transition`
-    # has `did_transition=True` WITHOUT repeating the veto flag!
-    unflagged_transition: dict[str, object] = {
-        "op_id": "op-outer-only",
-        "did_transition": True,
-        "partial_boot": True,
-        "attempted": True,
-        "cleanup_succeeded": False,
-    }
-    drv.last_boot_transition = dict(unflagged_transition)
-    outer_veto_failed = DriverActionResult(
-        ok=False,
-        backend=BackendKind.MAC_TART_VM,
-        node_id="local-mac-tart-vm",
-        action="boot-device",
-        device="mac_a",
-        data={
-            "boot_op_id": "op-outer-only",
-            "boot_transition": dict(unflagged_transition),
-            "partial_boot": True,
-            "cleanup_succeeded": False,
-            flag_key: True,
-        },
-    )
-    assert reconcile_boot_ownership(
-        drv,  # type: ignore[arg-type]
-        boot_res=outer_veto_failed,
-        boot_exc=None,
-        created_by_ensure=False,
-    ) == (False, False, False, False)
-
-    # 5) Inverse control: normal ok=True boot with published_live=True STILL retains ownership!
-    ok_transition = {
-        "op_id": "op-ok",
-        "did_transition": True,
-        "partial_boot": False,
-        "attempted": True,
-        "cleanup_succeeded": None,
-        "published_live": True,
-    }
-    ok_res = DriverActionResult(
-        ok=True,
-        backend=BackendKind.MAC_TART_VM,
-        node_id="local-mac-tart-vm",
-        action="boot-device",
-        device="mac_a",
-        data={
-            "boot_op_id": "op-ok",
-            "boot_transition": ok_transition,
-            "lifecycle_transition": "started",
-            "published_live": True,
-        },
-    )
-    assert reconcile_boot_ownership(
-        drv,  # type: ignore[arg-type]
-        boot_res=ok_res,
-        boot_exc=None,
-        created_by_ensure=False,
-    ) == (True, False, False, False)
 
 
 @pytest.mark.parametrize("conflict", [True, False])

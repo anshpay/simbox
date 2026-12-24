@@ -2347,7 +2347,6 @@ def test_round67_sweep_cleanup_forwards_uuid_and_disables_ambiguous_cli(tmp_path
     [
         None,
         BackendKind.PHYSICAL_IOS,
-        BackendKind.MAC_TART_VM,
         BackendKind.ANDROID,
         BackendKind.LINUX_X86SIM,
     ],
@@ -2356,7 +2355,7 @@ def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
     tmp_path: Path, pin: BackendKind | None
 ) -> None:
     """CR R68 outside-diff & body c2f75fe4a0e8ed5d30bc21da: Strict backend pins (physical-ios,
-    mac-tart-vm, android) are required during sweep routing rather than falling back to a Linux
+    android) are required during sweep routing rather than falling back to a Linux
     simulator, and cleanup skips name-only simulator stops when boot returned no verified UUID."""
     from simbox.errors import FabricError
     from simbox.fabric.models import DeviceSpec, SimboxProjectSpec
@@ -2378,7 +2377,7 @@ def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
         update_baselines=True,
         audit_accessibility=False,
     )
-    if pin in {BackendKind.PHYSICAL_IOS, BackendKind.MAC_TART_VM, BackendKind.ANDROID}:
+    if pin in {BackendKind.PHYSICAL_IOS, BackendKind.ANDROID}:
         with pytest.raises(FabricError, match="requires one of"):
             run_visual_sweep(paths, plan, spec=spec, executors={manifest.node_id: (manifest, drv)})
         assert not any(call[0] == "boot" for call in drv.calls)
@@ -2440,50 +2439,26 @@ def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
 
 @pytest.mark.parametrize("source", ["inventory", "folder", "created", "uninitialized", "rewritten"])
 @pytest.mark.parametrize("replacement", [True, False])
-def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
-    tmp_path: Path, source: str, replacement: bool
-) -> None:
+def test_round69_sweep_pins_ensured_target(tmp_path: Path, source: str, replacement: bool) -> None:
     """CR R69 PRRT_kwDOWLcHvc7EE_E8 & ensure-to-boot pinning:
-    - Tart OCI presets survive SweepCell and expand_sweep_matrix while non-Tart rejects them.
+    - SweepCell refuses an OCI image reference as a preset.
     - _setup_device_group binds expected_uuid and expected_device_path from ensure_device so
       concurrent name reassignment or sim.env rewrites refuse before start_device."""
     from unittest.mock import Mock
 
     from simbox.fabric.drivers import LinuxX86SimDriver
-    from simbox.fabric.models import DeviceSpec, NodeCapabilityManifest, SimboxProjectSpec
+    from simbox.fabric.models import NodeCapabilityManifest
     from simbox.fabric.sweep import SweepCell, _setup_device_group
     from simbox.native.client import NativeSimulatorClient
     from simbox.native.models import X86SimDevice
 
     if source == "inventory" and not replacement:
-        oci_ref = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
-        tart_spec = SimboxProjectSpec(
-            project_name="tart-oci",
-            devices=(
-                DeviceSpec(
-                    name="mac-vm",
-                    platform="macos",
-                    preset=oci_ref,
-                    backend=BackendKind.MAC_TART_VM,
-                ),
-            ),
-        )
-        tart_plan = SweepPlan(
-            name="oci-sweep",
-            bundle_id="com.ex.app",
-            devices=("mac-vm",),
-            appearances=("light",),
-        )
-        cells = expand_sweep_matrix(tart_plan, spec=tart_spec)
-        assert len(cells) == 1
-        assert cells[0].preset == oci_ref
-        assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
         with pytest.raises(FabricError):
             SweepCell(
                 cell_id="bad",
                 device="phone",
                 platform="ios",
-                preset=oci_ref,
+                preset="registry.example/team/macos-base:latest",
                 preferred_backend=BackendKind.LINUX_X86SIM,
             )
 
@@ -2559,55 +2534,24 @@ def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
         assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
 
 
-def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
+def test_round70_ensure_boot_conflicts_and_mesh_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R70 4921609230, PRRT_kwDOWLcHvc7EGyJh, PRRT_kwDOWLcHvc7EGyJo, F1:
-    - sweep_plan_from_spec preserves Tart OCI presets on fallback cells while rejecting non-Tart.
+    - SweepPlan refuses an OCI image reference as a preset.
     - Conflicting ensure/boot/transition UUIDs block boot dispatch and cleanup stop.
     - RemoteMeshDriver + execute_mesh_job propagate expected_uuid and expected_device_path."""
     from dataclasses import replace
 
     from simbox.deploy.mesh_worker import execute_mesh_job
     from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
-    from simbox.fabric.models import DeviceSpec, SimboxProjectSpec, SweepAxisSpec
-    from simbox.fabric.sweep import expand_sweep_matrix, sweep_plan_from_spec
-
-    oci = "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"
-    tart_spec = SimboxProjectSpec(
-        project_name="tart-proj",
-        devices=(
-            DeviceSpec(
-                name="mac-vm", platform="macos", preset=oci, backend=BackendKind.MAC_TART_VM
-            ),
-        ),
-        sweeps=(SweepAxisSpec(name="smoke"),),
-    )
-    plan_from_spec = sweep_plan_from_spec(tart_spec, bundle_id="com.ex.app")
-    assert plan_from_spec.preset == oci
-    assert plan_from_spec.preset_backend is BackendKind.MAC_TART_VM
-    cells = expand_sweep_matrix(
-        replace(plan_from_spec, devices=("other-vm",)),
-        spec=tart_spec,
-    )
-    assert cells[0].preset == oci
-    assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
 
     with pytest.raises(FabricError, match="Invalid preset"):
         SweepPlan(
-            preset=oci, bundle_id="com.ex.app", preferred_backends=(BackendKind.LINUX_X86SIM,)
+            preset="registry.example/team/macos-base:latest",
+            bundle_id="com.ex.app",
+            preferred_backends=(BackendKind.LINUX_X86SIM,),
         )
-    # CR R71 PRRT_kwDOWLcHvc7EHzpX: Tart-only preferred_backends without preset_backend carries
-    # MAC_TART_VM into undeclared OCI cells.
-    tart_only_plan = SweepPlan(
-        preset=oci,
-        bundle_id="com.ex.app",
-        devices=("undeclared-vm",),
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-    )
-    tart_only_cells = expand_sweep_matrix(tart_only_plan)
-    assert tart_only_cells[0].preset == oci
-    assert tart_only_cells[0].preferred_backend is BackendKind.MAC_TART_VM
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
@@ -2763,17 +2707,15 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
     assert legacy_worker.stop_calls == []
 
 
-def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflict(
+def test_round72_mesh_path_no_trim_and_rollback_veto_conflict(
     tmp_path: Path,
 ) -> None:
     """CR R72 PRRT_kwDOWLcHvc7EIoF6, PRRT_kwDOWLcHvc7EIoGS, PRRT_kwDOWLcHvc7EIoGZ:
     - validate_mesh_device_path rejects surrounding whitespace/control chars before any trimming.
-    - run_visual_sweep passes source_preset for Tart cells so major-runtime Tart nodes match
-      minor-runtime cells carrying an OCI source.
     - reconcile_boot_cleanup / sweep setup fail on UUID conflict even when
       rollback_unauthorized=True, while consistent boots proceed without scheduling a stop."""
     from simbox.fabric.mesh_protocol import validate_mesh_device_path
-    from simbox.fabric.protocol import DriverRegistry, reconcile_boot_cleanup
+    from simbox.fabric.protocol import reconcile_boot_cleanup
 
     # 1. No silent trimming of worker path pins
     for bad in (
@@ -2787,56 +2729,7 @@ def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflic
             validate_mesh_device_path(bad)
     assert validate_mesh_device_path("/worker/device-a64-phone") == "/worker/device-a64-phone"
 
-    # 2. Tart sweep routing passes source_preset to RouteRequirements
-    oci_source = "registry.example/team/macos-26.2-base:stable"
-    tart_manifest = NodeCapabilityManifest(
-        node_id="mac-tart-1",
-        backend=BackendKind.MAC_TART_VM,
-        provenance=HardwareProvenance.APPLE_HARDWARE,
-        status=NodeStatus.READY,
-        host_os="darwin",
-        host_arch="arm64",
-        cpu_cores=8,
-        memory_gb=16.0,
-        supported_platforms=("macos",),
-        supported_runtimes=("macos-26",),
-        supported_steps=(StepKind.SWEEP,),
-        labels=("local",),
-    )
-
-    class _DryTartDriver(_FakeSweepDriver):
-        backend = BackendKind.MAC_TART_VM
-        provenance = HardwareProvenance.APPLE_HARDWARE
-
-        def __init__(self) -> None:
-            super().__init__(node_id="mac-tart-1", supported_runtimes=("macos-26",))
-
-        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
-            return tart_manifest
-
-    reg_tart = DriverRegistry()
-    reg_tart.register(_DryTartDriver())
-    tart_plan = SweepPlan(
-        devices=("mac-vm",),
-        postures=("default",),
-        appearances=("light",),
-        platform="macos",
-        runtime="macos-26.2",
-        preset=oci_source,
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-        dry_run=True,
-    )
-    tart_report = run_visual_sweep(
-        SimboxPaths(home=tmp_path / "tart-sweep"),
-        tart_plan,
-        registry=reg_tart,
-    )
-    assert tart_report.ok is True
-    assert len(tart_report.cells) == 1
-    assert tart_report.cells[0].node_id == "mac-tart-1"
-    assert tart_report.cells[0].backend is BackendKind.MAC_TART_VM
-
-    # 3. Conflicting UUIDs with rollback_unauthorized=True must still report boot_uncertain=True
+    # 2. Conflicting UUIDs with rollback_unauthorized=True must still report boot_uncertain=True
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
 
@@ -2878,17 +2771,13 @@ def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflic
     assert uncertain_ok is False
 
 
-def test_round73_embedded_boot_uuid_conflict_and_generic_macos_tart_routing(
+def test_round73_embedded_boot_uuid_conflict(
     tmp_path: Path,
 ) -> None:
-    """CR R73 PRRT_kwDOWLcHvc7EJVmm & PRRT_kwDOWLcHvc7EJVmp:
-    1. Embedded boot_transition UUID without transition flags still participates in cleanup
-       conflict detection when ownership comes from get_boot_transition lookup.
-    2. Generic runtime='macos' routes to a Tart node advertising 'macos' even when the OCI
-       preset carries no version token, while version-specific requests still require
-       source-version evidence."""
+    """CR R73 PRRT_kwDOWLcHvc7EJVmm: an embedded boot_transition UUID without transition
+    flags still participates in cleanup conflict detection when ownership comes from a
+    get_boot_transition lookup."""
     from simbox.fabric.protocol import (
-        DriverRegistry,
         extract_verified_boot_uuid,
         reconcile_boot_cleanup,
     )
@@ -2966,80 +2855,13 @@ def test_round73_embedded_boot_uuid_conflict_and_generic_macos_tart_routing(
     assert uid_ok == udid_a
     assert extract_verified_boot_uuid(drv, boot_res=res_agree) == udid_a  # type: ignore[arg-type]
 
-    # 2. Generic macOS runtime routing with unversioned OCI preset on Tart node.
-    generic_manifest = NodeCapabilityManifest(
-        node_id="mac-tart-generic",
-        backend=BackendKind.MAC_TART_VM,
-        provenance=HardwareProvenance.APPLE_HARDWARE,
-        status=NodeStatus.READY,
-        host_os="darwin",
-        host_arch="arm64",
-        cpu_cores=8,
-        memory_gb=16.0,
-        supported_platforms=("macos",),
-        supported_runtimes=("macos",),
-        supported_steps=(StepKind.SWEEP,),
-        labels=("local",),
-    )
-
-    class _GenericTartDriver(_FakeSweepDriver):
-        backend = BackendKind.MAC_TART_VM
-        provenance = HardwareProvenance.APPLE_HARDWARE
-
-        def __init__(self) -> None:
-            super().__init__(node_id="mac-tart-generic", supported_runtimes=("macos",))
-
-        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
-            return generic_manifest
-
-    reg = DriverRegistry()
-    reg.register(_GenericTartDriver())
-    generic_plan = SweepPlan(
-        devices=("mac-vm",),
-        postures=("default",),
-        appearances=("light",),
-        platform="macos",
-        runtime="macos",
-        preset="ghcr.io/acme/custom:latest",
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-        dry_run=True,
-    )
-    rep_generic = run_visual_sweep(
-        SimboxPaths(home=tmp_path / "generic-macos"),
-        generic_plan,
-        registry=reg,
-    )
-    assert rep_generic.ok is True
-    assert len(rep_generic.cells) == 1
-    assert rep_generic.cells[0].node_id == "mac-tart-generic"
-    assert rep_generic.cells[0].backend is BackendKind.MAC_TART_VM
-
-    # Version-specific request with unversioned OCI preset still fails routing.
-    versioned_plan = SweepPlan(
-        devices=("mac-vm",),
-        postures=("default",),
-        appearances=("light",),
-        platform="macos",
-        runtime="macos-26.2",
-        preset="ghcr.io/acme/custom:latest",
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-        dry_run=True,
-    )
-    rep_versioned = run_visual_sweep(
-        SimboxPaths(home=tmp_path / "versioned-macos"),
-        versioned_plan,
-        registry=reg,
-    )
-    assert rep_versioned.ok is False
-
 
 def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> None:
     """CR R74 PRRT_kwDOWLcHvc7EJ384 & PRRT_kwDOWLcHvc7EJ39G:
     1. Flagless embedded exception boot_transition vetoes (rollback_unauthorized,
-       published_live, preserve_saved_state, cleanup_succeeded) are honored even when
-       ownership comes from get_boot_transition lookup and both agree on UDID A.
-    2. SweepPlan preserves positional argument binding for required_labels while keeping
-       preset_backend keyword-only."""
+       cleanup_succeeded) are honored even when ownership comes from get_boot_transition
+       lookup and both agree on UDID A.
+    2. SweepPlan preserves positional argument binding for required_labels."""
     from simbox.fabric.protocol import reconcile_boot_cleanup
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
@@ -3052,12 +2874,7 @@ def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> Non
             return {"op_id": op_id, "udid": udid_a, "did_transition": True}
 
     drv = _LookupDriver()
-    for veto_key in (
-        "rollback_unauthorized",
-        "published_live",
-        "preserve_saved_state",
-        "cleanup_succeeded",
-    ):
+    for veto_key in ("rollback_unauthorized", "cleanup_succeeded"):
         exc = RuntimeError("interrupted")
         exc.boot_op_id = "op-r74"  # type: ignore[attr-defined]
         exc.boot_transition = {"op_id": "op-r74", "udid": udid_a, veto_key: True}  # type: ignore[attr-defined]
@@ -3122,15 +2939,6 @@ def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> Non
         ("local",),  # required_labels
     )
     assert plan_pos.required_labels == ("local",)
-    assert plan_pos.preset_backend is None
-
-    plan_kw = SweepPlan(
-        devices=("mac-vm",),
-        platform="macos",
-        preset="ghcr.io/acme/macos-26:latest",
-        preset_backend=BackendKind.MAC_TART_VM,
-    )
-    assert plan_kw.preset_backend is BackendKind.MAC_TART_VM
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -3171,7 +2979,7 @@ def test_sweep_retains_unverified_device_and_reports_cleanup(
 
 @pytest.mark.parametrize(
     "backend",
-    [BackendKind.PHYSICAL_IOS, BackendKind.MAC_TART_VM, BackendKind.ANDROID],
+    [BackendKind.PHYSICAL_IOS, BackendKind.ANDROID],
 )
 def test_sweep_cannot_substitute_simulator_for_strict_device_pin(
     tmp_path: Path, backend: BackendKind
@@ -3202,27 +3010,6 @@ def test_sweep_cannot_substitute_simulator_for_strict_device_pin(
         run_visual_sweep(paths, replace(plan, dry_run=False), spec=spec, executors=nodes)
     assert not driver.calls
     assert run_visual_sweep(paths, plan, executors=nodes).ok
-
-
-def test_tart_clone_source_survives_plan_and_cell_validation() -> None:
-    spec = parse_project_spec_toml("""
-schema_version = 1
-[project]
-name = "tart"
-[devices.vm]
-platform = "macos"
-backend = "mac-tart-vm"
-preset = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
-[sweeps.desktop]
-devices = ["vm"]
-""")
-    plan = sweep_plan_from_spec(spec, "desktop", bundle_id="com.example.demo", dry_run=True)
-    cells = expand_sweep_matrix(plan, spec=spec)
-    assert cells
-    for cell in cells:
-        assert cell.preset == plan.preset == spec.devices[0].preset
-        assert cell.preferred_backend is BackendKind.MAC_TART_VM
-    assert all(cell.preset == plan.preset for cell in expand_sweep_matrix(plan))
 
 
 @pytest.mark.parametrize("via", ["sweep", "verify"])
@@ -3462,41 +3249,6 @@ def test_round90_inline_op_id_conflict_beats_matching_embedded_transition(
         assert res.ok is True
         assert workload_calls == ["phone"]
         assert drv.stop_calls == [(udid_a, True, False)]
-
-
-def test_round90_advisory_tart_preference_preserves_x86sim_for_non_oci_presets(
-    tmp_path: Path,
-) -> None:
-    """CR R90 PRRT_kwDOWLcHvc7EPNzQ: preferred_backends=(MAC_TART_VM,) remains advisory for
-    undeclared cells with non-OCI presets while still inferring MAC_TART_VM for OCI presets."""
-    paths = SimboxPaths(home=tmp_path / "box")
-    drv = _FakeSweepDriver()
-    manifest = drv.probe_capabilities()
-    ios_plan = SweepPlan(
-        name="r90-advisory-tart",
-        bundle_id="com.ex.app",
-        devices=("phone",),
-        platform="ios",
-        preset="iphone-18-pro",
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-        dry_run=True,
-    )
-    cells = expand_sweep_matrix(ios_plan)
-    assert cells[0].preferred_backend is None
-    report = run_visual_sweep(paths, ios_plan, executors={manifest.node_id: (manifest, drv)})
-    assert report.ok is True
-    assert report.cells[0].backend is BackendKind.LINUX_X86SIM
-
-    oci_plan = SweepPlan(
-        name="r90-oci-tart",
-        bundle_id="com.ex.app",
-        devices=("ci-mac",),
-        platform="macos",
-        preset="registry.example/team/macos-26.2-base:stable",
-        preferred_backends=(BackendKind.MAC_TART_VM,),
-        dry_run=True,
-    )
-    assert expand_sweep_matrix(oci_plan)[0].preferred_backend is BackendKind.MAC_TART_VM
 
 
 @pytest.mark.parametrize("via", ["sweep", "verify"])

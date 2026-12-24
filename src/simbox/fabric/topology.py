@@ -47,7 +47,6 @@ from simbox.fabric.models import (
     is_uuid_identifier,
     validate_android_serials,
     validate_fabric_slug,
-    validate_tart_identity,
 )
 from simbox.fabric.protocol import (
     DriverRegistry,
@@ -67,9 +66,7 @@ from simbox.fabric.protocol import (
 from simbox.fabric.router import (
     PolicyRouter,
     append_provenance_audit,
-    parse_runtime_token,
     runtime_matches,
-    tart_source_satisfies_runtime,
 )
 from simbox.fabric.runner import validate_executor_binding
 from simbox.fabric.spec import validate_project_spec
@@ -108,7 +105,6 @@ _BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
     BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
     BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
     BackendKind.MAC_NATIVE: HardwareProvenance.APPLE_HARDWARE,
-    BackendKind.MAC_TART_VM: HardwareProvenance.APPLE_HARDWARE,
     BackendKind.PHYSICAL_IOS: HardwareProvenance.PHYSICAL_DEVICE,
     BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
     BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
@@ -118,7 +114,6 @@ _BACKEND_DEFAULT_HOST: dict[BackendKind, tuple[str, str]] = {
     BackendKind.LINUX_X86SIM: ("linux", "x86_64"),
     BackendKind.LINUX_KVM_VM: ("linux", "x86_64"),
     BackendKind.MAC_NATIVE: ("darwin", "arm64"),
-    BackendKind.MAC_TART_VM: ("darwin", "arm64"),
     BackendKind.PHYSICAL_IOS: ("ios", "arm64"),
     BackendKind.ANDROID: ("linux", "x86_64"),
     BackendKind.EXTERNAL_INTEROP: ("unknown", "unknown"),
@@ -396,26 +391,11 @@ def _validate_local_driver_binding(
                     ),
                 )
             if device.runtime is not None:
-                req_rt_parsed = parse_runtime_token(device.runtime)
-                if (
-                    backend is BackendKind.MAC_TART_VM
-                    and isinstance(device.preset, str)
-                    and "/" in device.preset
-                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
-                ):
-                    local_rt_ok = bool(local_manifest.supported_runtimes) and (
-                        tart_source_satisfies_runtime(
-                            device.preset,
-                            device.runtime,
-                            local_manifest.supported_runtimes,
-                        )
-                    )
-                else:
-                    local_rt_ok = bool(local_manifest.supported_runtimes) and runtime_matches(
-                        device.runtime,
-                        local_manifest.supported_runtimes,
-                        platform=device.platform,
-                    )
+                local_rt_ok = bool(local_manifest.supported_runtimes) and runtime_matches(
+                    device.runtime,
+                    local_manifest.supported_runtimes,
+                    platform=device.platform,
+                )
                 if not local_rt_ok:
                     raise FabricError(
                         f"Cannot execute {action!r} for device {device_name!r} on node "
@@ -518,7 +498,7 @@ def _manifest_from_node_spec(node_spec: NodeSpec) -> NodeCapabilityManifest:
     provenance = _BACKEND_PROVENANCE[node_spec.backend]
     default_os, default_arch = _BACKEND_DEFAULT_HOST[node_spec.backend]
     lower_labels = {label.lower() for label in node_spec.labels}
-    if node_spec.backend in (BackendKind.MAC_NATIVE, BackendKind.MAC_TART_VM) and (
+    if node_spec.backend is BackendKind.MAC_NATIVE and (
         "x86_64" in lower_labels or "intel" in lower_labels
     ):
         host_arch = "x86_64"
@@ -740,7 +720,6 @@ def collect_node_manifests(
 _STRICT_DEVICE_BACKENDS: frozenset[BackendKind] = frozenset(
     {
         BackendKind.PHYSICAL_IOS,
-        BackendKind.MAC_TART_VM,
         BackendKind.ANDROID,
     }
 )
@@ -750,21 +729,12 @@ def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
     required_backends = (
         (dev.backend,) if dev.backend is not None and dev.backend in _STRICT_DEVICE_BACKENDS else ()
     )
-    req_rt_parsed = parse_runtime_token(dev.runtime) if dev.runtime is not None else None
     return RouteRequirements(
         step=StepKind.BOOT,
         platform=dev.platform,
         runtime=dev.runtime,
         preferred_backends=(dev.backend,) if dev.backend is not None else (),
         required_backends=required_backends,
-        source_preset=(
-            dev.preset
-            if (
-                dev.backend is BackendKind.MAC_TART_VM
-                and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
-            )
-            else None
-        ),
     )
 
 
@@ -1519,10 +1489,6 @@ def _validate_device_state_entry(
         if backend is not BackendKind.ANDROID or not isinstance(serials, list) or len(serials) > 1:
             raise FabricError(f"Invalid {field_prefix}.expected_serials")
         entry["expected_serials"] = sorted(validate_android_serials(serials) or ())
-    if "tart_identity" in raw_entry:
-        if backend is not BackendKind.MAC_TART_VM:
-            raise FabricError(f"Invalid {field_prefix}.tart_identity")
-        entry["tart_identity"] = validate_tart_identity(raw_entry["tart_identity"])
     if raw_unconfirmed:
         entry["ownership_unconfirmed"] = True
     return entry
@@ -1893,8 +1859,6 @@ def _check_recovery_capacity(
     for row in planned:
         if row["backend"] == BackendKind.ANDROID.value:
             row["expected_serials"] = ["x" * 128]
-        if row["backend"] == BackendKind.MAC_TART_VM.value:
-            row["tart_identity"] = "a" * 64
     projected = dict(projects)
     projected[spec.project_name] = {
         "project_name": spec.project_name,
@@ -1930,14 +1894,6 @@ def _boot_stop_pins(
             [rec["serial"] for rec in records if rec.get("serial") is not None]
         )
         return {"expected_serials": sorted(serials) if serials and len(serials) == 1 else []}
-    if backend is BackendKind.MAC_TART_VM:
-        pins = {
-            validate_tart_identity(rec["tart_identity"])
-            for rec in records
-            if rec.get("tart_identity") is not None
-        }
-        if len(pins) == 1:
-            return {"tart_identity": next(iter(pins))}
     return {}
 
 
@@ -1945,12 +1901,6 @@ def _stop_options(backend: BackendKind, rec: Mapping[str, Any] | None) -> dict[s
     if backend is BackendKind.ANDROID:
         # An empty allowlist permits confirming absence, never killing a replacement.
         return {"expected_serials": tuple((rec or {}).get("expected_serials", ()))}
-    if backend is BackendKind.MAC_TART_VM:
-        if not rec or "tart_identity" not in rec:
-            raise FabricError(
-                "Cannot safely stop Tart VM without a saved TART_HOME and VM identity"
-            )
-        return {"expected_tart_identity": rec["tart_identity"]}
     return {}
 
 
@@ -2104,22 +2054,6 @@ def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
     return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
 
 
-def _forbids_stop_rollback(data: Mapping[str, Any]) -> bool:
-    """Return True when rollback via name-based ``stop_device`` is forbidden.
-
-    Covers both failed suspended resumes (where ``tart stop`` would discard saved VM state)
-    and live boots whose release publication succeeded or is inconclusive (where another
-    caller may have already adopted the running VM).
-    """
-    if data.get("published_live") is True or data.get("preserve_saved_state") is True:
-        return True
-    boot_transition = data.get("boot_transition")
-    return isinstance(boot_transition, Mapping) and (
-        boot_transition.get("published_live") is True
-        or boot_transition.get("preserve_saved_state") is True
-    )
-
-
 def _extract_scoped_boot_udid(
     res: DriverActionResult | None,
     transition_rec: Mapping[str, Any] | None = None,
@@ -2210,7 +2144,7 @@ def _should_rollback_boot_result(
         return False
     if data.get("cleanup_succeeded") is True:
         return False
-    if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
+    if not result.ok and _boot_result_cleaned_up(data):
         return False
     transition = data.get("lifecycle_transition")
     if isinstance(transition, str) and transition == "already_running":
@@ -2242,8 +2176,6 @@ def _should_rollback_boot_result(
         if rec.get("rollback_unauthorized") is True:
             return False
         if rec.get("cleanup_succeeded") is True:
-            return False
-        if not result.ok and _forbids_stop_rollback(rec):
             return False
         if _is_prior_running(rec):
             return False
@@ -2967,8 +2899,7 @@ class _BootProvisionalTracker:
                 self.remove_active()
                 return
             if (
-                _forbids_stop_rollback(embedded_exc_rec)
-                or is_rollback_unauthorized(embedded_exc_rec)
+                is_rollback_unauthorized(embedded_exc_rec)
                 or _is_prior_running(embedded_exc_rec)
                 or embedded_exc_rec.get("cleanup_succeeded") is True
             ):
@@ -2997,7 +2928,7 @@ class _BootProvisionalTracker:
                 self.remove_rollback()
                 self.remove_active()
                 return
-            if _forbids_stop_rollback(transition) or is_rollback_unauthorized(transition):
+            if is_rollback_unauthorized(transition):
                 self.remove_rollback()
                 self.remove_active()
                 return

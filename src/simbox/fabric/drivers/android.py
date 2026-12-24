@@ -2412,13 +2412,6 @@ class AndroidDriver:
             if self._last_boot_op_id == op_id:
                 self._last_boot_transition = record
 
-    def _snapshot_boot_transition(self, op_id: str) -> dict[str, Any]:
-        with self._boot_transition_lock:
-            record = self._active_boot_transitions.get(op_id)
-            if record is None:
-                record = self._completed_boot_transitions.get(op_id)
-            return dict(record) if record is not None else {"op_id": op_id}
-
     def _finish_boot_transition(
         self,
         op_id: str,

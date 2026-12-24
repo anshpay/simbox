@@ -383,7 +383,7 @@ def test_mesh_reservation_is_part_of_the_boot_request_digest() -> None:
     )
 
 
-@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.MAC_TART_VM])
+@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.LINUX_KVM_VM])
 @pytest.mark.parametrize("pins", [{"expected_uuid": A}, {"expected_device_path": "/worker/phone"}])
 def test_mesh_worker_never_discards_a_boot_constraint(
     tmp_path: Path, backend: BackendKind, pins: dict[str, str]

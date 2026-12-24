@@ -271,10 +271,7 @@ class WarmPoolSlot:
         validate_driver_device_name(self.device_name)
         validate_slot_id(self.slot_id, backend=self.backend)
         if self.preset is not None:
-            validate_driver_preset(
-                self.preset,
-                allow_oci_ref=(self.backend is BackendKind.MAC_TART_VM),
-            )
+            validate_driver_preset(self.preset)
         if not isinstance(self.state, str) or self.state not in VALID_SLOT_STATES:
             valid = ", ".join(sorted(VALID_SLOT_STATES))
             raise FabricError(f"Invalid warm pool slot state {self.state!r}; expected: {valid}")

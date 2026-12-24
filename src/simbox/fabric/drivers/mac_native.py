@@ -3,7 +3,7 @@
 Bridges genuine Apple macOS hosts (``xcrun simctl`` and ``xcodebuild``) into the
 ``SimboxDriver`` structural protocol with ``BackendKind.MAC_NATIVE`` and
 verified hardware provenance (``HardwareProvenance.APPLE_HARDWARE`` only when
-genuine Apple hardware or an Apple Silicon Virtualization.framework / Tart VM
+genuine Apple hardware or an Apple Silicon Virtualization.framework VM
 is verified, failing closed otherwise).
 """
 

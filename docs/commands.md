@@ -378,7 +378,7 @@ List warm pool slots and active lease/pending states.
 Warm (thaw/wake/boot) a device slot in the local warm pool.
 
 - `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
+- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android).
 - `--preset` `PRESET`: Optional device/VM preset if cold creation is required.
 - `--lease-owner` `OWNER`: Optional lease owner identifier to hold on the warmed slot.
 - `--lease-ttl` `SECONDS`: Optional lease TTL in seconds (used with --lease-owner).
@@ -386,11 +386,11 @@ Warm (thaw/wake/boot) a device slot in the local warm pool.
 
 #### `simbox fabric pool cool`
 
-Cool (freeze/standby/suspend/Quick Boot stop) an unleased warm pool slot.
+Cool (freeze/standby/Quick Boot stop) an unleased warm pool slot.
 
 - `device`: Device or VM name.
-- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).
-- `--allow-stop`: Allow shutting down mac-native or non-suspendable mac-tart-vm slots.
+- `--backend` `BACKEND` (required): Target backend (linux-x86sim, linux-kvm-vm, mac-native, android).
+- `--allow-stop`: Allow shutting down mac-native slots.
 - `--dry-run`: Preview the cool transition without executing backend mutations.
 
 #### `simbox fabric pool acquire`
@@ -415,7 +415,7 @@ Release an active warm pool slot lease (optionally cooling afterward).
 - `--owner` `OWNER`: Expected lease owner.
 - `--force`: Force-release the slot lease regardless of owner or lease ID.
 - `--cool-after`: Cool the slot immediately after releasing the lease.
-- `--allow-stop`: Allow shutting down mac-native or mac-tart-vm when used with --cool-after.
+- `--allow-stop`: Allow shutting down mac-native when used with --cool-after.
 
 #### `simbox fabric pool reconcile`
 
@@ -2317,7 +2317,7 @@ Enroll or resume this host as an outbound mesh worker for a Simbox console.
 - `console_url` (optional): Console HTTPS URL (or http://127.0.0.1:&lt;port>); optional with --resume.
 - `--resume`: Resume using saved credentials.
 - `--node-id` `ID`: Explicit mesh node ID.
-- `--backend`: Explicit local backend driver. One of: `linux-x86sim`, `linux-kvm-vm`, `mac-native`, `android`, `physical-ios`, `mac-tart-vm`.
+- `--backend`: Explicit local backend driver. One of: `linux-x86sim`, `linux-kvm-vm`, `mac-native`, `android`, `physical-ios`.
 - `--label` `LABEL`: Node label (repeatable).
 - `--code-env` `VAR`: Env var holding the one-time join code (default: SIMBOX_JOIN_CODE).
 - `--once`: Run a single poll cycle and exit.
@@ -2537,13 +2537,12 @@ Run one approved SimboxProbe target or summarize trusted receipts offline.
 
 - `--revision` `REVISION` (required): Full lowercase Git revision.
 - `--receipt` `RECEIPT`: Trusted receipt to summarize. Repeat per backend.
-- `--backend`: Run a single approved backend. Omit for the offline matrix. One of: `linux-x86sim`, `linux-kvm-vm`, `mac-native`, `mac-tart-vm`, `physical-ios`, `android`.
+- `--backend`: Run a single approved backend. Omit for the offline matrix. One of: `linux-x86sim`, `linux-kvm-vm`, `mac-native`, `physical-ios`, `android`.
 - `--app` `APP`: SimboxProbe simulator .app, Android APK or signed development IPA.
 - `--digest` `DIGEST`: Trusted Simbox CAS ID, or raw SHA-256 for a device IPA.
 - `--bundle-id` `BUNDLE_ID`: Expected probe bundle or package ID.
 - `--device` `DEVICE`: Dedicated simulator, AVD or running VM name. Omit for pinned USB.
 - `--guest-simulator` `GUEST_SIMULATOR`: Booted simulator UUID inside the named VM.
-- `--tart-user` `TART_USER`: SSH user inside the running Tart guest.
 - `--manual`: Use the USB Documents challenge.
 - `--confirm-install`: Allow install and launch. Simulators may be created or booted.
 

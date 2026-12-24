@@ -22,7 +22,6 @@ from simbox.fabric.drivers import (
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
     MacNativeDriver,
-    MacTartVmDriver,
     PhysicalIosDriver,
     build_default_registry,
 )
@@ -412,20 +411,18 @@ class TestBuildDefaultRegistry:
             BackendKind.MAC_NATIVE,
             BackendKind.ANDROID,
             BackendKind.PHYSICAL_IOS,
-            BackendKind.MAC_TART_VM,
         )
         assert isinstance(registry.get(BackendKind.LINUX_X86SIM), LinuxX86SimDriver)
         assert isinstance(registry.get(BackendKind.LINUX_KVM_VM), LinuxKvmVmDriver)
         assert isinstance(registry.get(BackendKind.MAC_NATIVE), MacNativeDriver)
         assert isinstance(registry.get(BackendKind.ANDROID), AndroidDriver)
         assert isinstance(registry.get(BackendKind.PHYSICAL_IOS), PhysicalIosDriver)
-        assert isinstance(registry.get(BackendKind.MAC_TART_VM), MacTartVmDriver)
         for driver in registry.all_drivers():
             assert isinstance(driver, SimboxDriver)
 
     def test_default_paths_and_invalid_paths_rejected(self) -> None:
         registry = build_default_registry()
-        assert len(registry.backends()) == 6
+        assert len(registry.backends()) == 5
 
         with pytest.raises(FabricError, match="SimboxPaths"):
             build_default_registry("/not/a/simbox-paths")  # type: ignore[arg-type]
@@ -556,7 +553,7 @@ class TestCollectNodeManifests:
                 # Remote disabled node -> OFFLINE
                 NodeSpec(
                     name="old-mac",
-                    backend=BackendKind.MAC_TART_VM,
+                    backend=BackendKind.MAC_NATIVE,
                     endpoint="https://old-mac.internal:9443",
                     labels=("ci",),
                     enabled=False,
@@ -5609,125 +5606,19 @@ class TestAstraReviewFixes:
         assert by_device["sim-phone"].ok is True
         assert by_device["sim-phone"].action == "stop-device"
 
-    def test_fresh_tart_host_routes_and_binds_matching_minor_version_oci_source(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("exc_mode", [False, True])
+    def test_topology_rollback_suppressed_when_the_driver_does_not_authorize_it(
+        self, tmp_path: Path, exc_mode: bool
     ) -> None:
-        tart_driver = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            HardwareProvenance.APPLE_HARDWARE,
-            node_id="local-mac-tart-vm",
-            supported_platforms=("macos",),
-            supported_runtimes=(
-                "macos",
-                "macos-13",
-                "macos-14",
-                "macos-15",
-                "macos-26",
-                "macos-27",
-            ),
-            labels=("local", "apple-silicon"),
-        )
-        registry = DriverRegistry()
-        registry.register(tart_driver)
-
-        good_spec = SimboxProjectSpec(
-            project_name="tart-minor-oci",
-            devices=(
-                DeviceSpec(
-                    name="ci-runner",
-                    platform="macos",
-                    preset="registry.example/team/macos-26.2-base:stable",
-                    runtime="macos-26.2",
-                    backend=BackendKind.MAC_TART_VM,
-                ),
-            ),
-        )
-        res = apply_topology(
-            good_spec,
-            paths=_make_paths(tmp_path / "tart-minor-ok"),
-            registry=registry,
-            record_provenance=False,
-        )
-        assert res.ok is True
-        assert any(name == "ensure_device" for name, _ in tart_driver.calls)
-
-        # Disagreeing OCI source is rejected during planning.
-        bad_spec = SimboxProjectSpec(
-            project_name="tart-minor-mismatch",
-            devices=(
-                DeviceSpec(
-                    name="ci-runner",
-                    platform="macos",
-                    preset="registry.example/team/macos-15-base:stable",
-                    runtime="macos-26.2",
-                    backend=BackendKind.MAC_TART_VM,
-                ),
-            ),
-        )
-        with pytest.raises(FabricError, match="does not support runtime"):
-            plan_topology(
-                bad_spec,
-                nodes=[tart_driver.probe_capabilities()],
-                action="up",
-            )
-
-        # Local binding rejects when planning manifest accepts macos-26.2 OCI source
-        # but the bound local Tart driver does not advertise macos-26 or macos-26.2.
-        stale_tart_driver = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            HardwareProvenance.APPLE_HARDWARE,
-            node_id="local-mac-tart-vm",
-            supported_platforms=("macos",),
-            supported_runtimes=("macos", "macos-15"),
-            labels=("local", "apple-silicon"),
-        )
-        stale_registry = DriverRegistry()
-        stale_registry.register(stale_tart_driver)
-        with pytest.raises(
-            FabricError, match=r"local driver does not support runtime 'macos-26\.2'"
-        ):
-            apply_topology(
-                good_spec,
-                paths=_make_paths(tmp_path / "tart-minor-bind-reject"),
-                registry=stale_registry,
-                nodes=[
-                    _make_manifest(
-                        "local-mac-tart-vm",
-                        BackendKind.MAC_TART_VM,
-                        HardwareProvenance.APPLE_HARDWARE,
-                        platforms=("macos",),
-                        runtimes=("macos", "macos-26"),
-                        labels=("local", "apple-silicon"),
-                    )
-                ],
-                record_provenance=False,
-            )
-        assert not any(name == "ensure_device" for name, _ in stale_tart_driver.calls)
-
-    @pytest.mark.parametrize(
-        ("flag_key", "exc_mode"),
-        [
-            ("preserve_saved_state", False),
-            ("published_live", False),
-            ("preserve_saved_state", True),
-            ("published_live", True),
-        ],
-    )
-    def test_topology_rollback_suppressed_for_preserved_saved_state_and_published_live(
-        self,
-        tmp_path: Path,
-        flag_key: str,
-        exc_mode: bool,
-    ) -> None:
-        """CR R16 #4 + #5: topology rollback never invokes stop_device on flagged failure/exc."""
+        """A failure or exception marked rollback_unauthorized never leads to stop_device."""
         from simbox.fabric.topology import _should_rollback_boot_result
 
         # Direct helper check: failed result with flag suppresses rollback; normal ok=True still
         # participates in rollback tracking.
         failed_res = DriverActionResult(
             ok=False,
-            backend=BackendKind.MAC_TART_VM,
-            node_id="local-mac-tart-vm",
+            backend=BackendKind.LINUX_KVM_VM,
+            node_id="local-linux-kvm-vm",
             action="boot-device",
             device="mac-vm",
             detail="failed with suppression flag",
@@ -5735,12 +5626,12 @@ class TestAstraReviewFixes:
                 "lifecycle_transition": "partial_boot",
                 "partial_boot": True,
                 "cleanup_succeeded": False,
-                flag_key: True,
+                "rollback_unauthorized": True,
                 "boot_transition": {
                     "did_transition": True,
                     "partial_boot": True,
                     "cleanup_succeeded": False,
-                    flag_key: True,
+                    "rollback_unauthorized": True,
                 },
             },
         )
@@ -5748,14 +5639,13 @@ class TestAstraReviewFixes:
 
         ok_res = DriverActionResult(
             ok=True,
-            backend=BackendKind.MAC_TART_VM,
-            node_id="local-mac-tart-vm",
+            backend=BackendKind.LINUX_KVM_VM,
+            node_id="local-linux-kvm-vm",
             action="boot-device",
             device="mac-vm",
             data={
                 "lifecycle_transition": "started",
                 "did_transition": True,
-                "published_live": True,
             },
         )
         assert _should_rollback_boot_result(ok_res) is True
@@ -5766,12 +5656,12 @@ class TestAstraReviewFixes:
         class _SuppressedRollbackDriver(_FakeDriver):
             def __init__(self) -> None:
                 super().__init__(
-                    BackendKind.MAC_TART_VM,
-                    HardwareProvenance.APPLE_HARDWARE,
-                    node_id="local-mac-tart-vm",
+                    BackendKind.LINUX_KVM_VM,
+                    HardwareProvenance.LINUX_KVM,
+                    node_id="local-linux-kvm-vm",
                     supported_platforms=("macos",),
-                    supported_runtimes=("macos", "macos-26"),
-                    labels=("local", "apple-silicon"),
+                    supported_runtimes=("macos", "macos26-x64"),
+                    labels=("local",),
                 )
                 self.last_boot_transition: dict[str, Any] | None = None
 
@@ -5782,13 +5672,13 @@ class TestAstraReviewFixes:
                 transition: dict[str, Any] = {
                     "op_id": "op-suppress",
                     "device": device_name,
-                    "prior_state": "suspended" if flag_key == "preserve_saved_state" else "stopped",
+                    "prior_state": "stopped",
                     "did_transition": True,
-                    "partial_boot": flag_key == "preserve_saved_state",
+                    "partial_boot": True,
                     "attempted": True,
-                    "cleanup_attempted": flag_key == "preserve_saved_state",
-                    "cleanup_succeeded": False if flag_key == "preserve_saved_state" else None,
-                    flag_key: True,
+                    "cleanup_attempted": True,
+                    "cleanup_succeeded": False,
+                    "rollback_unauthorized": True,
                 }
                 if exc_mode:
                     # CR R17 #12: shared `last_boot_transition` deliberately describes a DIFFERENT
@@ -5803,10 +5693,8 @@ class TestAstraReviewFixes:
                         "attempted": True,
                         "cleanup_attempted": True,
                         "cleanup_succeeded": False,
-                        "preserve_saved_state": False,
-                        "published_live": False,
                     }
-                    exc = KeyboardInterrupt(f"interrupted ({flag_key})")
+                    exc = KeyboardInterrupt("interrupted")
                     object.__setattr__(exc, "boot_op_id", "op-suppress")
                     object.__setattr__(exc, "boot_transition", dict(transition))
                     raise exc
@@ -5817,14 +5705,14 @@ class TestAstraReviewFixes:
                     node_id=self._node_id,
                     action="boot-device",
                     device=device_name,
-                    detail=f"failed ({flag_key})",
+                    detail="failed",
                     data={
                         "boot_op_id": "op-suppress",
                         "boot_transition": dict(transition),
                         "lifecycle_transition": "partial_boot",
                         "partial_boot": True,
                         "cleanup_succeeded": False,
-                        flag_key: True,
+                        "rollback_unauthorized": True,
                     },
                 )
 
@@ -5839,29 +5727,29 @@ class TestAstraReviewFixes:
         reg = DriverRegistry()
         reg.register(drv)
         spec = SimboxProjectSpec(
-            project_name=f"suppress-{flag_key}-{exc_mode}",
+            project_name="suppress-rollback",
             devices=(
                 DeviceSpec(
                     name="mac-vm",
                     platform="macos",
-                    preset="macos-26-base",
-                    runtime="macos-26",
-                    backend=BackendKind.MAC_TART_VM,
+                    preset="macos26-x64",
+                    runtime="macos26-x64",
+                    backend=BackendKind.LINUX_KVM_VM,
                 ),
             ),
         )
         if exc_mode:
-            with pytest.raises(KeyboardInterrupt, match=flag_key):
+            with pytest.raises(KeyboardInterrupt, match="interrupted"):
                 apply_topology(
                     spec,
-                    paths=_make_paths(tmp_path / f"topo-{flag_key}-exc"),
+                    paths=_make_paths(tmp_path / "topo"),
                     registry=reg,
                     record_provenance=False,
                 )
         else:
             apply_res = apply_topology(
                 spec,
-                paths=_make_paths(tmp_path / f"topo-{flag_key}-res"),
+                paths=_make_paths(tmp_path / "topo"),
                 registry=reg,
                 record_provenance=False,
             )
@@ -6699,12 +6587,10 @@ def test_linux_rollback_and_teardown_require_consistent_selectors(
     assert driver.stop_calls == ([(uid, True, False, False)] if case == "nested" else [])
 
 
-def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_reapply(
+def test_round90_embedded_conflicts_vetoes_and_quarantine_reapply(
     tmp_path: Path,
 ) -> None:
-    """CR R90 #4, #5, #6, #7 + F90-1 & F90-4:
-    - Generic Tart runtime='macos' routes and binds with unversioned OCI source while versioned
-      requests still enforce OCI source version evidence.
+    """CR R90 #5, #6, #7 + F90-1 & F90-4:
     - Flagless embedded boot_transition identity conflicts and rollback vetoes are enforced even
       when a same-operation lookup supplies a positive transition.
     - Quarantined devices require affirmative transition evidence before clearing quarantine.
@@ -6713,90 +6599,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
 
-    # 1. R90 #4 (PRRT_kwDOWLcHvc7EPNzV): Generic Tart runtime="macos" + unversioned OCI source.
-    tart_drv = _FakeDriver(
-        BackendKind.MAC_TART_VM,
-        HardwareProvenance.APPLE_HARDWARE,
-        node_id="local-mac-tart-vm",
-        host_os="darwin",
-        host_arch="arm64",
-        supported_platforms=("macos",),
-        supported_runtimes=("macos", "macos-26"),
-        labels=("local", "apple-silicon"),
-        boot_data_by_device={"ci-runner": {"lifecycle_transition": "started"}},
-    )
-    tart_reg = DriverRegistry()
-    tart_reg.register(tart_drv)
-    generic_spec = SimboxProjectSpec(
-        project_name="tart-generic",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/custom:stable",
-                runtime="macos",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    planned_generic = plan_topology(
-        generic_spec, nodes=[tart_drv.probe_capabilities()], action="up"
-    )
-    assert planned_generic.actions[0].node_id == "local-mac-tart-vm"
-    applied_generic = apply_topology(
-        generic_spec,
-        paths=_make_paths(tmp_path / "tart-generic"),
-        registry=tart_reg,
-        record_provenance=False,
-    )
-    assert applied_generic.ok is True
-
-    # Versioned macos-26.2 still rejects unversioned OCI source in both plan and local binding.
-    bad_ver_spec = SimboxProjectSpec(
-        project_name="tart-ver-bad",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/custom:stable",
-                runtime="macos-26.2",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    with pytest.raises(FabricError, match="does not support runtime"):
-        plan_topology(bad_ver_spec, nodes=[tart_drv.probe_capabilities()], action="up")
-    with pytest.raises(FabricError, match="does not support runtime"):
-        apply_topology(
-            bad_ver_spec,
-            paths=_make_paths(tmp_path / "tart-ver-bad"),
-            registry=tart_reg,
-            record_provenance=False,
-        )
-
-    good_ver_spec = SimboxProjectSpec(
-        project_name="tart-ver-good",
-        devices=(
-            DeviceSpec(
-                name="ci-runner",
-                platform="macos",
-                preset="registry.example/team/macos-26.2-base:stable",
-                runtime="macos-26.2",
-                backend=BackendKind.MAC_TART_VM,
-            ),
-        ),
-    )
-    assert (
-        apply_topology(
-            good_ver_spec,
-            paths=_make_paths(tmp_path / "tart-ver-good"),
-            registry=tart_reg,
-            record_provenance=False,
-        ).ok
-        is True
-    )
-
-    # 2. R90 #5 & #6 (PRRT_kwDOWLcHvc7EPNzY & PRRT_kwDOWLcHvc7EPNzc):
+    # 1. R90 #5 & #6 (PRRT_kwDOWLcHvc7EPNzY & PRRT_kwDOWLcHvc7EPNzc):
     # Flagless embedded identity conflicts & exception vetoes beat positive lookup transitions.
     class _LookupTransitionDriver(_FakeDriver):
         def __init__(self, *args: Any, lookup_rec: dict[str, Any] | None = None, **kwargs: Any):
@@ -6815,7 +6618,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
         devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
     )
 
-    # 2a. Normal apply: flagless embedded udid=B conflicts with result A + lookup A.
+    # 1a. Normal apply: flagless embedded udid=B conflicts with result A + lookup A.
     p_conflict = _make_paths(tmp_path / "embedded-conflict-normal")
     conflict_boot = {
         "udid": udid_a,
@@ -6838,11 +6641,10 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
     assert drv_conflict.stop_calls == []
     assert load_topology_state(p_conflict) == {}
 
-    # 2b. Exception apply: flagless embedded udid=B vs lookup A suppresses rollback;
+    # 1b. Exception apply: flagless embedded udid=B vs lookup A suppresses rollback;
     # flagless embedded vetoes suppress rollback; clean lookup control stops A.
     for exc_case in (
         "embedded_udid_b",
-        "preserve_saved_state",
         "cleanup_succeeded",
         "rollback_unauthorized",
         "lookup_control",
@@ -6870,7 +6672,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
         else:
             assert drv_exc.stop_calls == []
 
-    # 3. R90 #7 (PRRT_kwDOWLcHvc7EPNzi) + F90-1: Quarantine never clears without affirmative start.
+    # 2. R90 #7 (PRRT_kwDOWLcHvc7EPNzi) + F90-1: Quarantine never clears without affirmative start.
     for backend, prov in (
         (BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED),
         (BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE),
@@ -6954,7 +6756,7 @@ def test_round90_tart_generic_macos_embedded_conflicts_vetoes_and_quarantine_rea
                 assert down.ok is False
                 assert drv_re.stop_calls == []
 
-    # 4. F90-4: Confirmed ownership downgrades to unconfirmed if reapply positively observes
+    # 3. F90-4: Confirmed ownership downgrades to unconfirmed if reapply positively observes
     # shutdown and is interrupted before any transition, while observed running preserves it.
     for observed_state in ("Shutdown", "Running"):
         p_f4 = _make_paths(tmp_path / f"f90-4-{observed_state}")

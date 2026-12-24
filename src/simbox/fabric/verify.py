@@ -374,7 +374,6 @@ def _evaluate_verify_candidate(
     if plan.launch_args and manifest.backend in {
         BackendKind.LINUX_X86SIM,
         BackendKind.ANDROID,
-        BackendKind.MAC_TART_VM,
         BackendKind.LINUX_KVM_VM,
     }:
         return (

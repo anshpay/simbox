@@ -5,7 +5,7 @@ module policy_provenance {
   pure val steps = mandatory.union(Set("preflight", "build", "test", "xctest",
     "verify", "boot", "dev-run", "sweep"))
   pure val bindings = Map(
-    "mac-native" -> "apple-hardware", "mac-tart-vm" -> "apple-hardware",
+    "mac-native" -> "apple-hardware",
     "physical-ios" -> "physical-device", "linux-x86sim" -> "linux-emulated",
     "linux-kvm-vm" -> "linux-kvm", "android" -> "android-host",
     "external-interop" -> "external-provider")
@@ -56,7 +56,7 @@ module policy_provenance {
   // in accepts. A Mac cannot claim physical-device provenance or vice versa.
   def eligible(n: Node): bool =
     n.ready and n.supports and n.source == bindings.get(n.backend) and
-      (Set("mac-native", "mac-tart-vm", "physical-ios").contains(n.backend) or
+      (Set("mac-native", "physical-ios").contains(n.backend) or
         (not(query.extra) and not(mandatory.contains(query.kind))))
 
   val inv = all {

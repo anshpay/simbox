@@ -614,23 +614,19 @@ def test_failed_reapply_persists_ownership_downgrade(tmp_path: Path) -> None:
     assert not driver.stop_calls
 
 
-@pytest.mark.parametrize("backend", [BackendKind.ANDROID, BackendKind.MAC_TART_VM])
 @pytest.mark.parametrize("rollback", [True, False])
-def test_topology_forwards_stop_identity_through_mesh(
-    tmp_path: Path, backend: BackendKind, *, rollback: bool
-) -> None:
+def test_topology_forwards_stop_identity_through_mesh(tmp_path: Path, *, rollback: bool) -> None:
     from simbox.deploy.mesh_worker import execute_mesh_job
 
-    android = backend is BackendKind.ANDROID
-    platform = "android" if android else "macos"
-    provenance = HardwareProvenance.ANDROID_HOST if android else APPLE
-    device = DeviceSpec("ci", platform, "pixel" if android else "macos-26", backend=backend)
+    backend = BackendKind.ANDROID
+    provenance = HardwareProvenance.ANDROID_HOST
+    device = DeviceSpec("ci", "android", "pixel", backend=backend)
     client = Console()
     client.record = replace(
         client.record,
         backend=backend,
         provenance=provenance,
-        manifest=_make_manifest("studio", backend, provenance, platforms=(platform,)),
+        manifest=_make_manifest("studio", backend, provenance, platforms=("android",)),
     )
     spec = SimboxProjectSpec(project_name="test", devices=(device,))
     paths = SimboxPaths(home=tmp_path)
@@ -643,21 +639,15 @@ def test_topology_forwards_stop_identity_through_mesh(
             *,
             dry_run: bool = False,
             expected_serials: list[str] | None = None,
-            expected_tart_identity: str | None = None,
         ) -> DriverActionResult:
-            observed.append(expected_serials if android else expected_tart_identity)
+            observed.append(expected_serials)
             return super().stop_device(device_name, dry_run=dry_run)
 
-    identity = (
-        {"serial": "emulator-5554"}
-        if android
-        else {"boot_transition": {"tart_identity": "a" * 64, "did_transition": True}}
-    )
     worker = Driver(
         backend,
         provenance,
         node_id="studio",
-        boot_data_by_device={"ci": {"lifecycle_transition": "started", **identity}},
+        boot_data_by_device={"ci": {"lifecycle_transition": "started", "serial": "emulator-5554"}},
     )
 
     def submit(job: MeshJobRequest) -> MeshJobResult:
@@ -675,7 +665,7 @@ def test_topology_forwards_stop_identity_through_mesh(
                 spec, paths=paths, registry=DriverRegistry(), remote_client=client
             )
             assert down.ok, down.errors
-    assert observed == [["emulator-5554"] if android else "a" * 64]
+    assert observed == [["emulator-5554"]]
 
 
 def test_topology_operations_reattach_op_not_found_clears_stale_journal_without_redispatch(

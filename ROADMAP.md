@@ -4,7 +4,7 @@
 >
 > [Mobile evidence](docs/PARITY.md#tier-1-v030-mobile-world-drivers) remains at v0.3.0 for Tier 0 and Android lifecycle and state. Live sign-off is pending for `linux-x86sim` and `mac-native`. The sections below track the Python execution fabric.
 
-`simbox` is evolving from a single-machine Linux orchestrator into a **clean-room, MIT-licensed execution fabric and control plane** that unifies Linux zero-VM simulators ([`x86Sim`](https://github.com/x86sim/x86sim)), instant-wake Linux macOS VMs ([`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU), team-owned Macs (`mac-native`, `mac-tart-vm`, `physical-ios`), and Android hosts behind one declarative spec (`simbox.toml`) and policy/provenance router.
+`simbox` is evolving from a single-machine Linux orchestrator into a **clean-room, MIT-licensed execution fabric and control plane** that unifies Linux zero-VM simulators ([`x86Sim`](https://github.com/x86sim/x86sim)), instant-wake Linux macOS VMs ([`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU), team-owned Macs (`mac-native`, `physical-ios`), and Android hosts behind one declarative spec (`simbox.toml`) and policy/provenance router.
 
 > **Upstream-first philosophy:** `simbox` never forks or reimplements low-level engines like `x86Sim`, `reims-vgpu`, `xtool`, or `QEMU`. It orchestrates them out-of-process with pure-stdlib Python 3.12+ (zero third-party runtime dependencies), strict DAG boundaries, defensive host verification, and honest Apple licensing/provenance guardrails ([NOTICE.md](NOTICE.md#apple-licensing-risks)).
 
@@ -21,7 +21,7 @@ flowchart TD
     D1["linux-x86sim (x86Sim Zero-VM + xtool)"]
     D2["linux-kvm-vm (reims-vgpu + QEMU KVM/TCG)"]
     D3["mac-native (Team Mac xcrun simctl + xcodebuild)"]
-    D4["mac-tart-vm · physical-ios · android"]
+    D4["physical-ios · android"]
 
     WF --> INTEROP["external-interop adapters"]
     WF --> CORE
@@ -44,7 +44,7 @@ The core spec drives inventory, routing and local topology. See the [backend mat
   - Pure-stdlib `tomllib` parser and strict `schema_version = 1` validator for `[project]`, `[policy]`, `[devices.*]`, `[nodes.*]`, `[sweeps.*]`, and `[workflows.*]`.
   - Zero silent coercion, atomic config/state writes, and structured `SimboxError` diagnostics with actionable hints.
 - **`SimboxDriver` Protocol & Typed Models** (`simbox/fabric/protocol.py`, `simbox/fabric/models.py`)
-  - Uniform structural driver contract (`probe_capabilities`, `list_devices`, `ensure_device`, `boot_device`, `stop_device`, `install_app`, `launch_app`, `screenshot`), `BackendKind` (`linux-x86sim`, `linux-kvm-vm`, `mac-native`, `mac-tart-vm`, `physical-ios`, `android`, `external-interop`), and `HardwareProvenance` (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`).
+  - Uniform structural driver contract (`probe_capabilities`, `list_devices`, `ensure_device`, `boot_device`, `stop_device`, `install_app`, `launch_app`, `screenshot`), `BackendKind` (`linux-x86sim`, `linux-kvm-vm`, `mac-native`, `physical-ios`, `android`, `external-interop`), and `HardwareProvenance` (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`).
 - **Policy & Capability Router** (`simbox/fabric/router.py`)
   - Matches requested platform, runtime, arch, GPU, labels, and policy rules (always requiring Apple-hardware provenance — `apple-hardware` or `physical-device` — for `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset`) against available drivers.
   - Fail-closed explanations when no eligible backend satisfies policy.
@@ -106,11 +106,10 @@ The additional drivers cover device lifecycle and selected app operations. Live 
 - **Mobile Mesh Drivers**
   - `android` — KVM/HVF Android Emulator + ADB driver (`simbox/fabric/drivers/android.py`) with stable AVD identity, Quick Boot snapshots, binary `exec-out screencap -p`, and host GPU / SwiftShader fallback.
   - `physical-ios` — USB and Wi-Fi tethered real iOS devices hosted on team Macs via `xcrun devicectl` (`simbox/fabric/drivers/physical_ios.py`) with non-destructive lifecycle guards and explicit physical-device placement.
-  - `mac-tart-vm` — Ephemeral Apple Silicon macOS VMs on team-owned bare-metal Apple Silicon Macs via Tart (`simbox/fabric/drivers/mac_tart_vm.py`) with a two-VM admission limit shared across processes on the host.
 - **Fabric Speed Optimizations**
   - Consolidated parallel, deadline-aware capability probing in `DriverRegistry.probe_all` (`simbox/fabric/protocol.py`).
   - Authenticated RFC 9110 ETag conditional `GET`/`HEAD /api/worker/frame` streaming with `304 Not Modified` for low-bandwidth browser consoles (`simbox/deploy/server.py`, `simbox/deploy/ui.py`).
-  - Cross-process warm pool scheduling (`simbox/fabric/warm_pool.py`, `simbox fabric pool status`) coordinating cgroup freeze/thaw (`linux-x86sim`), QMP standby/wake (`linux-kvm-vm`), pre-booted simulator pools (`mac-native`), Quick Boot (`android`), and Tart suspend (`mac-tart-vm`) while protecting leased slots.
+  - Cross-process warm pool scheduling (`simbox/fabric/warm_pool.py`, `simbox fabric pool status`) coordinating cgroup freeze/thaw (`linux-x86sim`), QMP standby/wake (`linux-kvm-vm`), pre-booted simulator pools (`mac-native`), and Quick Boot (`android`) while protecting leased slots.
 
 ---
 
@@ -132,7 +131,7 @@ The additional drivers cover device lifecycle and selected app operations. Live 
 
 ### Remaining work
 
-Verify the Darwin and Android drivers on live hosts. The acceptance harness can use an explicit Tart guest session. General driver app operations remain unavailable. Physical iOS screenshot capture remains unavailable.
+Verify the Darwin and Android drivers on live hosts. Physical iOS screenshot capture remains unavailable.
 
 ---
 

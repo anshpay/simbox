@@ -29,10 +29,6 @@ MAX_JSON_DEPTH = 32
 MAX_POSIX_MODE = 0o177777
 
 _FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_TART_OCI_REF_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+)+(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?\Z",
-    re.ASCII,
-)
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
@@ -76,10 +72,24 @@ class BackendKind(StrEnum):
     LINUX_X86SIM = "linux-x86sim"
     LINUX_KVM_VM = "linux-kvm-vm"
     MAC_NATIVE = "mac-native"
-    MAC_TART_VM = "mac-tart-vm"
     PHYSICAL_IOS = "physical-ios"
     ANDROID = "android"
     EXTERNAL_INTEROP = "external-interop"
+
+    @classmethod
+    def _missing_(cls, value: object) -> None:
+        if value == "mac-tart-vm":
+            raise FabricError(
+                "The mac-tart-vm backend was removed. Simbox 0.5.0 was the last version with it.",
+                hint=(
+                    "Take mac-tart-vm out of simbox.toml. If Simbox still has it on record, "
+                    "install Simbox 0.5.0 and run 'simbox down' in that project, or "
+                    "'simbox mesh revoke NODE' for a mesh worker. If the record is a warm pool "
+                    "slot, remove fabric/warm_pool.json from the Simbox data folder once no "
+                    "device is in use. Your Tart virtual machines are not touched: manage them "
+                    "with the tart command."
+                ),
+            )
 
 
 class HardwareProvenance(StrEnum):
@@ -151,7 +161,7 @@ _APPLE_HARDWARE_PROVENANCES: frozenset[HardwareProvenance] = frozenset(
 def is_apple_hardware_provenance(provenance: HardwareProvenance) -> bool:
     """Return True if ``provenance`` represents genuine Apple hardware.
 
-    Both Apple Mac hosts/Tart VMs (``apple-hardware``) and physical Apple devices
+    Both Apple Mac hosts (``apple-hardware``) and physical Apple devices
     (``physical-device``) satisfy Apple-hardware provenance checks.
     """
     if not isinstance(provenance, HardwareProvenance):
@@ -358,11 +368,6 @@ def _validate_sha256(value: object, field_name: str) -> str:
     if not _SHA256_HEX_RE.match(value):
         raise FabricError(f"{field_name} must be a 64-character lowercase hex SHA-256 digest")
     return value
-
-
-def validate_tart_identity(value: object) -> str:
-    """Validate an opaque binding to a Tart store and VM instance."""
-    return _validate_sha256(value, "tart_identity")
 
 
 def _validate_rel_path(value: object, field_name: str) -> str:
@@ -594,39 +599,6 @@ def _validate_unique_names(names: tuple[str, ...], field_name: str) -> None:
         seen.add(name)
 
 
-def validate_tart_oci_ref(value: object, field_name: str = "preset") -> str:
-    """Validate a Tart OCI image reference (e.g. ``ghcr.io/cirruslabs/macos-tahoe-base:latest``)."""
-    if not isinstance(value, str):
-        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not value or len(value) > 256:
-        raise FabricError(f"{field_name} OCI reference length must be between 1 and 256 chars")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
-    if value.startswith("-") or ".." in value or "//" in value or "\\" in value or "://" in value:
-        raise FabricError(f"Invalid {field_name} OCI reference: {value!r}")
-    if not _TART_OCI_REF_RE.match(value):
-        raise FabricError(
-            f"Invalid {field_name} Tart OCI reference: {value!r}",
-            hint=(
-                "Use a valid OCI image reference such as "
-                "'ghcr.io/cirruslabs/macos-tahoe-base:latest'."
-            ),
-        )
-    return value
-
-
-def _validate_device_preset(
-    value: object,
-    field_name: str,
-    *,
-    backend: BackendKind | None,
-) -> str:
-    """Validate ``DeviceSpec.preset`` (allowing OCI refs strictly for ``mac-tart-vm``)."""
-    if backend is BackendKind.MAC_TART_VM and isinstance(value, str) and "/" in value:
-        return validate_tart_oci_ref(value, field_name)
-    return _validate_safe_token(value, field_name, max_len=128)
-
-
 @dataclass(frozen=True)
 class DeviceSpec:
     """Declarative specification for a target simulator, VM, or physical device."""
@@ -648,7 +620,7 @@ class DeviceSpec:
         validate_fabric_slug(self.platform, "DeviceSpec.platform")
         if self.backend is not None:
             _require_enum(BackendKind, self.backend, "DeviceSpec.backend")
-        _validate_device_preset(self.preset, "DeviceSpec.preset", backend=self.backend)
+        _validate_safe_token(self.preset, "DeviceSpec.preset", max_len=128)
         if self.runtime is not None:
             _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
         if self.paired_with is not None:
@@ -692,10 +664,10 @@ class DeviceSpec:
             platform=validate_fabric_slug(
                 _require_field(mapping, "platform", "DeviceSpec"), "DeviceSpec.platform"
             ),
-            preset=_validate_device_preset(
+            preset=_validate_safe_token(
                 _require_field(mapping, "preset", "DeviceSpec"),
                 "DeviceSpec.preset",
-                backend=backend,
+                max_len=128,
             ),
             runtime=(
                 None
@@ -1661,7 +1633,6 @@ class RouteRequirements:
     required_labels: tuple[str, ...] = ()
     exclude_nodes: tuple[str, ...] = ()
     required_backends: tuple[BackendKind, ...] = ()
-    source_preset: str | None = None
 
     def __post_init__(self) -> None:
         _require_enum(StepKind, self.step, "RouteRequirements.step")
@@ -1688,16 +1659,9 @@ class RouteRequirements:
             _require_tuple(self.exclude_nodes, "RouteRequirements.exclude_nodes")
         ):
             validate_fabric_slug(node_id, f"RouteRequirements.exclude_nodes[{idx}]")
-        if self.source_preset is not None:
-            if isinstance(self.source_preset, str) and "/" in self.source_preset:
-                validate_tart_oci_ref(self.source_preset, "RouteRequirements.source_preset")
-            else:
-                _validate_safe_token(
-                    self.source_preset, "RouteRequirements.source_preset", max_len=128
-                )
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "step": self.step.value,
             "platform": self.platform,
             "runtime": self.runtime,
@@ -1708,24 +1672,10 @@ class RouteRequirements:
             "required_labels": list(self.required_labels),
             "exclude_nodes": list(self.exclude_nodes),
         }
-        if self.source_preset is not None:
-            payload["source_preset"] = self.source_preset
-        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RouteRequirements:
         mapping = _require_mapping(data, "RouteRequirements")
-        raw_source_preset = mapping.get("source_preset")
-        if raw_source_preset is None:
-            clean_source_preset: str | None = None
-        elif isinstance(raw_source_preset, str) and "/" in raw_source_preset:
-            clean_source_preset = validate_tart_oci_ref(
-                raw_source_preset, "RouteRequirements.source_preset"
-            )
-        else:
-            clean_source_preset = _validate_safe_token(
-                raw_source_preset, "RouteRequirements.source_preset", max_len=128
-            )
         return cls(
             step=_parse_enum(
                 StepKind,
@@ -1772,7 +1722,6 @@ class RouteRequirements:
                 "RouteRequirements.exclude_nodes",
                 validate_fabric_slug,
             ),
-            source_preset=clean_source_preset,
         )
 
 
@@ -2352,6 +2301,4 @@ __all__ = [
     "validate_android_serials",
     "validate_bundle_identifier",
     "validate_fabric_slug",
-    "validate_tart_identity",
-    "validate_tart_oci_ref",
 ]

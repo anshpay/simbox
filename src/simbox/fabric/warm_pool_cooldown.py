@@ -337,8 +337,8 @@ def select_cool_operation(
 
     Returns ``(op_kind, predicted_state, refusal_detail, refusal_warnings)``.
     ``op_kind`` is one of ``"freeze"``, ``"turbo_freeze"``, ``"standby"``,
-    ``"vm_manager_standby"``, ``"stop_standby"``, ``"suspend"``, ``"stop"``,
-    ``"keep_warm"``, ``"missing_driver"``, ``"noop_no_suspend"``, ``"unsupported"``.
+    ``"vm_manager_standby"``, ``"stop_standby"``, ``"stop"``,
+    ``"keep_warm"``, ``"missing_driver"``, ``"unsupported"``.
     """
     if backend is BackendKind.EXTERNAL_INTEROP:
         if not allow_stop:
@@ -396,31 +396,6 @@ def select_cool_operation(
                 (warn,),
             )
         return "stop", "cold", "", ()
-
-    if backend is BackendKind.MAC_TART_VM:
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
-            )
-        if callable(getattr(driver, "suspend_device", None)):
-            return "suspend", "standby", "", ()
-        if allow_stop:
-            return "stop", "cold", "", ()
-        warn = sanitize_warning(
-            f"mac-tart-vm driver does not expose suspend_device for {device_name!r}; "
-            "pass allow_stop=True to stop instead."
-        )
-        return (
-            "noop_no_suspend",
-            "cold",
-            f"Cannot suspend Tart VM {device_name!r}: driver does not expose suspend_device "
-            "(pass allow_stop=True to stop).",
-            (warn,),
-        )
 
     if backend is BackendKind.LINUX_X86SIM:
         if driver is None:

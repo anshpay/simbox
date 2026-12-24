@@ -167,7 +167,6 @@ class TestEnumsAndHelpers:
             "linux-x86sim",
             "linux-kvm-vm",
             "mac-native",
-            "mac-tart-vm",
             "physical-ios",
             "android",
             "external-interop",
@@ -318,7 +317,7 @@ class TestModelRoundTrips:
     def test_node_spec_roundtrip(self) -> None:
         node = NodeSpec(
             name="mac-builder-1",
-            backend=BackendKind.MAC_TART_VM,
+            backend=BackendKind.MAC_NATIVE,
             endpoint="https://builder.internal:8443",
             ssh_host="[::1]",
             ssh_port=2222,
@@ -1214,9 +1213,9 @@ class TestProtocolSanitizationAndProbeAll:
         )
         reg.register(
             _StubProbeDriver(
-                BackendKind.MAC_TART_VM,
-                HardwareProvenance.APPLE_HARDWARE,
-                node_id="healthy-tart-node",
+                BackendKind.ANDROID,
+                HardwareProvenance.ANDROID_HOST,
+                node_id="healthy-android-node",
                 expose_node_id=True,
             )
         )
@@ -1233,8 +1232,8 @@ class TestProtocolSanitizationAndProbeAll:
         assert by_backend[BackendKind.MAC_NATIVE].status is NodeStatus.OFFLINE
         assert by_backend[BackendKind.MAC_NATIVE].node_id == "local-mac-native"
 
-        assert by_backend[BackendKind.MAC_TART_VM].status is NodeStatus.READY
-        assert by_backend[BackendKind.MAC_TART_VM].node_id == "healthy-tart-node"
+        assert by_backend[BackendKind.ANDROID].status is NodeStatus.READY
+        assert by_backend[BackendKind.ANDROID].node_id == "healthy-android-node"
 
     @pytest.mark.parametrize("fatal_exc", [KeyboardInterrupt(), SystemExit(2)])
     def test_probe_all_propagates_keyboard_interrupt_and_system_exit(
@@ -1330,28 +1329,19 @@ class TestProtocolSanitizationAndProbeAll:
         assert [m.node_id for m in manifests] == ["local-linux-x86sim", "healthy-kvm"]
         assert manifests[0].status is NodeStatus.OFFLINE
 
-    def test_route_requirements_preserves_positional_args_and_tart_oci_preset(self) -> None:
+    def test_route_requirements_preserves_positional_args_and_rejects_oci_preset(self) -> None:
         # Existing 8-arg positional call must still bind required_labels and exclude_nodes.
         req = RouteRequirements(StepKind.BOOT, "ios", None, None, False, (), ("lab",), ("spare",))
         assert req.required_labels == ("lab",)
         assert req.exclude_nodes == ("spare",)
         assert req.required_backends == ()
 
-        # Tart backend accepts valid OCI image references in DeviceSpec.preset.
-        tart_dev = DeviceSpec(
-            name="tahoe-ci",
-            platform="macos",
-            preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
-            backend=BackendKind.MAC_TART_VM,
-        )
-        assert DeviceSpec.from_dict(tart_dev.to_dict()) == tart_dev
-
-        # Non-Tart backends still reject slash-containing presets.
+        # A preset is a plain name, never a container image reference.
         with pytest.raises(FabricError):
             DeviceSpec(
                 name="bad-sim",
                 platform="ios",
-                preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
+                preset="registry.example/team/macos-base:latest",
                 backend=BackendKind.MAC_NATIVE,
             )
 
@@ -1422,9 +1412,7 @@ class TestProtocolSanitizationAndProbeAll:
 
         reg_prop = DriverRegistry()
         reg_prop.register(
-            _PostRegExplodingPropDriver(
-                BackendKind.MAC_TART_VM, HardwareProvenance.EXTERNAL_PROVIDER
-            )
+            _PostRegExplodingPropDriver(BackendKind.LINUX_KVM_VM, HardwareProvenance.LINUX_KVM)
         )
         res_prop = reg_prop.probe_all(timeout=5.0)
         assert len(res_prop) == 1
@@ -1583,34 +1571,8 @@ class TestProtocolSanitizationAndProbeAll:
             slot1_release.set()
             slot2_allow_finish.set()
 
-        # 4. RouteRequirements.source_preset round-trip validation.
-        oci_req = RouteRequirements(
-            step=StepKind.BOOT,
-            platform="macos",
-            runtime="macos-26.2",
-            required_backends=(BackendKind.MAC_TART_VM,),
-            source_preset="registry.example/team/macos-26.2-base:stable",
-        )
-        assert RouteRequirements.from_dict(oci_req.to_dict()) == oci_req
-        with pytest.raises(FabricError):
-            RouteRequirements(
-                step=StepKind.BOOT,
-                platform="macos",
-                source_preset="bad/../oci/ref",
-            )
-
     def test_probe_all_huge_timeout_and_timeout_path_never_reprobes_provenance(self) -> None:
         import threading as _threading
-
-        from simbox.fabric.models import validate_tart_oci_ref
-        from simbox.fabric.protocol import validate_driver_preset
-
-        # validate_tart_oci_ref and validate_driver_preset agree for Tart OCI presets.
-        oci_ref = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
-        assert validate_tart_oci_ref(oci_ref) == oci_ref
-        assert validate_driver_preset(oci_ref, allow_oci_ref=True) == oci_ref
-        with pytest.raises(FabricError):
-            validate_driver_preset(oci_ref, allow_oci_ref=False)
 
         # Very large finite timeout (> threading.TIMEOUT_MAX) must not raise OverflowError.
         fast_reg = DriverRegistry()
@@ -1641,9 +1603,7 @@ class TestProtocolSanitizationAndProbeAll:
                 return super().probe_capabilities(node_id=node_id, labels=labels)
 
         slow_reg = DriverRegistry()
-        slow_reg.register(
-            _TimeoutDriver(BackendKind.MAC_TART_VM, HardwareProvenance.EXTERNAL_PROVIDER)
-        )
+        slow_reg.register(_TimeoutDriver(BackendKind.LINUX_KVM_VM, HardwareProvenance.LINUX_KVM))
         try:
             res = slow_reg.probe_all(timeout=0.05)
             assert len(res) == 1

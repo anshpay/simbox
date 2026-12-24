@@ -319,27 +319,6 @@ class _FakeKvmDriverStopStandbyKwarg(_FakeDriver):
         )
 
 
-class _FakeTartDriverWithSuspend(_FakeDriver):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(
-            BackendKind.MAC_TART_VM,
-            provenance=HardwareProvenance.APPLE_HARDWARE,
-            **kwargs,
-        )
-
-    def suspend_device(self, device_name: str) -> DriverActionResult:
-        self.calls.append(("suspend_device", (device_name,), {}))
-        self.devices[device_name] = {"name": device_name, "state": "suspended"}
-        return DriverActionResult(
-            ok=True,
-            backend=self._backend,
-            node_id=self._node_id,
-            action="suspend-device",
-            device=device_name,
-            detail=f"Suspended {device_name}",
-        )
-
-
 class TestWarmPoolModels:
     def test_slot_snapshot_action_roundtrip_and_canonical_id(self) -> None:
         slot_id = canonical_slot_id(BackendKind.LINUX_X86SIM, "iphone18")
@@ -821,55 +800,6 @@ class TestWarmPoolBackendDispatch:
         assert res_cool.state == "cold"
         assert res_cool.transition == "stopped"
         assert any(call[0] == "stop_device" for call in drv.calls)
-
-    def test_mac_tart_vm_suspend_and_stop_paths(self, tmp_path: Path) -> None:
-        paths = SimboxPaths(home=tmp_path / "simbox")
-        drv_suspend = _FakeTartDriverWithSuspend()
-
-        res_warm = warm_pool_device(
-            paths,
-            device_name="tart-sonoma",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_suspend,
-        )
-        assert res_warm.ok is True
-        assert res_warm.state == "warm"
-
-        res_suspend = cool_pool_device(
-            paths,
-            device_name="tart-sonoma",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_suspend,
-        )
-        assert res_suspend.ok is True
-        assert res_suspend.state == "standby"
-        assert any(call[0] == "suspend_device" for call in drv_suspend.calls)
-
-        # Without suspend_device: refuses when allow_stop=False, stops when allow_stop=True.
-        drv_plain = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            provenance=HardwareProvenance.APPLE_HARDWARE,
-        )
-        res_refused = cool_pool_device(
-            paths,
-            device_name="tart-plain",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_plain,
-            allow_stop=False,
-        )
-        assert res_refused.ok is False
-        assert drv_plain.calls == []
-
-        res_stopped = cool_pool_device(
-            paths,
-            device_name="tart-plain",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_plain,
-            allow_stop=True,
-        )
-        assert res_stopped.ok is True
-        assert res_stopped.state == "cold"
-        assert res_stopped.transition == "stopped"
 
     def test_physical_ios_fails_closed_for_warm_cool_and_acquire(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
@@ -3133,44 +3063,6 @@ class TestWarmPoolRound2Regressions:
         assert persisted.lease_owner is None
         assert persisted.lease_id is None
 
-    def test_mac_tart_dry_run_cool_predicts_cold_without_suspend_and_standby_with_suspend(
-        self, tmp_path: Path
-    ) -> None:
-        """CodeRabbit 3024: Tart dry-run cool predicts 'cold' when falling back to stop_device."""
-        paths = SimboxPaths(home=tmp_path / "simbox")
-        drv_no_suspend = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            provenance=HardwareProvenance.APPLE_HARDWARE,
-        )
-        dry_stop = cool_pool_device(
-            paths,
-            device_name="macos-27-tart",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_no_suspend,
-            allow_stop=True,
-            dry_run=True,
-        )
-        assert dry_stop.ok is True
-        assert dry_stop.transition == "dry_run"
-        assert dry_stop.state == "cold"
-        assert dry_stop.data["selected_op"] == "stop"
-        assert not any(call[0] == "stop_device" for call in drv_no_suspend.calls)
-
-        drv_suspend = _FakeTartDriverWithSuspend()
-        dry_suspend = cool_pool_device(
-            paths,
-            device_name="macos-27-tart",
-            backend=BackendKind.MAC_TART_VM,
-            driver=drv_suspend,
-            allow_stop=True,
-            dry_run=True,
-        )
-        assert dry_suspend.ok is True
-        assert dry_suspend.transition == "dry_run"
-        assert dry_suspend.state == "standby"
-        assert dry_suspend.data["selected_op"] == "suspend"
-        assert not any(call[0] == "suspend_device" for call in drv_suspend.calls)
-
     def test_pending_op_pid_above_pid_t_max_rejected_with_fabric_error(
         self, tmp_path: Path
     ) -> None:
@@ -3989,7 +3881,7 @@ class TestWarmPoolRound3Regressions:
 
         for bk, allow_stop in (
             (BackendKind.ANDROID, False),
-            (BackendKind.MAC_TART_VM, True),
+            (BackendKind.LINUX_KVM_VM, True),
             (BackendKind.LINUX_X86SIM, False),
         ):
             dry_cool = cool_pool_device(
@@ -5836,52 +5728,11 @@ class TestWarmPoolRound7Regressions:
         assert res.ok is False
         assert res.transition == "refused_simlock"
 
-    def test_tart_oci_preset_accepted_and_persisted_only_for_mac_tart_vm(
-        self, tmp_path: Path
-    ) -> None:
-        """CodeRabbit R7 #2: Tart OCI presets containing '/' allowed only for MAC_TART_VM."""
+    def test_oci_image_reference_is_never_a_preset(self, tmp_path: Path) -> None:
+        """A preset is a plain name; '/' is refused at the pool and the slot boundary."""
         paths = SimboxPaths(home=tmp_path / "simbox")
-        oci_preset = "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"
+        oci_preset = "registry.example/team/macos-base:latest"
 
-        tart_drv = _FakeDriver(
-            BackendKind.MAC_TART_VM,
-            provenance=HardwareProvenance.APPLE_HARDWARE,
-        )
-        res_warm = warm_pool_device(
-            paths,
-            device_name="tart-ci",
-            backend=BackendKind.MAC_TART_VM,
-            preset=oci_preset,
-            driver=tart_drv,
-        )
-        assert res_warm.ok is True
-        assert res_warm.slot is not None
-        assert res_warm.slot.preset == oci_preset
-        assert any(
-            call[0] == "boot_device"
-            and call[1] == ("tart-ci",)
-            and call[2].get("preset") == oci_preset
-            for call in tart_drv.calls
-        )
-
-        # Reload persisted slot from disk to verify WarmPoolSlot.from_dict/__post_init__ roundtrip!
-        reloaded = get_warm_pool_status(paths).get_slot(BackendKind.MAC_TART_VM, "tart-ci")
-        assert reloaded is not None
-        assert reloaded.preset == oci_preset
-
-        res_acq = acquire_warm_slot(
-            paths,
-            device_name="tart-ci-2",
-            backend=BackendKind.MAC_TART_VM,
-            preset=oci_preset,
-            owner="ci-runner",
-            driver=tart_drv,
-        )
-        assert res_acq.ok is True
-        assert res_acq.slot is not None
-        assert res_acq.slot.preset == oci_preset
-
-        # Non-Tart backends MUST still reject presets containing '/' at pool & slot boundaries!
         for other_backend, prov in (
             (BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE),
             (BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED),

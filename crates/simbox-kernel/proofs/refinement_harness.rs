@@ -41,7 +41,7 @@ fn check_policy(q: Query, actual: bool) {
     use StepKind::*;
     let attested = matches!(
         (q.source, q.backend),
-        (AppleHardware, MacNative | MacTartVm)
+        (AppleHardware, MacNative)
             | (PhysicalDevice, PhysicalIos)
             | (LinuxEmulated, LinuxX86Sim)
             | (LinuxKvm, LinuxKvmVm)
@@ -87,7 +87,6 @@ fn route_step_matches_quint() -> Result<(), ValidationError> {
             LinuxX86Sim,
             LinuxKvmVm,
             MacNative,
-            MacTartVm,
             PhysicalIos,
             Android,
             ExternalInterop,

@@ -47,7 +47,6 @@ from simbox.fabric.models import (
     NodeStatus,
     is_uuid_identifier,
     validate_fabric_slug,
-    validate_tart_oci_ref,
 )
 from simbox.fabric.redaction import redact_sensitive_text
 
@@ -314,12 +313,10 @@ def validate_driver_device_name(device_name: object) -> str:
     return validate_fabric_slug(device_name, "device_name")
 
 
-def validate_driver_preset(preset: object, *, allow_oci_ref: bool = False) -> str:
-    """Validate an optional device preset / model token (or Tart OCI ref when opted in)."""
+def validate_driver_preset(preset: object) -> str:
+    """Validate an optional device preset / model token."""
     if not isinstance(preset, str):
         raise FabricError(f"preset must be a string, got {type(preset).__name__}")
-    if allow_oci_ref and "/" in preset:
-        return validate_tart_oci_ref(preset, "preset")
     if not preset or "\x00" in preset or has_control_chars(preset) or has_surrogates(preset):
         raise FabricError(f"Invalid preset {preset!r}")
     if preset != preset.strip() or preset.startswith("-"):
@@ -1655,21 +1652,6 @@ def resolve_boot_transition_record(
     return None
 
 
-def _forbids_stop_rollback(record: Mapping[str, Any]) -> bool:
-    """Return True when rollback via name-based ``stop_device`` is forbidden.
-
-    Applies to failed suspended resumes (where ``tart stop`` would discard saved VM state)
-    and live boots whose release publication succeeded or is inconclusive (where another
-    caller may have already adopted the running VM).
-    """
-    if record.get("published_live") is True or record.get("preserve_saved_state") is True:
-        return True
-    nested = record.get("boot_transition")
-    return isinstance(nested, Mapping) and (
-        nested.get("published_live") is True or nested.get("preserve_saved_state") is True
-    )
-
-
 def is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
     """Return True when a driver explicitly withholds stop-rollback authority."""
     if record.get("rollback_unauthorized") is True:
@@ -1881,21 +1863,16 @@ def _boot_cleanup_from_record(
     created_by_ensure: bool,
 ) -> tuple[bool, bool, bool, bool]:
     """Classify the captured transition without another mutable driver read."""
-    is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
     if boot_exc is not None:
         exc_rec = getattr(boot_exc, "boot_transition", None)
         if isinstance(exc_rec, Mapping):
             if is_rollback_unauthorized(exc_rec):
-                return (False, False, False, False)
-            if _forbids_stop_rollback(exc_rec):
                 return (False, False, False, False)
             if exc_rec != transition_rec and exc_rec.get("cleanup_succeeded") is True:
                 return (False, False, False, False)
 
     if boot_res is not None and isinstance(boot_res.data, Mapping):
         if is_rollback_unauthorized(boot_res.data):
-            return (False, False, False, False)
-        if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
             return (False, False, False, False)
         res_nested = boot_res.data.get("boot_transition")
         if boot_res.data.get("cleanup_succeeded") is True or (
@@ -1916,8 +1893,6 @@ def _boot_cleanup_from_record(
 
     if isinstance(transition_rec, Mapping):
         if is_rollback_unauthorized(transition_rec):
-            return (False, False, False, False)
-        if is_failed_or_exc and _forbids_stop_rollback(transition_rec):
             return (False, False, False, False)
         if "did_transition" in transition_rec:
             did_trans = transition_rec.get("did_transition")
@@ -1948,9 +1923,6 @@ def _boot_cleanup_from_record(
 
     if boot_res is None:
         return (False, False, True, False)
-
-    if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
-        return (False, False, False, False)
 
     if boot_res.data.get("outcome") == "uncertain":
         return (False, False, True, False)
@@ -2221,7 +2193,6 @@ _CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
     BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
     BackendKind.PHYSICAL_IOS: HardwareProvenance.EXTERNAL_PROVIDER,
     BackendKind.MAC_NATIVE: HardwareProvenance.EXTERNAL_PROVIDER,
-    BackendKind.MAC_TART_VM: HardwareProvenance.EXTERNAL_PROVIDER,
     BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
 }
 _EVENT_WAIT_CHUNK_SECONDS = 60.0
@@ -2240,8 +2211,6 @@ def _capture_driver_fallback_provenance(
         direct = driver_dict.get("_provenance")
         if isinstance(direct, HardwareProvenance):
             return direct
-    if backend in (BackendKind.MAC_NATIVE, BackendKind.MAC_TART_VM):
-        return HardwareProvenance.EXTERNAL_PROVIDER
     return _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER)
 
 
@@ -2959,9 +2928,7 @@ def stop_selector_keywords(stop_fn: Any, *, x86sim: bool) -> frozenset[str]:
         params = inspect.signature(stop_fn).parameters
     except (TypeError, ValueError):
         return frozenset()
-    keys = frozenset(
-        {"by_uuid", "allow_ambiguous_cli", "expected_serials", "expected_tart_identity"}
-    )
+    keys = frozenset({"by_uuid", "allow_ambiguous_cli", "expected_serials"})
     if x86sim and any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
         return keys
     return frozenset(
@@ -2981,7 +2948,6 @@ def call_driver_stop_device(
     by_uuid: bool | None = None,
     allow_ambiguous_cli: bool | None = None,
     expected_serials: Collection[str] | None = None,
-    expected_tart_identity: str | None = None,
 ) -> DriverActionResult:
     """Refuse to drop a required identity selector through a forwarding driver."""
     stop_fn = driver.stop_device
@@ -2991,14 +2957,12 @@ def call_driver_stop_device(
     backend = getattr(driver, "backend", None)
     x86sim = backend is BackendKind.LINUX_X86SIM
     supported = stop_selector_keywords(stop_fn, x86sim=x86sim)
-    for key, expected, required_backend in (
-        ("expected_serials", expected_serials, BackendKind.ANDROID),
-        ("expected_tart_identity", expected_tart_identity, BackendKind.MAC_TART_VM),
-    ):
-        if expected is not None:
-            if backend is not required_backend or key not in supported:
-                raise FabricError(f"Refusing to stop {target_id!r}: driver cannot enforce {key}")
-            kwargs[key] = expected
+    if expected_serials is not None:
+        if backend is not BackendKind.ANDROID or "expected_serials" not in supported:
+            raise FabricError(
+                f"Refusing to stop {target_id!r}: driver cannot enforce expected_serials"
+            )
+        kwargs["expected_serials"] = expected_serials
     for key, value in (("by_uuid", by_uuid), ("allow_ambiguous_cli", allow_ambiguous_cli)):
         if value is not None and key in supported:
             kwargs[key] = value

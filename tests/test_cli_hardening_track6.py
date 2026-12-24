@@ -427,7 +427,6 @@ class TestCompletionsStartupAndDag:
             "SIMBOX_CONSOLE_URL",
             "SIMBOX_JOIN_CODE",
             "SIMBOX_CGROUP_FREEZE_EXCLUSIVE",
-            "TART_HOME",
             "MESA_SHADER_CACHE_DISABLE",
         ):
             assert var not in os.environ

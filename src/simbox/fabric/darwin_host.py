@@ -1,6 +1,6 @@
 """Public Darwin hardware provenance and memory verification helpers.
 
-Shared by ``mac-native``, ``physical-ios``, and ``mac-tart-vm`` drivers so all
+Shared by the ``mac-native`` and ``physical-ios`` drivers so both
 Darwin-hosted Apple backends enforce identical, fail-closed genuine Apple
 hardware checks without cross-module private imports.
 """
@@ -82,7 +82,6 @@ class DarwinHardwareCheck:
     is_genuine_apple_hardware: bool
     is_bare_metal_apple: bool
     is_apple_silicon: bool
-    is_bare_metal_apple_silicon: bool
     is_apple_virtual_mac: bool
     hv_vmm_present: str | None = None
     hw_model: str | None = None
@@ -160,11 +159,10 @@ def probe_darwin_hardware_provenance(
     """Verify genuine Apple hardware on Darwin hosts, failing closed on incomplete evidence.
 
     Distinguishes:
-    - bare-metal Apple Silicon Macs (required for ``mac-tart-vm``),
-    - bare-metal Intel Macs (accepted by ``mac-native`` and ``physical-ios``), and
-    - verified Apple Virtualization.framework / Tart Apple Silicon VMs
-      (``VirtualMac*`` on ``arm64``, accepted by ``mac-native`` / ``physical-ios``
-      but NOT by nested ``mac-tart-vm``).
+    - bare-metal Apple Silicon Macs,
+    - bare-metal Intel Macs, and
+    - verified Apple Virtualization.framework Apple Silicon VMs
+      (``VirtualMac*`` on ``arm64``).
     """
     resolved_os = (host_os if host_os is not None else sys.platform).strip().lower()
     normalized_arch = (
@@ -179,7 +177,6 @@ def probe_darwin_hardware_provenance(
             is_genuine_apple_hardware=False,
             is_bare_metal_apple=False,
             is_apple_silicon=False,
-            is_bare_metal_apple_silicon=False,
             is_apple_virtual_mac=False,
             warning=sanitize_single_line(
                 f"Genuine Apple hardware could not be verified on non-Darwin host OS "
@@ -196,7 +193,6 @@ def probe_darwin_hardware_provenance(
             is_genuine_apple_hardware=False,
             is_bare_metal_apple=False,
             is_apple_silicon=False,
-            is_bare_metal_apple_silicon=False,
             is_apple_virtual_mac=False,
             warning=(
                 "Genuine Apple hardware could not be verified: 'sysctl' not found on PATH; "
@@ -223,7 +219,6 @@ def probe_darwin_hardware_provenance(
             is_genuine_apple_hardware=False,
             is_bare_metal_apple=False,
             is_apple_silicon=False,
-            is_bare_metal_apple_silicon=False,
             is_apple_virtual_mac=False,
             hv_vmm_present=hv_vmm_present,
             hw_model=hw_model,
@@ -299,7 +294,6 @@ def probe_darwin_hardware_provenance(
                     is_genuine_apple_hardware=True,
                     is_bare_metal_apple=True,
                     is_apple_silicon=True,
-                    is_bare_metal_apple_silicon=True,
                     is_apple_virtual_mac=False,
                     hv_vmm_present=hv_vmm_present,
                     hw_model=hw_model,
@@ -321,7 +315,6 @@ def probe_darwin_hardware_provenance(
                     is_genuine_apple_hardware=True,
                     is_bare_metal_apple=True,
                     is_apple_silicon=False,
-                    is_bare_metal_apple_silicon=False,
                     is_apple_virtual_mac=False,
                     hv_vmm_present=hv_vmm_present,
                     hw_model=hw_model,
@@ -355,7 +348,6 @@ def probe_darwin_hardware_provenance(
                 is_genuine_apple_hardware=True,
                 is_bare_metal_apple=False,
                 is_apple_silicon=True,
-                is_bare_metal_apple_silicon=False,
                 is_apple_virtual_mac=True,
                 hv_vmm_present=hv_vmm_present,
                 hw_model=hw_model,
@@ -365,7 +357,7 @@ def probe_darwin_hardware_provenance(
         return _fail(
             HardwareProvenance.EXTERNAL_PROVIDER,
             "Genuine Apple hardware could not be verified: virtualized macOS host is not "
-            "a verified Apple Virtualization.framework / Tart Apple Silicon VM "
+            "a verified Apple Virtualization.framework Apple Silicon VM "
             f"(hw.model={hw_model!r}, arch={normalized_arch!r}, cpu={cpu_brand!r}); "
             "failing closed",
         )

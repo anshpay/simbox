@@ -116,7 +116,6 @@ _WORKFLOW_KEYS: frozenset[str] = frozenset(
 _APPLE_HARDWARE_BACKENDS: frozenset[BackendKind] = frozenset(
     {
         BackendKind.MAC_NATIVE,
-        BackendKind.MAC_TART_VM,
         BackendKind.PHYSICAL_IOS,
     }
 )
@@ -880,7 +879,7 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
         step_summary = ", ".join(apple_only_steps)
         warnings.append(
             f"Apple-hardware-only steps configured ({step_summary}) but no enabled Apple "
-            "hardware node (mac-native, mac-tart-vm, physical-ios) is declared in [nodes]."
+            "hardware node (mac-native, physical-ios) is declared in [nodes]."
         )
 
     if not policy.allow_linux_emulation and any(

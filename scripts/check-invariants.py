@@ -52,9 +52,6 @@ src/simbox/fabric/artifacts.py unused-definition inspect_app_bundle_id
 src/simbox/fabric/darwin_host.py unused-definition probe_darwin_memory_gb
 src/simbox/fabric/drivers/android.py unused-definition _scan_system_images
 src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _tart_store_key _vm_staging_dir
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _read_tart_vm_instance_identity
-src/simbox/fabric/drivers/mac_tart_vm.py unused-definition _terminate_verified_child_pid
 src/simbox/fabric/drivers/physical_ios.py unused-definition parse_devicectl_devices_json
 src/simbox/fabric/interop.py unused-definition is_simlock_cooling_barrier_held _read_lease_file
 src/simbox/fabric/protocol.py unused-definition extract_verified_boot_uuid reconcile_boot_ownership
@@ -104,12 +101,8 @@ tests/test_fabric_driver_android.py sleep 0f95eb1cd2 3ba808dc4d 644c85cf3e 9ba16
 tests/test_fabric_driver_android.py suppression d9a430297e db36635a81 d73d6ed23a 615b682bec
 tests/test_fabric_driver_android.py suppression cf574ff702 a126c1fb3e 6e049ec570 86abeceb7c
 tests/test_fabric_driver_contracts.py suppression 7d9a8c93f4 7d9a8c93f4 b2d76ddd19 8c5aec018f
-tests/test_fabric_driver_contracts.py suppression 86481125e5 86481125e5 8f9a3e791a 8f9a3e791a
-tests/test_fabric_driver_contracts.py suppression 8f9a3e791a 8f9a3e791a 8f9a3e791a
+tests/test_fabric_driver_contracts.py suppression 86481125e5 86481125e5
 tests/test_fabric_driver_physical_ios.py suppression 18d3a63ed6 6c1b053352 c22032e5a9
-tests/test_fabric_driver_tart.py sleep 7df44ad5a8 cbc132dad6 db2dd273ed
-tests/test_fabric_driver_tart.py suppression 42edabdb6a b91649497d 5d468b7c81 5024f66f02 47156b3444
-tests/test_fabric_driver_tart.py suppression 7dca02d8ef
 tests/test_fabric_drivers_linux.py suppression 7c171a7401 73b4fad92f cd013657a9 81180c9fb5
 tests/test_fabric_drivers_linux.py suppression 89b31c8f38 cdf7699369 689d2f32a6 fff5976558
 tests/test_fabric_drivers_linux.py suppression a2c5f463ee 82ada4611b 52bafa708a 52bafa708a
@@ -129,7 +122,7 @@ tests/test_fabric_simstate.py suppression 6cca11a6b5 e508d9dba7 d2d8dc7781 e508d
 tests/test_fabric_simstate.py suppression e508d9dba7
 tests/test_fabric_simtrace.py suppression ced7bb48de 4b1ccc6e6a 74a3d8de79 4b70f231a9 3c83fe2f78
 tests/test_fabric_sweep.py sleep 7948e9304d
-tests/test_fabric_sweep.py suppression 3fc881122b d33f08e776 95a7b3a5b6 136774950a 277b25892e
+tests/test_fabric_sweep.py suppression d95d933006 d33f08e776 95a7b3a5b6 136774950a 277b25892e
 tests/test_fabric_sweep.py suppression 573e20c293 a3203b039e c932612501 8c1fdd8ce7 72914ab206
 tests/test_fabric_sweep.py suppression a3203b039e a3203b039e e160d5d2f0 03d13322eb facdd4b208
 tests/test_fabric_sweep.py suppression a3203b039e 09d16e750b d0a06819bc a3203b039e dc5da4f7d7

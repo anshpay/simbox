@@ -503,7 +503,7 @@ else
     use_xdist=0
     for suite in "$@"; do
       case "$suite" in
-        tests/test_iphone_bridge.py|tests/test_guest_scripts.py|tests/test_fabric_driver_android.py|tests/test_fabric_driver_tart.py|tests/test_fabric_warm_pool.py)
+        tests/test_iphone_bridge.py|tests/test_guest_scripts.py|tests/test_fabric_driver_android.py|tests/test_fabric_warm_pool.py)
           use_xdist=1
           ;;
       esac

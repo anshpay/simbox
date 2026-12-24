@@ -63,7 +63,6 @@ def _make_node(
             BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
             BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
             BackendKind.MAC_NATIVE: HardwareProvenance.APPLE_HARDWARE,
-            BackendKind.MAC_TART_VM: HardwareProvenance.APPLE_HARDWARE,
             BackendKind.PHYSICAL_IOS: HardwareProvenance.PHYSICAL_DEVICE,
             BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
             BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
@@ -74,7 +73,6 @@ def _make_node(
             BackendKind.LINUX_X86SIM: "linux",
             BackendKind.LINUX_KVM_VM: "linux",
             BackendKind.MAC_NATIVE: "darwin",
-            BackendKind.MAC_TART_VM: "darwin",
             BackendKind.PHYSICAL_IOS: "ios",
             BackendKind.ANDROID: "linux",
             BackendKind.EXTERNAL_INTEROP: "linux",
@@ -160,7 +158,6 @@ class TestAppleHardwareCompliance:
         ("backend", "provenance"),
         [
             (BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE),
-            (BackendKind.MAC_TART_VM, HardwareProvenance.APPLE_HARDWARE),
             (BackendKind.PHYSICAL_IOS, HardwareProvenance.PHYSICAL_DEVICE),
         ],
     )
@@ -988,10 +985,9 @@ class TestDeterministicScoring:
             BackendKind.LINUX_KVM_VM,  # idx 0 -> +60
             BackendKind.MAC_NATIVE,  # idx 1 -> +50
             BackendKind.LINUX_X86SIM,  # idx 2 -> +40
-            BackendKind.MAC_TART_VM,  # idx 3 -> +30
-            BackendKind.PHYSICAL_IOS,  # idx 4 -> +20
-            BackendKind.ANDROID,  # idx 5 -> +10
-            BackendKind.EXTERNAL_INTEROP,  # idx 6 -> min +10
+            BackendKind.PHYSICAL_IOS,  # idx 3 -> +30
+            BackendKind.ANDROID,  # idx 4 -> +20
+            BackendKind.EXTERNAL_INTEROP,  # idx 5 -> +10 (floor)
         )
         reqs = RouteRequirements(step=StepKind.BUILD, preferred_backends=prefs)
 
@@ -1640,211 +1636,6 @@ class TestSlice4ARoutingInvariants:
             )
             is True
         )
-
-    def test_fresh_tart_host_oci_source_routing(self) -> None:
-        from simbox.fabric.router import (
-            extract_tart_source_runtimes,
-            tart_source_satisfies_runtime,
-        )
-
-        fresh_tart = _make_node(
-            "local-mac-tart-vm",
-            backend=BackendKind.MAC_TART_VM,
-            provenance=HardwareProvenance.APPLE_HARDWARE,
-            supported_platforms=("macos",),
-            supported_runtimes=(
-                "macos",
-                "macos-13",
-                "macos-14",
-                "macos-15",
-                "macos-26",
-                "macos-27",
-            ),
-            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-26.2-base:stable") == (
-            "macos-26.2",
-            "macos-26",
-        )
-        # Patch versions (e.g. 15.7.1) are captured completely without matching truncated 15.7.
-        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1-base:stable") == (
-            "macos-15.7.1",
-            "macos-15",
-        )
-        assert tart_source_satisfies_runtime(
-            "registry.example/team/macos-15.7.1-base:stable",
-            "macos-15.7.1",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15.7.1-base:stable",
-            "macos-15.7",
-            fresh_tart.supported_runtimes,
-        )
-        # Namespace segments must not supply the macOS runtime; only the final image segment counts.
-        assert extract_tart_source_runtimes("registry.example/macos-26.2/macos-15-base:stable") == (
-            "macos-15",
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/macos-26.2/macos-15-base:stable",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        # Contradictory tag vs repository basename fails closed; compatible refinement succeeds.
-        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2") == ()
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.stable")
-            == ()
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:macos-26.2",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:macos-26.2",
-            "macos-15",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:macos-26.2.stable",
-            "macos-15",
-            fresh_tart.supported_runtimes,
-        )
-        # Dot-separated nonnumeric suffix works; truncated numeric prefixes and unreadable
-        # macOS version tags reject the entire source rather than falling back to the basename.
-        assert extract_tart_source_runtimes("registry.example/team/macos-26.2.stable:latest") == (
-            "macos-26.2",
-            "macos-26",
-        )
-        assert extract_tart_source_runtimes(
-            "registry.example/team/macos-base:macos-26.2.stable"
-        ) == (
-            "macos-26.2",
-            "macos-26",
-        )
-        assert extract_tart_source_runtimes(
-            "registry.example/team/macos-26-base:macos-26.2.stable"
-        ) == (
-            "macos-26.2",
-            "macos-26",
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1.2.3:latest") == ()
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.1.2.3")
-            == ()
-        )
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.1.2.3")
-            == ()
-        )
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.100") == ()
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-v26.2") == ()
-        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos--26.2") == ()
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26-3") == ()
-        )
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26_3") == ()
-        )
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26.2-3") == ()
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3rc1") == ()
-        assert (
-            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.3rc1") == ()
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3.") == ()
-        assert extract_tart_source_runtimes(
-            "registry.example/team/macos-base:macos-26.3.stable"
-        ) == ("macos-26.3", "macos-26")
-        assert extract_tart_source_runtimes("registry.example/team/macos-26.3-base:stable") == (
-            "macos-26.3",
-            "macos-26",
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-base:macos-26.3rc1",
-            "macos-26.3",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-26.2-base:macos-26-3",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        # Generic "macos" selector agrees with Tart ensure when the OCI source has valid
-        # macOS evidence and the host advertises generic "macos", while still rejecting
-        # contradictory or unverified sources and hosts not advertising generic "macos".
-        assert tart_source_satisfies_runtime(
-            "registry.example/team/macos-26.2-base:stable",
-            "macos",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-26.2-base:stable",
-            "macos",
-            ("macos-26",),
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:macos-26.2",
-            "macos",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/custom-image:stable",
-            "macos",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:macos-26.2.1.2.3",
-            "macos-15",
-            fresh_tart.supported_runtimes,
-        )
-        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:tahoe") == ()
-        assert extract_tart_source_runtimes("registry.example/team/macos-26-base:macos-26.2") == (
-            "macos-26.2",
-            "macos-26",
-        )
-        assert tart_source_satisfies_runtime(
-            "registry.example/team/macos-26.2-base:stable",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "registry.example/team/macos-15-base:stable",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        assert not tart_source_satisfies_runtime(
-            "ghcr.io/cirruslabs/macos-tahoe-base:latest",
-            "macos-26.2",
-            fresh_tart.supported_runtimes,
-        )
-        tart_router = PolicyRouter(PolicyConfig())
-        tart_decision = tart_router.select_node(
-            [fresh_tart],
-            RouteRequirements(
-                step=StepKind.BOOT,
-                platform="macos",
-                runtime="macos-26.2",
-                required_backends=(BackendKind.MAC_TART_VM,),
-                source_preset="registry.example/team/macos-26.2-base:stable",
-            ),
-        )
-        assert tart_decision.selected_node.node_id == "local-mac-tart-vm"
-        with pytest.raises(FabricError, match="does not support runtime"):
-            tart_router.select_node(
-                [fresh_tart],
-                RouteRequirements(
-                    step=StepKind.BOOT,
-                    platform="macos",
-                    runtime="macos-26.2",
-                    required_backends=(BackendKind.MAC_TART_VM,),
-                    source_preset="registry.example/team/macos-15-base:stable",
-                ),
-            )
 
     def test_unknown_memory_scoring_distinct_from_one_gib(self) -> None:
         # Unknown host memory (memory_gb=0.0) scores 0 bonus points and reports mem=unknown.
