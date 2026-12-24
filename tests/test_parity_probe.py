@@ -806,7 +806,9 @@ final class Harness {
         recording.motions.put("tilt", new Recording.Motion("tilt", null, null));
         recording.motions.put("walk", full);
         check(recording.missing().equals("1. Leave and come back"));
-        recording.lifecycle.add("pause");
+        for (String event : "pause stop save restart start resume".split(" ")) {
+            recording.lifecycle.add(event);
+        }
         check(recording.missing().isEmpty());
         check(Recording.getReady("tilt", true).startsWith("Step 1 is not finished"));
         check(Recording.getReady("tilt", false).startsWith("Get ready to tilt"));

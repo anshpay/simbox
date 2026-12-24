@@ -42,6 +42,7 @@ public final class Probe extends Activity implements SensorEventListener {
     private Sensor accelerometer;
     private Sensor gyroscope;
     private TextView status;
+    private ScrollView scroll;
     private Recording recording;
     /** Set while a motion step counts down or records. */
     private Recording.Motion motion;
@@ -99,7 +100,7 @@ public final class Probe extends Activity implements SensorEventListener {
                     automatic = false;
                     startOver(UUID.randomUUID().toString().replace("-", ""));
                 });
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
         scroll.addView(column);
         setContentView(scroll);
@@ -121,6 +122,8 @@ public final class Probe extends Activity implements SensorEventListener {
 
     private void show(String text) {
         status.setText(text);
+        // The buttons can fill a small window, and the text is above them.
+        scroll.scrollTo(0, 0);
     }
 
     private void setButtonsEnabled(boolean enabled) {
