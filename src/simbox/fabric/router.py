@@ -217,78 +217,35 @@ def parse_runtime_token(raw: str) -> ParsedRuntime | None:
 
     if lower.startswith(_SIMRUNTIME_PREFIX):
         suffix = cleaned[len(_SIMRUNTIME_PREFIX) :]
-        sim_match = _SIMRUNTIME_SUFFIX_RE.match(suffix)
-        if sim_match is not None:
+        if match := _SIMRUNTIME_SUFFIX_RE.match(suffix):
             return ParsedRuntime(
-                normalized=lower,
-                platform=_normalize_platform(sim_match.group(1)),
-                version=sim_match.group(2).replace("-", "."),
-                build=None,
+                lower, _normalize_platform(match[1]), version=match[2].replace("-", ".")
             )
 
     android_api = normalize_android_api_level(cleaned, allow_bare_number=False)
-    if android_api is not None:
-        return ParsedRuntime(
-            normalized=lower,
-            platform="android",
-            version=android_api,
-            build=None,
-        )
-    if lower == "android" or lower.startswith(("android-", "android ")):
-        return ParsedRuntime(
-            normalized=lower,
-            platform="android",
-            version=None,
-            build=None,
-        )
+    if android_api is not None or lower == "android" or lower.startswith(("android-", "android ")):
+        return ParsedRuntime(lower, platform="android", version=android_api)
 
-    plat_ver_match = _PLATFORM_VERSION_RE.match(cleaned)
-    if plat_ver_match is not None:
-        build_raw = plat_ver_match.group(3)
+    if match := _PLATFORM_VERSION_RE.match(cleaned):
         return ParsedRuntime(
-            normalized=lower,
-            platform=_normalize_platform(plat_ver_match.group(1)),
-            version=plat_ver_match.group(2).replace("-", "."),
-            build=build_raw.lower() if build_raw is not None else None,
+            lower,
+            platform=_normalize_platform(match[1]),
+            version=match[2].replace("-", "."),
+            build=match[3].lower() if match[3] is not None else None,
         )
-
-    plat_build_match = _PLATFORM_BUILD_RE.match(cleaned)
-    if plat_build_match is not None:
-        build_raw = plat_build_match.group(2) or plat_build_match.group(3)
+    if match := _PLATFORM_BUILD_RE.match(cleaned):
+        build = match[2] or match[3]
         return ParsedRuntime(
-            normalized=lower,
-            platform=_normalize_platform(plat_build_match.group(1)),
-            version=None,
-            build=build_raw.lower() if build_raw is not None else None,
+            lower,
+            platform=_normalize_platform(match[1]),
+            build=build.lower() if build is not None else None,
         )
-
-    ver_build_match = _VERSION_WITH_BUILD_RE.match(cleaned)
-    if ver_build_match is not None:
-        return ParsedRuntime(
-            normalized=lower,
-            platform=None,
-            version=ver_build_match.group(1),
-            build=ver_build_match.group(2).lower(),
-        )
-
-    pure_ver_match = _PURE_VERSION_RE.match(cleaned)
-    if pure_ver_match is not None:
-        return ParsedRuntime(
-            normalized=lower,
-            platform=None,
-            version=pure_ver_match.group(1),
-            build=None,
-        )
-
-    pure_build_match = _PURE_BUILD_RE.match(cleaned)
-    if pure_build_match is not None:
-        return ParsedRuntime(
-            normalized=lower,
-            platform=None,
-            version=None,
-            build=pure_build_match.group(1).lower(),
-        )
-
+    if match := _VERSION_WITH_BUILD_RE.match(cleaned):
+        return ParsedRuntime(lower, version=match[1], build=match[2].lower())
+    if match := _PURE_VERSION_RE.match(cleaned):
+        return ParsedRuntime(lower, version=match[1])
+    if match := _PURE_BUILD_RE.match(cleaned):
+        return ParsedRuntime(lower, build=match[1].lower())
     return ParsedRuntime(normalized=lower)
 
 
@@ -523,7 +480,6 @@ class _NodeEvaluation:
     eligible: bool
     score: int
     reasons: tuple[str, ...]
-    policy_rejected: bool = False
     policy_rejection_kind: str | None = None
 
 
@@ -531,6 +487,15 @@ def _truncate_reason(text: str) -> str:
     if len(text) <= _MAX_REASON_LENGTH:
         return text
     return text[: _MAX_REASON_LENGTH - 3] + "..."
+
+
+def _reject(reason: str, *, policy_kind: str | None = None) -> _NodeEvaluation:
+    return _NodeEvaluation(
+        eligible=False,
+        score=0,
+        reasons=(_truncate_reason(reason),),
+        policy_rejection_kind=policy_kind,
+    )
 
 
 def _is_local_node(node: NodeCapabilityManifest) -> bool:
@@ -639,147 +604,75 @@ class PolicyRouter:
 
         policy_rule = self.effective_policy_rule(requirements.step)
 
-        # 1. Explicit policy DENY
         if policy_rule is PolicyRule.DENY:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"policy violation: step '{requirements.step.value}' is denied by policy"
-                    ),
-                ),
-                policy_rejected=True,
-                policy_rejection_kind="deny",
+            return _reject(
+                f"policy violation: step '{requirements.step.value}' is denied by policy",
+                policy_kind="deny",
             )
 
-        # 2. Caller exclusion list
         if node.node_id in requirements.exclude_nodes:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(_truncate_reason(f"node '{node.node_id}' excluded by caller"),),
-            )
+            return _reject(f"node '{node.node_id}' excluded by caller")
 
-        # 3. Node health/readiness status
         if node.status not in _AVAILABLE_NODE_STATUSES:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' is unavailable (status={node.status.value})"
-                    ),
-                ),
-            )
+            return _reject(f"node '{node.node_id}' is unavailable (status={node.status.value})")
 
-        # 4. Policy provenance & placement checks
         if policy_rule is PolicyRule.APPLE_HARDWARE_ONLY:
             if not is_apple_hardware_provenance(node.provenance):
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"policy violation: step '{requirements.step.value}' requires genuine "
-                            f"Apple hardware (apple-hardware-only), but node '{node.node_id}' "
-                            f"has provenance '{node.provenance.value}' "
-                            f"(backend '{node.backend.value}')"
-                        ),
-                    ),
-                    policy_rejected=True,
-                    policy_rejection_kind="apple_hardware_only",
+                return _reject(
+                    f"policy violation: step '{requirements.step.value}' requires genuine "
+                    f"Apple hardware (apple-hardware-only), but node '{node.node_id}' "
+                    f"has provenance '{node.provenance.value}' "
+                    f"(backend '{node.backend.value}')",
+                    policy_kind="apple_hardware_only",
                 )
             if self._also_requires_local(requirements.step, policy_rule) and not _is_local_node(
                 node
             ):
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"policy violation: step '{requirements.step.value}' requires a local "
-                            f"Apple-hardware node, but node '{node.node_id}' is not local"
-                        ),
-                    ),
-                    policy_rejected=True,
-                    policy_rejection_kind="local_only",
+                return _reject(
+                    f"policy violation: step '{requirements.step.value}' requires a local "
+                    f"Apple-hardware node, but node '{node.node_id}' is not local",
+                    policy_kind="local_only",
                 )
         elif policy_rule is PolicyRule.LINUX_ONLY:
             if not _is_linux_node(node):
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"policy violation: step '{requirements.step.value}' requires a Linux "
-                            f"node (linux-only), but node '{node.node_id}' uses backend "
-                            f"'{node.backend.value}' on '{node.host_os}'"
-                        ),
-                    ),
-                    policy_rejected=True,
-                    policy_rejection_kind="linux_only",
+                return _reject(
+                    f"policy violation: step '{requirements.step.value}' requires a Linux "
+                    f"node (linux-only), but node '{node.node_id}' uses backend "
+                    f"'{node.backend.value}' on '{node.host_os}'",
+                    policy_kind="linux_only",
                 )
         elif policy_rule is PolicyRule.LOCAL_ONLY and not _is_local_node(node):
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"policy violation: step '{requirements.step.value}' requires a local "
-                        f"node (local-only), but node '{node.node_id}' is not local"
-                    ),
-                ),
-                policy_rejected=True,
-                policy_rejection_kind="local_only",
+            return _reject(
+                f"policy violation: step '{requirements.step.value}' requires a local "
+                f"node (local-only), but node '{node.node_id}' is not local",
+                policy_kind="local_only",
             )
 
         if not self._policy.allow_linux_emulation and (
             node.provenance is HardwareProvenance.LINUX_EMULATED
             or node.backend is BackendKind.LINUX_X86SIM
         ):
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"policy violation: Linux emulation (x86sim) is disabled by policy "
-                        f"(allow_linux_emulation=false) for node '{node.node_id}'"
-                    ),
-                ),
-                policy_rejected=True,
-                policy_rejection_kind="linux_emulation_disabled",
+            return _reject(
+                f"policy violation: Linux emulation (x86sim) is disabled by policy "
+                f"(allow_linux_emulation=false) for node '{node.node_id}'",
+                policy_kind="linux_emulation_disabled",
             )
 
         if not self._policy.allow_linux_kvm and (
             node.provenance is HardwareProvenance.LINUX_KVM
             or node.backend is BackendKind.LINUX_KVM_VM
         ):
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"policy violation: Linux KVM VMs are disabled by policy "
-                        f"(allow_linux_kvm=false) for node '{node.node_id}'"
-                    ),
-                ),
-                policy_rejected=True,
-                policy_rejection_kind="linux_kvm_disabled",
+            return _reject(
+                f"policy violation: Linux KVM VMs are disabled by policy "
+                f"(allow_linux_kvm=false) for node '{node.node_id}'",
+                policy_kind="linux_kvm_disabled",
             )
 
-        # 5. Capability & explicit backend placement checks
         if requirements.required_backends and node.backend not in requirements.required_backends:
             allowed = ", ".join(b.value for b in requirements.required_backends)
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' uses backend '{node.backend.value}', "
-                        f"requires one of: {allowed}"
-                    ),
-                ),
+            return _reject(
+                f"node '{node.node_id}' uses backend '{node.backend.value}', "
+                f"requires one of: {allowed}"
             )
 
         if node.backend is BackendKind.PHYSICAL_IOS and requirements.step in _PHYSICAL_OPT_IN_STEPS:
@@ -790,33 +683,17 @@ class PolicyRouter:
                 or bool(req_labels_lower & _PHYSICAL_OPT_IN_LABELS)
             )
             if not explicit_physical:
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"node '{node.node_id}' is a physical-ios device and requires "
-                            "explicit physical-device placement (set backend='physical-ios' "
-                            "or require label 'physical-ios')"
-                        ),
-                    ),
+                return _reject(
+                    f"node '{node.node_id}' is a physical-ios device and requires "
+                    "explicit physical-device placement (set backend='physical-ios' "
+                    "or require label 'physical-ios')"
                 )
 
         if not node.supported_steps:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(_truncate_reason(f"node '{node.node_id}' advertises no supported steps"),),
-            )
+            return _reject(f"node '{node.node_id}' advertises no supported steps")
         if requirements.step not in node.supported_steps:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' does not support step '{requirements.step.value}'"
-                    ),
-                ),
+            return _reject(
+                f"node '{node.node_id}' does not support step '{requirements.step.value}'"
             )
 
         if requirements.platform is not None and (
@@ -828,28 +705,16 @@ class PolicyRouter:
                 and requirements.step is StepKind.BOOT
             )
         ):
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' does not support platform '{requirements.platform}'"
-                    ),
-                ),
+            return _reject(
+                f"node '{node.node_id}' does not support platform '{requirements.platform}'"
             )
 
         runtime_matched = False
         if requirements.runtime is not None:
             if not node.supported_runtimes:
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"node '{node.node_id}' advertises no installed runtimes "
-                            f"for requested runtime '{requirements.runtime}'"
-                        ),
-                    ),
+                return _reject(
+                    f"node '{node.node_id}' advertises no installed runtimes "
+                    f"for requested runtime '{requirements.runtime}'"
                 )
             runtime_matched = runtime_matches(
                 requirements.runtime,
@@ -857,39 +722,18 @@ class PolicyRouter:
                 platform=requirements.platform,
             )
             if not runtime_matched:
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"node '{node.node_id}' does not support runtime "
-                            f"'{requirements.runtime}'"
-                        ),
-                    ),
+                return _reject(
+                    f"node '{node.node_id}' does not support runtime '{requirements.runtime}'"
                 )
 
         if requirements.required_arch is not None and node.host_arch != requirements.required_arch:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' has arch '{node.host_arch}', "
-                        f"requires '{requirements.required_arch}'"
-                    ),
-                ),
+            return _reject(
+                f"node '{node.node_id}' has arch '{node.host_arch}', "
+                f"requires '{requirements.required_arch}'"
             )
 
         if requirements.require_gpu and not node.gpu_available:
-            return _NodeEvaluation(
-                eligible=False,
-                score=0,
-                reasons=(
-                    _truncate_reason(
-                        f"node '{node.node_id}' does not have GPU acceleration available"
-                    ),
-                ),
-            )
+            return _reject(f"node '{node.node_id}' does not have GPU acceleration available")
 
         if requirements.required_labels:
             node_labels = set(node.labels)
@@ -898,15 +742,7 @@ class PolicyRouter:
             ]
             if missing_labels:
                 missing_str = ", ".join(missing_labels)
-                return _NodeEvaluation(
-                    eligible=False,
-                    score=0,
-                    reasons=(
-                        _truncate_reason(
-                            f"node '{node.node_id}' is missing required labels: {missing_str}"
-                        ),
-                    ),
-                )
+                return _reject(f"node '{node.node_id}' is missing required labels: {missing_str}")
 
         # Eligible node: compute deterministic preference score.
         reasons: list[str] = []
@@ -1056,7 +892,7 @@ class PolicyRouter:
             else:
                 reason = evaluation.reasons[0] if evaluation.reasons else "ineligible"
                 rejected_nodes.append((node.node_id, reason))
-                if evaluation.policy_rejected and evaluation.policy_rejection_kind is not None:
+                if evaluation.policy_rejection_kind is not None:
                     policy_rejection_kinds.add(evaluation.policy_rejection_kind)
 
         if not eligible:

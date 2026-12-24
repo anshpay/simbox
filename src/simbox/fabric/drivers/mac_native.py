@@ -10,7 +10,6 @@ is verified, failing closed otherwise).
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import platform
 import re
@@ -32,8 +31,6 @@ from simbox.core.fs import (
 )
 from simbox.core.subproc import c_locale_env, run_bounded
 from simbox.core.validate import (
-    has_control_chars,
-    has_surrogates,
     strict_json_loads,
     validate_positive_timeout,
 )
@@ -65,6 +62,7 @@ from simbox.fabric.protocol import (
 from simbox.fabric.router import runtime_matches
 from simbox.paths import SimboxPaths
 
+_COMMAND_HINT = "Inspect command arguments and simulator/Xcode health, or increase timeout."
 _DEFAULT_NODE_ID = "local-mac-native"
 _DEFAULT_SIMCTL_TIMEOUT = 60.0
 _MIN_BOOTSTATUS_TIMEOUT = 180.0
@@ -122,36 +120,44 @@ _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _LAUNCH_PID_RE = re.compile(r":[ \t]*([0-9]+)[ \t]*\Z")
 
 _APPLE_SILICON_ARCHES: frozenset[str] = frozenset({"arm64", "aarch64"})
-_PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {
-    "ios": ("ios", "ipados"),
-    "ipados": ("ipados",),
-    "watchos": ("watchos",),
-    "tvos": ("tvos",),
-    "xros": ("visionos",),
-    "visionos": ("visionos",),
-    "macos": ("macos",),
-}
-_SPEC_PLATFORM_TO_RUNTIME_PLATFORMS: dict[str, frozenset[str]] = {
-    "ios": frozenset({"ios"}),
-    "ipados": frozenset({"ipados", "ios"}),
-    "watchos": frozenset({"watchos"}),
-    "tvos": frozenset({"tvos"}),
-    "visionos": frozenset({"visionos", "xros"}),
-    "xros": frozenset({"visionos", "xros"}),
-    "macos": frozenset({"macos"}),
-}
+_PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {"ios": ("ios", "ipados"), "xros": ("visionos",)}
+_INVALID_TEXT = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+_INVALID_MULTILINE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
+
+
+def _validate_dry_run(dry_run: bool) -> None:
+    if not isinstance(dry_run, bool):
+        raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+
+def _timeout(timeout: float) -> float:
+    return validate_positive_timeout(
+        timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+    )
+
+
+def _elapsed(started: float, *, clamp: bool = False) -> float:
+    ms = (time.monotonic() - started) * 1000.0
+    return round(max(0.0, ms) if clamp else ms, 2)
+
+
+def _run(
+    argv: list[str], timeout: float, max_bytes: int = _MAX_TOOL_OUTPUT_BYTES
+) -> subprocess.CompletedProcess[str]:
+    return run_bounded(argv, env=c_locale_env(), cwd=None, timeout=timeout, max_bytes=max_bytes)
+
+
+def _detail(proc: subprocess.CompletedProcess[str]) -> str:
+    return _sanitize_single_line(proc.stderr or proc.stdout)
+
+
+def _error_message(exc: Exception) -> str:
+    return exc.message if isinstance(exc, SimboxError) else str(exc) or type(exc).__name__
 
 
 def _sanitize_multiline_text(text: str, *, max_chars: int = _MAX_SUMMARY_CHARS) -> str:
     """Strip disallowed control/surrogate characters and bound text length."""
-    cleaned_chars: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF:
-            continue
-        if code in (0x09, 0x0A, 0x0D) or (0x20 <= code != 0x7F):
-            cleaned_chars.append(ch)
-    cleaned = "".join(cleaned_chars)
+    cleaned = _INVALID_MULTILINE.sub("", text)
     if len(cleaned) <= max_chars:
         return cleaned
     prefix = "[truncated]\n"
@@ -187,7 +193,7 @@ def _validate_device_identifier(value: object, field_name: str = "device_name") 
         raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
     if not value:
         raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value != value.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
@@ -211,7 +217,7 @@ def _validate_bundle_id(value: object) -> str:
     """Validate an Apple bundle identifier against option injection and control chars."""
     if not isinstance(value, str) or not value:
         raise FabricError("bundle_id must be a non-empty string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError("bundle_id must not contain control or surrogate characters")
     if value.startswith("-") or ".." in value or "/" in value or "\\" in value:
         raise FabricError(f"Invalid bundle_id: {value!r}")
@@ -224,7 +230,7 @@ def _validate_preset_or_runtime(value: object, field_name: str) -> str:
     """Validate a simulator device-type preset or runtime token."""
     if not isinstance(value, str) or not value:
         raise FabricError(f"{field_name} must be a non-empty string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value != value.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
@@ -243,7 +249,7 @@ def _validate_launch_args(args: object) -> tuple[str, ...]:
     for idx, item in enumerate(args):
         if not isinstance(item, str):
             raise FabricError(f"args[{idx}] must be a string, got {type(item).__name__}")
-        if "\x00" in item or has_control_chars(item) or has_surrogates(item):
+        if _INVALID_TEXT.search(item):
             raise FabricError(f"args[{idx}] must not contain control or surrogate characters")
         if len(item) > 4096:
             raise FabricError(f"args[{idx}] exceeds maximum length of 4096 characters")
@@ -261,7 +267,7 @@ def _validate_only_testing(only_testing: object) -> tuple[str, ...]:
     for idx, target in enumerate(only_testing):
         if not isinstance(target, str) or not target:
             raise FabricError(f"only_testing[{idx}] must be a non-empty string")
-        if "\x00" in target or has_control_chars(target) or has_surrogates(target):
+        if _INVALID_TEXT.search(target):
             raise FabricError(
                 f"only_testing[{idx}] must not contain control or surrogate characters"
             )
@@ -284,7 +290,7 @@ def _validate_raw_path(path: object, field_name: str) -> Path:
     raw = os.fspath(path)
     if not raw or not raw.strip():
         raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in raw or "\r" in raw or "\n" in raw or has_control_chars(raw) or has_surrogates(raw):
+    if _INVALID_TEXT.search(raw):
         raise FabricError(f"{field_name} must not contain NUL, newline, or control characters")
     try:
         expanded = Path(raw).expanduser()
@@ -293,7 +299,7 @@ def _validate_raw_path(path: object, field_name: str) -> Path:
     expanded_str = str(expanded)
     if expanded_str.startswith("~"):
         raise FabricError(f"Could not expand user home in {field_name}: {raw!r}")
-    if "\x00" in expanded_str or has_control_chars(expanded_str) or has_surrogates(expanded_str):
+    if _INVALID_TEXT.search(expanded_str):
         raise FabricError(f"Expanded {field_name} contains disallowed control characters")
     return expanded
 
@@ -330,31 +336,11 @@ def _normalize_host_arch(raw_arch: str) -> str:
     return "unknown"
 
 
-def _dedupe_labels(items: list[str]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            ordered.append(item)
-    return tuple(ordered)
-
-
 def _infer_runtime_platform(name: str, identifier: str) -> str:
-    """Infer Apple simulator platform name when omitted from simctl runtime JSON."""
     combined = f"{name} {identifier}".lower()
-    if "watchos" in combined:
-        return "watchOS"
-    if "tvos" in combined:
-        return "tvOS"
-    if "visionos" in combined or "xros" in combined:
-        return "visionOS"
-    if "ipados" in combined:
-        return "iPadOS"
-    if "ios" in combined:
-        return "iOS"
-    if "macos" in combined:
-        return "macOS"
+    for label in ("watchOS", "tvOS", "visionOS", "xrOS", "iPadOS", "iOS", "macOS"):
+        if label.lower() in combined:
+            return "visionOS" if label == "xrOS" else label
     return ""
 
 
@@ -374,7 +360,7 @@ def _is_safe_runtime_token(value: str) -> bool:
         return False
     if value != value.strip():
         return False
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         return False
     return not (value.startswith("-") or ".." in value or "/" in value or "\\" in value)
 
@@ -392,57 +378,29 @@ def _runtime_matches_platform(runtime_platform: str, spec_platform: str) -> bool
     """Return True only when a CoreSimulator runtime platform satisfies ``spec_platform``."""
     rt_plat = runtime_platform.strip().lower()
     req_plat = spec_platform.strip().lower()
-    if not rt_plat or not req_plat:
-        return False
-    allowed = _SPEC_PLATFORM_TO_RUNTIME_PLATFORMS.get(req_plat)
-    if allowed is not None:
-        return rt_plat in allowed
-    return rt_plat == req_plat
+    if req_plat in {"visionos", "xros"}:
+        return rt_plat in {"visionos", "xros"}
+    if req_plat == "ipados":
+        return rt_plat in {"ipados", "ios"}
+    return bool(req_plat) and rt_plat == req_plat
 
 
 def _canonical_runtime_tokens(rt: dict[str, Any]) -> list[str]:
-    """Build self-describing canonical runtime records for router/driver matching.
-
-    Emits full records (e.g. ``"iOS 27.2 (27B123)"`` and the CoreSimulator
-    identifier) without leaking bare uncontextualized build IDs or redundant
-    bare display names alongside them. Only emits a bare build ID when
-    platform, version, name, and identifier are all genuinely unknown.
-    """
-    identifier = str(rt.get("identifier") or "").strip()
-    name = str(rt.get("name") or "").strip()
-    plat = str(rt.get("platform") or "").strip()
-    version = str(rt.get("version") or "").strip()
-    build = str(rt.get("buildversion") or "").strip()
-
-    candidates: list[str] = []
-    if identifier:
-        candidates.append(identifier)
-
-    has_structured_record = False
-    if plat and version:
-        candidates.append(f"{plat} {version} ({build})" if build else f"{plat} {version}")
-        has_structured_record = True
-    elif plat and build:
-        candidates.append(f"{plat} ({build})")
-        has_structured_record = True
+    """Keep builds attached to a platform or display name when one is known."""
+    identifier, name, platform, version, build = (
+        str(rt.get(field) or "").strip()
+        for field in ("identifier", "name", "platform", "version", "buildversion")
+    )
+    suffix = f" ({build})" if build else ""
+    if platform and (version or build):
+        record = (f"{platform} {version}" if version else platform) + suffix
     elif name and name != identifier:
-        if build and f"({build})" not in name:
-            candidates.append(f"{name} ({build})")
-        else:
-            candidates.append(name)
-        has_structured_record = True
+        record = name if f"({build})" in name else name + suffix
     elif version:
-        candidates.append(f"{version} ({build})" if build else version)
-        has_structured_record = True
-
-    if build and not has_structured_record and not identifier:
-        candidates.append(build)
-
-    tokens: list[str] = []
-    for token in candidates:
-        if _is_safe_runtime_token(token) and token not in tokens:
-            tokens.append(token)
-    return tokens
+        record = version + suffix
+    else:
+        record = "" if identifier else build
+    return [t for t in dict.fromkeys((identifier, record)) if _is_safe_runtime_token(t)]
 
 
 def _normalize_device_type_token(value: str) -> str:
@@ -462,14 +420,56 @@ def _device_type_matches_preset(device_type_id: str, preset: str) -> bool:
 
 
 def _format_candidate_devices(candidates: list[dict[str, Any]]) -> str:
-    """Format candidate simulator UDIDs, runtimes, and states for ambiguity diagnostics."""
-    parts: list[str] = []
-    for dev in candidates:
-        udid = str(dev.get("udid", ""))
-        runtime = str(dev.get("runtime", "unknown"))
-        state = str(dev.get("state", "Unknown"))
-        parts.append(f"{udid} (runtime={runtime}, state={state})")
-    return ", ".join(parts)
+    return ", ".join(
+        f"{dev.get('udid', '')} (runtime={dev.get('runtime', 'unknown')}, "
+        f"state={dev.get('state', 'Unknown')})"
+        for dev in candidates
+    )
+
+
+def _find_udid(devices: list[dict[str, Any]], udid: str) -> dict[str, Any] | None:
+    target = udid.lower()
+    return next((dev for dev in devices if str(dev["udid"]).lower() == target), None)
+
+
+def _available_udid(name: str, device: dict[str, Any]) -> str:
+    udid = _validate_udid(device["udid"])
+    if device.get("isAvailable") is not True:
+        raise FabricError(
+            f"macOS simulator {name!r} ({udid}) is not available",
+            hint="Inspect simulator availability with 'xcrun simctl list devices'.",
+        )
+    return udid
+
+
+def _matches_spec(
+    dev: dict[str, Any],
+    spec: DeviceSpec,
+    runtime_id: str | None,
+    accepted: set[str],
+    *,
+    pinned: str | None = None,
+) -> bool:
+    """Skip incompatible names, but explain the exact mismatch on a pinned device."""
+    runtime = str(dev.get("runtime") or "")
+    plat = _infer_runtime_platform("", runtime)
+    if plat and not _runtime_matches_platform(plat, spec.platform):
+        mismatch = (
+            f"uses runtime {runtime!r} which does not match requested platform {spec.platform!r}"
+        )
+        hint = "Specify a simulator matching the declared platform or update simbox.toml."
+    elif accepted and runtime.lower() not in accepted:
+        mismatch = f"uses runtime {runtime!r} which does not match requested runtime {runtime_id!r}"
+        hint = "Update the simulator runtime in simbox.toml or target a matching UDID."
+    else:
+        kind = dev.get("deviceTypeIdentifier")
+        if not isinstance(kind, str) or _device_type_matches_preset(kind, spec.preset):
+            return True
+        mismatch = f"has device type {kind!r} which does not match requested preset {spec.preset!r}"
+        hint = "Update the preset in simbox.toml or target a matching simulator UDID."
+    if pinned is not None:
+        raise FabricError(f"Simulator {pinned} {mismatch}", hint=hint)
+    return False
 
 
 def parse_xcode_version(stdout: str) -> str | None:
@@ -483,153 +483,186 @@ def parse_xcode_version(stdout: str) -> str | None:
     return None
 
 
-def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
-    """Parse ``xcrun simctl list devices --json`` deterministically.
+def _truncated_inventory(kind: str) -> str:
+    return (
+        f"xcrun simctl list {kind} --json output was truncated "
+        f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)"
+    )
 
-    Returns normalized dicts containing ``name``, ``udid``, ``state``,
-    ``isAvailable``, and ``runtime`` (plus optional ``deviceTypeIdentifier``
-    when present) sorted by ``(runtime, name, udid)``.
-    """
+
+def _inventory[T](raw: str, kind: str, expected: type[T]) -> T:
+    command = f"'xcrun simctl list {kind} --json'"
     if not isinstance(raw, str) or not raw.strip():
-        raise FabricError("Empty JSON output from 'xcrun simctl list devices --json'")
+        raise FabricError(f"Empty JSON output from {command}")
     if raw.startswith(_TRUNCATED_OUTPUT_PREFIX):
         raise FabricError(
-            "Truncated JSON output from 'xcrun simctl list devices --json'",
+            f"Truncated JSON output from {command}",
             hint="Structured simctl JSON exceeded the bounded output limit and cannot be parsed.",
         )
     try:
         payload = strict_json_loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise FabricError(f"Malformed JSON from 'xcrun simctl list devices --json': {exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise FabricError(f"Malformed JSON from {command}: {exc}") from exc
+    rows = payload.get(kind) if isinstance(payload, dict) else None
+    if not isinstance(rows, expected):
+        shape = "object" if expected is dict else "array"
+        raise FabricError(f"Unexpected {command} structure: missing {kind!r} {shape}")
+    return rows
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
-        raise FabricError(
-            "Unexpected 'xcrun simctl list devices --json' structure: missing 'devices' object"
-        )
 
+def _field(item: dict[str, Any], key: str) -> str:
+    raw = item.get(key)
+    text = raw.strip() if isinstance(raw, str) else ""
+    return "" if _INVALID_TEXT.search(text) else text
+
+
+def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
+    """Normalize CoreSimulator devices in runtime, name and UDID order."""
     devices: list[dict[str, Any]] = []
-    raw_devices: dict[Any, Any] = payload["devices"]
-    for runtime_key in sorted(k for k in raw_devices if isinstance(k, str)):
-        if "\x00" in runtime_key or has_control_chars(runtime_key) or has_surrogates(runtime_key):
+    groups = _inventory(raw, "devices", dict)
+    for runtime in sorted(key for key in groups if isinstance(key, str)):
+        rows = groups[runtime]
+        if _INVALID_TEXT.search(runtime) or not isinstance(rows, list):
             continue
-        raw_list = raw_devices[runtime_key]
-        if not isinstance(raw_list, list):
-            continue
-        for item in raw_list:
+        for item in rows:
             if not isinstance(item, dict):
                 continue
-            raw_name = item.get("name")
-            raw_udid = item.get("udid")
-            if not isinstance(raw_name, str) or not isinstance(raw_udid, str):
-                continue
-            name = raw_name.strip()
-            udid = raw_udid.strip()
+            name, udid = _field(item, "name"), _field(item, "udid")
             if not name or not udid:
                 continue
-            if (
-                has_control_chars(name)
-                or has_surrogates(name)
-                or has_control_chars(udid)
-                or has_surrogates(udid)
-            ):
-                continue
-            raw_state = item.get("state")
-            state_str = raw_state.strip() if isinstance(raw_state, str) else ""
-            if not state_str or has_control_chars(state_str) or has_surrogates(state_str):
-                state_str = "Unknown"
-            normalized: dict[str, Any] = {
+            device: dict[str, Any] = {
                 "name": name,
                 "udid": udid,
-                "state": state_str,
+                "state": _field(item, "state") or "Unknown",
                 "isAvailable": _parse_availability_flag(item),
-                "runtime": runtime_key,
+                "runtime": runtime,
             }
-            raw_device_type = item.get("deviceTypeIdentifier")
-            if isinstance(raw_device_type, str):
-                device_type = raw_device_type.strip()
-                if (
-                    device_type
-                    and not has_control_chars(device_type)
-                    and not has_surrogates(device_type)
-                ):
-                    normalized["deviceTypeIdentifier"] = device_type
-            devices.append(normalized)
-
+            if device_type := _field(item, "deviceTypeIdentifier"):
+                device["deviceTypeIdentifier"] = device_type
+            devices.append(device)
     devices.sort(key=lambda d: (d["runtime"], d["name"], d["udid"]))
     return devices
 
 
 def parse_simctl_runtimes_json(raw: str) -> list[dict[str, Any]]:
-    """Parse ``xcrun simctl list runtimes --json`` deterministically.
-
-    Extracts ``identifier``, ``name``, ``version``, ``buildversion``,
-    ``platform``, and ``isAvailable`` sorted by ``(platform, version, identifier)``.
-    """
-    if not isinstance(raw, str) or not raw.strip():
-        raise FabricError("Empty JSON output from 'xcrun simctl list runtimes --json'")
-    if raw.startswith(_TRUNCATED_OUTPUT_PREFIX):
-        raise FabricError(
-            "Truncated JSON output from 'xcrun simctl list runtimes --json'",
-            hint="Structured simctl JSON exceeded the bounded output limit and cannot be parsed.",
-        )
-    try:
-        payload = strict_json_loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise FabricError(
-            f"Malformed JSON from 'xcrun simctl list runtimes --json': {exc}"
-        ) from exc
-
-    if not isinstance(payload, dict) or not isinstance(payload.get("runtimes"), list):
-        raise FabricError(
-            "Unexpected 'xcrun simctl list runtimes --json' structure: missing 'runtimes' array"
-        )
-
+    """Normalize CoreSimulator runtimes in platform, version and identifier order."""
     runtimes: list[dict[str, Any]] = []
-    for item in payload["runtimes"]:
+    for item in _inventory(raw, "runtimes", list):
         if not isinstance(item, dict):
             continue
-        raw_identifier = item.get("identifier")
-        if not isinstance(raw_identifier, str):
+        identifier = _field(item, "identifier")
+        if not identifier:
             continue
-        identifier = raw_identifier.strip()
-        if not identifier or has_control_chars(identifier) or has_surrogates(identifier):
-            continue
-
-        raw_name = item.get("name")
-        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else identifier
-        if has_control_chars(name) or has_surrogates(name):
-            name = identifier
-
-        raw_version = item.get("version")
-        version = raw_version.strip() if isinstance(raw_version, str) else ""
-        if has_control_chars(version) or has_surrogates(version):
-            version = ""
-
-        raw_build = item.get("buildversion")
-        buildversion = raw_build.strip() if isinstance(raw_build, str) else ""
-        if has_control_chars(buildversion) or has_surrogates(buildversion):
-            buildversion = ""
-
-        raw_platform = item.get("platform")
-        plat = (
-            raw_platform.strip() if isinstance(raw_platform, str) and raw_platform.strip() else ""
-        )
-        if not plat or has_control_chars(plat) or has_surrogates(plat):
-            plat = _infer_runtime_platform(name, identifier)
-
+        name = _field(item, "name") or identifier
         runtimes.append(
             {
                 "identifier": identifier,
                 "name": name,
-                "version": version,
-                "buildversion": buildversion,
-                "platform": plat,
+                "version": _field(item, "version"),
+                "buildversion": _field(item, "buildversion"),
+                "platform": _field(item, "platform") or _infer_runtime_platform(name, identifier),
                 "isAvailable": _parse_availability_flag(item),
             }
         )
-
     runtimes.sort(key=lambda rt: (rt["platform"], rt["version"], rt["identifier"]))
     return runtimes
+
+
+class _Simulator:
+    """Bind app and UI commands to one validated simulator for the entire operation."""
+
+    def __init__(self, driver: MacNativeDriver, name: str, timeout: float) -> None:
+        self.driver = driver
+        self.xcrun = driver._xcrun()
+        self.udid = driver._resolve_device_udid(name)
+        self.timeout = timeout
+
+    def run(
+        self, command: str, *args: str, failure: str | None = None, hint: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        proc = self.driver._run_tool(
+            [self.xcrun, "simctl", command, self.udid, *args], timeout=self.timeout
+        )
+        if failure is not None and proc.returncode != 0:
+            raise FabricError(f"{failure} (exit {proc.returncode}): {_detail(proc)}", hint=hint)
+        return proc
+
+    def container(self, bundle: str, *, hint: str) -> Path:
+        proc = self.run(
+            "get_app_container",
+            bundle,
+            "data",
+            failure=f"simctl get_app_container failed for {bundle!r} on {self.udid}",
+            hint=hint,
+        )
+        return _resolve_path_safe(
+            _validate_raw_path(proc.stdout.strip(), "app container"), "app container"
+        )
+
+    def ui(self, axis: str, value: str) -> None:
+        self.run("ui", axis, value, failure=f"simctl ui {axis} {value!r} failed")
+
+    def set_locale(self, locale: str) -> None:
+        def defaults(action: str, key: str, *args: str) -> subprocess.CompletedProcess[str]:
+            return self.run("spawn", "defaults", action, ".GlobalPreferences", key, *args)
+
+        lang_tag = locale.replace("_", "-")
+        failure = "Failed to read prior AppleLocale before changing locale"
+        hint = (
+            "Refused to overwrite AppleLocale because the existing value could not "
+            "be determined safely."
+        )
+        try:
+            read = defaults("read", "AppleLocale")
+        except (SimboxError, OSError) as exc:
+            msg = _sanitize_single_line(_error_message(exc))
+            raise FabricError(f"{failure}: {msg}", hint=hint) from exc
+        if read.returncode == 0:
+            if _is_stdout_truncated(read):
+                raise FabricError(f"{failure}: defaults read output was truncated", hint=hint)
+            prior = read.stdout.strip()
+        elif "does not exist" in (read.stderr or "").lower():
+            prior = None
+        else:
+            raise FabricError(f"{failure} (exit {read.returncode}): {_detail(read)}", hint=hint)
+
+        def rollback() -> str | None:
+            try:
+                proc = (
+                    defaults("delete", "AppleLocale")
+                    if prior is None
+                    else defaults("write", "AppleLocale", "-string", prior)
+                )
+            except (SimboxError, OSError) as exc:
+                return _sanitize_single_line(_error_message(exc)) or type(exc).__name__
+            if proc.returncode == 0:
+                return None
+            detail = _detail(proc)
+            return f"exit {proc.returncode}" + (f": {detail}" if detail else "")
+
+        proc = defaults("write", "AppleLocale", "-string", locale)
+        if proc.returncode != 0:
+            raise FabricError(
+                f"simctl spawn defaults AppleLocale failed "
+                f"(exit {proc.returncode}): {_detail(proc)}"
+            )
+        try:
+            lang = defaults("write", "AppleLanguages", "-array", lang_tag)
+        except BaseException as exc:
+            error = rollback()
+            if error is not None and isinstance(exc, Exception):
+                msg = _sanitize_single_line(_error_message(exc))
+                raise FabricError(f"{msg}; AppleLocale rollback also failed ({error})") from exc
+            raise
+        if lang.returncode != 0:
+            error = rollback()
+            msg = (
+                f"simctl spawn defaults AppleLanguages failed "
+                f"(exit {lang.returncode}): {_detail(lang)}"
+            )
+            if error is not None:
+                msg += f"; AppleLocale rollback also failed ({error})"
+            raise FabricError(msg)
 
 
 class MacNativeDriver:
@@ -672,6 +705,34 @@ class MacNativeDriver:
         self._probed_provenance = probed
         return probed
 
+    def _result(
+        self,
+        action: str,
+        name: str,
+        detail: str,
+        duration_ms: float,
+        *,
+        ok: bool = True,
+        artifacts: tuple[str, ...] = (),
+        **data: Any,
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action=action,
+            device=_to_result_device_slug(name, data.get("udid")),
+            detail=detail,
+            duration_ms=duration_ms,
+            artifacts=artifacts,
+            data=data,
+        )
+
+    def _xcrun(self) -> str:
+        return self._require_binary(
+            "xcrun", hint="Run on macOS with Xcode or Xcode Command Line Tools installed."
+        )
+
     def _require_binary(self, name: str, *, hint: str) -> str:
         located = shutil.which(name)
         if not located:
@@ -691,48 +752,17 @@ class MacNativeDriver:
         if not argv:
             raise FabricError("Command argv must not be empty")
         try:
-            return run_bounded(
-                argv,
-                env=c_locale_env(),
-                cwd=None,
-                timeout=timeout,
-                max_bytes=max_bytes,
-            )
+            return _run(argv, timeout, max_bytes)
         except subprocess.TimeoutExpired as exc:
             raise FabricError(
                 f"Command timed out after {timeout:g}s: {' '.join(argv)}",
-                hint="Inspect command arguments and simulator/Xcode health, or increase timeout.",
+                hint=_COMMAND_HINT,
             ) from exc
         except (OSError, ValueError) as exc:
             raise FabricError(
                 f"Failed to execute {argv[0]!r}: {exc}",
-                hint="Inspect command arguments and simulator/Xcode health, or increase timeout.",
+                hint=_COMMAND_HINT,
             ) from exc
-
-    def _read_sysctl(self, sysctl_bin: str, key: str) -> tuple[str | None, str | None]:
-        """Read a single Darwin sysctl value with explicit timeout and LC_ALL=C."""
-        try:
-            proc = self._run_tool(
-                [sysctl_bin, "-n", key],
-                timeout=_SYSCTL_TIMEOUT_SECONDS,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
-        except FabricError as exc:
-            return None, _sanitize_single_line(f"sysctl -n {key} failed: {exc}")
-        if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
-            msg = f"sysctl -n {key} exited with status {proc.returncode}"
-            if detail:
-                msg = f"{msg}: {detail}"
-            return None, msg
-        if _is_stdout_truncated(proc):
-            return None, f"sysctl -n {key} output was truncated"
-        value = proc.stdout.strip()
-        if not value:
-            return None, f"sysctl -n {key} returned empty output"
-        if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-            return None, f"sysctl -n {key} returned disallowed control characters"
-        return value, None
 
     def _probe_darwin_hardware_provenance(
         self,
@@ -760,7 +790,6 @@ class MacNativeDriver:
             proc = self._run_tool(
                 [sysctl_bin, "-n", "hw.memsize"],
                 timeout=_SYSCTL_TIMEOUT_SECONDS,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
             )
         except FabricError:
             return 1.0
@@ -773,6 +802,31 @@ class MacNativeDriver:
         if mem_bytes <= 0:
             return 1.0
         return max(1.0, round(mem_bytes / float(1024**3), 2))
+
+    def _probe_tool(
+        self,
+        argv: list[str],
+        warnings: list[str],
+        *,
+        label: str,
+        timeout: float,
+        truncated: str,
+        max_bytes: int = _MAX_TOOL_OUTPUT_BYTES,
+    ) -> subprocess.CompletedProcess[str] | None:
+        try:
+            proc = self._run_tool(argv, timeout=timeout, max_bytes=max_bytes)
+        except FabricError as exc:
+            warnings.append(_sanitize_single_line(f"{label} failed: {exc}"))
+            return None
+        if proc.returncode != 0:
+            detail = _detail(proc)
+            msg = f"{label} exited with status {proc.returncode}"
+            warnings.append(f"{msg}: {detail}" if detail else msg)
+        elif _is_stdout_truncated(proc):
+            warnings.append(truncated)
+        else:
+            return proc
+        return None
 
     def probe_capabilities(
         self,
@@ -802,15 +856,7 @@ class MacNativeDriver:
                 host_arch=host_arch,
                 cpu_cores=cpu_cores,
                 memory_gb=0.0,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=_dedupe_labels(["local", *labels]),
+                labels=tuple(dict.fromkeys(["local", *labels])),
                 warnings=("mac-native driver requires a macOS (darwin) host",),
                 probed_at=probed_at,
             )
@@ -835,111 +881,70 @@ class MacNativeDriver:
             detected_labels.append("xtool")
         detected_labels.extend(labels)
 
-        warnings: list[str] = []
-        if provenance_warning is not None:
-            warnings.append(provenance_warning)
+        warnings: list[str] = [provenance_warning] if provenance_warning is not None else []
         xcode_version: str | None = None
-        if xcodebuild_bin is not None:
-            try:
-                xb_proc = self._run_tool(
-                    [xcodebuild_bin, "-version"],
-                    timeout=_PROBE_TIMEOUT_SECONDS,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-            except FabricError as exc:
-                warnings.append(_sanitize_single_line(f"xcodebuild -version failed: {exc}"))
-            else:
-                if xb_proc.returncode == 0:
-                    if _is_stdout_truncated(xb_proc):
-                        warnings.append(
-                            "xcodebuild -version output was truncated; "
-                            "unable to verify Xcode version"
-                        )
-                    else:
-                        xcode_version = parse_xcode_version(xb_proc.stdout)
-                        if xcode_version is None:
-                            warnings.append(
-                                "Unable to parse Xcode version from 'xcodebuild -version'"
-                            )
-                else:
-                    detail = _sanitize_single_line(xb_proc.stderr or xb_proc.stdout)
-                    msg = f"xcodebuild -version exited with status {xb_proc.returncode}"
-                    if detail:
-                        msg = f"{msg}: {detail}"
-                    warnings.append(msg)
-        else:
+        if xcodebuild_bin is None:
             warnings.append("xcodebuild not found on PATH; install Xcode for full native builds")
-
-        runtimes: list[dict[str, Any]] = []
-        simctl_ok = False
-        if xcrun_bin is not None:
-            try:
-                rt_proc = self._run_tool(
-                    [xcrun_bin, "simctl", "list", "runtimes", "--json"],
-                    timeout=self._simctl_timeout,
-                    max_bytes=_MAX_SIMCTL_JSON_BYTES,
-                )
-            except FabricError as exc:
-                warnings.append(_sanitize_single_line(f"xcrun simctl list runtimes failed: {exc}"))
-            else:
-                if rt_proc.returncode == 0:
-                    if _is_stdout_truncated(rt_proc):
-                        warnings.append(
-                            "xcrun simctl list runtimes --json output was truncated "
-                            f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)"
-                        )
-                    else:
-                        try:
-                            runtimes = parse_simctl_runtimes_json(rt_proc.stdout)
-                            simctl_ok = True
-                        except FabricError as exc:
-                            warnings.append(_sanitize_single_line(str(exc)))
-                else:
-                    detail = _sanitize_single_line(rt_proc.stderr or rt_proc.stdout)
-                    msg = f"xcrun simctl list runtimes exited with status {rt_proc.returncode}"
-                    if detail:
-                        msg = f"{msg}: {detail}"
-                    warnings.append(msg)
         else:
+            xcode = self._probe_tool(
+                [xcodebuild_bin, "-version"],
+                warnings,
+                label="xcodebuild -version",
+                timeout=_PROBE_TIMEOUT_SECONDS,
+                truncated=(
+                    "xcodebuild -version output was truncated; unable to verify Xcode version"
+                ),
+            )
+            if xcode is not None:
+                xcode_version = parse_xcode_version(xcode.stdout)
+                if xcode_version is None:
+                    warnings.append("Unable to parse Xcode version from 'xcodebuild -version'")
+
+        available: list[dict[str, Any]] = []
+        if xcrun_bin is None:
             warnings.append("xcrun not found on PATH; install Xcode Command Line Tools")
+        else:
+            inventory = self._probe_tool(
+                [xcrun_bin, "simctl", "list", "runtimes", "--json"],
+                warnings,
+                label="xcrun simctl list runtimes",
+                timeout=self._simctl_timeout,
+                max_bytes=_MAX_SIMCTL_JSON_BYTES,
+                truncated=_truncated_inventory("runtimes"),
+            )
+            if inventory is not None:
+                try:
+                    runtimes = parse_simctl_runtimes_json(inventory.stdout)
+                except FabricError as exc:
+                    warnings.append(_sanitize_single_line(str(exc)))
+                else:
+                    available = [rt for rt in runtimes if rt.get("isAvailable") is True]
+                    if not available:
+                        warnings.append("No available CoreSimulator runtimes installed")
 
-        available_runtimes = [rt for rt in runtimes if rt.get("isAvailable") is True]
-        runtime_tokens: list[str] = []
-        seen_runtime_tokens: set[str] = set()
         platforms: set[str] = set()
-        for rt in available_runtimes:
+        runtime_tokens: dict[str, None] = {}
+        for rt in available:
             for token in _canonical_runtime_tokens(rt):
-                if token not in seen_runtime_tokens:
-                    seen_runtime_tokens.add(token)
-                    runtime_tokens.append(token)
-            plat_key = str(rt.get("platform") or "").strip().lower()
-            if plat_key in _PLATFORM_ALIASES:
-                platforms.update(_PLATFORM_ALIASES[plat_key])
-            elif plat_key and _FABRIC_SLUG_RE.match(plat_key):
-                platforms.add(plat_key)
-
+                runtime_tokens[token] = None
+            key = str(rt.get("platform") or "").strip().lower()
+            if _FABRIC_SLUG_RE.match(key):
+                platforms.update(_PLATFORM_ALIASES.get(key, (key,)))
         if xcode_version is not None:
             platforms.add("macos")
 
         if xcrun_bin is None:
             status = NodeStatus.OFFLINE
             supported_steps: tuple[StepKind, ...] = ()
-        elif xcodebuild_bin is None or xcode_version is None:
+        elif xcode_version is None:
             status = NodeStatus.DEGRADED
-            if simctl_ok and available_runtimes:
-                supported_steps = _SIMCTL_ONLY_STEPS
-            else:
-                supported_steps = ()
-                if simctl_ok and not available_runtimes:
-                    warnings.append("No available CoreSimulator runtimes installed")
-        elif simctl_ok and available_runtimes:
+            supported_steps = _SIMCTL_ONLY_STEPS if available else ()
+        elif available:
             status = NodeStatus.READY
             supported_steps = ALL_MAC_NATIVE_STEPS
         else:
             status = NodeStatus.DEGRADED
             supported_steps = _XCODE_NON_SIMCTL_STEPS
-            if simctl_ok and not available_runtimes:
-                warnings.append("No available CoreSimulator runtimes installed")
 
         return NodeCapabilityManifest(
             node_id=effective_node_id,
@@ -960,131 +965,117 @@ class MacNativeDriver:
             supported_platforms=tuple(sorted(platforms)),
             supported_runtimes=tuple(runtime_tokens),
             supported_steps=supported_steps,
-            labels=_dedupe_labels(detected_labels),
+            labels=tuple(dict.fromkeys(detected_labels)),
             warnings=tuple(warnings),
             probed_at=probed_at,
         )
 
-    def list_devices(self) -> list[dict[str, Any]]:
-        """List all CoreSimulator devices via ``xcrun simctl list devices --json``."""
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
+    def _list(self, kind: str, *, hint: str, prune: str) -> str:
         proc = self._run_tool(
-            [xcrun_bin, "simctl", "list", "devices", "--json"],
+            [self._xcrun(), "simctl", "list", kind, "--json"],
             timeout=self._simctl_timeout,
             max_bytes=_MAX_SIMCTL_JSON_BYTES,
         )
         if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
             raise FabricError(
-                f"xcrun simctl list devices failed (exit {proc.returncode}): {detail}",
-                hint="Verify CoreSimulator is healthy and xcode-select points to a valid Xcode.",
+                f"xcrun simctl list {kind} failed (exit {proc.returncode}): {_detail(proc)}",
+                hint=hint,
             )
         if _is_stdout_truncated(proc):
-            raise FabricError(
-                "xcrun simctl list devices --json output was truncated "
-                f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)",
-                hint="Prune unused simulators with 'xcrun simctl delete unavailable' and retry.",
-            )
-        return parse_simctl_devices_json(proc.stdout)
+            raise FabricError(_truncated_inventory(kind), hint=prune)
+        return proc.stdout
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        raw = self._list(
+            "devices",
+            hint="Verify CoreSimulator is healthy and xcode-select points to a valid Xcode.",
+            prune="Prune unused simulators with 'xcrun simctl delete unavailable' and retry.",
+        )
+        return parse_simctl_devices_json(raw)
 
     def list_runtimes(self) -> list[dict[str, Any]]:
-        """List all CoreSimulator runtimes via ``xcrun simctl list runtimes --json``."""
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        raw = self._list(
+            "runtimes",
+            hint="Verify CoreSimulator runtimes are installed via 'xcodebuild -downloadPlatform'.",
+            prune="Prune unused CoreSimulator runtimes and retry.",
         )
-        proc = self._run_tool(
-            [xcrun_bin, "simctl", "list", "runtimes", "--json"],
-            timeout=self._simctl_timeout,
-            max_bytes=_MAX_SIMCTL_JSON_BYTES,
-        )
-        if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
-            raise FabricError(
-                f"xcrun simctl list runtimes failed (exit {proc.returncode}): {detail}",
-                hint=(
-                    "Verify CoreSimulator runtimes are installed via "
-                    "'xcodebuild -downloadPlatform'."
-                ),
-            )
-        if _is_stdout_truncated(proc):
-            raise FabricError(
-                "xcrun simctl list runtimes --json output was truncated "
-                f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)",
-                hint="Prune unused CoreSimulator runtimes and retry.",
-            )
-        return parse_simctl_runtimes_json(proc.stdout)
+        return parse_simctl_runtimes_json(raw)
 
     def _resolve_device(
         self,
-        device_name: str,
-        *,
-        platform: str | None = None,
-        runtime: str | None = None,
-        allow_missing: bool = False,
+        selector: str | DeviceSpec,
+        runtime_id: str | None = None,
+        runtime_name: str = "",
     ) -> dict[str, Any] | None:
-        """Resolve a simulator device by canonical UDID or unique available name."""
-        validated = _validate_device_identifier(device_name)
+        spec = selector if isinstance(selector, DeviceSpec) else None
+        name = spec.name if spec is not None else _validate_device_identifier(selector)
+        accepted = {runtime_id.lower()} if runtime_id is not None else set()
+        if runtime_name:
+            accepted.add(runtime_name.lower())
         devices = self.list_devices()
-        if _UUID_RE.match(validated):
-            target_lower = validated.lower()
-            for dev in devices:
-                if str(dev["udid"]).lower() == target_lower:
-                    return dev
-            if allow_missing:
-                return None
-            raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="List available simulators with 'xcrun simctl list devices'.",
-            )
+        if _UUID_RE.match(name):
+            device = _find_udid(devices, name)
+            if spec is not None:
+                if device is None:
+                    raise FabricError(
+                        f"macOS simulator UDID {name!r} not found",
+                        hint=(
+                            "Specify an existing simulator UDID or a non-UDID "
+                            "device name to create."
+                        ),
+                    )
+                udid = _available_udid(name, device)
+                _matches_spec(device, spec, runtime_id, accepted, pinned=udid)
+            return device
 
-        matches: list[dict[str, Any]] = []
-        runtime_lower = runtime.lower() if runtime is not None else None
-        for dev in devices:
-            if dev["name"] != validated or dev.get("isAvailable") is not True:
-                continue
-            dev_runtime = str(dev.get("runtime") or "")
-            if platform is not None:
-                dev_plat = _infer_runtime_platform("", dev_runtime)
-                if dev_plat and not _runtime_matches_platform(dev_plat, platform):
-                    continue
-            if runtime_lower is not None and dev_runtime.lower() != runtime_lower:
-                continue
-            matches.append(dev)
-
-        if not matches:
-            if allow_missing:
-                return None
-            raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="Create the device with ensure_device() or check 'xcrun simctl list devices'.",
-            )
+        candidates = [d for d in devices if d["name"] == name and d.get("isAvailable") is True]
+        matches = candidates
+        if spec is not None and candidates:
+            matches = [d for d in candidates if _matches_spec(d, spec, runtime_id, accepted)]
+            if not matches:
+                raise FabricError(
+                    f"Simulator {name!r} already exists with mismatched configuration "
+                    f"(requested platform={spec.platform!r}, preset={spec.preset!r}, "
+                    f"runtime={runtime_id or spec.runtime!r}): "
+                    f"{_format_candidate_devices(candidates)}",
+                    hint=(
+                        "Refusing to silently reuse a simulator with a different runtime, "
+                        "platform, or device type. Delete/rename the conflicting simulator "
+                        "or choose a distinct device name."
+                    ),
+                )
         if len(matches) > 1:
-            candidates = _format_candidate_devices(matches)
-            raise FabricError(
-                f"Ambiguous macOS simulator name {validated!r}: matched {len(matches)} available "
-                f"devices: {candidates}",
-                hint=(
-                    "Specify the exact simulator UDID instead of the display name, "
-                    "or constrain the target runtime."
-                ),
+            remedy = (
+                "remove duplicate simulators"
+                if spec is not None
+                else "constrain the target runtime"
             )
-        return matches[0]
+            raise FabricError(
+                f"Ambiguous macOS simulator name {name!r}: matched {len(matches)} available "
+                f"devices: {_format_candidate_devices(matches)}",
+                hint=f"Specify the exact simulator UDID instead of the display name, or {remedy}.",
+            )
+        return matches[0] if matches else None
 
-    def _resolve_device_udid(self, device_name: str) -> str:
-        validated = _validate_device_identifier(device_name)
-        if _UUID_RE.match(validated):
-            return validated
-        found = self._resolve_device(validated, allow_missing=False)
+    def _require_device(self, name: str) -> dict[str, Any]:
+        found = self._resolve_device(name)
         if found is None:
             raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="Create the device with ensure_device() or check 'xcrun simctl list devices'.",
+                f"macOS simulator {name!r} not found",
+                hint=(
+                    "List available simulators with 'xcrun simctl list devices'."
+                    if _UUID_RE.match(name)
+                    else "Create the device with ensure_device() or check "
+                    "'xcrun simctl list devices'."
+                ),
             )
-        return _validate_udid(found["udid"])
+        return found
+
+    def _resolve_device_udid(self, device_name: str) -> str:
+        name = _validate_device_identifier(device_name)
+        if _UUID_RE.match(name):
+            return name
+        return _validate_udid(self._require_device(name)["udid"])
 
     def _resolve_runtime_entry(self, spec: DeviceSpec) -> dict[str, Any] | None:
         if spec.runtime is None:
@@ -1142,285 +1133,162 @@ class MacNativeDriver:
 
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure the declared CoreSimulator device exists, creating it if absent."""
-        if isinstance(spec, DeviceSpec) and spec.platform.lower() == "macos":
-            raise FabricError("mac-native cannot create macOS VMs with simctl")
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if spec.platform.lower() == "macos":
+            raise FabricError("mac-native cannot create macOS VMs with simctl")
+        _validate_dry_run(dry_run)
 
         started = time.monotonic()
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=(
-                    f"[dry-run] Would ensure macOS simulator {spec.name!r} "
-                    f"(preset={spec.preset!r}, runtime={spec.runtime!r})"
-                ),
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "dry_run": True,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                    "state": "unknown",
-                    "preset": spec.preset,
-                    "runtime": spec.runtime,
-                    "platform": spec.platform,
-                },
+            return self._result(
+                "ensure-device",
+                spec.name,
+                f"[dry-run] Would ensure macOS simulator {spec.name!r} "
+                f"(preset={spec.preset!r}, runtime={spec.runtime!r})",
+                _elapsed(started, clamp=True),
+                dry_run=True,
+                lifecycle_transition="noop",
+                prior_state="unknown",
+                state="unknown",
+                preset=spec.preset,
+                runtime=spec.runtime,
+                platform=spec.platform,
             )
 
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
+        xcrun_bin = self._xcrun()
         preset = _validate_preset_or_runtime(spec.preset, "DeviceSpec.preset")
         target_rt = self._resolve_runtime_entry(spec)
         runtime_id = str(target_rt["identifier"]) if target_rt is not None else None
-        accepted_runtimes: set[str] = set()
-        if target_rt is not None:
-            accepted_runtimes.add(str(target_rt["identifier"]).lower())
-            rt_name = str(target_rt.get("name") or "").strip().lower()
-            if rt_name:
-                accepted_runtimes.add(rt_name)
-
-        devices = self.list_devices()
-        if _UUID_RE.match(spec.name):
-            target_lower = spec.name.lower()
-            matched_udid_dev = next(
-                (dev for dev in devices if str(dev["udid"]).lower() == target_lower),
-                None,
-            )
-            if matched_udid_dev is None:
-                raise FabricError(
-                    f"macOS simulator UDID {spec.name!r} not found",
-                    hint="Specify an existing simulator UDID or a non-UDID device name to create.",
-                )
-            udid = _validate_udid(matched_udid_dev["udid"])
-            if matched_udid_dev.get("isAvailable") is not True:
-                raise FabricError(
-                    f"macOS simulator {spec.name!r} ({udid}) is not available",
-                    hint="Inspect simulator availability with 'xcrun simctl list devices'.",
-                )
-            dev_runtime = str(matched_udid_dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if dev_plat and not _runtime_matches_platform(dev_plat, spec.platform):
-                raise FabricError(
-                    f"Simulator {udid} uses runtime {dev_runtime!r} which does not match "
-                    f"requested platform {spec.platform!r}",
-                    hint=(
-                        "Specify a simulator matching the declared platform or update simbox.toml."
-                    ),
-                )
-            if accepted_runtimes and dev_runtime.lower() not in accepted_runtimes:
-                raise FabricError(
-                    f"Simulator {udid} uses runtime {dev_runtime!r} which does not match "
-                    f"requested runtime {runtime_id!r}",
-                    hint="Update the simulator runtime in simbox.toml or target a matching UDID.",
-                )
-            dev_type = matched_udid_dev.get("deviceTypeIdentifier")
-            if isinstance(dev_type, str) and not _device_type_matches_preset(dev_type, preset):
-                raise FabricError(
-                    f"Simulator {udid} has device type {dev_type!r} which does not match "
-                    f"requested preset {preset!r}",
-                    hint="Update the preset in simbox.toml or target a matching simulator UDID.",
-                )
-            prior_state = _normalize_simctl_prior_state(matched_udid_dev.get("state"))
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=f"Simulator {spec.name!r} already exists ({udid})",
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "created": False,
-                    "lifecycle_transition": "already_exists",
-                    "prior_state": prior_state,
-                    "udid": udid,
-                    "state": matched_udid_dev["state"],
-                    "runtime": matched_udid_dev["runtime"],
-                },
-            )
-
-        same_name_available = [
-            dev for dev in devices if dev["name"] == spec.name and dev.get("isAvailable") is True
-        ]
-        exact_matches: list[dict[str, Any]] = []
-        for dev in same_name_available:
-            dev_runtime = str(dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if dev_plat and not _runtime_matches_platform(dev_plat, spec.platform):
-                continue
-            if accepted_runtimes and dev_runtime.lower() not in accepted_runtimes:
-                continue
-            dev_type = dev.get("deviceTypeIdentifier")
-            if isinstance(dev_type, str) and not _device_type_matches_preset(dev_type, preset):
-                continue
-            exact_matches.append(dev)
-
-        if len(exact_matches) > 1:
-            candidates = _format_candidate_devices(exact_matches)
-            raise FabricError(
-                f"Ambiguous macOS simulator name {spec.name!r}: matched {len(exact_matches)} "
-                f"available devices: {candidates}",
-                hint=(
-                    "Specify the exact simulator UDID instead of the display name, "
-                    "or remove duplicate simulators."
-                ),
-            )
-        if len(exact_matches) == 1:
-            existing = exact_matches[0]
+        runtime_name = str(target_rt.get("name") or "").strip() if target_rt else ""
+        existing = self._resolve_device(spec, runtime_id, runtime_name)
+        if existing is not None:
             udid = _validate_udid(existing["udid"])
             prior_state = _normalize_simctl_prior_state(existing.get("state"))
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=f"Simulator {spec.name!r} already exists ({udid})",
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "created": False,
-                    "lifecycle_transition": "already_exists",
-                    "prior_state": prior_state,
-                    "udid": udid,
-                    "state": existing["state"],
-                    "runtime": existing["runtime"],
-                },
-            )
-        if same_name_available:
-            mismatched = _format_candidate_devices(same_name_available)
-            raise FabricError(
-                f"Simulator {spec.name!r} already exists with mismatched configuration "
-                f"(requested platform={spec.platform!r}, preset={preset!r}, "
-                f"runtime={runtime_id or spec.runtime!r}): {mismatched}",
-                hint=(
-                    "Refusing to silently reuse a simulator with a different runtime, platform, "
-                    "or device type. Delete/rename the conflicting simulator or choose a "
-                    "distinct device name."
-                ),
+            return self._result(
+                "ensure-device",
+                spec.name,
+                f"Simulator {spec.name!r} already exists ({udid})",
+                _elapsed(started, clamp=True),
+                created=False,
+                lifecycle_transition="already_exists",
+                prior_state=prior_state,
+                udid=udid,
+                state=existing["state"],
+                runtime=existing["runtime"],
             )
 
-        cmd = [xcrun_bin, "simctl", "create", spec.name, preset]
-        if runtime_id is not None:
-            cmd.append(runtime_id)
-
-        proc = self._run_tool(
-            cmd,
-            timeout=self._simctl_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        created_udid = self._create_device(
+            xcrun_bin,
+            spec.name,
+            preset,
+            runtime_id,
+            failure_hint="Verify the device preset and runtime identifier exist in CoreSimulator.",
+            truncated_hint=(
+                "Inspect 'xcrun simctl list devices' to verify whether the simulator was created."
+            ),
         )
+        if runtime_id is None:
+            runtime_id = self._verify_created(xcrun_bin, spec, created_udid)
+
+        return self._result(
+            "ensure-device",
+            spec.name,
+            f"Created simulator {spec.name!r} ({created_udid})",
+            _elapsed(started, clamp=True),
+            created=True,
+            lifecycle_transition="created",
+            prior_state="absent",
+            state="Shutdown",
+            udid=created_udid,
+            preset=preset,
+            runtime=runtime_id,
+        )
+
+    def _create_device(
+        self,
+        xcrun: str,
+        name: str,
+        preset: str,
+        runtime: str | None = None,
+        *,
+        failure_hint: str | None = None,
+        truncated_hint: str,
+    ) -> str:
+        cmd = [xcrun, "simctl", "create", name, preset]
+        if runtime is not None:
+            cmd.append(runtime)
+        proc = self._run_tool(cmd, timeout=self._simctl_timeout)
         if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
             raise FabricError(
-                f"Failed to create simulator {spec.name!r} (exit {proc.returncode}): {detail}",
-                hint="Verify the device preset and runtime identifier exist in CoreSimulator.",
+                f"Failed to create simulator {name!r} (exit {proc.returncode}): {_detail(proc)}",
+                hint=failure_hint,
             )
         if _is_stdout_truncated(proc):
             raise FabricError(
-                f"simctl create output was truncated while creating simulator {spec.name!r}",
-                hint=(
-                    "Inspect 'xcrun simctl list devices' to verify whether the simulator "
-                    "was created."
+                f"simctl create output was truncated while creating simulator {name!r}",
+                hint=truncated_hint,
+            )
+        return _validate_udid(proc.stdout.strip(), "created simulator udid")
+
+    def _verify_created(self, xcrun: str, spec: DeviceSpec, udid: str) -> str:
+        def cleanup_hint(success: str) -> str:
+            try:
+                deleted = self._run_tool(
+                    [xcrun, "simctl", "delete", udid], timeout=min(self._simctl_timeout, 30.0)
+                )
+                if deleted.returncode == 0:
+                    return success
+            except (SimboxError, OSError):
+                pass
+            return (
+                f"Cleanup failed. Inspect simulator {udid} in CoreSimulator "
+                "and remove it if it is still present."
+            )
+
+        created = f"Created simulator {spec.name!r} ({udid})"
+        unverified = (
+            "Deleted the unverified simulator; inspect CoreSimulator health or "
+            "specify an explicit runtime in simbox.toml."
+        )
+        try:
+            devices = self.list_devices()
+        except FabricError as exc:
+            raise FabricError(
+                f"{created} could not be verified via 'xcrun simctl list devices': {exc}",
+                hint=cleanup_hint(unverified),
+            ) from exc
+
+        device = _find_udid(devices, udid)
+        if device is None:
+            raise FabricError(
+                f"{created} was not found in 'xcrun simctl list devices' output",
+                hint=cleanup_hint(unverified),
+            )
+        runtime = str(device.get("runtime") or "")
+        plat = _infer_runtime_platform("", runtime)
+        if not plat or not _runtime_matches_platform(plat, spec.platform):
+            raise FabricError(
+                f"{created} resolved to runtime {runtime!r} (platform={plat or 'unknown'!r}), "
+                f"which does not match requested platform {spec.platform!r}",
+                hint=cleanup_hint(
+                    "Deleted the mismatched simulator. Ensure preset matches the declared "
+                    "platform or specify an explicit runtime in simbox.toml."
                 ),
             )
-
-        created_udid = _validate_udid(proc.stdout.strip(), "created simulator udid")
-        created_runtime: str | None = runtime_id
-        if runtime_id is None:
-
-            def _cleanup_hint(success: str) -> str:
-                try:
-                    deleted = self._run_tool(
-                        [xcrun_bin, "simctl", "delete", created_udid],
-                        timeout=min(self._simctl_timeout, 30.0),
-                        max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                    )
-                    if deleted.returncode == 0:
-                        return success
-                except (SimboxError, OSError):
-                    pass
-                return (
-                    f"Cleanup failed. Inspect simulator {created_udid} in CoreSimulator "
-                    "and remove it if it is still present."
-                )
-
-            try:
-                refreshed_devices = self.list_devices()
-            except FabricError as exc:
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) could not be verified "
-                    f"via 'xcrun simctl list devices': {exc}",
-                    hint=_cleanup_hint(
-                        "Deleted the unverified simulator; inspect CoreSimulator health or "
-                        "specify an explicit runtime in simbox.toml."
-                    ),
-                ) from exc
-
-            created_lower = created_udid.lower()
-            created_dev = next(
-                (dev for dev in refreshed_devices if str(dev["udid"]).lower() == created_lower),
-                None,
+        device_type = device.get("deviceTypeIdentifier")
+        if not isinstance(device_type, str) or not _device_type_matches_preset(
+            device_type, spec.preset
+        ):
+            raise FabricError(
+                f"{created} has device type {device_type!r}, which does not match "
+                f"requested preset {spec.preset!r}",
+                hint=cleanup_hint(
+                    "Deleted the mismatched simulator. Verify the device preset name or "
+                    "CoreSimulator deviceTypeIdentifier in simbox.toml."
+                ),
             )
-            if created_dev is None:
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) was not found in "
-                    "'xcrun simctl list devices' output",
-                    hint=_cleanup_hint(
-                        "Deleted the unverified simulator; inspect CoreSimulator health or "
-                        "specify an explicit runtime in simbox.toml."
-                    ),
-                )
-
-            dev_runtime = str(created_dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if not dev_plat or not _runtime_matches_platform(dev_plat, spec.platform):
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) resolved to runtime "
-                    f"{dev_runtime!r} (platform={dev_plat or 'unknown'!r}), which does not match "
-                    f"requested platform {spec.platform!r}",
-                    hint=_cleanup_hint(
-                        "Deleted the mismatched simulator. Ensure preset matches the declared "
-                        "platform or specify an explicit runtime in simbox.toml."
-                    ),
-                )
-
-            dev_type = created_dev.get("deviceTypeIdentifier")
-            if not isinstance(dev_type, str) or not _device_type_matches_preset(dev_type, preset):
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) has device type "
-                    f"{dev_type!r}, which does not match requested preset {preset!r}",
-                    hint=_cleanup_hint(
-                        "Deleted the mismatched simulator. Verify the device preset name or "
-                        "CoreSimulator deviceTypeIdentifier in simbox.toml."
-                    ),
-                )
-            created_runtime = dev_runtime
-
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="ensure-device",
-            device=spec.name,
-            detail=f"Created simulator {spec.name!r} ({created_udid})",
-            duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-            data={
-                "created": True,
-                "lifecycle_transition": "created",
-                "prior_state": "absent",
-                "state": "Shutdown",
-                "udid": created_udid,
-                "preset": preset,
-                "runtime": created_runtime,
-            },
-        )
+        return runtime
 
     def boot_device(
         self,
@@ -1441,95 +1309,56 @@ class MacNativeDriver:
             "cleanup_succeeded": None,
         }
         self.last_boot_transition = boot_transition
-        validated_name = _validate_device_identifier(device_name)
-        boot_transition["device"] = validated_name
-        validated_preset = None if preset is None else _validate_preset_or_runtime(preset, "preset")
-        validated_expected_udid = (
-            _validate_udid(expected_uuid, "expected_uuid") if expected_uuid is not None else None
-        )
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-        if (
-            validated_expected_udid is not None
-            and _UUID_RE.match(validated_name)
-            and validated_name.lower() != validated_expected_udid.lower()
-        ):
+        name = _validate_device_identifier(device_name)
+        boot_transition["device"] = name
+        preset = None if preset is None else _validate_preset_or_runtime(preset, "preset")
+        pin = _validate_udid(expected_uuid, "expected_uuid") if expected_uuid is not None else None
+        _validate_dry_run(dry_run)
+        if pin is not None and _UUID_RE.match(name) and name.lower() != pin.lower():
             raise FabricError(
-                f"Requested macOS simulator {validated_name!r} conflicts with "
-                f"expected_uuid {validated_expected_udid!r}"
+                f"Requested macOS simulator {name!r} conflicts with expected_uuid {pin!r}"
             )
 
         started = time.monotonic()
         if dry_run:
             self.last_boot_transition = None
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=_to_result_device_slug(validated_name),
-                detail=(
-                    f"[dry-run] Would boot macOS simulator {validated_name!r} "
-                    "and wait for 'xcrun simctl bootstatus <udid> -b'"
-                ),
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "dry_run": True,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                    "device_name": validated_name,
-                    "preset": validated_preset,
-                },
+            return self._result(
+                "boot-device",
+                name,
+                f"[dry-run] Would boot macOS simulator {name!r} "
+                "and wait for 'xcrun simctl bootstatus <udid> -b'",
+                _elapsed(started, clamp=True),
+                dry_run=True,
+                lifecycle_transition="noop",
+                prior_state="unknown",
+                device_name=name,
+                preset=preset,
             )
 
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        resolve_selector = (
-            validated_expected_udid if validated_expected_udid is not None else validated_name
-        )
-        device = self._resolve_device(resolve_selector, allow_missing=True)
+        xcrun_bin = self._xcrun()
+        resolve_selector = pin if pin is not None else name
+        device = self._resolve_device(resolve_selector)
         if device is None:
-            if validated_expected_udid is not None:
+            if pin is not None:
                 raise FabricError(
-                    f"Pinned macOS simulator {validated_name!r} "
-                    f"(expected_uuid={validated_expected_udid!r}) not found",
+                    f"Pinned macOS simulator {name!r} (expected_uuid={pin!r}) not found",
                     hint="Inspect available simulators with 'xcrun simctl list devices'.",
                 )
-            if validated_preset is not None and not _UUID_RE.match(validated_name):
-                create_proc = self._run_tool(
-                    [xcrun_bin, "simctl", "create", validated_name, validated_preset],
-                    timeout=self._simctl_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-                if create_proc.returncode != 0:
-                    detail = _sanitize_single_line(create_proc.stderr or create_proc.stdout)
-                    raise FabricError(
-                        f"Failed to create simulator {validated_name!r} "
-                        f"(exit {create_proc.returncode}): {detail}"
-                    )
-                if _is_stdout_truncated(create_proc):
-                    raise FabricError(
-                        f"simctl create output was truncated while creating simulator "
-                        f"{validated_name!r}",
-                        hint="Inspect 'xcrun simctl list devices' to check simulator state.",
-                    )
-                udid = _validate_udid(create_proc.stdout.strip(), "created simulator udid")
-                already_booted = False
-                prior_state = "absent"
-            else:
+            if preset is None or _UUID_RE.match(name):
                 raise FabricError(
-                    f"macOS simulator {validated_name!r} not found",
+                    f"macOS simulator {name!r} not found",
                     hint="Create the device with ensure_device() or provide a valid preset.",
                 )
+            udid = self._create_device(
+                xcrun_bin,
+                name,
+                preset,
+                truncated_hint="Inspect 'xcrun simctl list devices' to check simulator state.",
+            )
+            already_booted = False
+            prior_state = "absent"
         else:
-            udid = _validate_udid(device["udid"])
-            if device.get("isAvailable") is not True:
-                raise FabricError(
-                    f"macOS simulator {validated_name!r} ({udid}) is not available",
-                    hint="Inspect simulator availability with 'xcrun simctl list devices'.",
-                )
+            udid = _available_udid(name, device)
             already_booted = str(device.get("state", "")).lower() == "booted"
             prior_state = _normalize_simctl_prior_state(device.get("state"))
 
@@ -1539,12 +1368,8 @@ class MacNativeDriver:
         def _cleanup_interrupted_boot() -> None:
             boot_transition["cleanup_attempted"] = True
             try:
-                shutdown_proc = run_bounded(
-                    [xcrun_bin, "simctl", "shutdown", udid],
-                    env=c_locale_env(),
-                    cwd=None,
-                    timeout=min(self._simctl_timeout, 30.0),
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                shutdown_proc = _run(
+                    [xcrun_bin, "simctl", "shutdown", udid], min(self._simctl_timeout, 30.0)
                 )
                 boot_transition["cleanup_succeeded"] = shutdown_proc.returncode == 0
             except Exception:
@@ -1558,7 +1383,6 @@ class MacNativeDriver:
                 boot_proc = self._run_tool(
                     [xcrun_bin, "simctl", "boot", udid],
                     timeout=self._simctl_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
                 )
                 did_transition = boot_proc.returncode == 0
                 boot_transition["did_transition"] = did_transition
@@ -1580,225 +1404,114 @@ class MacNativeDriver:
                     prior_state = "running"
                     boot_transition["prior_state"] = "running"
                 else:
-                    detail = _sanitize_single_line(boot_proc.stderr or boot_proc.stdout)
+                    detail = _detail(boot_proc)
                     raise FabricError(
-                        f"Failed to boot simulator {validated_name!r} ({udid}) "
+                        f"Failed to boot simulator {name!r} ({udid}) "
                         f"(exit {boot_proc.returncode}): {detail}"
                     )
 
-        # Unconditionally wait on bootstatus -b even when already Booted so
-        # BackBoard, DataMigration, and SpringBoard finish initializing (COMMON_ISSUES §8).
-        bootstatus_timeout = max(self._simctl_timeout, _MIN_BOOTSTATUS_TIMEOUT)
-        bootstatus_argv = [xcrun_bin, "simctl", "bootstatus", udid, "-b"]
+        # Even a Booted simulator may still be initializing services.
+        timeout = max(self._simctl_timeout, _MIN_BOOTSTATUS_TIMEOUT)
+        argv = [xcrun_bin, "simctl", "bootstatus", udid, "-b"]
+        hint = "Inspect simulator logs or retry after CoreSimulator finishes dyld_sim cache."
+        simulator = f"Simulator {name!r} ({udid})"
+        partial: dict[str, Any] = {}
         try:
-            status_proc = run_bounded(
-                bootstatus_argv,
-                env=c_locale_env(),
-                cwd=None,
-                timeout=bootstatus_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
+            status = _run(argv, timeout)
         except subprocess.TimeoutExpired as exc:
-            if did_transition:
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=_to_result_device_slug(validated_name, udid),
-                    detail=(
-                        f"Simulator {validated_name!r} ({udid}) booted but bootstatus -b "
-                        f"timed out after {bootstatus_timeout:g}s"
-                    ),
-                    duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                    data={
-                        "udid": udid,
-                        "device_name": validated_name,
-                        "already_booted": False,
-                        "prior_state": prior_state,
-                        "bootstatus_verified": False,
-                        "lifecycle_transition": "partial_boot",
-                        "partial_boot": True,
-                        "timed_out": True,
-                        "exit_code": None,
-                    },
-                )
-            raise FabricError(
-                f"Command timed out after {bootstatus_timeout:g}s: {' '.join(bootstatus_argv)}",
-                hint="Inspect simulator logs or retry after CoreSimulator finishes dyld_sim cache.",
-            ) from exc
+            if not did_transition:
+                raise FabricError(
+                    f"Command timed out after {timeout:g}s: {' '.join(argv)}", hint=hint
+                ) from exc
+            msg = f"{simulator} booted but bootstatus -b timed out after {timeout:g}s"
+            partial = {"timed_out": True, "exit_code": None}
         except (OSError, ValueError) as exc:
-            if did_transition:
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=_to_result_device_slug(validated_name, udid),
-                    detail=_sanitize_single_line(
-                        f"Simulator {validated_name!r} ({udid}) booted but bootstatus -b "
-                        f"failed to execute: {exc}"
-                    ),
-                    duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                    data={
-                        "udid": udid,
-                        "device_name": validated_name,
-                        "already_booted": False,
-                        "prior_state": prior_state,
-                        "bootstatus_verified": False,
-                        "lifecycle_transition": "partial_boot",
-                        "partial_boot": True,
-                        "timed_out": False,
-                        "exit_code": None,
-                    },
-                )
-            raise FabricError(
-                f"Failed to execute {bootstatus_argv[0]!r}: {exc}",
-                hint="Inspect command arguments and simulator/Xcode health, or increase timeout.",
-            ) from exc
+            if not did_transition:
+                raise FabricError(
+                    f"Failed to execute {argv[0]!r}: {exc}",
+                    hint=_COMMAND_HINT,
+                ) from exc
+            msg = _sanitize_single_line(
+                f"{simulator} booted but bootstatus -b failed to execute: {exc}"
+            )
+            partial = {"timed_out": False, "exit_code": None}
         except BaseException:
             if did_transition:
                 _cleanup_interrupted_boot()
             raise
-
-        if status_proc.returncode != 0:
-            detail = _sanitize_single_line(status_proc.stderr or status_proc.stdout)
-            if did_transition:
-                msg = (
-                    f"Simulator {validated_name!r} ({udid}) failed bootstatus check "
-                    f"(exit {status_proc.returncode})"
-                )
+        else:
+            if status.returncode == 0:
+                msg = f"{simulator} booted and verified via bootstatus -b"
+            else:
+                detail = _detail(status)
+                msg = f"{simulator} failed bootstatus check (exit {status.returncode})"
+                if not did_transition:
+                    raise FabricError(f"{msg}: {detail}", hint=hint)
                 if detail:
-                    msg = f"{msg}: {detail}"
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=_to_result_device_slug(validated_name, udid),
-                    detail=msg,
-                    duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                    data={
-                        "udid": udid,
-                        "device_name": validated_name,
-                        "already_booted": False,
-                        "prior_state": prior_state,
-                        "bootstatus_verified": False,
-                        "lifecycle_transition": "partial_boot",
-                        "partial_boot": True,
-                        "timed_out": False,
-                        "exit_code": status_proc.returncode,
-                    },
-                )
-            raise FabricError(
-                f"Simulator {validated_name!r} ({udid}) failed bootstatus check "
-                f"(exit {status_proc.returncode}): {detail}",
-                hint="Inspect simulator logs or retry after CoreSimulator finishes dyld_sim cache.",
-            )
+                    msg += f": {detail}"
+                partial = {"timed_out": False, "exit_code": status.returncode}
 
-        lifecycle_transition = "already_running" if already_booted else "started"
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="boot-device",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=f"Simulator {validated_name!r} ({udid}) booted and verified via bootstatus -b",
-            duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "already_booted": already_booted,
-                "prior_state": prior_state,
-                "bootstatus_verified": True,
-                "lifecycle_transition": lifecycle_transition,
-                "partial_boot": False,
-            },
+        transition = "already_running" if already_booted else "started"
+        return self._result(
+            "boot-device",
+            name,
+            msg,
+            _elapsed(started, clamp=True),
+            ok=not partial,
+            udid=udid,
+            device_name=name,
+            already_booted=already_booted,
+            prior_state=prior_state,
+            bootstatus_verified=not partial,
+            lifecycle_transition="partial_boot" if partial else transition,
+            partial_boot=bool(partial),
+            **partial,
         )
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
         """Shut down a macOS simulator device cleanly."""
-        validated_name = _validate_device_identifier(device_name)
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        name = _validate_device_identifier(device_name)
+        _validate_dry_run(dry_run)
 
         started = time.monotonic()
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=_to_result_device_slug(validated_name),
-                detail=f"[dry-run] Would shut down macOS simulator {validated_name!r}",
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "dry_run": True,
-                    "lifecycle_transition": "noop",
-                    "device_name": validated_name,
-                },
+            return self._result(
+                "stop-device",
+                name,
+                f"[dry-run] Would shut down macOS simulator {name!r}",
+                _elapsed(started, clamp=True),
+                dry_run=True,
+                lifecycle_transition="noop",
+                device_name=name,
             )
 
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        device = self._resolve_device(validated_name, allow_missing=False)
-        if device is None:
-            raise FabricError(
-                f"macOS simulator {validated_name!r} not found",
-                hint="List available simulators with 'xcrun simctl list devices'.",
-            )
+        xcrun_bin = self._xcrun()
+        device = self._require_device(name)
         udid = _validate_udid(device["udid"])
-        if str(device.get("state", "")).lower() == "shutdown":
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=_to_result_device_slug(validated_name, udid),
-                detail=f"Simulator {validated_name!r} ({udid}) is already shut down",
-                duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-                data={
-                    "udid": udid,
-                    "device_name": validated_name,
-                    "already_stopped": True,
-                    "lifecycle_transition": "already_stopped",
-                },
+        already_stopped = str(device.get("state", "")).lower() == "shutdown"
+        if already_stopped:
+            detail = f"Simulator {name!r} ({udid}) is already shut down"
+        else:
+            proc = self._run_tool(
+                [xcrun_bin, "simctl", "shutdown", udid], timeout=self._simctl_timeout
             )
-
-        proc = self._run_tool(
-            [xcrun_bin, "simctl", "shutdown", udid],
-            timeout=self._simctl_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        already_stopped = False
-        if proc.returncode != 0:
-            stderr_lower = (proc.stderr or "").lower()
-            if "current state: shutdown" in stderr_lower:
+            if proc.returncode != 0:
+                if "current state: shutdown" not in (proc.stderr or "").lower():
+                    raise FabricError(
+                        f"Failed to shut down simulator {name!r} ({udid}) "
+                        f"(exit {proc.returncode}): {_detail(proc)}"
+                    )
                 already_stopped = True
-            else:
-                detail = _sanitize_single_line(proc.stderr or proc.stdout)
-                raise FabricError(
-                    f"Failed to shut down simulator {validated_name!r} ({udid}) "
-                    f"(exit {proc.returncode}): {detail}"
-                )
-
-        lifecycle_transition = "already_stopped" if already_stopped else "stopped"
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="stop-device",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=f"Shut down simulator {validated_name!r} ({udid})",
-            duration_ms=round(max(0.0, (time.monotonic() - started) * 1000.0), 2),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "already_stopped": already_stopped,
-                "lifecycle_transition": lifecycle_transition,
-            },
+            detail = f"Shut down simulator {name!r} ({udid})"
+        return self._result(
+            "stop-device",
+            name,
+            detail,
+            _elapsed(started, clamp=True),
+            udid=udid,
+            device_name=name,
+            already_stopped=already_stopped,
+            lifecycle_transition="already_stopped" if already_stopped else "stopped",
         )
 
     def install_app(
@@ -1809,13 +1522,8 @@ class MacNativeDriver:
         timeout: float = 120.0,
     ) -> DriverActionResult:
         """Install an unpacked ``.app`` bundle onto a macOS simulator."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        name = _validate_device_identifier(device_name)
+        timeout = _timeout(timeout)
         expanded_app = _validate_raw_path(app_path, "app_path")
 
         # Validate suffix before resolving top-level symlinks (COMMON_ISSUES §8 & §9).
@@ -1843,37 +1551,23 @@ class MacNativeDriver:
             )
 
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
+        sim.run(
+            "install",
+            str(resolved_app),
+            failure=f"Failed to install {resolved_app.name} on {name!r} ({udid})",
         )
-        udid = self._resolve_device_udid(validated_name)
-        proc = self._run_tool(
-            [xcrun_bin, "simctl", "install", udid, str(resolved_app)],
-            timeout=validated_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
-            raise FabricError(
-                f"Failed to install {resolved_app.name} on {validated_name!r} ({udid}) "
-                f"(exit {proc.returncode}): {detail}"
-            )
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="install-app",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=f"Installed {resolved_app.name} on simulator {validated_name!r} ({udid})",
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+        return self._result(
+            "install-app",
+            name,
+            f"Installed {resolved_app.name} on simulator {name!r} ({udid})",
+            _elapsed(started),
             artifacts=(str(resolved_app),),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "app_path": str(resolved_app),
-            },
+            udid=udid,
+            device_name=name,
+            app_path=str(resolved_app),
         )
 
     def launch_app(
@@ -1885,34 +1579,20 @@ class MacNativeDriver:
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Launch an installed app bundle by bundle identifier on a macOS simulator."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_bundle = _validate_bundle_id(bundle_id)
-        validated_args = _validate_launch_args(args)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        name = _validate_device_identifier(device_name)
+        bundle = _validate_bundle_id(bundle_id)
+        args = _validate_launch_args(args)
+        timeout = _timeout(timeout)
 
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
+        proc = sim.run(
+            "launch",
+            bundle,
+            *args,
+            failure=f"Failed to launch {bundle!r} on {name!r} ({udid})",
         )
-        udid = self._resolve_device_udid(validated_name)
-        cmd = [xcrun_bin, "simctl", "launch", udid, validated_bundle, *validated_args]
-        proc = self._run_tool(
-            cmd,
-            timeout=validated_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        if proc.returncode != 0:
-            detail = _sanitize_single_line(proc.stderr or proc.stdout)
-            raise FabricError(
-                f"Failed to launch {validated_bundle!r} on {validated_name!r} ({udid}) "
-                f"(exit {proc.returncode}): {detail}"
-            )
 
         launched_pid: int | None = None
         if not _is_stdout_truncated(proc):
@@ -1922,25 +1602,20 @@ class MacNativeDriver:
                     launched_pid = int(match.group(1))
                     break
 
-        detail_msg = f"Launched {validated_bundle} on simulator {validated_name!r} ({udid})"
+        detail_msg = f"Launched {bundle} on simulator {name!r} ({udid})"
         if launched_pid is not None:
             detail_msg = f"{detail_msg} (pid={launched_pid})"
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="launch-app",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=detail_msg,
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "bundle_id": validated_bundle,
-                "pid": launched_pid,
-                "args": list(validated_args),
-            },
+        return self._result(
+            "launch-app",
+            name,
+            detail_msg,
+            _elapsed(started),
+            udid=udid,
+            device_name=name,
+            bundle_id=bundle,
+            pid=launched_pid,
+            args=list(args),
         )
 
     def screenshot(
@@ -1951,13 +1626,8 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Capture, RFC 2083-validate, and atomically publish a simulator PNG screenshot."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        name = _validate_device_identifier(device_name)
+        timeout = _timeout(timeout)
         # Validate raw path for NUL/CR/LF BEFORE calling resolve() (COMMON_ISSUES §9).
         expanded_out = _validate_raw_path(output_path, "output_path")
         if expanded_out.is_symlink():
@@ -1972,11 +1642,8 @@ class MacNativeDriver:
             )
 
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        udid = self._resolve_device_udid(validated_name)
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
 
         try:
             resolved_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2002,17 +1669,13 @@ class MacNativeDriver:
             os.close(fd)
             tmp_path = Path(raw_tmp)
 
-            proc = self._run_tool(
-                [xcrun_bin, "simctl", "io", udid, "screenshot", "--type=png", str(tmp_path)],
-                timeout=validated_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            sim.run(
+                "io",
+                "screenshot",
+                "--type=png",
+                str(tmp_path),
+                failure=f"Failed to capture screenshot from {name!r} ({udid})",
             )
-            if proc.returncode != 0:
-                detail = _sanitize_single_line(proc.stderr or proc.stdout)
-                raise FabricError(
-                    f"Failed to capture screenshot from {validated_name!r} ({udid}) "
-                    f"(exit {proc.returncode}): {detail}"
-                )
 
             try:
                 raw_bytes = read_bounded_regular_bytes(
@@ -2044,23 +1707,18 @@ class MacNativeDriver:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="screenshot",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=f"Captured {parsed.width}x{parsed.height} PNG screenshot to {resolved_out}",
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+        return self._result(
+            "screenshot",
+            name,
+            f"Captured {parsed.width}x{parsed.height} PNG screenshot to {resolved_out}",
+            _elapsed(started),
             artifacts=(str(resolved_out),),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "output_path": str(resolved_out),
-                "width": parsed.width,
-                "height": parsed.height,
-                "file_size": parsed.file_size,
-            },
+            udid=udid,
+            device_name=name,
+            output_path=str(resolved_out),
+            width=parsed.width,
+            height=parsed.height,
+            file_size=parsed.file_size,
         )
 
     def run_xctest(
@@ -2072,14 +1730,9 @@ class MacNativeDriver:
         timeout: float = 600.0,
     ) -> DriverActionResult:
         """Execute ``xcodebuild test-without-building`` on a macOS simulator."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_targets = _validate_only_testing(only_testing)
-        validated_timeout = validate_positive_timeout(
-            timeout,
-            "timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        name = _validate_device_identifier(device_name)
+        targets = _validate_only_testing(only_testing)
+        timeout = _timeout(timeout)
         expanded_xctestrun = _validate_raw_path(xctestrun_path, "xctestrun_path")
         if expanded_xctestrun.suffix.lower() != ".xctestrun":
             raise FabricError(
@@ -2101,7 +1754,7 @@ class MacNativeDriver:
                 "'sudo xcode-select -s /Applications/Xcode.app'."
             ),
         )
-        udid = self._resolve_device_udid(validated_name)
+        udid = self._resolve_device_udid(name)
 
         argv = [
             xcodebuild_bin,
@@ -2111,77 +1764,42 @@ class MacNativeDriver:
             "-destination",
             f"id={udid}",
         ]
-        for target in validated_targets:
+        for target in targets:
             argv.append(f"-only-testing:{target}")
 
         try:
-            proc = run_bounded(
-                argv,
-                env=c_locale_env(),
-                cwd=None,
-                timeout=validated_timeout,
-                max_bytes=_MAX_XCTEST_CAPTURE_BYTES,
-            )
+            proc = _run(argv, timeout, _MAX_XCTEST_CAPTURE_BYTES)
         except subprocess.TimeoutExpired:
-            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="run-xctest",
-                device=_to_result_device_slug(validated_name, udid),
-                detail=f"xcodebuild test-without-building timed out after {validated_timeout:g}s",
-                duration_ms=elapsed_ms,
-                artifacts=(str(resolved_xctestrun),),
-                data={
-                    "udid": udid,
-                    "device_name": validated_name,
-                    "xctestrun": str(resolved_xctestrun),
-                    "only_testing": list(validated_targets),
-                    "exit_code": None,
-                    "timed_out": True,
-                    "stdout": "",
-                    "stderr": "",
-                },
-            )
+            proc = None
         except OSError as exc:
             raise FabricError(
                 f"Failed to execute xcodebuild: {exc}",
                 hint="Verify Xcode is installed and xcodebuild is executable.",
             ) from exc
 
-        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-        stdout_summary = _sanitize_multiline_text(proc.stdout, max_chars=_MAX_SUMMARY_CHARS)
-        stderr_summary = _sanitize_multiline_text(proc.stderr, max_chars=_MAX_SUMMARY_CHARS)
-        ok = proc.returncode == 0
-        detail = (
-            f"xcodebuild test-without-building passed on {validated_name!r} ({udid})"
-            if ok
-            else (
-                f"xcodebuild test-without-building failed on {validated_name!r} ({udid}) "
-                f"(exit {proc.returncode})"
-            )
-        )
-
-        return DriverActionResult(
-            ok=ok,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="run-xctest",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=detail,
-            duration_ms=elapsed_ms,
+        elapsed_ms = _elapsed(started)
+        command = "xcodebuild test-without-building"
+        if proc is None:
+            detail = f"{command} timed out after {timeout:g}s"
+        elif proc.returncode == 0:
+            detail = f"{command} passed on {name!r} ({udid})"
+        else:
+            detail = f"{command} failed on {name!r} ({udid}) (exit {proc.returncode})"
+        return self._result(
+            "run-xctest",
+            name,
+            detail,
+            elapsed_ms,
+            ok=proc is not None and proc.returncode == 0,
             artifacts=(str(resolved_xctestrun),),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "xctestrun": str(resolved_xctestrun),
-                "only_testing": list(validated_targets),
-                "exit_code": proc.returncode,
-                "timed_out": False,
-                "stdout": stdout_summary,
-                "stderr": stderr_summary,
-            },
+            udid=udid,
+            device_name=name,
+            xctestrun=str(resolved_xctestrun),
+            only_testing=list(targets),
+            exit_code=proc.returncode if proc is not None else None,
+            timed_out=proc is None,
+            stdout=_sanitize_multiline_text(proc.stdout) if proc is not None else "",
+            stderr=_sanitize_multiline_text(proc.stderr) if proc is not None else "",
         )
 
     def configure_ui(
@@ -2195,37 +1813,22 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Configure macOS Simulator UI appearance, Dynamic Type, and locale via ``simctl``."""
-        validated_name = _validate_device_identifier(device_name)
+        name = _validate_device_identifier(device_name)
         clean_app = validate_ui_appearance(appearance) if appearance is not None else None
         clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
         clean_loc = validate_ui_locale(locale) if locale is not None else None
         clean_posture = validate_ui_posture(posture) if posture is not None else None
-        validated_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        timeout = _timeout(timeout)
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        udid = self._resolve_device_udid(validated_name)
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
 
         applied: dict[str, str] = {}
         unsupported_axes: dict[str, str] = {}
 
         if clean_app is not None:
             if clean_app in {"light", "dark"}:
-                proc = self._run_tool(
-                    [xcrun_bin, "simctl", "ui", udid, "appearance", clean_app],
-                    timeout=validated_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-                if proc.returncode != 0:
-                    detail = _sanitize_single_line(proc.stderr or proc.stdout)
-                    raise FabricError(
-                        f"simctl ui appearance {clean_app!r} failed (exit {proc.returncode}): "
-                        f"{detail}"
-                    )
+                sim.ui("appearance", clean_app)
                 applied["appearance"] = clean_app
             else:
                 unsupported_axes["appearance"] = (
@@ -2233,188 +1836,11 @@ class MacNativeDriver:
                 )
 
         if clean_dt is not None:
-            simctl_cat = DYNAMIC_TYPE_TO_SIMCTL[clean_dt]
-            proc = self._run_tool(
-                [xcrun_bin, "simctl", "ui", udid, "content_size", simctl_cat],
-                timeout=validated_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
-            if proc.returncode != 0:
-                detail = _sanitize_single_line(proc.stderr or proc.stdout)
-                raise FabricError(
-                    f"simctl ui content_size {simctl_cat!r} failed (exit {proc.returncode}): "
-                    f"{detail}"
-                )
+            sim.ui("content_size", DYNAMIC_TYPE_TO_SIMCTL[clean_dt])
             applied["dynamic_type"] = clean_dt
 
         if clean_loc is not None:
-            lang_tag = clean_loc.replace("_", "-")
-            prior_locale: str | None = None
-            try:
-                read_proc = self._run_tool(
-                    [
-                        xcrun_bin,
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "read",
-                        ".GlobalPreferences",
-                        "AppleLocale",
-                    ],
-                    timeout=validated_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-            except (FabricError, SimboxError, OSError) as exc:
-                msg = (
-                    exc.message
-                    if isinstance(exc, SimboxError)
-                    else (str(exc) or type(exc).__name__)
-                )
-                raise FabricError(
-                    f"Failed to read prior AppleLocale before changing locale: "
-                    f"{_sanitize_single_line(msg)}",
-                    hint=(
-                        "Refused to overwrite AppleLocale because the existing value could not "
-                        "be determined safely."
-                    ),
-                ) from exc
-            if read_proc.returncode == 0:
-                if _is_stdout_truncated(read_proc):
-                    raise FabricError(
-                        "Failed to read prior AppleLocale before changing locale: "
-                        "defaults read output was truncated",
-                        hint=(
-                            "Refused to overwrite AppleLocale because the existing value could "
-                            "not be determined safely."
-                        ),
-                    )
-                prior_locale = read_proc.stdout.strip()
-            else:
-                read_stderr_lower = (read_proc.stderr or "").lower()
-                if "does not exist" in read_stderr_lower:
-                    prior_locale = None
-                else:
-                    detail = _sanitize_single_line(read_proc.stderr or read_proc.stdout)
-                    raise FabricError(
-                        f"Failed to read prior AppleLocale before changing locale "
-                        f"(exit {read_proc.returncode}): {detail}",
-                        hint=(
-                            "Refused to overwrite AppleLocale because the existing value could "
-                            "not be determined safely."
-                        ),
-                    )
-
-            proc = self._run_tool(
-                [
-                    xcrun_bin,
-                    "simctl",
-                    "spawn",
-                    udid,
-                    "defaults",
-                    "write",
-                    ".GlobalPreferences",
-                    "AppleLocale",
-                    "-string",
-                    clean_loc,
-                ],
-                timeout=validated_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
-            if proc.returncode != 0:
-                detail = _sanitize_single_line(proc.stderr or proc.stdout)
-                raise FabricError(
-                    f"simctl spawn defaults AppleLocale failed (exit {proc.returncode}): {detail}"
-                )
-
-            def _rollback_locale() -> str | None:
-                rollback_cmd = (
-                    [
-                        xcrun_bin,
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "write",
-                        ".GlobalPreferences",
-                        "AppleLocale",
-                        "-string",
-                        prior_locale,
-                    ]
-                    if prior_locale is not None
-                    else [
-                        xcrun_bin,
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "delete",
-                        ".GlobalPreferences",
-                        "AppleLocale",
-                    ]
-                )
-                try:
-                    rb_proc = self._run_tool(
-                        rollback_cmd,
-                        timeout=validated_timeout,
-                        max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                    )
-                except (FabricError, SimboxError, OSError) as rb_exc:
-                    rb_msg = (
-                        rb_exc.message
-                        if isinstance(rb_exc, SimboxError)
-                        else (str(rb_exc) or type(rb_exc).__name__)
-                    )
-                    return _sanitize_single_line(rb_msg) or type(rb_exc).__name__
-                if rb_proc.returncode != 0:
-                    rb_detail = _sanitize_single_line(rb_proc.stderr or rb_proc.stdout)
-                    return (
-                        f"exit {rb_proc.returncode}: {rb_detail}"
-                        if rb_detail
-                        else f"exit {rb_proc.returncode}"
-                    )
-                return None
-
-            try:
-                lang_proc = self._run_tool(
-                    [
-                        xcrun_bin,
-                        "simctl",
-                        "spawn",
-                        udid,
-                        "defaults",
-                        "write",
-                        ".GlobalPreferences",
-                        "AppleLanguages",
-                        "-array",
-                        lang_tag,
-                    ],
-                    timeout=validated_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-            except BaseException as lang_exc:
-                rb_err = _rollback_locale()
-                if rb_err is not None and isinstance(lang_exc, Exception):
-                    orig_msg = (
-                        lang_exc.message
-                        if isinstance(lang_exc, SimboxError)
-                        else (str(lang_exc) or type(lang_exc).__name__)
-                    )
-                    raise FabricError(
-                        f"{_sanitize_single_line(orig_msg)}; "
-                        f"AppleLocale rollback also failed ({rb_err})"
-                    ) from lang_exc
-                raise
-            if lang_proc.returncode != 0:
-                rb_err = _rollback_locale()
-                detail = _sanitize_single_line(lang_proc.stderr or lang_proc.stdout)
-                msg = (
-                    f"simctl spawn defaults AppleLanguages failed (exit {lang_proc.returncode}): "
-                    f"{detail}"
-                )
-                if rb_err is not None:
-                    msg += f"; AppleLocale rollback also failed ({rb_err})"
-                raise FabricError(msg)
+            sim.set_locale(clean_loc)
             applied["locale"] = clean_loc
 
         if clean_posture is not None:
@@ -2426,23 +1852,16 @@ class MacNativeDriver:
                     "simctl without foldable screenConfig hardware"
                 )
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="configure-ui",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=(
-                f"Configured UI axes on {validated_name!r} ({udid}): "
-                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
-            ),
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={
-                "udid": udid,
-                "device_name": validated_name,
-                "applied": applied,
-                "unsupported_axes": unsupported_axes,
-            },
+        return self._result(
+            "configure-ui",
+            name,
+            f"Configured UI axes on {name!r} ({udid}): "
+            + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none"),
+            _elapsed(started),
+            udid=udid,
+            device_name=name,
+            applied=applied,
+            unsupported_axes=unsupported_axes,
         )
 
     def capture_accessibility_tree(
@@ -2452,23 +1871,19 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Report honest a11y capture capability on local macOS ``simctl``."""
-        validated_name = _validate_device_identifier(device_name)
-        validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        name = _validate_device_identifier(device_name)
+        _timeout(timeout)
         started = time.monotonic()
-        return DriverActionResult(
+        return self._result(
+            "capture-a11y",
+            name,
+            "xcrun simctl does not provide a native accessibility tree dump CLI; use "
+            "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture.",
+            _elapsed(started),
             ok=False,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="capture-a11y",
-            device=_to_result_device_slug(validated_name),
-            detail=(
-                "xcrun simctl does not provide a native accessibility tree dump CLI; use "
-                "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture."
-            ),
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={"supported": False, "unsupported": True, "elements": []},
+            supported=False,
+            unsupported=True,
+            elements=[],
         )
 
     def capture_app_state(
@@ -2480,40 +1895,22 @@ class MacNativeDriver:
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Capture app container files and ``UserDefaults`` from a macOS simulator."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_bundle = _validate_bundle_id(bundle_id)
-        validated_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        name = _validate_device_identifier(device_name)
+        bundle = _validate_bundle_id(bundle_id)
+        timeout = _timeout(timeout)
         stage_root = _resolve_path_safe(
             _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
         )
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        udid = self._resolve_device_udid(validated_name)
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
 
-        cont_proc = self._run_tool(
-            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
-            timeout=validated_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        if cont_proc.returncode != 0:
-            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
-            raise FabricError(
-                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
-                f"(exit {cont_proc.returncode}): {detail}",
-                hint="Ensure the app is installed on the simulator before capturing state.",
-            )
-        container_raw = cont_proc.stdout.strip()
-        container_path = _resolve_path_safe(
-            _validate_raw_path(container_raw, "app container"), "app container"
+        container_path = sim.container(
+            bundle, hint="Ensure the app is installed on the simulator before capturing state."
         )
         defaults_map, exclude_paths = capture_app_preferences_defaults(
             container_path,
-            validated_bundle,
+            bundle,
             max_bytes=_MAX_SIMCTL_JSON_BYTES,
         )
         copied_files, copied_bytes = copy_contained_regular_files(
@@ -2522,26 +1919,19 @@ class MacNativeDriver:
             exclude_rel_paths=exclude_paths,
         )
 
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="capture-app-state",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=(
-                f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
-                f"{len(defaults_map)} default key(s) for {validated_bundle!r}"
-            ),
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={
-                "udid": udid,
-                "bundle_id": validated_bundle,
-                "files": copied_files,
-                "total_bytes": copied_bytes,
-                "defaults": defaults_map,
-                "permissions": {},
-                "permissions_observed": False,
-            },
+        return self._result(
+            "capture-app-state",
+            name,
+            f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
+            f"{len(defaults_map)} default key(s) for {bundle!r}",
+            _elapsed(started),
+            udid=udid,
+            bundle_id=bundle,
+            files=copied_files,
+            total_bytes=copied_bytes,
+            defaults=defaults_map,
+            permissions={},
+            permissions_observed=False,
         )
 
     def terminate_app(
@@ -2552,50 +1942,33 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Terminate an app cleanly via ``xcrun simctl terminate`` without stopping the sim."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_bundle = _validate_bundle_id(bundle_id)
-        validated_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        name = _validate_device_identifier(device_name)
+        bundle = _validate_bundle_id(bundle_id)
+        timeout = _timeout(timeout)
         started = time.monotonic()
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        udid = self._resolve_device_udid(validated_name)
-        proc = self._run_tool(
-            [xcrun_bin, "simctl", "terminate", udid, validated_bundle],
-            timeout=validated_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
+        proc = sim.run("terminate", bundle)
         stderr_lower = (proc.stderr or "").lower()
         already_stopped = proc.returncode != 0 and (
             "found nothing to terminate" in stderr_lower or "not running" in stderr_lower
         )
         ok = proc.returncode == 0 or already_stopped
-        detail = (
-            f"App {validated_bundle!r} was not running on {validated_name!r} ({udid})"
-            if already_stopped
-            else (
-                f"Terminated {validated_bundle!r} on {validated_name!r} ({udid})"
-                if ok
-                else _sanitize_single_line(proc.stderr or proc.stdout)
-                or f"simctl terminate failed (exit {proc.returncode})"
-            )
-        )
-        return DriverActionResult(
+        if already_stopped:
+            detail = f"App {bundle!r} was not running on {name!r} ({udid})"
+        elif ok:
+            detail = f"Terminated {bundle!r} on {name!r} ({udid})"
+        else:
+            detail = _detail(proc) or f"simctl terminate failed (exit {proc.returncode})"
+        return self._result(
+            "terminate-app",
+            name,
+            detail,
+            _elapsed(started),
             ok=ok,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="terminate-app",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=detail,
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={
-                "udid": udid,
-                "bundle_id": validated_bundle,
-                "already_stopped": already_stopped,
-            },
+            udid=udid,
+            bundle_id=bundle,
+            already_stopped=already_stopped,
         )
 
     def restore_app_state(
@@ -2616,11 +1989,9 @@ class MacNativeDriver:
         ``xcrun simctl privacy`` are non-transactional and reported per service in
         ``permissions_applied`` / ``permissions_failed``.
         """
-        validated_name = _validate_device_identifier(device_name)
-        validated_bundle = _validate_bundle_id(bundle_id)
-        validated_timeout = validate_positive_timeout(
-            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-        )
+        name = _validate_device_identifier(device_name)
+        bundle = _validate_bundle_id(bundle_id)
+        timeout = _timeout(timeout)
         if not isinstance(strict_permissions, bool):
             raise FabricError("strict_permissions must be a bool")
         clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
@@ -2641,31 +2012,14 @@ class MacNativeDriver:
         extra_writes: dict[str, bytes] = {}
         defaults_written = False
         if defaults:
-            extra_writes[f"Library/Preferences/{validated_bundle}.plist"] = (
-                serialize_plist_defaults(defaults)
-            )
+            extra_writes[f"Library/Preferences/{bundle}.plist"] = serialize_plist_defaults(defaults)
             defaults_written = True
 
-        xcrun_bin = self._require_binary(
-            "xcrun",
-            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
-        )
-        udid = self._resolve_device_udid(validated_name)
+        sim = _Simulator(self, name, timeout)
+        udid = sim.udid
 
-        cont_proc = self._run_tool(
-            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
-            timeout=validated_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        if cont_proc.returncode != 0:
-            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
-            raise FabricError(
-                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
-                f"(exit {cont_proc.returncode}): {detail}",
-                hint="Install the app on the simulator before restoring state.",
-            )
-        container_path = _resolve_path_safe(
-            _validate_raw_path(cont_proc.stdout.strip(), "app container"), "app container"
+        container_path = sim.container(
+            bundle, hint="Install the app on the simulator before restoring state."
         )
 
         copied_files, copied_bytes = restore_contained_regular_files(
@@ -2679,54 +2033,35 @@ class MacNativeDriver:
         failed_perms: dict[str, str] = {}
         for svc, act in sorted(clean_perms.items()):
             try:
-                perm_proc = self._run_tool(
-                    [xcrun_bin, "simctl", "privacy", udid, act, svc, validated_bundle],
-                    timeout=validated_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                )
-            except (FabricError, SimboxError, OSError) as exc:
-                msg = (
-                    exc.message
-                    if isinstance(exc, SimboxError)
-                    else (str(exc) or type(exc).__name__)
-                )
-                failed_perms[svc] = sanitize_detail(msg)
+                perm_proc = sim.run("privacy", act, svc, bundle)
+            except (SimboxError, OSError) as exc:
+                failed_perms[svc] = sanitize_detail(_error_message(exc))
                 continue
             if perm_proc.returncode != 0:
-                detail = _sanitize_single_line(perm_proc.stderr or perm_proc.stdout)
+                detail = _detail(perm_proc)
                 failed_perms[svc] = detail or f"exit {perm_proc.returncode}"
             else:
                 applied_perms[svc] = act
 
         ok = not failed_perms
-        return DriverActionResult(
+        return self._result(
+            "restore-app-state",
+            name,
+            f"Restored {len(copied_files)} file(s), defaults={defaults_written}, "
+            f"and {len(applied_perms)}/{len(clean_perms)} permission(s) "
+            f"for {bundle!r}"
+            + (f"; failed permissions: {', '.join(sorted(failed_perms))}" if failed_perms else ""),
+            _elapsed(started),
             ok=ok,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="restore-app-state",
-            device=_to_result_device_slug(validated_name, udid),
-            detail=(
-                f"Restored {len(copied_files)} file(s), defaults={defaults_written}, "
-                f"and {len(applied_perms)}/{len(clean_perms)} permission(s) "
-                f"for {validated_bundle!r}"
-                + (
-                    f"; failed permissions: {', '.join(sorted(failed_perms))}"
-                    if failed_perms
-                    else ""
-                )
-            ),
-            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
-            data={
-                "udid": udid,
-                "bundle_id": validated_bundle,
-                "files": copied_files,
-                "total_bytes": copied_bytes,
-                "defaults_written": defaults_written,
-                "permissions_requested": dict(clean_perms),
-                "permissions_applied": applied_perms,
-                "permissions_unsupported": {},
-                "permissions_failed": failed_perms,
-            },
+            udid=udid,
+            bundle_id=bundle,
+            files=copied_files,
+            total_bytes=copied_bytes,
+            defaults_written=defaults_written,
+            permissions_requested=dict(clean_perms),
+            permissions_applied=applied_perms,
+            permissions_unsupported={},
+            permissions_failed=failed_perms,
         )
 
 

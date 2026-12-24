@@ -121,64 +121,47 @@ class FabricStepRequest:
             raise FabricError(f"step must be a StepKind, got {type(self.step).__name__}")
         if self.step is StepKind.PREFLIGHT:
             raise FabricError("Preflight cannot execute commands")
-        clean_cmd = validate_step_command(self.command)
-        clean_cwd = validate_relative_exec_path(self.cwd, field_name="cwd", allow_dot=True)
-        clean_out = (
-            validate_relative_exec_path(
+
+        def set_field(name: str, value: object) -> None:
+            object.__setattr__(self, name, value)
+
+        set_field("command", validate_step_command(self.command))
+        set_field("cwd", validate_relative_exec_path(self.cwd, field_name="cwd", allow_dot=True))
+        if self.output_artifact is not None:
+            output = validate_relative_exec_path(
                 self.output_artifact, field_name="output_artifact", allow_dot=False
             )
-            if self.output_artifact is not None
-            else None
-        )
+            set_field("output_artifact", output)
         if self.output_kind is not None and (
             not isinstance(self.output_kind, str) or self.output_kind not in VALID_ARTIFACT_KINDS
         ):
             raise FabricError(f"Invalid output_kind {self.output_kind!r}")
-        clean_rev = (
-            validate_source_rev(self.expected_source_rev)
-            if self.expected_source_rev is not None
-            else None
+        if self.expected_source_rev is not None:
+            set_field("expected_source_rev", validate_source_rev(self.expected_source_rev))
+        for name in ("allow_dirty", "require_gpu", "dry_run"):
+            if not isinstance(getattr(self, name), bool):
+                raise FabricError(f"{name} must be a bool")
+        set_field("env", validate_step_env(self.env))
+        if self.target_node_id is not None:
+            set_field("target_node_id", validate_fabric_slug(self.target_node_id, "target_node_id"))
+        if self.op_id is not None:
+            set_field("op_id", validate_op_id(self.op_id))
+        if self.expected_enrollment_id is not None:
+            set_field("expected_enrollment_id", validate_enrollment_id(self.expected_enrollment_id))
+        set_field(
+            "timeout_seconds",
+            validate_mesh_timeout(self.timeout_seconds, field_name="timeout_seconds"),
         )
-        if not isinstance(self.allow_dirty, bool):
-            raise FabricError("allow_dirty must be a bool")
-        if not isinstance(self.require_gpu, bool):
-            raise FabricError("require_gpu must be a bool")
-        if not isinstance(self.dry_run, bool):
-            raise FabricError("dry_run must be a bool")
-        clean_env = validate_step_env(self.env)
-        clean_target = (
-            validate_fabric_slug(self.target_node_id, "target_node_id")
-            if self.target_node_id is not None
-            else None
+        set_field(
+            "exec_timeout_seconds",
+            validate_exec_timeout(self.exec_timeout_seconds, field_name="exec_timeout_seconds"),
         )
-        clean_op_id = validate_op_id(self.op_id) if self.op_id is not None else None
-        clean_enrollment = (
-            validate_enrollment_id(self.expected_enrollment_id)
-            if self.expected_enrollment_id is not None
-            else None
-        )
-        clean_timeout = validate_mesh_timeout(self.timeout_seconds, field_name="timeout_seconds")
-        clean_exec_timeout = validate_exec_timeout(
-            self.exec_timeout_seconds, field_name="exec_timeout_seconds"
-        )
-        clean_ws: Path | None = None
         if self.workspace_root is not None:
             ws = Path(self.workspace_root)
             ws_str = str(ws)
             if not ws_str or has_control_chars(ws_str) or has_surrogates(ws_str):
                 raise FabricError("workspace_root contains invalid characters")
-            clean_ws = ws
-        object.__setattr__(self, "command", clean_cmd)
-        object.__setattr__(self, "cwd", clean_cwd)
-        object.__setattr__(self, "workspace_root", clean_ws)
-        object.__setattr__(self, "output_artifact", clean_out)
-        object.__setattr__(self, "expected_source_rev", clean_rev)
-        object.__setattr__(self, "env", clean_env)
-        object.__setattr__(self, "target_node_id", clean_target)
-        object.__setattr__(self, "op_id", clean_op_id)
-        object.__setattr__(self, "expected_enrollment_id", clean_enrollment)
-        object.__setattr__(self, "timeout_seconds", clean_timeout)
-        object.__setattr__(self, "exec_timeout_seconds", clean_exec_timeout)
+            set_field("workspace_root", ws)
 
 
 @dataclass(frozen=True)
@@ -254,52 +237,32 @@ def apply_spec_policies_to_manifests(
             out.append(manifest)
             continue
         if cfg.backend is not manifest.backend:
-            out.append(
-                replace(
-                    manifest,
-                    status=NodeStatus.OFFLINE,
-                    warnings=(
-                        *manifest.warnings,
-                        sanitize_warning(
-                            f"Node '{manifest.node_id}' backend mismatch with simbox.toml"
-                        ),
-                    ),
-                )
+            warning = f"Node '{manifest.node_id}' backend mismatch with simbox.toml"
+            labels = manifest.labels
+        else:
+            is_remote = (
+                any(lbl.strip().lower() == "remote" for lbl in manifest.labels)
+                or cfg.ssh_host
+                or cfg.endpoint
+                or any(lbl.strip().lower() == "remote" for lbl in cfg.labels)
             )
-            continue
-        is_remote = bool(
-            any(lbl.strip().lower() == "remote" for lbl in manifest.labels)
-            or cfg.ssh_host
-            or cfg.endpoint
-            or any(lbl.strip().lower() == "remote" for lbl in cfg.labels)
-        )
-        if not cfg.enabled:
             labels = merge_labels(manifest.labels, cfg.labels)
             if is_remote:
                 labels = merge_labels(
                     ("remote",), tuple(lbl for lbl in labels if lbl.strip().lower() != "local")
                 )
-            out.append(
-                replace(
-                    manifest,
-                    status=NodeStatus.OFFLINE,
-                    labels=labels,
-                    warnings=(
-                        *manifest.warnings,
-                        sanitize_warning(f"Node '{manifest.node_id}' is disabled in simbox.toml"),
-                    ),
-                )
+            if cfg.enabled:
+                out.append(replace(manifest, labels=labels))
+                continue
+            warning = f"Node '{manifest.node_id}' is disabled in simbox.toml"
+        out.append(
+            replace(
+                manifest,
+                labels=labels,
+                status=NodeStatus.OFFLINE,
+                warnings=(*manifest.warnings, sanitize_warning(warning)),
             )
-            continue
-        if is_remote:
-            cleaned = tuple(
-                lbl
-                for lbl in merge_labels(manifest.labels, cfg.labels)
-                if lbl.strip().lower() != "local"
-            )
-            out.append(replace(manifest, labels=merge_labels(("remote",), cleaned)))
-        else:
-            out.append(replace(manifest, labels=merge_labels(manifest.labels, cfg.labels)))
+        )
     return out
 
 
@@ -471,42 +434,14 @@ def _build_local_step_env(overrides: Mapping[str, str]) -> dict[str, str]:
     clean_overrides = validate_step_env(overrides)
     env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if any(s in k.upper() for s in _SENSITIVE_ENV_SUBSTRINGS):
+        upper = k.upper()
+        if any(s in upper for s in _SENSITIVE_ENV_SUBSTRINGS):
             continue
-        if k in _SAFE_LOCAL_ENV_EXACT or any(k.startswith(p) for p in _SAFE_LOCAL_ENV_PREFIXES):
+        if k in _SAFE_LOCAL_ENV_EXACT or k.startswith(_SAFE_LOCAL_ENV_PREFIXES):
             env[k] = v
     env["LC_ALL"] = "C"
     env.update(clean_overrides)
     return env
-
-
-def _verify_local_git_rev(
-    workspace_root: Path, *, expected_rev: str | None, allow_dirty: bool
-) -> str | None:
-    return verify_git_source_rev(
-        workspace_root,
-        expected_rev=expected_rev,
-        allow_dirty=allow_dirty,
-    )
-
-
-def _run_local_process_group(
-    argv: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    timeout_seconds: float,
-) -> tuple[int, str, str, bool, bool]:
-    try:
-        return run_process_group_bounded(
-            argv,
-            cwd=cwd,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            max_stream_bytes=MAX_STEP_LOG_BYTES,
-        )
-    except SubprocessError as exc:
-        raise FabricError(f"Local step command failed: {exc.message}") from exc
 
 
 def validate_executor_binding(
@@ -596,14 +531,10 @@ def _plan_remote_reattach_decision(
     """
     if any("backend mismatch with simbox.toml" in w for w in pinned_manifest.warnings):
         raise FabricError(f"Configured backend mismatch for {pinned_manifest.node_id!r}")
-    if spec is not None and any(
+    disabled = spec is not None and any(
         n.name == pinned_manifest.node_id and not n.enabled for n in spec.nodes
-    ):
-        raise FabricError(
-            f"Node {pinned_manifest.node_id!r} is disabled in simbox.toml",
-            hint="Enable the node in simbox.toml before reattaching or routing to it.",
-        )
-    if any("is disabled in simbox.toml" in w for w in pinned_manifest.warnings):
+    )
+    if disabled or any("is disabled in simbox.toml" in w for w in pinned_manifest.warnings):
         raise FabricError(
             f"Node {pinned_manifest.node_id!r} is disabled in simbox.toml",
             hint="Enable the node in simbox.toml before reattaching or routing to it.",
@@ -701,7 +632,7 @@ def run_fabric_step(
         nid: drv for nid, drv in active_executors.items() if isinstance(drv, RemoteMeshDriver)
     }
 
-    decision: RouteDecision
+    decision: RouteDecision | None = None
     reattach_only = request.op_id is not None
     if request.op_id is not None:
         # Explicit op_id reattachment is strictly a remote mesh recovery flow and must NEVER
@@ -731,11 +662,7 @@ def run_fabric_step(
                 "fabric nodes",
                 hint="Inspect available nodes with 'simbox mesh nodes'.",
             )
-        if pinned_manifest.status in (NodeStatus.READY, NodeStatus.DEGRADED):
-            decision = plan_fabric_step(
-                request, active_nodes, policy=effective_policy, remote_executors=remote_map
-            )
-        else:
+        if pinned_manifest.status not in (NodeStatus.READY, NodeStatus.DEGRADED):
             decision = _plan_remote_reattach_decision(
                 request,
                 pinned_manifest,
@@ -743,7 +670,7 @@ def run_fabric_step(
                 effective_policy=effective_policy,
                 spec=spec,
             )
-    else:
+    if decision is None:
         decision = plan_fabric_step(
             request, active_nodes, policy=effective_policy, remote_executors=remote_map
         )
@@ -840,6 +767,11 @@ def run_fabric_step(
         exit_code = (
             raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
         )
+
+        def text_field(key: str) -> str | None:
+            value = res.data.get(key)
+            return value if isinstance(value, str) else None
+
         res_op_id = res.data.get("op_id")
         final_op_id = res_op_id if isinstance(res_op_id, str) else effective_op_id
         prov_rec = replace(
@@ -860,23 +792,13 @@ def run_fabric_step(
             duration_ms=duration_ms,
             detail=sanitize_detail(res.detail),
             artifact_id=clean_aid,
-            artifact_kind=(
-                res.data.get("artifact_kind")
-                if isinstance(res.data.get("artifact_kind"), str)
-                else None
-            ),
-            local_artifact_path=(
-                res.data.get("local_artifact_path")
-                if isinstance(res.data.get("local_artifact_path"), str)
-                else None
-            ),
-            source_rev=(
-                res.data.get("source_rev") if isinstance(res.data.get("source_rev"), str) else None
-            ),
+            artifact_kind=text_field("artifact_kind"),
+            local_artifact_path=text_field("local_artifact_path"),
+            source_rev=text_field("source_rev"),
             op_id=final_op_id,
             enrollment_id=selected_driver.enrollment_id,
-            stdout=res.data.get("stdout", "") if isinstance(res.data.get("stdout"), str) else "",
-            stderr=res.data.get("stderr", "") if isinstance(res.data.get("stderr"), str) else "",
+            stdout=text_field("stdout") or "",
+            stderr=text_field("stderr") or "",
             stdout_truncated=bool(res.data.get("stdout_truncated", False)),
             stderr_truncated=bool(res.data.get("stderr_truncated", False)),
             decision=decision,
@@ -916,19 +838,23 @@ def run_fabric_step(
         raise FabricError(f"Step cwd {request.cwd!r} is not a directory")
     if request.output_artifact is not None:
         _resolve_contained_local(ws_root, request.output_artifact, must_exist=False)
-    actual_rev = _verify_local_git_rev(
+    actual_rev = verify_git_source_rev(
         ws_root,
         expected_rev=request.expected_source_rev,
         allow_dirty=request.allow_dirty,
     )
     resolved_argv = _resolve_local_step_tool(request.command, workspace_root=ws_root)
     local_env = _build_local_step_env(request.env)
-    rc, stdout_text, stderr_text, out_trunc, err_trunc = _run_local_process_group(
-        resolved_argv,
-        cwd=resolved_cwd,
-        env=local_env,
-        timeout_seconds=request.exec_timeout_seconds,
-    )
+    try:
+        rc, stdout_text, stderr_text, out_trunc, err_trunc = run_process_group_bounded(
+            resolved_argv,
+            cwd=resolved_cwd,
+            env=local_env,
+            timeout_seconds=request.exec_timeout_seconds,
+            max_stream_bytes=MAX_STEP_LOG_BYTES,
+        )
+    except SubprocessError as exc:
+        raise FabricError(f"Local step command failed: {exc.message}") from exc
     duration_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
     artifact_id_out: str | None = None

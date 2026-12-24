@@ -8,7 +8,6 @@ import inspect
 import json
 import math
 import os
-import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -106,10 +105,7 @@ _ROLLBACK_LIFECYCLE_TRANSITIONS: frozenset[str] = frozenset(
         "partial_boot",
     }
 )
-_CANONICAL_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
-    re.ASCII,
-)
+_IDENTITY_FIELDS = ("udid", "device_id", "device_uuid")
 _DeviceRecordKey = tuple[str, str, str, str]
 
 _BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
@@ -153,22 +149,10 @@ def _sanitize_reason(reason: str) -> str:
     return cleaned or "Topology reconciliation action"
 
 
-def _validate_spec_arg(spec: object) -> SimboxProjectSpec:
-    if not isinstance(spec, SimboxProjectSpec):
-        raise FabricError(f"spec must be a SimboxProjectSpec, got {type(spec).__name__}")
-    return spec
-
-
-def _validate_paths_arg(paths: object) -> SimboxPaths:
-    if not isinstance(paths, SimboxPaths):
-        raise FabricError(f"paths must be a SimboxPaths, got {type(paths).__name__}")
-    return paths
-
-
-def _validate_registry_arg(registry: object) -> DriverRegistry:
-    if not isinstance(registry, DriverRegistry):
-        raise FabricError(f"registry must be a DriverRegistry, got {type(registry).__name__}")
-    return registry
+def _require_arg[T](value: object, kind: type[T], field_name: str) -> T:
+    if not isinstance(value, kind):
+        raise FabricError(f"{field_name} must be a {kind.__name__}, got {type(value).__name__}")
+    return value
 
 
 def _validate_nodes_arg(
@@ -180,20 +164,10 @@ def _validate_nodes_arg(
         raise FabricError(
             f"{field_name} must be a sequence of NodeCapabilityManifest, got {type(nodes).__name__}"
         )
-    validated: list[NodeCapabilityManifest] = []
-    for idx, item in enumerate(nodes):
-        if not isinstance(item, NodeCapabilityManifest):
-            raise FabricError(
-                f"{field_name}[{idx}] must be a NodeCapabilityManifest, got {type(item).__name__}"
-            )
-        validated.append(item)
-    return tuple(validated)
-
-
-def _validate_bool_arg(value: object, field_name: str) -> bool:
-    if not isinstance(value, bool):
-        raise FabricError(f"{field_name} must be a bool, got {type(value).__name__}")
-    return value
+    return tuple(
+        _require_arg(item, NodeCapabilityManifest, f"{field_name}[{idx}]")
+        for idx, item in enumerate(nodes)
+    )
 
 
 def _ensure_fabric_dir(fabric_dir: Path) -> None:
@@ -666,8 +640,8 @@ def collect_node_manifests(
     Probe local drivers concurrently and merge live mesh workers by node ID. Configured
     nodes without a probe remain offline. Supply a console client or node-keyed executors.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_registry = _validate_registry_arg(registry)
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_registry = _require_arg(registry, DriverRegistry, "registry")
     clean_extras = _validate_nodes_arg(extra_nodes, field_name="extra_nodes")
 
     local_manifests = _probe_registry_parallel(clean_registry)
@@ -714,10 +688,7 @@ def _fallback_node_for_teardown(
     return f"local-{dev.backend.value}", dev.backend
 
 
-def _resolve_validated_pairs(
-    spec: SimboxProjectSpec,
-    routed_by_device: Mapping[str, RouteDecision] | None = None,
-) -> list[tuple[DeviceSpec, DeviceSpec]]:
+def _resolve_validated_pairs(spec: SimboxProjectSpec) -> list[tuple[DeviceSpec, DeviceSpec]]:
     """Validate all ``paired_with`` links (strict 1:1) and normalize to ``(watch, phone)``."""
     device_map = {dev.name: dev for dev in spec.devices}
     assigned_partner: dict[str, str] = {}
@@ -774,21 +745,6 @@ def _resolve_validated_pairs(
                 f"{phone_dev.name!r} (preset={phone_dev.preset!r})",
                 hint="Pair a watchOS device with an iPhone iOS preset.",
             )
-
-        if routed_by_device is not None:
-            watch_node = routed_by_device[watch_dev.name].selected_node
-            phone_node = routed_by_device[phone_dev.name].selected_node
-            if (watch_node.node_id, watch_node.backend) != (phone_node.node_id, phone_node.backend):
-                raise FabricError(
-                    f"Paired devices {watch_dev.name!r} "
-                    f"({watch_node.node_id}/{watch_node.backend.value}) and {phone_dev.name!r} "
-                    f"({phone_node.node_id}/{phone_node.backend.value}) must be placed on the "
-                    "same node and backend",
-                    hint=(
-                        "Pin both paired devices to the same backend/node or adjust "
-                        "routing constraints."
-                    ),
-                )
 
         resolved.append((watch_dev, phone_dev))
 
@@ -868,7 +824,7 @@ def _select_common_node_for_pair(
     executors: _BoundDrivers | None = None,
     mesh: _BoundDrivers,
     remote_ids: Collection[str] = (),
-) -> tuple[int, NodeCapabilityManifest]:
+) -> int:
     """Select the highest-ranked common eligible node satisfying both devices in a pair."""
     if (
         watch_dev.backend is not None
@@ -887,7 +843,7 @@ def _select_common_node_for_pair(
     watch_req = _route_requirements_for_device(watch_dev)
     phone_req = _route_requirements_for_device(phone_dev)
 
-    common_candidates: list[tuple[int, str, int, NodeCapabilityManifest]] = []
+    candidates: list[tuple[int, str, int]] = []
     pairing_rejected: list[tuple[str, str]] = []
     for idx, node in enumerate(nodes):
         watch_ok, watch_score, _ = router.evaluate_node(node, watch_req)
@@ -921,12 +877,10 @@ def _select_common_node_for_pair(
             except FabricError as exc:
                 pairing_rejected.append((node.node_id, exc.message))
                 continue
-        common_candidates.append((-(watch_score + phone_score), node.node_id, idx, node))
+        candidates.append((-(watch_score + phone_score), node.node_id, idx))
 
-    if common_candidates:
-        common_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        _, _, winner_idx, winner_node = common_candidates[0]
-        return winner_idx, winner_node
+    if candidates:
+        return min(candidates)[2]
 
     if pairing_rejected:
         details = "; ".join(f"{node_id}: {reason}" for node_id, reason in pairing_rejected)
@@ -958,35 +912,27 @@ def _select_common_node_for_pair(
 def _route_paired_device_on_node(
     router: PolicyRouter,
     nodes: Sequence[NodeCapabilityManifest],
-    *,
     winner_idx: int,
-    winner_node: NodeCapabilityManifest,
     req: RouteRequirements,
-    partner_req: RouteRequirements,
-    partner_name: str,
-    registry: DriverRegistry | None = None,
+    partner: DeviceSpec,
+    registry: DriverRegistry | None,
 ) -> RouteDecision:
-    decision = router.select_node((winner_node,), req)
+    partner_req = _route_requirements_for_device(partner)
+    decision = router.select_node((nodes[winner_idx],), req)
     rejected: list[tuple[str, str]] = []
     for idx, node in enumerate(nodes):
         if idx == winner_idx:
             continue
-        eligible, _score, reasons = router.evaluate_node(node, req)
+        eligible, _, reasons = router.evaluate_node(node, req)
+        reason: str | None
         if not eligible:
-            rejected.append((node.node_id, reasons[0] if reasons else "ineligible"))
-            continue
-        partner_ok, _partner_score, _partner_reasons = router.evaluate_node(node, partner_req)
-        if not partner_ok:
-            rejected.append(
-                (
-                    node.node_id,
-                    f"node '{node.node_id}' does not satisfy paired companion '{partner_name}'",
-                )
-            )
-            continue
-        pair_reject_reason = _node_pairing_rejection_reason(node, registry)
-        if pair_reject_reason is not None:
-            rejected.append((node.node_id, pair_reject_reason))
+            reason = reasons[0] if reasons else "ineligible"
+        elif not router.evaluate_node(node, partner_req)[0]:
+            reason = f"node '{node.node_id}' does not satisfy paired companion '{partner.name}'"
+        else:
+            reason = _node_pairing_rejection_reason(node, registry)
+        if reason is not None:
+            rejected.append((node.node_id, reason))
     return replace(decision, rejected_nodes=tuple(rejected))
 
 
@@ -1000,159 +946,133 @@ def plan_topology(
     remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> TopologyPlan:
     """Build a declarative :class:`TopologyPlan` for ``action`` (``"up"`` or ``"down"``)."""
-    clean_spec = _validate_spec_arg(spec)
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
     supplied = _validate_nodes_arg(nodes)
     local: Sequence[NodeCapabilityManifest] = ()
     if registry is not None and (remote_client is not None or remote_executors is not None):
-        local = _probe_registry_parallel(_validate_registry_arg(registry))
+        local = _probe_registry_parallel(_require_arg(registry, DriverRegistry, "registry"))
     mesh = _discover_mesh(
         clean_spec, remote_client, remote_executors, local=local, supplied=supplied
     )
     candidates: Sequence[NodeCapabilityManifest] = supplied
     if not supplied and (remote_client is not None or remote_executors is not None):
         candidates = _merge_node_manifests(clean_spec, local)
-    return _plan_topology(
-        clean_spec,
-        nodes=_merge_mesh_nodes(candidates, mesh),
-        action=action,
-        registry=registry,
-        executors=None,
-        mesh=mesh,
-    )
+    plan, _, _ = _plan_topology(clean_spec, candidates, action, registry, mesh)
+    return plan
 
 
 def _plan_topology(
     spec: SimboxProjectSpec,
-    *,
-    nodes: Sequence[NodeCapabilityManifest],
+    candidates: Sequence[NodeCapabilityManifest],
     action: str,
     registry: DriverRegistry | None,
-    executors: _BoundDrivers | None,
     mesh: _BoundDrivers,
-) -> TopologyPlan:
-    clean_spec = _validate_spec_arg(spec)
-    validated_nodes = _validate_nodes_arg(nodes, field_name="nodes")
-    clean_nodes = tuple(_apply_spec_node_policies(clean_spec, validated_nodes))
-    clean_registry = _validate_registry_arg(registry) if registry is not None else None
+    executors: _BoundDrivers | None = None,
+) -> tuple[TopologyPlan, dict[str, RouteDecision], dict[str, str]]:
+    _require_arg(spec, SimboxProjectSpec, "spec")
+    nodes = _validate_nodes_arg(_merge_mesh_nodes(candidates, mesh))
+    nodes = tuple(_apply_spec_node_policies(spec, nodes))
+    if registry is not None:
+        _require_arg(registry, DriverRegistry, "registry")
     if not isinstance(action, str) or action not in _VALID_PLAN_ACTIONS:
         raise FabricError(
             f"Unsupported topology action {action!r}",
             hint="Use action='up' or action='down'.",
         )
 
-    warnings: list[str] = [sanitize_warning(w) for w in validate_project_spec(clean_spec) if w]
-    router = PolicyRouter(clean_spec.policy)
-
+    warnings = [sanitize_warning(w) for w in validate_project_spec(spec) if w]
+    router = PolicyRouter(spec.policy)
     actions: list[TopologyAction] = []
-    routes: list[RouteDecision] = []
+    routes: dict[str, RouteDecision] = {}
+    companions: dict[str, str] = {}
+
+    def add(name: str, verb: str, node: NodeCapabilityManifest, reason: str) -> None:
+        actions.append(
+            TopologyAction(name, verb, node.node_id, node.backend, _sanitize_reason(reason))
+        )
 
     if action == "up":
-        pair_by_device = {
-            member.name: pair for pair in _resolve_validated_pairs(clean_spec) for member in pair
-        }
-        pair_node_by_device: dict[str, tuple[int, NodeCapabilityManifest]] = {}
-        routed_by_device: dict[str, RouteDecision] = {}
-        seen_provenance_payloads: set[str] = set()
-        for dev in clean_spec.devices:
+        pairs = _resolve_validated_pairs(spec)
+        pair_by_device = {member.name: pair for pair in pairs for member in pair}
+        winners: dict[str, int] = {}
+        seen: set[str] = set()
+        for dev in spec.devices:
             req = _route_requirements_for_device(dev)
-            kvm_rejections = [
+            rejected = [
                 (node.node_id, reason)
-                for node in clean_nodes
+                for node in nodes
                 if (reason := _kvm_profile_rejection_reason(dev, node)) is not None
             ]
-            if kvm_rejections:
-                kvm_excluded = tuple(nid for nid, _ in kvm_rejections)
-                req = replace(
-                    req,
-                    exclude_nodes=tuple(dict.fromkeys((*req.exclude_nodes, *kvm_excluded))),
-                )
+            if rejected:
+                excluded = (*req.exclude_nodes, *(nid for nid, _ in rejected))
+                req = replace(req, exclude_nodes=tuple(dict.fromkeys(excluded)))
             pair = pair_by_device.get(dev.name)
             if pair is not None:
-                watch_dev, phone_dev = pair
-                chosen = pair_node_by_device.get(dev.name)
-                if chosen is None:
-                    chosen = _select_common_node_for_pair(
+                watch, phone = pair
+                if watch.name not in winners:
+                    winners[watch.name] = _select_common_node_for_pair(
                         router,
-                        clean_nodes,
-                        watch_dev,
-                        phone_dev,
-                        registry=clean_registry,
+                        nodes,
+                        watch,
+                        phone,
+                        registry=registry,
                         executors=executors,
                         mesh=mesh,
-                        remote_ids=_configured_remote_node_ids(clean_spec),
+                        remote_ids=_configured_remote_node_ids(spec),
                     )
-                    pair_node_by_device[watch_dev.name] = chosen
-                    pair_node_by_device[phone_dev.name] = chosen
-                winner_idx, winner_node = chosen
-                partner_dev = phone_dev if dev.name == watch_dev.name else watch_dev
-                raw_decision = _route_paired_device_on_node(
-                    router,
-                    clean_nodes,
-                    winner_idx=winner_idx,
-                    winner_node=winner_node,
-                    req=req,
-                    partner_req=_route_requirements_for_device(partner_dev),
-                    partner_name=partner_dev.name,
-                    registry=clean_registry,
+                partner = phone if dev.name == watch.name else watch
+                decision = _route_paired_device_on_node(
+                    router, nodes, winners[watch.name], req, partner, registry
                 )
             else:
                 try:
-                    raw_decision = router.select_node(clean_nodes, req)
+                    decision = router.select_node(nodes, req)
                 except FabricError as exc:
-                    if kvm_rejections and not isinstance(exc, PolicyViolationError):
-                        details = "; ".join(reason for _, reason in kvm_rejections)
-                        raise FabricError(
-                            f"{exc.message} (KVM profile constraints: {details})",
-                            hint=exc.hint,
-                        ) from exc
-                    raise
+                    if not rejected or isinstance(exc, PolicyViolationError):
+                        raise
+                    details = "; ".join(reason for _, reason in rejected)
+                    raise FabricError(
+                        f"{exc.message} (KVM profile constraints: {details})", hint=exc.hint
+                    ) from exc
 
-            decision = _ensure_unique_route_provenance(
-                raw_decision,
-                seen_provenance_payloads,
-            )
-            routes.append(decision)
-            routed_by_device[dev.name] = decision
-            actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="boot",
-                    node_id=decision.selected_node.node_id,
-                    backend=decision.selected_node.backend,
-                    reason=_sanitize_reason(
-                        f"Boot {dev.name} ({dev.platform}/{dev.preset}) on "
-                        f"{decision.selected_node.node_id} (score={decision.score})"
-                    ),
-                )
+            decision = _ensure_unique_route_provenance(decision, seen)
+            routes[dev.name] = decision
+            node = decision.selected_node
+            add(
+                dev.name,
+                "boot",
+                node,
+                f"Boot {dev.name} ({dev.platform}/{dev.preset}) on "
+                f"{node.node_id} (score={decision.score})",
             )
 
-        validated_pairs = _resolve_validated_pairs(clean_spec, routed_by_device)
-        for watch_dev, phone_dev in validated_pairs:
-            watch_decision = routed_by_device[watch_dev.name]
-            actions.append(
-                TopologyAction(
-                    device_name=watch_dev.name,
-                    action="pair",
-                    node_id=watch_decision.selected_node.node_id,
-                    backend=watch_decision.selected_node.backend,
-                    reason=_sanitize_reason(
-                        f"Pair {watch_dev.name} with {phone_dev.name} on "
-                        f"{watch_decision.selected_node.node_id}"
+        for watch, phone in pairs:
+            node = routes[watch.name].selected_node
+            other = routes[phone.name].selected_node
+            if (node.node_id, node.backend) != (other.node_id, other.backend):
+                raise FabricError(
+                    f"Paired devices {watch.name!r} ({node.node_id}/{node.backend.value}) and "
+                    f"{phone.name!r} ({other.node_id}/{other.backend.value}) must be placed on "
+                    "the same node and backend",
+                    hint=(
+                        "Pin both paired devices to the same backend/node or adjust "
+                        "routing constraints."
                     ),
                 )
-            )
+            companions[watch.name] = phone.name
+            add(watch.name, "pair", node, f"Pair {watch.name} with {phone.name} on {node.node_id}")
     else:
-        disabled_node_ids = _configured_disabled_node_ids(clean_spec)
-        for dev in reversed(clean_spec.devices):
+        disabled_node_ids = _configured_disabled_node_ids(spec)
+        for dev in reversed(spec.devices):
             req = _route_requirements_for_device(dev)
             try:
-                decision = router.select_node(clean_nodes, req)
+                decision = router.select_node(nodes, req)
             except PolicyViolationError:
                 raise
             except FabricError:
                 fallback = _fallback_node_for_teardown(
                     dev,
-                    clean_nodes,
+                    nodes,
                     disabled_node_ids=disabled_node_ids,
                 )
                 if fallback is None:
@@ -1166,7 +1086,7 @@ def _plan_topology(
                     )
                 )
             else:
-                routes.append(decision)
+                routes[dev.name] = decision
                 node_id = decision.selected_node.node_id
                 backend = decision.selected_node.backend
                 suffix = ""
@@ -1177,22 +1097,13 @@ def _plan_topology(
                 if release_only
                 else f"Stop {dev.name} on {node_id}"
             )
+            verb = "noop" if release_only else "stop"
             actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="noop" if release_only else "stop",
-                    node_id=node_id,
-                    backend=backend,
-                    reason=_sanitize_reason(reason + suffix),
-                )
+                TopologyAction(dev.name, verb, node_id, backend, _sanitize_reason(reason + suffix))
             )
 
-    return TopologyPlan(
-        project_name=clean_spec.project_name,
-        actions=tuple(actions),
-        routes=tuple(routes),
-        warnings=tuple(warnings),
-    )
+    plan = TopologyPlan(spec.project_name, tuple(actions), tuple(routes.values()), tuple(warnings))
+    return plan, routes, companions
 
 
 def _validate_json_values_finite(obj: Any, *, max_depth: int = MAX_JSON_DEPTH) -> None:
@@ -1282,19 +1193,13 @@ def _validate_device_state_entry(
 
     raw_device_id = raw_entry.get("device_id")
     raw_udid = raw_entry.get("udid")
-    if raw_device_id is not None:
-        explicit_id_source: object = raw_device_id
-        had_nonempty_explicit_id = isinstance(raw_device_id, str) and bool(raw_device_id.strip())
-    elif raw_udid is not None and not isinstance(raw_udid, str):
-        explicit_id_source = raw_udid
-        had_nonempty_explicit_id = False
-    elif isinstance(raw_udid, str) and raw_udid.strip():
-        explicit_id_source = raw_udid
-        had_nonempty_explicit_id = True
-    else:
-        explicit_id_source = device_name
-        had_nonempty_explicit_id = False
-    device_id = _validate_required_state_token(explicit_id_source, f"{field_prefix}.device_id")
+    # Only the legacy udid permits a blank string to mean "use the name".
+    explicit_id = raw_device_id
+    if explicit_id is None:
+        explicit_id = None if isinstance(raw_udid, str) and not raw_udid.strip() else raw_udid
+    device_id = _validate_required_state_token(
+        device_name if explicit_id is None else explicit_id, f"{field_prefix}.device_id"
+    )
     if raw_device_id is not None and raw_udid is not None:
         if not isinstance(raw_udid, str):
             raise FabricError(
@@ -1307,27 +1212,18 @@ def _validate_device_state_entry(
                     f"Contradictory {field_prefix} identifiers: device_id={device_id!r} "
                     f"disagrees with udid={clean_udid!r}"
                 )
-    if "device_id_kind" not in raw_entry:
-        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
-        device_id_kind = (
-            "uuid"
-            if had_nonempty_explicit_id
-            and device_id != device_name
-            and is_uuid_identifier(device_id)
-            else "name"
-        )
-    else:
-        raw_kind = raw_entry["device_id_kind"]
+    explicit_uuid = explicit_id is not None and is_uuid_identifier(device_id)
+    if "device_id_kind" in raw_entry:
+        device_id_kind = raw_entry["device_id_kind"]
         if (
-            not isinstance(raw_kind, str)
-            or raw_kind not in ("name", "uuid")
-            or (
-                raw_kind == "uuid"
-                and (not had_nonempty_explicit_id or not is_uuid_identifier(device_id))
-            )
+            not isinstance(device_id_kind, str)
+            or device_id_kind not in ("name", "uuid")
+            or (device_id_kind == "uuid" and not explicit_uuid)
         ):
             raise FabricError(f"Invalid {field_prefix}.device_id_kind for recorded device ID")
-        device_id_kind = raw_kind
+    else:
+        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
+        device_id_kind = "uuid" if explicit_uuid and device_id != device_name else "name"
 
     node_id = validate_fabric_slug(raw_entry.get("node_id"), f"{field_prefix}.node_id")
     raw_backend = raw_entry.get("backend")
@@ -1383,7 +1279,7 @@ def _validate_device_state_entry(
         "state": state_str,
         "updated_at": updated_at,
     }
-    is_remote = _validate_bool_arg(raw_entry.get("is_remote", False), f"{field_prefix}.is_remote")
+    is_remote = _require_arg(raw_entry.get("is_remote", False), bool, f"{field_prefix}.is_remote")
     if is_remote:
         try:
             provenance = HardwareProvenance(raw_entry.get("provenance", ""))
@@ -1555,7 +1451,7 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
     overflow such as ``1e500``), symlinks, oversized files, invalid UTF-8, and schema errors
     as :class:`FabricError`.
     """
-    clean_paths = _validate_paths_arg(paths)
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
     state_path = _topology_state_path(clean_paths)
 
     try:
@@ -1709,15 +1605,10 @@ def _build_device_state_entry(
 
 
 def _check_recovery_capacity(
-    paths: SimboxPaths,
-    spec: SimboxProjectSpec,
-    actions: Sequence[TopologyAction],
-    projects: Mapping[str, Any],
-    prior: Mapping[_DeviceRecordKey, dict[str, Any]],
-    bindings: _BoundDrivers,
+    run: _ApplyRun, actions: Sequence[TopologyAction], devices: Mapping[str, DeviceSpec]
 ) -> None:
     """Budget for every new boot failing to roll back alongside the prior inventory."""
-    devices = {dev.name: dev for dev in spec.devices}
+    spec = run.spec
     # The longest generated ISO timestamp includes microseconds. Reserve a full
     # fabric slug for native names, canonical UUIDs and emulator serials.
     stamp = "2000-01-01T00:00:00.000000+00:00"
@@ -1727,7 +1618,7 @@ def _check_recovery_capacity(
             device_id="x" * MAX_SLUG_LENGTH,
             node_id=act.node_id,
             backend=act.backend,
-            driver=bindings[act.node_id, act.backend][0],
+            driver=run.bindings[act.node_id, act.backend][0],
             ownership_unconfirmed=True,
             timestamp=stamp,
             state="partial_boot",
@@ -1740,11 +1631,11 @@ def _check_recovery_capacity(
     for row in planned:
         if row["backend"] == BackendKind.ANDROID.value:
             row["expected_serials"] = ["x" * 128]
-    projected = dict(projects)
+    projected = dict(run.projects)
     projected[spec.project_name] = _project_state(
-        spec.project_name, spec.source_path, [*prior.values(), *planned], "degraded", stamp
+        spec.project_name, spec.source_path, [*run.prior.values(), *planned], "degraded", stamp
     )
-    _check_state_capacity(paths, _state_payload(projected, stamp))
+    _check_state_capacity(run.paths, _state_payload(projected, stamp))
 
 
 def _boot_stop_pins(
@@ -1767,18 +1658,9 @@ def _boot_stop_pins(
     return {}
 
 
-def _stop_options(backend: BackendKind, rec: Mapping[str, Any] | None) -> dict[str, Any]:
-    if backend is BackendKind.ANDROID:
-        # An empty allowlist permits confirming absence, never killing a replacement.
-        return {"expected_serials": tuple((rec or {}).get("expected_serials", ()))}
-    return {}
-
-
 def _normalize_physical_id(raw: str) -> str:
     """Normalize canonical UUIDs to uppercase while preserving non-UUID identifiers verbatim."""
-    if _CANONICAL_UUID_RE.match(raw) is not None:
-        return raw.upper()
-    return raw
+    return raw.upper() if is_uuid_identifier(raw) else raw
 
 
 def _make_device_record_key(
@@ -1825,7 +1707,7 @@ def _resolve_transition_device_target(
     if isinstance(embedded_transition, Mapping) and embedded_transition is not transition:
         sources.append(embedded_transition)
     for src in sources:
-        for key in ("udid", "device_id", "device_uuid"):
+        for key in _IDENTITY_FIELDS:
             cleaned = _clean_transition_token(src.get(key))
             if cleaned is not None:
                 explicit_ids.append(cleaned)
@@ -1845,33 +1727,38 @@ def _resolve_transition_device_target(
     return fallback_id, bool(fallback_is_verified_uuid and is_uuid_identifier(fallback_id))
 
 
-def _extract_result_udid(res: DriverActionResult | None) -> str | None:
-    """Extract a physical device ID from ``udid``, ``device_id``, and/or ``device_uuid``.
+def _identity_fields(record: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str]]:
+    for key in _IDENTITY_FIELDS:
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            yield prefix + key, value.strip()
 
-    Raises :class:`FabricError` if multiple keys are non-empty strings whose normalized
-    physical identities disagree.
-    """
+
+def _consistent_id(
+    fields: Iterable[tuple[str, str]], action: str, device: str | None, hint: str
+) -> str | None:
+    first: str | None = None
+    for key, value in fields:
+        if first is None:
+            first_key, first = key, value
+        elif _normalize_physical_id(value) != _normalize_physical_id(first):
+            raise FabricError(
+                f"Driver device identity mismatch in {action} for {device!r}: "
+                f"{first_key}={first!r} disagrees with {key}={value!r}",
+                hint=hint,
+            )
+    return first
+
+
+def _extract_result_udid(res: DriverActionResult | None) -> str | None:
     if res is None or not isinstance(res.data, dict):
         return None
-    found: list[tuple[str, str]] = []
-    for key in ("udid", "device_id", "device_uuid"):
-        raw = res.data.get(key)
-        if isinstance(raw, str) and raw.strip():
-            found.append((key, raw.strip()))
-    if not found:
-        return None
-    norm_vals = {_normalize_physical_id(val) for _key, val in found}
-    if len(norm_vals) > 1:
-        k0, v0 = found[0]
-        k1, v1 = next(
-            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
-        )
-        raise FabricError(
-            f"Driver device identity mismatch in {res.action or 'action'} for "
-            f"{res.device or '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
-            hint="Ensure the driver reports a single consistent physical device identifier.",
-        )
-    return found[0][1]
+    return _consistent_id(
+        _identity_fields(res.data),
+        res.action or "action",
+        res.device or "<unknown>",
+        "Ensure the driver reports a single consistent physical device identifier.",
+    )
 
 
 def _is_prior_running(data: Mapping[str, Any]) -> bool:
@@ -1881,32 +1768,20 @@ def _is_prior_running(data: Mapping[str, Any]) -> bool:
     return data.get("already_booted") is True
 
 
-def _is_ensure_already_running(result: DriverActionResult) -> bool:
-    """Return True iff ``ensure_device`` reports the device was already running prior to boot."""
+def _ensure_running(result: DriverActionResult) -> bool | None:
+    """An absent observation cannot revoke or establish ownership."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
         return True
-    raw_state = data.get("state")
-    return isinstance(raw_state, str) and raw_state.strip().lower() in {"booted", "running"}
-
-
-def _is_ensure_observed_not_running(result: DriverActionResult) -> bool:
-    """Return True iff ``ensure_device`` positively observed a non-running state."""
-    if _is_ensure_already_running(result):
-        return False
-    data = result.data if isinstance(result.data, dict) else {}
     for key in ("state", "prior_state"):
         raw = data.get(key)
-        if isinstance(raw, str) and raw.strip().lower() in {
-            "shutdown",
-            "stopped",
-            "absent",
-            "frozen",
-            "paused",
-            "creating",
-        }:
-            return True
-    return False
+        if isinstance(raw, str):
+            state = raw.strip().lower()
+            if key == "state" and state in {"booted", "running"}:
+                return True
+            if state in {"shutdown", "stopped", "absent", "frozen", "paused", "creating"}:
+                return False
+    return None
 
 
 def _is_partial_boot_result(result: DriverActionResult) -> bool:
@@ -1917,11 +1792,17 @@ def _is_partial_boot_result(result: DriverActionResult) -> bool:
     return data.get("partial_boot") is True or transition == "partial_boot"
 
 
-def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
-    if data.get("cleanup_succeeded") is True:
-        return True
-    boot_transition = data.get("boot_transition")
-    return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
+def _transition_records(
+    data: Mapping[str, Any], scoped: Mapping[str, Any] | None
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """Check both sources for vetoes. Only the last can affirm a transition."""
+    records: list[tuple[str, Mapping[str, Any]]] = []
+    embedded = data.get("boot_transition")
+    if isinstance(embedded, Mapping):
+        records.append(("boot_transition", embedded))
+    if isinstance(scoped, Mapping) and scoped is not embedded:
+        records.append(("transition", scoped))
+    return records
 
 
 def _extract_scoped_boot_udid(
@@ -1938,35 +1819,17 @@ def _extract_scoped_boot_udid(
             f"Driver boot transition operation ID mismatch in {res.action if res else 'boot'} "
             f"for {res.device if res else '<unknown>'!r}"
         )
-    raw_op_id = data.get("boot_op_id")
-    clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
-    embedded_rec = data.get("boot_transition")
-    effective_rec = (
-        transition_rec
-        if isinstance(transition_rec, Mapping)
-        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
-    )
-    records_to_check: list[tuple[str, Mapping[str, Any]]] = []
-    if isinstance(embedded_rec, Mapping):
-        records_to_check.append(("boot_transition", embedded_rec))
-    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
-        records_to_check.append(("transition", effective_rec))
-    if clean_op_id is not None:
-        nested_boot = data.get("boot")
-        if isinstance(nested_boot, Mapping):
-            boot_op = nested_boot.get("op_id")
-            if boot_op is not None and (not isinstance(boot_op, str) or boot_op != clean_op_id):
-                raise FabricError(
-                    f"Driver boot transition op_id {boot_op!r} disagrees with "
-                    f"boot_op_id {clean_op_id!r}"
-                )
-        for _label, rec in records_to_check:
-            rec_op = rec.get("op_id")
-            if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
-                raise FabricError(
-                    f"Driver boot transition op_id {rec_op!r} disagrees with "
-                    f"boot_op_id {clean_op_id!r}"
-                )
+    records = _transition_records(data, transition_rec)
+    op_id = data.get("boot_op_id")
+    if isinstance(op_id, str) and op_id:
+        for _, record in [("boot", data.get("boot")), *records]:
+            if isinstance(record, Mapping):
+                observed = record.get("op_id")
+                if observed is not None and (not isinstance(observed, str) or observed != op_id):
+                    raise FabricError(
+                        f"Driver boot transition op_id {observed!r} disagrees with "
+                        f"boot_op_id {op_id!r}"
+                    )
     found: list[tuple[str, str]] = []
     if resolved_top_id is not None:
         found.append(("result", resolved_top_id))
@@ -1976,25 +1839,22 @@ def _extract_scoped_boot_udid(
             raise FabricError("Driver device identity mismatch in simulator boot result")
         if report.uuid:
             found.append(("boot", report.uuid))
-    for label, rec in records_to_check:
-        for key in ("udid", "device_id", "device_uuid"):
-            raw = rec.get(key)
-            if isinstance(raw, str) and raw.strip():
-                found.append((f"{label}.{key}", raw.strip()))
-    if not found:
-        return None
-    norm_vals = {_normalize_physical_id(val) for _k, val in found}
-    if len(norm_vals) > 1:
-        k0, v0 = found[0]
-        k1, v1 = next(
-            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
-        )
-        raise FabricError(
-            f"Driver device identity mismatch in {res.action if res else 'boot'} for "
-            f"{res.device if res else '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
-            hint="Ensure boot result and scoped transition report one consistent device identity.",
-        )
-    return resolved_top_id if resolved_top_id is not None else found[0][1]
+    for label, rec in records:
+        found.extend(_identity_fields(rec, f"{label}."))
+    return _consistent_id(
+        found,
+        res.action if res else "boot",
+        res.device if res else "<unknown>",
+        "Ensure boot result and scoped transition report one consistent device identity.",
+    )
+
+
+def _already_running(record: Mapping[str, Any]) -> bool:
+    transition = record.get("lifecycle_transition")
+    if isinstance(transition, str) and transition == "already_running":
+        return True
+    wake = record.get("wake")
+    return isinstance(wake, dict) and wake.get("action") == "already_running"
 
 
 def _should_rollback_boot_result(
@@ -2005,20 +1865,15 @@ def _should_rollback_boot_result(
 ) -> bool:
     """Return True iff ``result`` and its scoped transition authorize rollback of this run."""
     data = result.data if isinstance(result.data, dict) else {}
-    if _is_prior_running(data):
-        return False
-    if is_rollback_unauthorized(data):
+    if _is_prior_running(data) or is_rollback_unauthorized(data):
         return False
     if data.get("cleanup_succeeded") is True:
         return False
-    if not result.ok and _boot_result_cleaned_up(data):
-        return False
-    transition = data.get("lifecycle_transition")
-    if isinstance(transition, str) and transition == "already_running":
-        return False
-    wake_data = data.get("wake")
-    wake_action = wake_data.get("action") if isinstance(wake_data, dict) else None
-    if wake_action == "already_running":
+    if not result.ok:
+        embedded = data.get("boot_transition")
+        if isinstance(embedded, Mapping) and embedded.get("cleanup_succeeded") is True:
+            return False
+    if _already_running(data):
         return False
     if "did_transition" in data:
         outer_did = data.get("did_transition")
@@ -2028,36 +1883,18 @@ def _should_rollback_boot_result(
         _extract_scoped_boot_udid(result, transition_rec)
     except FabricError:
         return False
-    embedded_rec = data.get("boot_transition")
-    effective_rec = (
-        transition_rec
-        if isinstance(transition_rec, Mapping)
-        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
-    )
-    records_to_check: list[Mapping[str, Any]] = []
-    if isinstance(embedded_rec, Mapping):
-        records_to_check.append(embedded_rec)
-    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
-        records_to_check.append(effective_rec)
-    for rec in records_to_check:
-        if rec.get("rollback_unauthorized") is True:
+    records = _transition_records(data, transition_rec)
+    for label, rec in records:
+        if rec.get("rollback_unauthorized") is True or rec.get("cleanup_succeeded") is True:
             return False
-        if rec.get("cleanup_succeeded") is True:
-            return False
-        if _is_prior_running(rec):
-            return False
-        rec_lifecycle = rec.get("lifecycle_transition")
-        if isinstance(rec_lifecycle, str) and rec_lifecycle == "already_running":
-            return False
-        rec_wake = rec.get("wake")
-        if isinstance(rec_wake, dict) and rec_wake.get("action") == "already_running":
+        if _is_prior_running(rec) or _already_running(rec):
             return False
         if "did_transition" in rec:
             did_trans = rec.get("did_transition")
             if did_trans is None:
                 return False
             rec_is_authoritative = (
-                rec is embedded_rec
+                label == "boot_transition"
                 or (isinstance(rec.get("op_id"), str) and bool(rec.get("op_id")))
                 or rec.get("prior_state") != "unknown"
             )
@@ -2065,33 +1902,23 @@ def _should_rollback_boot_result(
                 rec_is_authoritative or data.get("partial_boot") is not True
             ):
                 return False
-    if isinstance(effective_rec, Mapping):
-        if effective_rec.get("did_transition") is True:
+    if records:
+        _, effective = records[-1]
+        if effective.get("did_transition") is True or effective.get("started_by_us") is True:
             return True
-        if effective_rec.get("started_by_us") is True:
-            return True
-    if data.get("did_transition") is True:
-        return True
-    if data.get("partial_boot") is True:
+    if data.get("did_transition") is True or data.get("partial_boot") is True:
         return True
     if data.get("started_by_us") is True or (
         "already_booted" in data and data.get("already_booted") is False
     ):
         return True
+    transition = data.get("lifecycle_transition")
     if isinstance(transition, str):
         return transition in _ROLLBACK_LIFECYCLE_TRANSITIONS
-    if wake_action in {"started", "resumed", "woken"}:
+    wake = data.get("wake")
+    if isinstance(wake, dict) and wake.get("action") in {"started", "resumed", "woken"}:
         return True
-    if require_affirmative:
-        return False
-    return bool(result.ok)
-
-
-def _failure_data(exc: BaseException) -> dict[str, Any]:
-    data: dict[str, Any] = {"error_type": type(exc).__name__}
-    if isinstance(exc, MeshOperationError):
-        data.update(op_id=exc.op_id, outcome=exc.outcome, code=exc.code)
-    return data
+    return not require_affirmative and bool(result.ok)
 
 
 def _node_id_mismatch_error(
@@ -2109,59 +1936,85 @@ def _node_id_mismatch_error(
     return None
 
 
-def _record_failure(
-    results: list[DriverActionResult],
-    errors: list[str],
-    *,
-    backend: BackendKind,
-    node_id: str,
-    action: str,
-    device: str,
-    message: str,
-    data: dict[str, Any],
-) -> None:
-    """Report an action that never got an answer from its driver."""
-    detail = _sanitize_error_message(message)
-    results.append(
-        DriverActionResult(
-            ok=False,
-            backend=backend,
-            node_id=node_id,
-            action=action,
-            device=device,
-            detail=detail,
-            data=data,
+@dataclass(slots=True)
+class _Step:
+    """One driver operation, including the identity to check on its reply."""
+
+    run: _Run
+    action: str
+    device: str
+    node_id: str
+    backend: BackendKind
+    partner: str | None = None
+
+    @property
+    def failure(self) -> str:
+        label = "Rollback stop-device" if self.action == "rollback-stop" else self.action
+        pair = f" <-> {self.partner!r}" if self.partner is not None else ""
+        return f"{label} failed for {self.device!r}{pair} on {self.node_id}"
+
+    def refuse(self, message: str, **data: Any) -> None:
+        detail = _sanitize_error_message(message)
+        self.run.results.append(
+            DriverActionResult(
+                False,
+                self.backend,
+                self.node_id,
+                self.action,
+                self.device,
+                detail=detail,
+                data=data,
+            )
         )
-    )
-    errors.append(detail)
+        self.run.errors.append(detail)
+
+    def failed(self, exc: BaseException, **data: Any) -> None:
+        data["error_type"] = type(exc).__name__
+        if isinstance(exc, MeshOperationError):
+            data.update(op_id=exc.op_id, outcome=exc.outcome, code=exc.code)
+        self.refuse(f"{self.failure}: {exc}", **data)
+
+    def error(self, result: DriverActionResult) -> str | None:
+        mismatch = _node_id_mismatch_error(
+            result, expected_node_id=self.node_id, action=self.action, device=self.device
+        )
+        if mismatch is not None or result.ok:
+            return mismatch
+        return _sanitize_error_message(
+            f"{self.failure}: {result.detail or 'driver reported failure'}"
+        )
+
+    def stop(
+        self,
+        driver: SimboxDriver,
+        target: str,
+        rec: Mapping[str, Any] | None,
+        *,
+        by_uuid: bool,
+        dry_run: bool,
+    ) -> DriverActionResult:
+        # An empty Android allowlist permits confirming absence, never killing a replacement.
+        pins: dict[str, Any] = {}
+        if self.backend is BackendKind.ANDROID:
+            pins["expected_serials"] = tuple((rec or {}).get("expected_serials", ()))
+        return call_driver_stop_device(
+            driver, target, dry_run=dry_run, by_uuid=by_uuid, allow_ambiguous_cli=False, **pins
+        )
+
+    def call(self, dispatch: Callable[[], DriverActionResult]) -> DriverActionResult | None:
+        try:
+            result = dispatch()
+        except (SimboxError, OSError) as exc:
+            self.failed(exc)
+            return None
+        self.run.results.append(result)
+        if error := self.error(result):
+            self.run.errors.append(error)
+            return None
+        return result
 
 
-def _result_error(
-    result: DriverActionResult,
-    *,
-    node_id: str,
-    action: str,
-    device: str,
-    label: str | None = None,
-) -> str | None:
-    """Say what is wrong with a driver's answer, or ``None`` when it succeeded."""
-    mismatch = _node_id_mismatch_error(
-        result, expected_node_id=node_id, action=action, device=device
-    )
-    if mismatch is not None or result.ok:
-        return mismatch
-    return _sanitize_error_message(
-        f"{label or action} failed for {device!r} on {node_id}: "
-        f"{result.detail or 'driver reported failure'}"
-    )
-
-
-def _execute_pair_action(
-    driver: SimboxDriver,
-    act: TopologyAction,
-    watch_id: str,
-    phone_id: str,
-) -> DriverActionResult:
+def _pair_method(driver: SimboxDriver, act: TopologyAction) -> Callable[..., object]:
     pair_fn = getattr(driver, "pair_devices", None)
     if not callable(pair_fn):
         raise FabricError(
@@ -2172,7 +2025,13 @@ def _execute_pair_action(
                 "paired_with from simbox.toml."
             ),
         )
-    res = pair_fn(watch_id, phone_id, dry_run=False)
+    return pair_fn
+
+
+def _execute_pair_action(
+    driver: SimboxDriver, act: TopologyAction, watch_id: str, phone_id: str
+) -> DriverActionResult:
+    res = _pair_method(driver, act)(watch_id, phone_id, dry_run=False)
     if not isinstance(res, DriverActionResult):
         raise FabricError(
             f"Driver pair_devices() returned invalid result type {type(res).__name__}",
@@ -2199,15 +2058,69 @@ def _collect_other_project_owners(
 
 
 @dataclass(slots=True)
-class _ApplyRun:
-    """What one ``simbox up`` has read, started, and may still have to stop."""
+class _Run:
+    """The locked inventory and driver results of one up or down operation."""
 
     spec: SimboxProjectSpec
     paths: SimboxPaths
     bindings: _BoundDrivers = field(default_factory=dict)
+    projects: dict[str, Any] = field(default_factory=dict)
+    results: list[DriverActionResult] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    state_publication_attempted: bool = False
+
+    def result(self, plan: TopologyPlan, dry_run: bool = False) -> TopologyApplyResult:
+        return TopologyApplyResult(
+            not self.errors,
+            dry_run,
+            self.spec.project_name,
+            plan,
+            tuple(self.results),
+            tuple(self.errors),
+        )
+
+    def driver(self, node_id: str, backend: BackendKind, device: str) -> SimboxDriver:
+        driver, _ = self.bindings[node_id, backend]
+        if isinstance(driver, RemoteMeshDriver):
+            return driver.for_topology(self.paths, self.spec.project_name, device)
+        return driver
+
+    def save(
+        self,
+        devices: Collection[dict[str, Any]],
+        status: str | None,
+        source: str | None,
+        *,
+        record_errors: bool = True,
+    ) -> bool:
+        # After a failed publication, an unchanged prior project keeps its original timestamp.
+        name = self.spec.project_name
+        now = utc_now_iso()
+        projects = dict(self.projects)
+        if not devices:
+            projects.pop(name, None)
+        elif status is not None:
+            projects[name] = _project_state(name, source, devices, status, now)
+        self.state_publication_attempted = True
+        try:
+            _write_topology_state_unlocked(self.paths, _state_payload(projects, now))
+        except (FabricError, OSError) as exc:
+            if record_errors:
+                self.errors.append(_sanitize_error_message(str(exc)))
+            return False
+        except Exception:
+            if record_errors:
+                raise
+            return False
+        return True
+
+
+@dataclass(slots=True)
+class _ApplyRun(_Run):
+    """What one up operation has started and may still have to stop."""
+
     rollback_on_error: bool = True
     record_provenance: bool = True
-    projects: dict[str, Any] = field(default_factory=dict)
     other_owners: dict[tuple[str, str, str], str] = field(default_factory=dict)
     prior: dict[_DeviceRecordKey, dict[str, Any]] = field(default_factory=dict)
     active: dict[_DeviceRecordKey, dict[str, Any]] = field(default_factory=dict)
@@ -2216,10 +2129,7 @@ class _ApplyRun:
     audited: set[str] = field(default_factory=set)
     # Device ID to stop, and whether a boot confirmed that this run started it.
     rollback_targets: dict[_DeviceRecordKey, tuple[str, bool]] = field(default_factory=dict)
-    results: list[DriverActionResult] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
     state_loaded: bool = False
-    state_publication_attempted: bool = False
     rollback_entered: bool = False
 
     @property
@@ -2235,10 +2145,9 @@ class _ApplyRun:
         """Name another device of this project that is the same physical device."""
         target = (act.node_id, act.backend.value, _normalize_physical_id(device_id))
         for records in (self.prior, self.active):
-            for rec in records.values():
-                other_name, *placement = _device_record_key(rec)
-                if other_name != dev_name and tuple(placement) == target:
-                    return other_name
+            for key in records:
+                if key[0] != dev_name and key[1:] == target:
+                    return key[0]
         return None
 
     def check_unclaimed(self, act: TopologyAction, dev_name: str, device_id: str) -> None:
@@ -2361,10 +2270,9 @@ def _stop_started_device(
 ) -> bool:
     """Try once to stop a device this run started; return whether the stop is confirmed."""
     dev_name, node_id, backend = key[0], key[1], BackendKind(key[2])
+    step = _Step(run, "rollback-stop", dev_name, node_id, backend)
     try:
-        driver, _ = run.bindings[(node_id, backend)]
-        if isinstance(driver, RemoteMeshDriver):
-            driver = driver.for_topology(run.paths, run.spec.project_name, dev_name)
+        driver = run.driver(node_id, backend, dev_name)
         rec = run.active.get(key) or run.prior.get(key)
         by_uuid = is_uuid_identifier(target_id) and (
             rec["device_id_kind"] == "uuid"
@@ -2378,51 +2286,25 @@ def _stop_started_device(
                     if confirmed
                     else "missing confirmed boot transition evidence"
                 )
-                _record_failure(
-                    run.results,
-                    run.errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="rollback-stop",
-                    device=dev_name,
-                    message=f"Skipped automatic rollback stop for {backend.value} device "
+                step.refuse(
+                    f"Skipped automatic rollback stop for {backend.value} device "
                     f"{dev_name!r} on {node_id}: {reason}",
-                    data={"rollback": True, "dispatched": False, "manual_recovery_required": True},
+                    rollback=True,
+                    dispatched=False,
+                    manual_recovery_required=True,
                 )
             return False
-        result = call_driver_stop_device(
-            driver,
-            target_id,
-            dry_run=False,
-            by_uuid=by_uuid,
-            allow_ambiguous_cli=False,
-            **_stop_options(backend, rec),
-        )
+        result = step.stop(driver, target_id, rec, by_uuid=by_uuid, dry_run=False)
     except (SimboxError, OSError) as exc:
         if record_errors:
-            _record_failure(
-                run.results,
-                run.errors,
-                backend=backend,
-                node_id=node_id,
-                action="rollback-stop",
-                device=dev_name,
-                message=f"Rollback stop-device failed for {dev_name!r} on {node_id}: {exc}",
-                data={"rollback": True, **_failure_data(exc)},
-            )
+            step.failed(exc, rollback=True)
         return False
     except Exception:
         if record_errors:
             raise
         return False
 
-    error = _result_error(
-        result,
-        node_id=node_id,
-        action="rollback-stop",
-        device=dev_name,
-        label="Rollback stop-device",
-    )
+    error = step.error(result)
     if record_errors:
         run.results.append(result)
         if error is not None:
@@ -2477,23 +2359,12 @@ def _rollback_and_persist_apply_state(*, run: _ApplyRun, record_errors: bool) ->
             saved = run.projects.get(name, {}).get("devices", ())
             prior_changed = run.prior != {_device_record_key(rec): rec for rec in saved}
             if run.state_loaded and (remaining or prior_changed or run.state_publication_attempted):
-                devices = {**run.prior, **remaining}
-                projects = dict(run.projects)
-                now_ts = utc_now_iso()
-                if not devices:
-                    projects.pop(name, None)
-                elif remaining or prior_changed:
-                    projects[name] = _project_state(
-                        name, run.spec.source_path, devices.values(), "degraded", now_ts
-                    )
-                try:
-                    _write_topology_state_unlocked(run.paths, _state_payload(projects, now_ts))
-                except (FabricError, OSError) as exc:
-                    if not quiet:
-                        run.errors.append(_sanitize_error_message(str(exc)))
-                except Exception:
-                    if not quiet:
-                        raise
+                run.save(
+                    {**run.prior, **remaining}.values(),
+                    "degraded" if remaining or prior_changed else None,
+                    run.spec.source_path,
+                    record_errors=not quiet,
+                )
 
 
 def _init_driver_last_boot_transition(driver: Any, resolved_id: str) -> None:
@@ -2772,27 +2643,12 @@ def _execute_apply_boot_step(
     route: RouteDecision | None = None,
 ) -> bool:
     """Execute ensure + ownership verification + boot for one device; return True on success."""
-    try:
-        ensure_res = driver.ensure_device(dev, dry_run=False)
-    except (SimboxError, OSError) as exc:
-        _record_failure(
-            run.results,
-            run.errors,
-            backend=act.backend,
-            node_id=act.node_id,
-            action="ensure-device",
-            device=dev.name,
-            message=f"ensure-device failed for {dev.name!r} on {act.node_id}: {exc}",
-            data=_failure_data(exc),
-        )
-        return False
 
-    run.results.append(ensure_res)
-    ensure_error = _result_error(
-        ensure_res, node_id=act.node_id, action="ensure-device", device=dev.name
-    )
-    if ensure_error is not None:
-        run.errors.append(ensure_error)
+    def step(action: str) -> _Step:
+        return _Step(run, action, dev.name, act.node_id, act.backend)
+
+    ensure_res = step("ensure-device").call(lambda: driver.ensure_device(dev, dry_run=False))
+    if ensure_res is None:
         return False
 
     try:
@@ -2807,7 +2663,8 @@ def _execute_apply_boot_step(
     run.check_not_rebound(act, dev.name, resolved_id, compare_id=ensure_udid is not None)
     run.check_not_aliased(act, dev.name, resolved_id)
 
-    ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
+    running = _ensure_running(ensure_res)
+    ensure_observed_not_running = running is False
     prior_recs = _prior_records_for_name(run.prior, dev.name)
     prior_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, resolved_id)
     prior_same_record = run.prior.get(prior_key) if len(prior_recs) == 1 else None
@@ -2823,7 +2680,7 @@ def _execute_apply_boot_step(
     )
 
     provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
-    ensure_already_running = _is_ensure_already_running(ensure_res)
+    ensure_already_running = running is True
     created_by_ensure = ensure_res.data.get("created") is True
     _init_driver_last_boot_transition(driver, resolved_id)
 
@@ -2864,16 +2721,7 @@ def _execute_apply_boot_step(
             )
             if not reported:
                 raise
-            _record_failure(
-                run.results,
-                run.errors,
-                backend=act.backend,
-                node_id=act.node_id,
-                action="boot-device",
-                device=dev.name,
-                message=f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}",
-                data=_failure_data(exc),
-            )
+            step("boot-device").failed(exc)
             return False
 
         run.results.append(boot_res)
@@ -2967,9 +2815,7 @@ def _execute_apply_boot_step(
                 provisional.keep(device_id, boot_res, verified_uuid=verified_uuid)
             else:
                 provisional.drop()
-            return provisional.fail(
-                _result_error(boot_res, node_id=act.node_id, action="boot-device", device=dev.name)
-            )
+            return provisional.fail(step("boot-device").error(boot_res))
 
         if started_here:
             provisional.set_rollback(device_id)
@@ -3013,45 +2859,23 @@ def _execute_apply_pair_step(
     dev: DeviceSpec,
     act: TopologyAction,
     driver: SimboxDriver,
-    pair_by_watch: Mapping[str, tuple[DeviceSpec, DeviceSpec]],
+    pair_by_watch: Mapping[str, str],
 ) -> bool:
     """Execute one planned ``pair`` action using resolved device IDs; return True on success."""
-    pair_entry = pair_by_watch.get(dev.name)
-    if pair_entry is None:
+    watch = dev.name
+    phone = pair_by_watch.get(watch)
+    if phone is None:
         run.errors.append(
             _sanitize_error_message(f"Planned pair action references unpaired device {dev.name!r}")
         )
         return False
-    watch, phone = (entry.name for entry in pair_entry)
-    label = f"pair failed for {watch!r} <-> {phone!r} on {act.node_id}"
-    try:
-        pair_res = _execute_pair_action(
+    step = _Step(run, "pair", watch, act.node_id, act.backend, phone)
+    result = step.call(
+        lambda: _execute_pair_action(
             driver, act, run.device_ids.get(watch, watch), run.device_ids.get(phone, phone)
         )
-    except (SimboxError, OSError) as exc:
-        _record_failure(
-            run.results,
-            run.errors,
-            backend=act.backend,
-            node_id=act.node_id,
-            action="pair",
-            device=watch,
-            message=f"{label}: {exc}",
-            data=_failure_data(exc),
-        )
-        return False
-
-    run.results.append(pair_res)
-    pair_error = _node_id_mismatch_error(
-        pair_res, expected_node_id=act.node_id, action="pair", device=watch
     )
-    if pair_error is None and not pair_res.ok:
-        pair_error = _sanitize_error_message(
-            f"{label}: {pair_res.detail or 'driver reported failure'}"
-        )
-    if pair_error is not None:
-        run.errors.append(pair_error)
-    return pair_error is None
+    return result is not None
 
 
 def apply_topology(
@@ -3083,14 +2907,14 @@ def apply_topology(
       including on provenance, persistence, or ``KeyboardInterrupt`` failure, never stopping
       pre-existing ``already_running`` / ``prior_state == "running"`` devices.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_paths = _validate_paths_arg(paths)
-    _validate_bool_arg(dry_run, "dry_run")
-    _validate_bool_arg(record_provenance, "record_provenance")
-    _validate_bool_arg(rollback_on_error, "rollback_on_error")
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
+    _require_arg(dry_run, bool, "dry_run")
+    _require_arg(record_provenance, bool, "record_provenance")
+    _require_arg(rollback_on_error, bool, "rollback_on_error")
 
     active_registry = (
-        _validate_registry_arg(registry)
+        _require_arg(registry, DriverRegistry, "registry")
         if registry is not None
         else build_default_registry(clean_paths)
     )
@@ -3120,34 +2944,17 @@ def apply_topology(
         paths=clean_paths,
     )
     bindings = _build_bound_local_drivers(active_registry, local_manifests)
-    plan = _plan_topology(
-        clean_spec,
-        nodes=_merge_mesh_nodes(active_nodes, mesh),
-        action="up",
-        registry=active_registry,
-        executors=None if dry_run else bindings,
-        mesh=mesh,
+    plan, route_by_device, pair_by_watch = _plan_topology(
+        clean_spec, active_nodes, "up", active_registry, mesh, None if dry_run else bindings
     )
     if dry_run:
-        return TopologyApplyResult(
-            ok=True,
-            dry_run=True,
-            project_name=clean_spec.project_name,
-            plan=plan,
-        )
+        return TopologyApplyResult(True, True, clean_spec.project_name, plan)
 
     bindings.update(mesh)
     configured_remotes = _configured_remote_node_ids(clean_spec)
     configured_disabled = _configured_disabled_node_ids(clean_spec)
 
     device_map = {dev.name: dev for dev in clean_spec.devices}
-    route_by_device: dict[str, RouteDecision] = {
-        dev.name: route for dev, route in zip(clean_spec.devices, plan.routes, strict=True)
-    }
-    validated_pairs = _resolve_validated_pairs(clean_spec, route_by_device)
-    pair_by_watch: dict[str, tuple[DeviceSpec, DeviceSpec]] = {
-        watch_dev.name: (watch_dev, phone_dev) for watch_dev, phone_dev in validated_pairs
-    }
 
     # Upfront fail-closed validation BEFORE acquiring lock or mutating any driver.
     for act in plan.actions:
@@ -3173,15 +2980,8 @@ def apply_topology(
                 configured_remote_node_ids=configured_remotes,
                 configured_disabled_node_ids=configured_disabled,
             )
-        if act.action == "pair" and not callable(getattr(driver, "pair_devices", None)):
-            raise FabricError(
-                f"Driver {type(driver).__name__} for backend {act.backend.value!r} on node "
-                f"{act.node_id!r} does not support device pairing (pair_devices)",
-                hint=(
-                    "Use a backend driver that implements pair_devices() or remove "
-                    "paired_with from simbox.toml."
-                ),
-            )
+        if act.action == "pair":
+            _pair_method(driver, act)
 
     run = _ApplyRun(
         spec=clean_spec,
@@ -3195,14 +2995,8 @@ def apply_topology(
     try:
         lock_cm.__enter__()
     except (FabricError, OSError) as exc:
-        return TopologyApplyResult(
-            ok=False,
-            dry_run=False,
-            project_name=clean_spec.project_name,
-            plan=plan,
-            results=(),
-            errors=(_sanitize_error_message(str(exc)),),
-        )
+        run.errors.append(_sanitize_error_message(str(exc)))
+        return run.result(plan)
 
     try:
         run.projects = dict(load_topology_state(clean_paths).get("projects", {}))
@@ -3217,9 +3011,7 @@ def apply_topology(
         _validate_apply_upfront_conflicts(run, plan.actions)
 
         try:
-            _check_recovery_capacity(
-                clean_paths, clean_spec, plan.actions, run.projects, run.prior, bindings
-            )
+            _check_recovery_capacity(run, plan.actions, device_map)
         except FabricError as exc:
             run.errors.append(_sanitize_error_message(str(exc)))
 
@@ -3236,14 +3028,13 @@ def apply_topology(
                 )
                 break
 
-            driver, _ = bindings[(act.node_id, act.backend)]
             if act.action == "boot":
-                if isinstance(driver, RemoteMeshDriver):
-                    driver = driver.for_topology(clean_paths, clean_spec.project_name, dev.name)
+                driver = run.driver(act.node_id, act.backend, dev.name)
                 ok = _execute_apply_boot_step(
                     run, dev=dev, act=act, driver=driver, route=route_by_device.get(dev.name)
                 )
             else:
+                driver, _ = bindings[act.node_id, act.backend]
                 ok = _execute_apply_pair_step(
                     run, dev=dev, act=act, driver=driver, pair_by_watch=pair_by_watch
                 )
@@ -3256,29 +3047,13 @@ def apply_topology(
             _append_unwritten_provenance(run, only=None, record_errors=True)
 
         if not run.errors:
-            now_ts = utc_now_iso()
             devices = {**run.prior, **run.active}.values()
-            projects = dict(run.projects)
-            if devices:
-                degraded = any(
-                    rec.get("state") in {"partial_boot", "degraded"}
-                    or rec.get("ownership_unconfirmed") is True
-                    for rec in devices
-                )
-                projects[clean_spec.project_name] = _project_state(
-                    clean_spec.project_name,
-                    clean_spec.source_path,
-                    devices,
-                    "degraded" if degraded else "active",
-                    now_ts,
-                )
-            else:
-                projects.pop(clean_spec.project_name, None)
-            run.state_publication_attempted = True
-            try:
-                _write_topology_state_unlocked(clean_paths, _state_payload(projects, now_ts))
-            except (FabricError, OSError) as exc:
-                run.errors.append(_sanitize_error_message(str(exc)))
+            degraded = any(
+                rec.get("state") in {"partial_boot", "degraded"}
+                or rec.get("ownership_unconfirmed") is True
+                for rec in devices
+            )
+            run.save(devices, "degraded" if degraded else "active", clean_spec.source_path)
 
         if run.errors:
             _rollback_and_persist_apply_state(run=run, record_errors=True)
@@ -3289,14 +3064,7 @@ def apply_topology(
     finally:
         lock_cm.__exit__(None, None, None)
 
-    return TopologyApplyResult(
-        ok=not run.errors,
-        dry_run=False,
-        project_name=clean_spec.project_name,
-        plan=plan,
-        results=tuple(run.results),
-        errors=tuple(run.errors),
-    )
+    return run.result(plan)
 
 
 def _check_saved_binding(rec: Mapping[str, Any], bindings: _BoundDrivers) -> None:
@@ -3460,12 +3228,12 @@ def teardown_topology(
     by ``spec.project_name`` on bound operational drivers, retains any device whose stop
     failed, and preserves all unrelated projects untouched.
     """
-    clean_spec = _validate_spec_arg(spec)
-    clean_paths = _validate_paths_arg(paths)
-    _validate_bool_arg(dry_run, "dry_run")
+    clean_spec = _require_arg(spec, SimboxProjectSpec, "spec")
+    clean_paths = _require_arg(paths, SimboxPaths, "paths")
+    _require_arg(dry_run, bool, "dry_run")
 
     active_registry = (
-        _validate_registry_arg(registry)
+        _require_arg(registry, DriverRegistry, "registry")
         if registry is not None
         else build_default_registry(clean_paths)
     )
@@ -3502,8 +3270,7 @@ def teardown_topology(
             ),
         )
 
-        results: list[DriverActionResult] = []
-        errors: list[str] = []
+        run = _Run(clean_spec, clean_paths, bindings, projects)
         released: set[_DeviceRecordKey] = set()
         detached: list[int] = []
 
@@ -3511,55 +3278,31 @@ def teardown_topology(
             if dry_run or not targets:
                 return True
             remaining = [rec for rec in saved["devices"] if _device_record_key(rec) not in released]
-            now_ts = utc_now_iso()
-            updated = {k: v for k, v in projects.items() if k != clean_spec.project_name}
-            if remaining:
-                updated[clean_spec.project_name] = {
-                    **saved,
-                    "status": "degraded",
-                    "updated_at": now_ts,
-                    "devices": remaining,
-                }
-            try:
-                _write_topology_state_unlocked(clean_paths, _state_payload(updated, now_ts))
-            except (FabricError, OSError) as exc:
-                if record_errors:
-                    errors.append(_sanitize_error_message(str(exc)))
-                return False
-            except Exception:
-                if record_errors:
-                    raise
-                return False
-            return True
+            return run.save(
+                remaining, "degraded", saved["source_path"], record_errors=record_errors
+            )
 
         def _stop_or_release(rec: Mapping[str, Any]) -> None:
             dev_name, target_id, node_id = rec["device_name"], rec["device_id"], rec["node_id"]
             backend = BackendKind(rec["backend"])
+            step = _Step(run, "stop-device", dev_name, node_id, backend)
             if rec.get("ownership_unconfirmed") is True:
-                _record_failure(
-                    results,
-                    errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="stop-device",
-                    device=dev_name,
-                    message=f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
+                step.refuse(
+                    f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
                     f"{node_id}: boot transition ownership is unconfirmed and requires "
                     "manual verification",
-                    data={
-                        "dispatched": False,
-                        "dry_run": dry_run,
-                        "ownership_unconfirmed": True,
-                        "manual_recovery_required": True,
-                        "device_id": target_id,
-                    },
+                    dispatched=False,
+                    dry_run=dry_run,
+                    ownership_unconfirmed=True,
+                    manual_recovery_required=True,
+                    device_id=target_id,
                 )
                 return
             if backend is BackendKind.PHYSICAL_IOS:
                 # Physical iOS devices are non-destructive and externally managed:
                 # release persisted topology ownership without invoking stop_device().
-                detached.append(len(results))
-                results.append(
+                detached.append(len(run.results))
+                run.results.append(
                     DriverActionResult(
                         ok=True,
                         backend=backend,
@@ -3582,36 +3325,14 @@ def teardown_topology(
                 released.add(_device_record_key(rec))
                 return
 
-            driver, _ = bindings[(node_id, backend)]
-            if isinstance(driver, RemoteMeshDriver):
-                driver = driver.for_topology(clean_paths, clean_spec.project_name, dev_name)
-            try:
-                stop_res = call_driver_stop_device(
-                    driver,
-                    target_id,
-                    dry_run=dry_run,
-                    by_uuid=rec["device_id_kind"] == "uuid",
-                    allow_ambiguous_cli=False,
-                    **_stop_options(backend, rec),
+            driver = run.driver(node_id, backend, dev_name)
+            result = step.call(
+                lambda: step.stop(
+                    driver, target_id, rec, dry_run=dry_run, by_uuid=rec["device_id_kind"] == "uuid"
                 )
-            except (SimboxError, OSError) as exc:
-                _record_failure(
-                    results,
-                    errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="stop-device",
-                    device=dev_name,
-                    message=f"stop-device failed for {dev_name!r} on {node_id}: {exc}",
-                    data=_failure_data(exc),
-                )
-                return
-            results.append(stop_res)
-            error = _result_error(stop_res, node_id=node_id, action="stop-device", device=dev_name)
-            if error is None:
+            )
+            if result is not None:
                 released.add(_device_record_key(rec))
-            else:
-                errors.append(error)
 
         try:
             for rec in targets:
@@ -3623,8 +3344,8 @@ def teardown_topology(
 
         if not _persist_teardown_state(record_errors=True):
             for idx in detached:
-                res = results[idx]
-                results[idx] = replace(
+                res = run.results[idx]
+                run.results[idx] = replace(
                     res,
                     ok=False,
                     detail=(
@@ -3634,14 +3355,7 @@ def teardown_topology(
                     data={**res.data, "action": "release_failed"},
                 )
 
-        return TopologyApplyResult(
-            ok=not errors,
-            dry_run=dry_run,
-            project_name=clean_spec.project_name,
-            plan=plan,
-            results=tuple(results),
-            errors=tuple(errors),
-        )
+        return run.result(plan, dry_run)
 
     if dry_run:
         return _run_teardown()

@@ -223,22 +223,6 @@ def merge_tracked_freeze_basenames(
     return tuple(ordered), overflowed
 
 
-def filter_tracked_basenames_for_uuids(
-    prior_tracked: Iterable[str],
-    prior_owners: Mapping[str, str],
-    allowed_uuids: frozenset[str],
-) -> tuple[str, ...]:
-    """Return prior tracked basenames relevant to ``allowed_uuids`` (unscoped or matching owner)."""
-    if not prior_owners:
-        return tuple(prior_tracked)
-    filtered: list[str] = []
-    for base in prior_tracked:
-        owner = prior_owners.get(base)
-        if owner is None or owner in allowed_uuids:
-            filtered.append(base)
-    return tuple(filtered)
-
-
 def filter_tracked_owners(
     owners: Iterable[tuple[str, str]],
     allowed_basenames: Iterable[str],
