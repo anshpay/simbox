@@ -282,6 +282,8 @@ def test_cgroup_freeze_skips_an_ended_helper_only_when_confirmed(
         return scopes
 
     set_exited(monkeypatch, *([102] if ended else []))
+    # A group freeze signals no process, so it must work where pidfds are not permitted.
+    monkeypatch.setattr(pool, "_open_verified_pidfd", Mock(side_effect=PermissionError))
     monkeypatch.setattr(pool, "verify_cgroup_frozen_membership", membership)
     monkeypatch.setattr(pool, "verify_pids_uuid_binding", binding)
 

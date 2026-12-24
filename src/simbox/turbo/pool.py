@@ -1902,9 +1902,11 @@ class TurboPoolMixin(TurboAutomationMixin):
                         retry_deadline = time.monotonic() + min(
                             clean_timeout, _SIGSTOP_RETRY_SECONDS
                         )
-                    _check_freeze_capacity(replace(record, pids=record.pids + tuple(late)))
+                    # A frozen group only needs another sweep; its late processes have all ended.
+                    to_stop = late if record.method == "sigstop" else []
+                    _check_freeze_capacity(replace(record, pids=record.pids + tuple(to_stop)))
                     _stop_verified_pids(
-                        late, stopped_handles, proc_root=proc_root, deadline=retry_deadline
+                        to_stop, stopped_handles, proc_root=proc_root, deadline=retry_deadline
                     )
                     record = replace(
                         record, pids=record.pids + tuple((p, st) for p, st, _ in stopped_handles)
