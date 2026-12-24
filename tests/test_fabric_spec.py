@@ -316,15 +316,18 @@ class TestInitAndDiscovery:
         monkeypatch.setattr(Path, "is_file", fake_is_file)
         assert discover_project_spec(child) == root_spec.resolve()
 
-    def test_load_project_spec_discovers_from_start_dir(self, tmp_path: Path) -> None:
-        spec_file = tmp_path / DEFAULT_SPEC_FILENAME
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_load_project_spec_discovers_from_start_dir(self, tmp_path: Path, linked: bool) -> None:
+        spec_file = tmp_path / ("shared.toml" if linked else DEFAULT_SPEC_FILENAME)
         init_project_spec(spec_file, project_name="discovered-app")
+        if linked:
+            (tmp_path / DEFAULT_SPEC_FILENAME).symlink_to(spec_file)
         subdir = tmp_path / "Sources" / "App"
         subdir.mkdir(parents=True)
 
         loaded = load_project_spec(start_dir=subdir)
         assert loaded.project_name == "discovered-app"
-        assert loaded.source_path == str(spec_file.resolve())
+        assert loaded.source_path == str(tmp_path.resolve() / DEFAULT_SPEC_FILENAME)
 
     def test_load_project_spec_missing_raises_fabric_error_with_hint(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

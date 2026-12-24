@@ -404,8 +404,9 @@ def test_preflight_is_never_a_command() -> None:
     from simbox.fabric.mesh_protocol import MeshJobRequest
     from simbox.fabric.runner import FabricStepRequest
 
-    with pytest.raises(FabricError, match="preflight"):
-        parse_project_spec_toml(PROJECT + '[workflows.check]\nkind="preflight"\ncommand=["swift"]')
+    for extra in ('command=["swift"]', "timeout_seconds=30"):
+        with pytest.raises(FabricError, match="preflight"):
+            parse_project_spec_toml(PROJECT + f'[workflows.check]\nkind="preflight"\n{extra}')
     with pytest.raises(FabricError, match="Preflight"):
         FabricStepRequest(step=StepKind.PREFLIGHT, command=("swift", "build"))
     with pytest.raises(FabricError, match="Preflight"):
