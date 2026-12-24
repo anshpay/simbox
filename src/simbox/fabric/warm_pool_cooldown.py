@@ -40,6 +40,20 @@ from simbox.fabric.warm_pool_models import (
 )
 from simbox.fabric.warm_pool_transitions import COOLED_STATES
 
+FREEZE_OPS = frozenset({"freeze", "turbo_freeze"})
+POOL_OWNED_FIELDS = frozenset(
+    {
+        "manual_recovery_required",
+        "unrelated_freeze_record",
+        "blocking_freeze_uuid",
+        "stale_release",
+        "identity_unconfirmed",
+        "backend_cool_ok",
+        "guard_exclusivity_lost",
+        "guard_renewal_failures",
+    }
+)
+
 
 def extract_backend_confirmed_uuids(data: Mapping[str, Any] | None) -> frozenset[str]:
     """Return all canonical UUIDs explicitly confirmed by backend result ``data``."""
@@ -87,210 +101,186 @@ def should_preserve_pending_cool_aliases(
     return False
 
 
-def cool_covered_primary_slot(
-    *,
-    backend: BackendKind,
-    selected_op: str,
-    pre_cool_slot_uuids: frozenset[str],
-    cur_slot_uuids: frozenset[str],
-    last_released_uuid: str | None,
-    has_pending_release_cool: bool,
-    dispatched_uuid: str | None,
-    backend_data: Mapping[str, Any] | None,
-) -> bool:
-    """Return True only when the cooling operation covered the primary row's target identity."""
-    if backend in UUID_SIMULATOR_BACKENDS:
-        return (
-            len(pre_cool_slot_uuids) == 1
-            and len(cur_slot_uuids) == 1
-            and pre_cool_slot_uuids == cur_slot_uuids
-            and dispatched_uuid is not None
-            and dispatched_uuid in cur_slot_uuids
-        )
-    if backend is BackendKind.LINUX_X86SIM:
-        bound_uuids = set(pre_cool_slot_uuids) | set(cur_slot_uuids)
-        if has_pending_release_cool and last_released_uuid is not None:
-            extracted = extract_uuid(last_released_uuid)
-            if extracted is not None:
-                bound_uuids.add(extracted)
-        confirmed_uuids = extract_backend_confirmed_uuids(backend_data)
-        if not bound_uuids:
-            return len(confirmed_uuids) <= 1
-        if len(confirmed_uuids) == 1:
-            effective_uuid: str | None = next(iter(confirmed_uuids))
-        elif not confirmed_uuids and selected_op == "stop":
-            effective_uuid = dispatched_uuid
-        else:
-            effective_uuid = None
-        return (
-            len(bound_uuids) == 1 and effective_uuid is not None and effective_uuid in bound_uuids
-        )
-    return True
+@dataclass(frozen=True)
+class CoolEffect:
+    """What the backend did, before the pool judges it."""
+
+    ok: bool
+    state: str
+    transition: str
+    detail: str
+    warnings: tuple[str, ...]
+    data: dict[str, Any]
+
+    @property
+    def cooled(self) -> bool:
+        return self.ok and self.state in COOLED_STATES
 
 
-def resolve_cool_committed_state(
-    *,
-    backend: BackendKind,
-    final_state: str,
-    backend_stop_ok: bool,
-    cool_covered_primary: bool,
-) -> str:
-    """Invalidate cached warm readiness when a UUID-bound x86sim cool is unconfirmed."""
-    if (
-        backend is BackendKind.LINUX_X86SIM
-        and backend_stop_ok
-        and final_state in COOLED_STATES
-        and not cool_covered_primary
-    ):
-        return "cold"
-    return final_state
+@dataclass(frozen=True)
+class CoolCoverage:
+    """Whether the effect reached the slot's own device, and which UUID it stopped."""
 
-
-def apply_unconfirmed_cool_outcome(
-    *,
-    backend: BackendKind,
-    target_device_name: str,
-    target_slot_id: str,
-    dispatch_device_name: str,
-    selected_op: str,
-    cooling_pending: bool,
-    late_cool_eligible: bool,
-    backend_stop_ok: bool,
-    final_state: str,
-    cool_covered_primary: bool,
-    guard_lost: bool,
-    backend_detail: str,
-    result_ok: bool,
-    result_transition: str,
-    result_detail: str,
-    result_warnings: list[str],
-    out_data: dict[str, Any],
-) -> tuple[bool, str, str]:
-    """Report an incomplete outcome when a UUID-bound x86sim cool did not confirm its target."""
-    if not (
-        backend is BackendKind.LINUX_X86SIM
-        and backend_stop_ok
-        and final_state in COOLED_STATES
-        and not cool_covered_primary
-    ):
-        return result_ok, result_transition, result_detail
-    manual_recovery = selected_op in {"freeze", "turbo_freeze"}
-    out_data["backend_cool_ok"] = True
-    out_data["identity_unconfirmed"] = True
-    if manual_recovery:
-        out_data["manual_recovery_required"] = True
-    if guard_lost:
-        return result_ok, result_transition, result_detail
-    marker_phrase = (
-        "cooldown remains pending"
-        if cooling_pending
-        else ("late-cool eligibility remains active" if late_cool_eligible else "")
-    )
-    if marker_phrase:
-        if manual_recovery:
-            warn_text = (
-                f"Cooling for {target_slot_id!r} did not confirm the target UUID; "
-                f"{marker_phrase} and requires manual recovery "
-                f"(verify device identity before thawing {dispatch_device_name!r})."
-            )
-            detail_text = (
-                f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-                f"confirm target UUID ({backend_detail}); {marker_phrase} and "
-                "requires manual recovery (verify device identity before running "
-                f"'simbox turbo thaw {dispatch_device_name}')."
-            )
-        else:
-            warn_text = (
-                f"Cooling for {target_slot_id!r} did not confirm the target UUID; {marker_phrase}."
-            )
-            detail_text = (
-                f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-                f"confirm target UUID ({backend_detail}); {marker_phrase}."
-            )
-    elif manual_recovery:
-        warn_text = (
-            f"Cooling for {target_slot_id!r} did not confirm the target UUID; "
-            "manual recovery required "
-            f"(verify device identity before thawing {dispatch_device_name!r})."
-        )
-        detail_text = (
-            f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-            f"confirm target UUID ({backend_detail}); manual recovery required "
-            f"(verify device identity before running 'simbox turbo thaw {dispatch_device_name}')."
-        )
-    else:
-        warn_text = f"Cooling for {target_slot_id!r} did not confirm the target UUID."
-        detail_text = (
-            f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-            f"confirm target UUID ({backend_detail})."
-        )
-    result_warnings.append(sanitize_warning(warn_text))
-    return False, "identity_unresolved", sanitize_detail(detail_text)
-
-
-def retire_completed_cool_siblings(
-    snapshot: WarmPoolSnapshot,
-    completed_slot: WarmPoolSlot,
-    *,
-    backend_stop_ok: bool,
-    final_state: str,
-    selected_op: str,
-    dispatched_uuid: str | None,
-    backend_data: Mapping[str, Any] | None,
-    now: datetime,
-    now_iso: str,
-) -> WarmPoolSnapshot:
-    """Retire pending/late-cooling authority on inactive siblings for the stopped UUID."""
-    backend = completed_slot.backend
-    if (
-        not backend_stop_ok
-        or final_state not in COOLED_STATES
-        or backend not in ALIAS_CAPABLE_BACKENDS
-    ):
-        return snapshot
+    complete: bool
     stopped_uuid: str | None = None
-    if backend in UUID_SIMULATOR_BACKENDS:
-        stopped_uuid = dispatched_uuid
-    elif backend is BackendKind.LINUX_X86SIM:
-        confirmed_uuids = extract_backend_confirmed_uuids(backend_data)
-        if len(confirmed_uuids) == 1:
-            stopped_uuid = next(iter(confirmed_uuids))
-        elif not confirmed_uuids and selected_op == "stop":
-            stopped_uuid = dispatched_uuid
-    if stopped_uuid is None:
-        return snapshot
-    updated_slots: list[WarmPoolSlot] = []
-    changed = False
-    for slot in snapshot.slots:
+    confirmed_uuid: str | None = None
+
+
+def cool_coverage(
+    slot: WarmPoolSlot,
+    effect: CoolEffect,
+    target: CoolTarget,
+    *,
+    selected_op: str,
+    dispatch_name: str,
+) -> CoolCoverage:
+    confirmed = extract_backend_confirmed_uuids(effect.data)
+    sole = next(iter(confirmed)) if len(confirmed) == 1 else None
+    if slot.backend not in ALIAS_CAPABLE_BACKENDS:
+        return CoolCoverage(True, confirmed_uuid=sole)
+    current = frozenset(u for a in slot.all_aliases() if (u := extract_uuid(a)) is not None)
+    dispatched = extract_uuid(dispatch_name)
+    if slot.backend in UUID_SIMULATOR_BACKENDS:
+        complete = len(current) == 1 and target.stored_uuids == current and dispatched in current
+        return CoolCoverage(complete, dispatched, sole)
+    stopped = dispatched if not confirmed and selected_op == "stop" else sole
+    bound = target.stored_uuids | current
+    if slot.cooling_pending or slot.late_cool_eligible:
+        released = extract_uuid(slot.last_released_uuid or "")
+        bound |= {released} if released is not None else set()
+    complete = bound == {stopped} if bound else len(confirmed) <= 1
+    return CoolCoverage(complete, stopped, sole)
+
+
+@dataclass
+class CoolReport:
+    """The answer being built up while a cooling run is committed."""
+
+    ok: bool
+    transition: str
+    detail: str
+    warnings: list[str]
+    data: dict[str, Any]
+    effect: CoolEffect
+    selected_op: str
+    dispatch_device: str
+
+    @classmethod
+    def of(cls, effect: CoolEffect, *, selected_op: str, dispatch_device: str) -> CoolReport:
+        # A driver may not claim what only the pool decides.
+        data = {k: v for k, v in effect.data.items() if k not in POOL_OWNED_FIELDS}
+        data.update(selected_op=selected_op, dispatch_device=dispatch_device)
+        return cls(
+            effect.ok,
+            effect.transition,
+            sanitize_detail(effect.detail),
+            list(effect.warnings),
+            data,
+            effect,
+            selected_op,
+            dispatch_device,
+        )
+
+    def warn(self, text: str) -> None:
+        self.warnings.append(sanitize_warning(text))
+
+    def add_guard_failures(
+        self, failures: tuple[str, ...], *, lost: bool, device: str, slot_id: str
+    ) -> None:
+        if failures:
+            self.data["guard_renewal_failures"] = list(failures)
+        for failure in failures:
+            self.warn(f"Cooling guard renewal issue: {failure}")
+        if not lost:
+            return
+        self.ok = False
+        self.transition = "guard_lost"
+        self.data.update(guard_exclusivity_lost=True, backend_cool_ok=self.effect.ok)
+        self.detail = sanitize_detail(
+            f"Cooling guard exclusivity for {device!r} was lost before cooling completed "
+            f"({'; '.join(failures) or 'guard expired'}); "
+            f"backend outcome was {self.effect.detail!r}."
+        )
+        self.warn(
+            f"Cooling exclusivity for {slot_id!r} was lost during stop; "
+            "verify no concurrent simlock holder overlapped."
+        )
+
+    def add_unconfirmed_identity(self, slot: WarmPoolSlot, *, guard_lost: bool) -> None:
+        """The effect succeeded, but nothing shows that it was on this slot's UUID."""
+        frozen = self.selected_op in FREEZE_OPS
+        self.data.update(backend_cool_ok=True, identity_unconfirmed=True)
+        if frozen:
+            self.data["manual_recovery_required"] = True
+        if guard_lost:
+            return
+        left = ""
+        if slot.cooling_pending:
+            left = "cooldown remains pending"
+        elif slot.late_cool_eligible:
+            left = "late-cool eligibility remains active"
+        check = ""
+        if frozen:
+            left = f"{left} and requires manual recovery" if left else "manual recovery required"
+            check = " (verify device identity before "
+        left = f"; {left}" if left else ""
+        self.warn(
+            f"Cooling for {slot.slot_id!r} did not confirm the target UUID{left}"
+            + (f"{check}thawing {self.dispatch_device!r})." if frozen else ".")
+        )
+        self.ok = False
+        self.transition = "identity_unresolved"
+        self.detail = sanitize_detail(
+            f"Cooling action succeeded for {slot.device_name!r}, but backend did not "
+            f"confirm target UUID ({self.effect.detail}){left}"
+            + (f"{check}running 'simbox turbo thaw {self.dispatch_device}')." if frozen else ".")
+        )
+
+    def add_unrelated_freeze(self, uuid: str, *, slot_id: str, guard_lost: bool) -> None:
+        """The device is already frozen under another UUID, which only an operator can sort out."""
+        self.data.update(unrelated_freeze_record=True, blocking_freeze_uuid=uuid)
+        if guard_lost:
+            return
+        advice = "an operator must inspect and resolve that record first."
+        self.warn(
+            f"Cooling for {slot_id!r} is blocked by an unrelated freeze record for "
+            f"UUID {uuid}; {advice}"
+        )
+        self.detail = sanitize_detail(
+            f"Native device {self.dispatch_device!r} is already recorded as frozen for another "
+            f"UUID ({uuid}); unrelated freeze record blocks cooling for {slot_id!r} — {advice}"
+        )
+
+
+def retire_cooled_siblings(
+    snapshot: WarmPoolSnapshot, completed: WarmPoolSlot, *, stopped_uuid: str, now: datetime
+) -> WarmPoolSnapshot:
+    """Idle rows for the same UUID no longer have a cooling of their own to finish."""
+
+    def settled(slot: WarmPoolSlot) -> WarmPoolSlot:
         if (
-            slot.slot_id != completed_slot.slot_id
-            and slot.backend in ALIAS_CAPABLE_BACKENDS
-            and (slot.cooling_pending or slot.late_cool_eligible)
-            and not slot.identity_unresolved
-            and not slot.is_actively_leased(now=now)
-            and not slot_aliases_have_multiple_uuids(slot.backend, slot.all_aliases())
-            and slot.canonical_uuid() == stopped_uuid
+            slot.slot_id == completed.slot_id
+            or slot.backend not in ALIAS_CAPABLE_BACKENDS
+            or not (slot.cooling_pending or slot.late_cool_eligible)
+            or slot.identity_unresolved
+            or slot.is_actively_leased(now=now)
+            or slot_aliases_have_multiple_uuids(slot.backend, slot.all_aliases())
+            or slot.canonical_uuid() != stopped_uuid
         ):
-            updated_slots.append(
-                replace(
-                    slot,
-                    cooling_pending=False,
-                    late_cool_eligible=False,
-                    last_error=None if slot.cooling_pending else slot.last_error,
-                    revision=slot.revision + 1,
-                    updated_at=now_iso,
-                )
-            )
-            changed = True
-        else:
-            updated_slots.append(slot)
-    if not changed:
+            return slot
+        return replace(
+            slot,
+            cooling_pending=False,
+            late_cool_eligible=False,
+            last_error=None if slot.cooling_pending else slot.last_error,
+            revision=slot.revision + 1,
+            updated_at=completed.updated_at,
+        )
+
+    slots = tuple(settled(slot) for slot in snapshot.slots)
+    if slots == snapshot.slots:
         return snapshot
-    return replace(
-        snapshot,
-        updated_at=now_iso,
-        slots=tuple(updated_slots),
-    )
+    return replace(snapshot, updated_at=completed.updated_at, slots=slots)
 
 
 def callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
@@ -334,125 +324,68 @@ def select_cool_operation(
     allow_stop: bool,
     device_name: str,
 ) -> tuple[str, str, str, tuple[str, ...]]:
-    """Select the single authoritative cooling operation for BOTH dry-run and real dispatch.
+    """Choose the cooling operation, for a dry run and a real one alike.
 
     Returns ``(op_kind, predicted_state, refusal_detail, refusal_warnings)``.
-    ``op_kind`` is one of ``"freeze"``, ``"turbo_freeze"``, ``"standby"``,
-    ``"vm_manager_standby"``, ``"stop_standby"``, ``"stop"``,
-    ``"keep_warm"``, ``"missing_driver"``, ``"unsupported"``.
     """
-    if backend is BackendKind.EXTERNAL_INTEROP:
-        if not allow_stop:
-            warn = sanitize_warning(
-                f"Cooling {backend.value!r} requires allow_stop=True for {device_name!r}."
-            )
-            return (
-                "unsupported",
-                "cold",
-                f"Cooling is unsupported for backend {backend.value!r} without allow_stop=True.",
-                (warn,),
-            )
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
-            )
-        return "stop", "cold", "", ()
 
-    if backend is BackendKind.MAC_NATIVE:
-        if not allow_stop:
-            return "keep_warm", "warm", "", ()
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
-            )
-        return "stop", "cold", "", ()
+    def refuse(op: str, detail: str, warning: str) -> tuple[str, str, str, tuple[str, ...]]:
+        return op, "cold", detail, (sanitize_warning(warning),)
 
-    if backend is BackendKind.ANDROID:
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
-            )
-        if not callable_declares_kwarg(getattr(driver, "stop_device", None), "expected_serials"):
-            warn = sanitize_warning(
-                f"Android driver for {device_name!r} does not declare expected_serials on "
-                "stop_device; refusing unbound AVD-name stop."
-            )
-            return (
-                "unsupported_serial_binding",
-                "cold",
-                f"Cannot cool Android AVD {device_name!r}: driver stop_device does not support "
-                "expected_serials binding.",
-                (warn,),
-            )
-        return "stop", "cold", "", ()
-
+    if backend is BackendKind.EXTERNAL_INTEROP and not allow_stop:
+        return refuse(
+            "unsupported",
+            f"Cooling is unsupported for backend {backend.value!r} without allow_stop=True.",
+            f"Cooling {backend.value!r} requires allow_stop=True for {device_name!r}.",
+        )
+    if backend is BackendKind.MAC_NATIVE and not allow_stop:
+        return "keep_warm", "warm", "", ()
+    if backend is BackendKind.PHYSICAL_IOS:
+        detail = f"Cooling is unsupported for backend {backend.value!r}"
+        return refuse("unsupported", detail, f"{detail}.")
+    if driver is None:
+        return refuse(
+            "missing_driver",
+            f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+            f"No driver registered for backend {backend.value!r}.",
+        )
+    stop = getattr(driver, "stop_device", None)
+    if backend is BackendKind.ANDROID and not callable_declares_kwarg(stop, "expected_serials"):
+        return refuse(
+            "unsupported_serial_binding",
+            f"Cannot cool Android AVD {device_name!r}: driver stop_device does not support "
+            "expected_serials binding.",
+            f"Android driver for {device_name!r} does not declare expected_serials on "
+            "stop_device; refusing unbound AVD-name stop.",
+        )
     if backend is BackendKind.LINUX_X86SIM:
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
-            )
         if callable(getattr(driver, "freeze_device", None)):
             return "freeze", "frozen", "", ()
         if is_default_builtin or isinstance(driver, LinuxX86SimDriver):
             return "turbo_freeze", "frozen", "", ()
-        if allow_stop and callable(getattr(driver, "stop_device", None)):
-            return "stop", "cold", "", ()
-        warn = sanitize_warning(f"x86sim driver does not expose freeze_device for {device_name!r}.")
-        return (
-            "unsupported",
-            "cold",
-            f"Cannot freeze x86sim device {device_name!r}: driver does not expose freeze_device.",
-            (warn,),
-        )
-
-    if backend is BackendKind.LINUX_KVM_VM:
-        if driver is None:
-            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
-            return (
-                "missing_driver",
-                "cold",
-                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
-                (warn,),
+        if not (allow_stop and callable(stop)):
+            return refuse(
+                "unsupported",
+                f"Cannot freeze x86sim device {device_name!r}: driver does not expose "
+                "freeze_device.",
+                f"x86sim driver does not expose freeze_device for {device_name!r}.",
             )
+    if backend is BackendKind.LINUX_KVM_VM:
         if callable(getattr(driver, "standby_device", None)):
             return "standby", "standby", "", ()
         if is_default_builtin and isinstance(driver, LinuxKvmVmDriver):
             return "vm_manager_standby", "standby", "", ()
-        stop_fn = getattr(driver, "stop_device", None)
-        if callable(stop_fn) and callable_accepts_kwarg(stop_fn, "standby"):
+        if callable_accepts_kwarg(stop, "standby"):
             return "stop_standby", "standby", "", ()
-        if allow_stop and callable(stop_fn):
-            return "stop", "cold", "", ()
-        warn = sanitize_warning(
-            f"KVM driver does not expose standby_device for {device_name!r}; pass allow_stop=True "
-            "to stop instead."
-        )
-        return (
-            "unsupported",
-            "cold",
-            f"Cannot place KVM VM {device_name!r} into standby: driver does not expose "
-            "standby_device (pass allow_stop=True to stop).",
-            (warn,),
-        )
-
-    warn = sanitize_warning(f"Cooling is unsupported for backend {backend.value!r}.")
-    return "unsupported", "cold", f"Cooling is unsupported for backend {backend.value!r}", (warn,)
+        if not (allow_stop and callable(stop)):
+            return refuse(
+                "unsupported",
+                f"Cannot place KVM VM {device_name!r} into standby: driver does not expose "
+                "standby_device (pass allow_stop=True to stop).",
+                f"KVM driver does not expose standby_device for {device_name!r}; pass "
+                "allow_stop=True to stop instead.",
+            )
+    return "stop", "cold", "", ()
 
 
 def select_cool_primary_slot(
@@ -525,21 +458,19 @@ def next_cool_freeze_refs(
     )
 
 
-def apply_x86sim_cool_mismatch_invalidation(
-    clean_backend: BackendKind,
-    *,
-    ok: bool,
-    final_state: str,
-    transition: str,
-    extra_data: Mapping[str, Any],
-) -> tuple[str, str]:
-    if (
-        not ok
-        and clean_backend is BackendKind.LINUX_X86SIM
-        and (extra_data.get("identity_mismatch") is True or transition == "identity_mismatch")
-    ):
-        return "cold", "identity_mismatch"
-    return final_state, transition
+def without_reservation(slot: WarmPoolSlot) -> WarmPoolSlot:
+    """The next revision of a slot, with no lease and no operation in flight."""
+    return replace(
+        slot,
+        lease_owner=None,
+        lease_id=None,
+        lease_expires_at=None,
+        pending_op=None,
+        pending_op_id=None,
+        pending_op_pid=None,
+        pending_op_host=None,
+        revision=slot.revision + 1,
+    )
 
 
 def plan_cool_commit(
@@ -553,16 +484,8 @@ def plan_cool_commit(
 ) -> WarmPoolSlot:
     """Release the reservation, retaining retry authority until cooling is confirmed."""
     return replace(
-        slot,
+        without_reservation(slot),
         state=state,
-        lease_owner=None,
-        lease_id=None,
-        lease_expires_at=None,
-        pending_op=None,
-        pending_op_id=None,
-        pending_op_pid=None,
-        pending_op_host=None,
-        revision=slot.revision + 1,
         identity_unresolved=slot.identity_unresolved
         or slot_aliases_have_multiple_uuids(slot.backend, (slot.device_name, *slot.aliases)),
         cooling_pending=slot.cooling_pending and not completed,
