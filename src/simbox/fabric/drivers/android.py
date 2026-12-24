@@ -559,19 +559,11 @@ def _capture_pipes(
                 proc.stdin = None
 
         with selectors.DefaultSelector() as selector:
-            if binary:
-                if proc.stdout is None or proc.stderr is None:
+            for index, pipe in enumerate((proc.stdout, proc.stderr)):
+                if pipe is None:
                     raise OSError("Missing subprocess pipe")
-                os.set_blocking(proc.stdout.fileno(), False)
-                os.set_blocking(proc.stderr.fileno(), False)
-                selector.register(proc.stdout, selectors.EVENT_READ, 0)
-                selector.register(proc.stderr, selectors.EVENT_READ, 1)
-            else:
-                for index, pipe in enumerate((proc.stdout, proc.stderr)):
-                    if pipe is None:
-                        raise OSError("Missing subprocess pipe")
-                    os.set_blocking(pipe.fileno(), False)
-                    selector.register(pipe, selectors.EVENT_READ, index)
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, index)
 
             while selector.get_map():
                 remaining = deadline - time.monotonic()
