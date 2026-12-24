@@ -4079,6 +4079,53 @@ class AndroidDriver:
             confirmed.append(fresh)
         return confirmed, False
 
+    def _poll_until(self, deadline: float) -> Iterator[None]:
+        """Run the first probe immediately. Each probe enforces the shared deadline."""
+        while True:
+            yield
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            time.sleep(min(self._poll_interval, remaining))
+
+    def _boot_inventory(
+        self,
+        adb_bin: Path,
+        name: str,
+        preexisting: dict[str, str | None],
+        deadline: float,
+        sdk_root: Path | None,
+    ) -> tuple[list[_AdbDevice], list[_AdbDevice], list[_AdbDevice]] | None:
+        """Return matches, confirmed pre-spawn matches and unresolved devices, or retry."""
+        try:
+            by_avd, unresolved = self._resolve_avd_serial_map(
+                adb_bin,
+                timeout=self._command_timeout,
+                deadline=deadline,
+                sdk_root=sdk_root,
+            )
+        except FabricError:
+            # A failed observation does not prove a pre-spawn attachment disconnected.
+            return None
+        _prune_preexisting_unresolved(
+            preexisting,
+            clean_name=name,
+            live_by_avd=by_avd,
+            live_unresolved=unresolved,
+        )
+        matches = by_avd.get(name, [])
+        candidates = [m for m in matches if _is_preexisting_unresolved_match(m, preexisting)]
+        confirmed, retry = self._confirm_preexisting_attachments(
+            adb_bin,
+            candidates,
+            preexisting,
+            deadline=deadline,
+            sdk_root=sdk_root,
+        )
+        if retry:
+            return None
+        return matches, confirmed, unresolved
+
     def _recheck_preexisting_after_child_exit(
         self,
         adb_bin: Path,
@@ -4088,73 +4135,26 @@ class AndroidDriver:
         boot_deadline: float,
         primary_sdk_root: Path | None,
     ) -> tuple[list[_AdbDevice], bool]:
-        """Recheck pre-spawn attachments after a duplicate spawned emulator exits early.
-
-        Retries transient ADB inventory failures within ``boot_deadline`` instead of
-        treating a failed observation as proof that the original attachment disappeared.
-        Returns ``(confirmed_pre_matches, timed_out)``.
-        """
-        while preexisting_unresolved:
+        """Return confirmed pre-spawn matches and whether rechecking timed out."""
+        for _ in self._poll_until(boot_deadline):
+            if not preexisting_unresolved:
+                return [], False
             if boot_deadline - time.monotonic() <= 0.0:
-                return [], True
+                break
             try:
-                post_by_avd, post_unresolved = self._resolve_avd_serial_map(
-                    adb_bin,
-                    timeout=self._command_timeout,
-                    deadline=boot_deadline,
-                    sdk_root=primary_sdk_root,
+                inventory = self._boot_inventory(
+                    adb_bin, clean_name, preexisting_unresolved, boot_deadline, primary_sdk_root
                 )
             except _DeadlineExpired:
-                return [], True
-            except FabricError:
-                rem_sleep = boot_deadline - time.monotonic()
-                if rem_sleep <= 0.0:
-                    return [], True
-                time.sleep(min(self._poll_interval, rem_sleep))
+                break
+            if inventory is None:
                 continue
-
-            _prune_preexisting_unresolved(
-                preexisting_unresolved,
-                clean_name=clean_name,
-                live_by_avd=post_by_avd,
-                live_unresolved=post_unresolved,
-            )
-            pre_cands = [
-                m
-                for m in post_by_avd.get(clean_name, [])
-                if _is_preexisting_unresolved_match(m, preexisting_unresolved)
-            ]
-            if pre_cands:
-                try:
-                    confirmed, retryable = self._confirm_preexisting_attachments(
-                        adb_bin,
-                        pre_cands,
-                        preexisting_unresolved,
-                        deadline=boot_deadline,
-                        sdk_root=primary_sdk_root,
-                    )
-                except _DeadlineExpired:
-                    return [], True
-                if confirmed:
-                    return confirmed, False
-                if retryable:
-                    rem_sleep = boot_deadline - time.monotonic()
-                    if rem_sleep <= 0.0:
-                        return [], True
-                    time.sleep(min(self._poll_interval, rem_sleep))
-                    continue
-
-            still_unresolved_pre = any(
-                _is_preexisting_unresolved_match(u, preexisting_unresolved) for u in post_unresolved
-            )
-            if not still_unresolved_pre:
-                return [], False
-
-            rem_sleep = boot_deadline - time.monotonic()
-            if rem_sleep <= 0.0:
-                return [], True
-            time.sleep(min(self._poll_interval, rem_sleep))
-        return [], False
+            _, confirmed, unresolved = inventory
+            if confirmed or not any(
+                _is_preexisting_unresolved_match(u, preexisting_unresolved) for u in unresolved
+            ):
+                return confirmed, False
+        return [], True
 
     def _verify_serial_attachment(
         self,
@@ -4183,13 +4183,36 @@ class AndroidDriver:
         if match is None:
             return "missing", None
         actual_tid = match.properties.get("transport_id")
-        if (
-            expected_transport_id is not None or actual_tid is not None
-        ) and actual_tid != expected_transport_id:
+        if actual_tid != expected_transport_id:
             return "rebound", actual_tid
         if match.adb_state != "device":
             return "not_device", actual_tid
         return "matched", actual_tid
+
+    def _confirm_boot(
+        self,
+        adb_bin: Path,
+        serial: str,
+        expected_tid: str | None,
+        deadline: float,
+        sdk_root: Path | None,
+    ) -> tuple[str | None, str, str | None] | None:
+        """Confirm both the AVD name and the attachment after observing boot completion."""
+        if not self._is_boot_completed(
+            adb_bin, serial, timeout=self._command_timeout, deadline=deadline, sdk_root=sdk_root
+        ):
+            return None
+        name = self._query_emulator_avd_name(
+            adb_bin, serial, timeout=self._command_timeout, deadline=deadline, sdk_root=sdk_root
+        )
+        status, tid = self._verify_serial_attachment(
+            adb_bin,
+            serial=serial,
+            expected_transport_id=expected_tid,
+            deadline=deadline,
+            sdk_root=sdk_root,
+        )
+        return name, status, tid
 
     def _handle_preexisting_boot_matches(
         self,
@@ -4204,17 +4227,22 @@ class AndroidDriver:
         redundant_cleaned: bool | None = None,
     ) -> DriverActionResult:
         """Wait for a pre-existing AVD attachment to finish booting while re-verifying identity."""
-        if len(matches) > 1:
-            serials = ", ".join(m.serial for m in matches)
+
+        def record(state: str, **identity: str) -> None:
             self._update_boot_transition(
                 boot_op_id,
-                prior_state="running",
+                prior_state=state,
                 did_transition=False,
                 attempted=False,
                 partial_boot=False,
                 cleanup_attempted=redundant_cleaned is not None,
                 cleanup_succeeded=redundant_cleaned,
+                **identity,
             )
+
+        if len(matches) > 1:
+            serials = ", ".join(m.serial for m in matches)
+            record("running")
             return action.result(
                 f"Ambiguous pre-existing Android emulator serials for AVD "
                 f"{clean_name!r}: {serials}",
@@ -4228,40 +4256,23 @@ class AndroidDriver:
             )
 
         pre_entry = matches[0]
+        serial = pre_entry.serial
         if pre_entry.adb_state != "device":
-            bad_state, bad_detail, _ = pre_entry.refusal(clean_name)
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=bad_state,
-                did_transition=False,
-                attempted=False,
-                partial_boot=False,
-                cleanup_attempted=redundant_cleaned is not None,
-                cleanup_succeeded=redundant_cleaned,
-                serial=pre_entry.serial,
-            )
+            state, detail, _ = pre_entry.refusal(clean_name)
+            record(state, serial=serial)
             return action.result(
-                bad_detail,
+                detail,
                 ok=False,
                 device_id=clean_name,
-                serial=pre_entry.serial,
-                prior_state=bad_state,
+                serial=serial,
+                prior_state=state,
                 lifecycle_transition="noop",
                 partial_boot=False,
                 did_transition=False,
             )
 
         expected_tid = pre_entry.properties.get("transport_id")
-        self._update_boot_transition(
-            boot_op_id,
-            prior_state="running",
-            did_transition=False,
-            attempted=False,
-            partial_boot=False,
-            cleanup_attempted=redundant_cleaned is not None,
-            cleanup_succeeded=redundant_cleaned,
-            serial=pre_entry.serial,
-        )
+        record("running", serial=serial)
 
         def _serial_rebound_result(
             actual_avd: str | None,
@@ -4270,7 +4281,7 @@ class AndroidDriver:
         ) -> DriverActionResult:
             rebound_data: dict[str, Any] = {
                 "device_id": clean_name,
-                "serial": pre_entry.serial,
+                "serial": serial,
                 "actual_avd": actual_avd,
                 "serial_rebound": True,
                 "prior_state": "running",
@@ -4286,12 +4297,12 @@ class AndroidDriver:
                 rebound_data["redundant_spawn_cleaned"] = redundant_cleaned
             if actual_avd is not None and actual_avd != clean_name:
                 detail_msg = (
-                    f"Pre-existing serial {pre_entry.serial} no longer belongs to AVD "
+                    f"Pre-existing serial {serial} no longer belongs to AVD "
                     f"{clean_name!r} (now {actual_avd!r})"
                 )
             else:
                 detail_msg = (
-                    f"Pre-existing serial {pre_entry.serial} attachment changed for AVD "
+                    f"Pre-existing serial {serial} attachment changed for AVD "
                     f"{clean_name!r} (transport_id {expected_tid!r} -> {actual_transport_id!r})"
                 )
             return action.result(
@@ -4300,118 +4311,67 @@ class AndroidDriver:
                 **rebound_data,
             )
 
-        while True:
+        booted = False
+        for _ in self._poll_until(wait_deadline):
             try:
-                pre_att_status, pre_actual_tid = self._verify_serial_attachment(
+                status, tid = self._verify_serial_attachment(
                     adb_bin,
-                    serial=pre_entry.serial,
+                    serial=serial,
                     expected_transport_id=expected_tid,
                     deadline=wait_deadline,
                     sdk_root=primary_sdk_root,
                 )
-            except _DeadlineExpired:
-                break
-            if pre_att_status == "rebound":
-                return _serial_rebound_result(None, actual_transport_id=pre_actual_tid)
-            if pre_att_status != "matched":
-                rem_sleep = wait_deadline - time.monotonic()
-                if rem_sleep <= 0.0:
-                    break
-                time.sleep(min(self._poll_interval, rem_sleep))
-                continue
-
-            try:
-                current_avd = self._query_emulator_avd_name(
+                if status == "rebound":
+                    return _serial_rebound_result(None, actual_transport_id=tid)
+                if status != "matched":
+                    continue
+                current = self._query_emulator_avd_name(
                     adb_bin,
-                    pre_entry.serial,
+                    serial,
                     timeout=self._command_timeout,
                     deadline=wait_deadline,
                     sdk_root=primary_sdk_root,
                 )
-            except _DeadlineExpired:
-                break
-            if current_avd != clean_name:
-                if current_avd is not None:
-                    return _serial_rebound_result(current_avd)
-                rem_sleep = wait_deadline - time.monotonic()
-                if rem_sleep <= 0.0:
-                    break
-                time.sleep(min(self._poll_interval, rem_sleep))
-                continue
-
-            try:
-                booted = self._is_boot_completed(
-                    adb_bin,
-                    pre_entry.serial,
-                    timeout=self._command_timeout,
-                    deadline=wait_deadline,
-                    sdk_root=primary_sdk_root,
+                if current is None:
+                    continue
+                if current != clean_name:
+                    return _serial_rebound_result(current)
+                confirmation = self._confirm_boot(
+                    adb_bin, serial, expected_tid, wait_deadline, primary_sdk_root
                 )
             except _DeadlineExpired:
                 break
-            if booted:
-                try:
-                    confirmed_avd = self._query_emulator_avd_name(
-                        adb_bin,
-                        pre_entry.serial,
-                        timeout=self._command_timeout,
-                        deadline=wait_deadline,
-                        sdk_root=primary_sdk_root,
-                    )
-                    post_att_status, post_actual_tid = self._verify_serial_attachment(
-                        adb_bin,
-                        serial=pre_entry.serial,
-                        expected_transport_id=expected_tid,
-                        deadline=wait_deadline,
-                        sdk_root=primary_sdk_root,
-                    )
-                except _DeadlineExpired:
-                    break
-                if post_att_status == "rebound":
-                    return _serial_rebound_result(
-                        confirmed_avd, actual_transport_id=post_actual_tid
-                    )
-                if confirmed_avd is not None and confirmed_avd != clean_name:
-                    return _serial_rebound_result(confirmed_avd)
-                if confirmed_avd == clean_name and post_att_status == "matched":
-                    data: dict[str, Any] = {
-                        "device_id": clean_name,
-                        "serial": pre_entry.serial,
-                        "already_booted": True,
-                        "prior_state": "running",
-                        "lifecycle_transition": "already_running",
-                        "partial_boot": False,
-                        "did_transition": False,
-                    }
-                    if redundant_cleaned is not None:
-                        data["redundant_spawn_cleaned"] = redundant_cleaned
-                    return action.result(
-                        f"Android AVD {clean_name!r} ({pre_entry.serial}) is already running",
-                        ok=True,
-                        **data,
-                    )
-            rem_sleep = wait_deadline - time.monotonic()
-            if rem_sleep <= 0.0:
+            if confirmation is None:
+                continue
+            confirmed, status, tid = confirmation
+            if status == "rebound":
+                return _serial_rebound_result(confirmed, actual_transport_id=tid)
+            if confirmed is not None and confirmed != clean_name:
+                return _serial_rebound_result(confirmed)
+            if confirmed == clean_name and status == "matched":
+                booted = True
                 break
-            time.sleep(min(self._poll_interval, rem_sleep))
 
-        timeout_data: dict[str, Any] = {
-            "device_id": clean_name,
-            "serial": pre_entry.serial,
-            "prior_state": "running",
-            "lifecycle_transition": "already_running",
-            "partial_boot": False,
-            "did_transition": False,
-            "timed_out": True,
-        }
-        if redundant_cleaned is not None:
-            timeout_data["redundant_spawn_cleaned"] = redundant_cleaned
-        return action.result(
-            f"Pre-existing Android AVD {clean_name!r} ({pre_entry.serial}) did not "
-            f"reach sys.boot_completed=1 within {self._boot_timeout:g}s",
-            ok=False,
-            **timeout_data,
+        data: dict[str, Any] = {"device_id": clean_name, "serial": serial}
+        if booted:
+            data["already_booted"] = True
+            detail = f"Android AVD {clean_name!r} ({serial}) is already running"
+        else:
+            detail = (
+                f"Pre-existing Android AVD {clean_name!r} ({serial}) did not "
+                f"reach sys.boot_completed=1 within {self._boot_timeout:g}s"
+            )
+        data.update(
+            prior_state="running",
+            lifecycle_transition="already_running",
+            partial_boot=False,
+            did_transition=False,
         )
+        if not booted:
+            data["timed_out"] = True
+        if redundant_cleaned is not None:
+            data["redundant_spawn_cleaned"] = redundant_cleaned
+        return action.result(detail, ok=booted, **data)
 
     def boot_device(
         self,
@@ -4532,19 +4492,25 @@ class AndroidDriver:
                 u.serial: u.properties.get("transport_id") for u in unresolved
             }
 
-            existing_matches = by_avd.get(clean_name, [])
-            if existing_matches:
+            def attached(
+                matches: list[_AdbDevice], deadline: float, *, reaped: bool | None = None
+            ) -> DriverActionResult:
                 return _finalize_boot_result(
                     self._handle_preexisting_boot_matches(
                         adb_bin,
                         boot_op_id=boot_op_id,
                         clean_name=clean_name,
-                        matches=existing_matches,
-                        wait_deadline=time.monotonic() + self._boot_timeout,
+                        matches=matches,
+                        wait_deadline=deadline,
                         action=action,
                         primary_sdk_root=primary_sdk_root,
+                        redundant_cleaned=reaped,
                     )
                 )
+
+            existing_matches = by_avd.get(clean_name, [])
+            if existing_matches:
+                return attached(existing_matches, time.monotonic() + self._boot_timeout)
 
             # 2. Verify AVD exists before launching.
             avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
@@ -4650,7 +4616,7 @@ class AndroidDriver:
             failure_reason: str | None = None
             timed_out = False
 
-            while True:
+            for _ in self._poll_until(boot_deadline):
                 rc = spawned_proc.poll()
                 if rc is not None:
                     # If pre-existing unresolved emulator serials existed before spawn, check
@@ -4668,18 +4634,7 @@ class AndroidDriver:
                         )
                         if pre_post_matches:
                             spawned_proc = None
-                            return _finalize_boot_result(
-                                self._handle_preexisting_boot_matches(
-                                    adb_bin,
-                                    boot_op_id=boot_op_id,
-                                    clean_name=clean_name,
-                                    matches=pre_post_matches,
-                                    wait_deadline=boot_deadline,
-                                    action=action,
-                                    primary_sdk_root=primary_sdk_root,
-                                    redundant_cleaned=True,
-                                )
-                            )
+                            return attached(pre_post_matches, boot_deadline, reaped=True)
                         if recheck_timed_out:
                             timed_out = True
                     failure_reason = (
@@ -4688,70 +4643,17 @@ class AndroidDriver:
                     )
                     break
 
-                rem = boot_deadline - time.monotonic()
-                if rem <= 0.0:
-                    timed_out = True
-                    failure_reason = (
-                        f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                        f"within {self._boot_timeout:g}s"
-                    )
+                if boot_deadline - time.monotonic() <= 0.0:
                     break
-
                 try:
-                    live_by_avd, live_unresolved = self._resolve_avd_serial_map(
-                        adb_bin,
-                        timeout=self._command_timeout,
-                        deadline=boot_deadline,
-                        sdk_root=primary_sdk_root,
+                    inventory = self._boot_inventory(
+                        adb_bin, clean_name, preexisting_unresolved, boot_deadline, primary_sdk_root
                     )
                 except _DeadlineExpired:
-                    timed_out = True
-                    failure_reason = (
-                        f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                        f"within {self._boot_timeout:g}s"
-                    )
                     break
-                except FabricError:
-                    # A transient ADB inventory failure is NOT evidence that pre-spawn
-                    # attachments disconnected: skip pruning and retry within boot_deadline.
-                    rem_sleep = boot_deadline - time.monotonic()
-                    if rem_sleep <= 0.0:
-                        timed_out = True
-                        failure_reason = (
-                            f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                            f"within {self._boot_timeout:g}s"
-                        )
-                        break
-                    time.sleep(min(self._poll_interval, rem_sleep))
+                if inventory is None:
                     continue
-
-                _prune_preexisting_unresolved(
-                    preexisting_unresolved,
-                    clean_name=clean_name,
-                    live_by_avd=live_by_avd,
-                    live_unresolved=live_unresolved,
-                )
-
-                live_matches = live_by_avd.get(clean_name, [])
-                try:
-                    pre_matches, confirm_retryable = self._confirm_preexisting_attachments(
-                        adb_bin,
-                        [
-                            m
-                            for m in live_matches
-                            if _is_preexisting_unresolved_match(m, preexisting_unresolved)
-                        ],
-                        preexisting_unresolved,
-                        deadline=boot_deadline,
-                        sdk_root=primary_sdk_root,
-                    )
-                except _DeadlineExpired:
-                    timed_out = True
-                    failure_reason = (
-                        f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                        f"within {self._boot_timeout:g}s"
-                    )
-                    break
+                live_matches, pre_matches, _ = inventory
                 if pre_matches:
                     # The same pre-spawn unresolved emulator attachment just resolved to
                     # clean_name: terminate our redundant duplicate spawn without claiming
@@ -4805,29 +4707,7 @@ class AndroidDriver:
                         redundant_spawn_cleaned=True,
                         cleanup_succeeded=True,
                     )
-                    return _finalize_boot_result(
-                        self._handle_preexisting_boot_matches(
-                            adb_bin,
-                            boot_op_id=boot_op_id,
-                            clean_name=clean_name,
-                            matches=pre_matches,
-                            wait_deadline=boot_deadline,
-                            action=action,
-                            primary_sdk_root=primary_sdk_root,
-                            redundant_cleaned=True,
-                        )
-                    )
-                if confirm_retryable:
-                    rem_sleep = boot_deadline - time.monotonic()
-                    if rem_sleep <= 0.0:
-                        timed_out = True
-                        failure_reason = (
-                            f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                            f"within {self._boot_timeout:g}s"
-                        )
-                        break
-                    time.sleep(min(self._poll_interval, rem_sleep))
-                    continue
+                    return attached(pre_matches, boot_deadline, reaped=True)
 
                 new_matches = [
                     m
@@ -4842,102 +4722,72 @@ class AndroidDriver:
                     )
                     break
 
-                if len(new_matches) == 1:
-                    live_entry = new_matches[0]
-                    matched_serial = live_entry.serial
-                    matched_tid = live_entry.properties.get("transport_id")
-                    self._update_boot_transition(boot_op_id, serial=matched_serial)
-                    if live_entry.adb_state == "device":
-                        try:
-                            boot_done = self._is_boot_completed(
-                                adb_bin,
-                                matched_serial,
-                                timeout=self._command_timeout,
-                                deadline=boot_deadline,
-                                sdk_root=primary_sdk_root,
-                            )
-                        except _DeadlineExpired:
-                            timed_out = True
-                            failure_reason = (
-                                f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                                f"within {self._boot_timeout:g}s"
-                            )
-                            break
-                        if boot_done:
-                            try:
-                                confirmed_avd = self._query_emulator_avd_name(
-                                    adb_bin,
-                                    matched_serial,
-                                    timeout=self._command_timeout,
-                                    deadline=boot_deadline,
-                                    sdk_root=primary_sdk_root,
-                                )
-                                att_status, _att_tid = self._verify_serial_attachment(
-                                    adb_bin,
-                                    serial=matched_serial,
-                                    expected_transport_id=matched_tid,
-                                    deadline=boot_deadline,
-                                    sdk_root=primary_sdk_root,
-                                )
-                            except _DeadlineExpired:
-                                timed_out = True
-                                failure_reason = (
-                                    f"Android AVD {clean_name!r} did not reach "
-                                    f"sys.boot_completed=1 within {self._boot_timeout:g}s"
-                                )
-                                break
-                            if (
-                                confirmed_avd == clean_name
-                                and att_status == "matched"
-                                and spawned_proc.poll() is None
-                            ):
-                                self._update_boot_transition(
-                                    boot_op_id,
-                                    prior_state="stopped",
-                                    did_transition=True,
-                                    partial_boot=False,
-                                    serial=matched_serial,
-                                    cleanup_attempted=False,
-                                    cleanup_succeeded=None,
-                                )
-                                boot_data: dict[str, Any] = {
-                                    "device_id": clean_name,
-                                    "serial": matched_serial,
-                                    "already_booted": False,
-                                    "prior_state": "stopped",
-                                    "lifecycle_transition": "started",
-                                    "partial_boot": False,
-                                    "did_transition": True,
-                                    "gpu_mode": effective_gpu_mode,
-                                    "quick_boot": quick_boot,
-                                    "pid": spawned_proc.pid,
-                                    "log_path": str(log_path),
-                                }
-                                if boot_sdk_root is not None:
-                                    boot_data["sdk_root"] = str(boot_sdk_root)
-                                detail_msg = f"Booted Android AVD {clean_name!r} ({matched_serial})"
-                                return _finalize_boot_result(
-                                    action.result(
-                                        detail_msg,
-                                        ok=True,
-                                        **boot_data,
-                                    )
-                                )
-
-                rem_sleep = boot_deadline - time.monotonic()
-                if rem_sleep <= 0.0:
-                    timed_out = True
-                    failure_reason = (
-                        f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
-                        f"within {self._boot_timeout:g}s"
+                if not new_matches:
+                    continue
+                live_entry = new_matches[0]
+                matched_serial = live_entry.serial
+                matched_tid = live_entry.properties.get("transport_id")
+                self._update_boot_transition(boot_op_id, serial=matched_serial)
+                if live_entry.adb_state != "device":
+                    continue
+                try:
+                    confirmation = self._confirm_boot(
+                        adb_bin, matched_serial, matched_tid, boot_deadline, primary_sdk_root
                     )
+                except _DeadlineExpired:
                     break
-                time.sleep(min(self._poll_interval, rem_sleep))
+                if confirmation is None:
+                    continue
+                confirmed_avd, att_status, _ = confirmation
+                if (
+                    confirmed_avd != clean_name
+                    or att_status != "matched"
+                    or spawned_proc.poll() is not None
+                ):
+                    continue
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state="stopped",
+                    did_transition=True,
+                    partial_boot=False,
+                    serial=matched_serial,
+                    cleanup_attempted=False,
+                    cleanup_succeeded=None,
+                )
+                boot_data: dict[str, Any] = {
+                    "device_id": clean_name,
+                    "serial": matched_serial,
+                    "already_booted": False,
+                    "prior_state": "stopped",
+                    "lifecycle_transition": "started",
+                    "partial_boot": False,
+                    "did_transition": True,
+                    "gpu_mode": effective_gpu_mode,
+                    "quick_boot": quick_boot,
+                    "pid": spawned_proc.pid,
+                    "log_path": str(log_path),
+                }
+                if boot_sdk_root is not None:
+                    boot_data["sdk_root"] = str(boot_sdk_root)
+                detail_msg = f"Booted Android AVD {clean_name!r} ({matched_serial})"
+                return _finalize_boot_result(
+                    action.result(
+                        detail_msg,
+                        ok=True,
+                        **boot_data,
+                    )
+                )
 
+            if failure_reason is None:
+                timed_out = True
+                failure_reason = (
+                    f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
+                    f"within {self._boot_timeout:g}s"
+                )
             cleanup_ok = _cleanup_spawned()
             return _finalize_boot_result(
                 action.result(
-                    sanitize_detail(failure_reason or f"Failed to boot AVD {clean_name!r}"),
+                    sanitize_detail(failure_reason),
                     ok=False,
                     device_id=clean_name,
                     serial=matched_serial,
@@ -5150,7 +5000,7 @@ class AndroidDriver:
             # Confirm disappearance from `adb devices -l` within stop_timeout.
             stopped_tid = entry.properties.get("transport_id")
             stop_deadline = time.monotonic() + self._stop_timeout
-            while True:
+            for _ in self._poll_until(stop_deadline):
                 try:
                     attached = self._list_adb_devices(
                         adb_bin,
@@ -5179,10 +5029,6 @@ class AndroidDriver:
                         lifecycle_transition="stopped",
                         prior_state=prior_state,
                     )
-                rem_sleep = stop_deadline - time.monotonic()
-                if rem_sleep <= 0.0:
-                    break
-                time.sleep(min(self._poll_interval, rem_sleep))
 
             return action.result(
                 f"Android AVD {clean_name!r} ({serial}) did not disappear from adb devices "
