@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from enum import StrEnum
-from typing import Any
+from functools import partial
+from typing import Any, Self
 
 from simbox.core.validate import (
     has_control_chars,
@@ -31,6 +32,7 @@ MAX_POSIX_MODE = 0o177777
 _FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
 _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
@@ -171,26 +173,36 @@ def is_apple_hardware_provenance(provenance: HardwareProvenance) -> bool:
     return provenance in _APPLE_HARDWARE_PROVENANCES
 
 
-def validate_fabric_slug(value: object, field_name: str) -> str:
-    """Validate a fabric identifier slug against option injection, traversal, and control chars."""
+def _reject_unsafe_name(
+    value: object, field_name: str, banned: tuple[str, ...], reason: str, max_len: int
+) -> str:
+    """Raise the most specific reason a name is unsafe; return it when only its pattern is wrong."""
     if not isinstance(value, str):
         raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
     if not value:
         raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if has_control_chars(value) or has_surrogates(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value.startswith("-"):
         raise FabricError(f"{field_name} must not start with '-'")
-    if ".." in value or "/" in value or "\\" in value:
-        raise FabricError(f"{field_name} must not contain path traversal or path separators")
-    if len(value) > MAX_SLUG_LENGTH:
-        raise FabricError(f"{field_name} exceeds maximum length of {MAX_SLUG_LENGTH} characters")
-    if not _FABRIC_SLUG_RE.match(value):
-        raise FabricError(
-            f"Invalid {field_name} {value!r}: must start with ASCII alphanumeric "
-            f"and contain only ASCII letters, digits, '.', '_', '-'"
-        )
+    if any(part in value for part in banned):
+        raise FabricError(f"{field_name} must not contain {reason}")
+    if len(value) > max_len:
+        raise FabricError(f"{field_name} exceeds maximum length of {max_len} characters")
     return value
+
+
+def validate_fabric_slug(value: object, field_name: str) -> str:
+    """Validate a fabric identifier slug against option injection, traversal, and control chars."""
+    if isinstance(value, str) and _FABRIC_SLUG_RE.match(value) and ".." not in value:
+        return value
+    text = _reject_unsafe_name(
+        value, field_name, ("..", "/", "\\"), "path traversal or path separators", MAX_SLUG_LENGTH
+    )
+    raise FabricError(
+        f"Invalid {field_name} {text!r}: must start with ASCII alphanumeric "
+        f"and contain only ASCII letters, digits, '.', '_', '-'"
+    )
 
 
 def is_uuid_identifier(value: str) -> bool:
@@ -245,16 +257,6 @@ def canonical_simlock_resource_key(resource: str) -> str:
     return resource
 
 
-def _has_disallowed_multiline_control_chars(value: str) -> bool:
-    for ch in value:
-        code = ord(ch)
-        if code in (0x09, 0x0A, 0x0D):
-            continue
-        if code < 0x20 or code == 0x7F:
-            return True
-    return False
-
-
 def _validate_str(
     value: object,
     field_name: str,
@@ -270,32 +272,13 @@ def _validate_str(
     if "\x00" in value or has_surrogates(value):
         raise FabricError(f"{field_name} must not contain NUL or surrogate characters")
     if allow_newlines:
-        if _has_disallowed_multiline_control_chars(value):
+        if _MULTILINE_CONTROL_RE.search(value):
             raise FabricError(f"{field_name} contains disallowed control characters")
     elif has_control_chars(value):
         raise FabricError(f"{field_name} must not contain control characters")
     if len(value) > max_len:
         raise FabricError(f"{field_name} exceeds maximum length of {max_len} characters")
     return value
-
-
-def _validate_optional_str(
-    value: object,
-    field_name: str,
-    *,
-    allow_empty: bool = False,
-    allow_newlines: bool = False,
-    max_len: int = 256,
-) -> str | None:
-    if value is None:
-        return None
-    return _validate_str(
-        value,
-        field_name,
-        allow_empty=allow_empty,
-        allow_newlines=allow_newlines,
-        max_len=max_len,
-    )
 
 
 _BUNDLE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
@@ -305,13 +288,7 @@ def validate_bundle_identifier(value: object, field_name: str = "bundle_id") -> 
     """Validate an Apple/mobile bundle identifier (2..255 ASCII chars, matching driver checks)."""
     if not isinstance(value, str):
         raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if (
-        not value
-        or ".." in value
-        or has_control_chars(value)
-        or has_surrogates(value)
-        or not _BUNDLE_IDENTIFIER_RE.match(value)
-    ):
+    if ".." in value or not _BUNDLE_IDENTIFIER_RE.match(value):
         raise FabricError(f"Invalid {field_name} {value!r}")
     return value
 
@@ -334,21 +311,17 @@ def _validate_safe_token(
 
 
 def _validate_label(value: object, field_name: str) -> str:
-    if not isinstance(value, str):
-        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not value:
-        raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
-    if value.startswith("-"):
-        raise FabricError(f"{field_name} must not start with '-'")
-    if ".." in value or "//" in value or "\\" in value:
-        raise FabricError(f"{field_name} must not contain path traversal")
-    if len(value) > MAX_LABEL_LENGTH:
-        raise FabricError(f"{field_name} exceeds maximum length of {MAX_LABEL_LENGTH} characters")
-    if not _FABRIC_LABEL_RE.match(value):
-        raise FabricError(f"Invalid {field_name} {value!r}")
-    return value
+    if (
+        isinstance(value, str)
+        and _FABRIC_LABEL_RE.match(value)
+        and ".." not in value
+        and "//" not in value
+    ):
+        return value
+    text = _reject_unsafe_name(
+        value, field_name, ("..", "//", "\\"), "path traversal", MAX_LABEL_LENGTH
+    )
+    raise FabricError(f"Invalid {field_name} {text!r}")
 
 
 def _validate_ssh_host(value: object, field_name: str) -> str:
@@ -386,24 +359,6 @@ def _validate_bool(value: object, field_name: str) -> bool:
     if not isinstance(value, bool):
         raise FabricError(f"{field_name} must be a bool, got {type(value).__name__}")
     return value
-
-
-def _validate_int(
-    value: object,
-    field_name: str,
-    *,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise FabricError(f"{field_name} must be an integer, got {type(value).__name__}")
-    return validate_int_range(
-        value,
-        label=field_name,
-        minimum=minimum,
-        maximum=maximum,
-        error_cls=FabricError,
-    )
 
 
 def _validate_float(
@@ -446,12 +401,6 @@ def _parse_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str) -
         raise FabricError(f"Invalid {field_name} {value!r}; expected one of: {allowed}") from exc
 
 
-def _parse_optional_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str) -> E | None:
-    if value is None:
-        return None
-    return _parse_enum(enum_cls, value, field_name)
-
-
 def _require_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str) -> E:
     if not isinstance(value, enum_cls):
         raise FabricError(f"{field_name} must be a {enum_cls.__name__}, got {type(value).__name__}")
@@ -462,12 +411,6 @@ def _require_mapping(data: object, model_name: str) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise FabricError(f"{model_name} data must be a mapping, got {type(data).__name__}")
     return data
-
-
-def _require_field(data: Mapping[str, Any], key: str, model_name: str) -> Any:
-    if key not in data:
-        raise FabricError(f"Missing required field {key!r} in {model_name}")
-    return data[key]
 
 
 def _require_tuple(value: object, field_name: str) -> tuple[Any, ...]:
@@ -482,89 +425,10 @@ def _require_sequence_items(value: object, field_name: str) -> tuple[Any, ...]:
     raise FabricError(f"{field_name} must be a list or tuple, got {type(value).__name__}")
 
 
-def _parse_validated_tuple[T](
-    value: object,
-    field_name: str,
-    item_parser: Callable[[object, str], T],
-) -> tuple[T, ...]:
-    raw_items = _require_sequence_items(value, field_name)
-    return tuple(item_parser(item, f"{field_name}[{idx}]") for idx, item in enumerate(raw_items))
-
-
-def _parse_model[M](
-    value: object,
-    field_name: str,
-    model_cls: type[M],
-    from_dict_fn: Callable[[Mapping[str, Any]], M],
-) -> M:
-    if isinstance(value, model_cls):
-        return value
-    return from_dict_fn(_require_mapping(value, field_name))
-
-
-def _validate_env_tuple(value: object, field_name: str) -> tuple[tuple[str, str], ...]:
-    raw_items = _require_tuple(value, field_name)
-    seen: set[str] = set()
-    for idx, pair in enumerate(raw_items):
-        if not isinstance(pair, tuple) or len(pair) != 2:
-            raise FabricError(f"{field_name}[{idx}] must be a (key, value) 2-tuple")
-        k, v = pair
-        key = _validate_str(k, f"{field_name}[{idx}][0]", allow_empty=False, max_len=256)
-        if "=" in key:
-            raise FabricError(f"{field_name}[{idx}][0] must not contain '='")
-        if key in seen:
-            raise FabricError(f"Duplicate environment key {key!r} in {field_name}")
-        seen.add(key)
-        _validate_str(
-            v,
-            f"{field_name}[{idx}][1]",
-            allow_empty=True,
-            allow_newlines=True,
-            max_len=MAX_DETAIL_LENGTH,
-        )
-    return raw_items
-
-
-def _parse_env_pairs(value: object, field_name: str) -> tuple[tuple[str, str], ...]:
-    if isinstance(value, Mapping):
-        pairs: list[tuple[str, str]] = []
-        for idx, (k, v) in enumerate(value.items()):
-            key = _validate_str(k, f"{field_name}[{idx}].key", allow_empty=False, max_len=256)
-            val = _validate_str(
-                v,
-                f"{field_name}[{idx}].value",
-                allow_empty=True,
-                allow_newlines=True,
-                max_len=MAX_DETAIL_LENGTH,
-            )
-            pairs.append((key, val))
-        return tuple(pairs)
-    raw_items = _require_sequence_items(value, field_name)
-    pairs = []
-    for idx, item in enumerate(raw_items):
-        pair_items = _require_sequence_items(item, f"{field_name}[{idx}]")
-        if len(pair_items) != 2:
-            raise FabricError(f"{field_name}[{idx}] must have exactly 2 elements")
-        key = _validate_str(
-            pair_items[0], f"{field_name}[{idx}][0]", allow_empty=False, max_len=256
-        )
-        val = _validate_str(
-            pair_items[1],
-            f"{field_name}[{idx}][1]",
-            allow_empty=True,
-            allow_newlines=True,
-            max_len=MAX_DETAIL_LENGTH,
-        )
-        pairs.append((key, val))
-    return tuple(pairs)
-
-
 def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any:
     if _depth > MAX_JSON_DEPTH:
         raise FabricError(f"{field_name} exceeds maximum nesting depth of {MAX_JSON_DEPTH}")
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
+    if value is None or isinstance(value, int):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -591,113 +455,288 @@ def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any
     raise FabricError(f"{field_name} contains unsupported JSON value type {type(value).__name__}")
 
 
-def _validate_unique_names(names: tuple[str, ...], field_name: str) -> None:
-    seen: set[str] = set()
-    for name in names:
-        if name in seen:
-            raise FabricError(f"Duplicate name {name!r} in {field_name}")
-        seen.add(name)
+@dataclass(frozen=True)
+class _Rule:
+    """How one model field is checked, read from JSON and written to JSON."""
+
+    check: Callable[[Any, str], object]
+    # Only for JSON values whose type differs from the field's; ``check`` still runs afterwards.
+    parse: Callable[[Any, str], Any] | None = None
+    dump: Callable[[Any], Any] | None = None
+
+
+type _FieldRule = dict[str, _Rule]
+
+
+def _rule(
+    check: Callable[[Any, str], object],
+    parse: Callable[[Any, str], Any] | None = None,
+    dump: Callable[[Any], Any] | None = None,
+) -> _FieldRule:
+    return {"rule": _Rule(check, parse, dump)}
+
+
+_MODEL_RULES: dict[type[_Model], tuple[tuple[str, str, _Rule, bool], ...]] = {}
+
+
+def _model_rules(model: type[_Model]) -> tuple[tuple[str, str, _Rule, bool], ...]:
+    """Return ``(name, error label, rule, required)`` for each field of ``model``."""
+    rules = _MODEL_RULES.get(model)
+    if rules is None:
+        rules = _MODEL_RULES[model] = tuple(
+            (
+                f.name,
+                f"{model.__name__}.{f.name}",
+                f.metadata["rule"],
+                f.default is MISSING and f.default_factory is MISSING,
+            )
+            for f in fields(model)
+        )
+    return rules
 
 
 @dataclass(frozen=True)
-class DeviceSpec:
-    """Declarative specification for a target simulator, VM, or physical device."""
-
-    name: str
-    platform: str
-    preset: str
-    runtime: str | None = None
-    backend: BackendKind | None = None
-    paired_with: str | None = None
-    env: tuple[tuple[str, str], ...] = ()
-    permissions: tuple[str, ...] = ()
-    locale: str | None = None
-    appearance: str | None = None
-    postures: tuple[str, ...] = ()
+class _Model:
+    """Immutable record whose fields each carry their own ``_Rule``."""
 
     def __post_init__(self) -> None:
-        validate_fabric_slug(self.name, "DeviceSpec.name")
-        validate_fabric_slug(self.platform, "DeviceSpec.platform")
-        if self.backend is not None:
-            _require_enum(BackendKind, self.backend, "DeviceSpec.backend")
-        _validate_safe_token(self.preset, "DeviceSpec.preset", max_len=128)
-        if self.runtime is not None:
-            _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
-        if self.paired_with is not None:
-            validate_fabric_slug(self.paired_with, "DeviceSpec.paired_with")
-            if self.paired_with == self.name:
-                raise FabricError(f"DeviceSpec.paired_with cannot reference itself ({self.name!r})")
-        _validate_env_tuple(self.env, "DeviceSpec.env")
-        for idx, perm in enumerate(_require_tuple(self.permissions, "DeviceSpec.permissions")):
-            validate_fabric_slug(perm, f"DeviceSpec.permissions[{idx}]")
-        if self.locale is not None:
-            validate_fabric_slug(self.locale, "DeviceSpec.locale")
-        if self.appearance is not None:
-            validate_fabric_slug(self.appearance, "DeviceSpec.appearance")
-        for idx, posture in enumerate(_require_tuple(self.postures, "DeviceSpec.postures")):
-            validate_fabric_slug(posture, f"DeviceSpec.postures[{idx}]")
+        for name, label, rule, _ in _model_rules(type(self)):
+            rule.check(getattr(self, name), label)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "name": self.name,
-            "platform": self.platform,
-            "preset": self.preset,
-            "runtime": self.runtime,
-            "backend": self.backend.value if self.backend is not None else None,
-            "paired_with": self.paired_with,
-            "env": dict(self.env),
-            "permissions": list(self.permissions),
-            "locale": self.locale,
-            "appearance": self.appearance,
-            "postures": list(self.postures),
+            name: getattr(self, name) if rule.dump is None else rule.dump(getattr(self, name))
+            for name, _, rule, _ in _model_rules(type(self))
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> DeviceSpec:
-        mapping = _require_mapping(data, "DeviceSpec")
-        raw_env = mapping.get("env", ())
-        backend = _parse_optional_enum(BackendKind, mapping.get("backend"), "DeviceSpec.backend")
-        return cls(
-            name=validate_fabric_slug(
-                _require_field(mapping, "name", "DeviceSpec"), "DeviceSpec.name"
-            ),
-            platform=validate_fabric_slug(
-                _require_field(mapping, "platform", "DeviceSpec"), "DeviceSpec.platform"
-            ),
-            preset=_validate_safe_token(
-                _require_field(mapping, "preset", "DeviceSpec"),
-                "DeviceSpec.preset",
-                max_len=128,
-            ),
-            runtime=(
-                None
-                if mapping.get("runtime") is None
-                else _validate_safe_token(mapping.get("runtime"), "DeviceSpec.runtime")
-            ),
-            backend=backend,
-            paired_with=(
-                None
-                if mapping.get("paired_with") is None
-                else validate_fabric_slug(mapping.get("paired_with"), "DeviceSpec.paired_with")
-            ),
-            env=_parse_env_pairs(raw_env, "DeviceSpec.env"),
-            permissions=_parse_validated_tuple(
-                mapping.get("permissions", ()), "DeviceSpec.permissions", validate_fabric_slug
-            ),
-            locale=(
-                None
-                if mapping.get("locale") is None
-                else validate_fabric_slug(mapping.get("locale"), "DeviceSpec.locale")
-            ),
-            appearance=(
-                None
-                if mapping.get("appearance") is None
-                else validate_fabric_slug(mapping.get("appearance"), "DeviceSpec.appearance")
-            ),
-            postures=_parse_validated_tuple(
-                mapping.get("postures", ()), "DeviceSpec.postures", validate_fabric_slug
-            ),
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        mapping = _require_mapping(data, cls.__name__)
+        values: dict[str, Any] = {}
+        for name, label, rule, required in _model_rules(cls):
+            if name in mapping:
+                value = mapping[name]
+                values[name] = value if rule.parse is None else rule.parse(value, label)
+            elif required:
+                raise FabricError(f"Missing required field {name!r} in {cls.__name__}")
+        return cls(**values)
+
+
+def _optional(inner: _FieldRule) -> _FieldRule:
+    rule = inner["rule"]
+    parse, dump = rule.parse, rule.dump
+    return _rule(
+        lambda v, label: None if v is None else rule.check(v, label),
+        parse and (lambda v, label: None if v is None else parse(v, label)),
+        dump and (lambda v: None if v is None else dump(v)),
+    )
+
+
+def _tuple_of(inner: _FieldRule) -> _FieldRule:
+    rule = inner["rule"]
+    parse, dump = rule.parse, rule.dump
+
+    def check(value: object, label: str) -> None:
+        for idx, item in enumerate(_require_tuple(value, label)):
+            rule.check(item, f"{label}[{idx}]")
+
+    def read(value: object, label: str) -> tuple[Any, ...]:
+        items = _require_sequence_items(value, label)
+        if parse is None:
+            return items
+        return tuple(parse(item, f"{label}[{idx}]") for idx, item in enumerate(items))
+
+    return _rule(check, read, list if dump is None else lambda v: [dump(item) for item in v])
+
+
+def _pairs(
+    key: _FieldRule,
+    value: _FieldRule,
+    shape: str,
+    dump: Callable[[Any], Any],
+    duplicate: Callable[[Any, str], str] | None = None,
+) -> _FieldRule:
+    """Rule for pairs, written in JSON as a mapping or as a list of two-element lists."""
+    key_rule, value_rule = key["rule"], value["rule"]
+    read_key, read_value = key_rule.parse or key_rule.check, value_rule.parse or value_rule.check
+
+    def check(pairs: object, label: str) -> None:
+        seen: set[Any] = set()
+        for idx, pair in enumerate(_require_tuple(pairs, label)):
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise FabricError(f"{label}[{idx}] must be a {shape}")
+            key_rule.check(pair[0], f"{label}[{idx}][0]")
+            value_rule.check(pair[1], f"{label}[{idx}][1]")
+            if duplicate is not None and pair[0] in seen:
+                raise FabricError(duplicate(pair[0], label))
+            seen.add(pair[0])
+
+    def parse(raw: object, label: str) -> tuple[tuple[Any, Any], ...]:
+        if isinstance(raw, Mapping):
+            return tuple(
+                (read_key(k, f"{label}[{idx}].key"), read_value(v, f"{label}[{idx}].value"))
+                for idx, (k, v) in enumerate(raw.items())
+            )
+        pairs = []
+        for idx, item in enumerate(_require_sequence_items(raw, label)):
+            pair = _require_sequence_items(item, f"{label}[{idx}]")
+            if len(pair) != 2:
+                raise FabricError(f"{label}[{idx}] must have exactly 2 elements")
+            pairs.append(
+                (read_key(pair[0], f"{label}[{idx}][0]"), read_value(pair[1], f"{label}[{idx}][1]"))
+            )
+        return tuple(pairs)
+
+    return _rule(check, parse, dump)
+
+
+def _text(max_len: int, *, allow_empty: bool = False, allow_newlines: bool = False) -> _FieldRule:
+    return _rule(
+        partial(
+            _validate_str, max_len=max_len, allow_empty=allow_empty, allow_newlines=allow_newlines
         )
+    )
+
+
+def _integer(minimum: int | None = None, maximum: int | None = None) -> _FieldRule:
+    return _rule(
+        lambda v, label: validate_int_range(
+            v, label=label, minimum=minimum, maximum=maximum, error_cls=FabricError
+        )
+    )
+
+
+def _number(check: Callable[[object, str], float]) -> _FieldRule:
+    return _rule(check, check, float)
+
+
+def _enum(enum_cls: type[StrEnum]) -> _FieldRule:
+    return _rule(
+        partial(_require_enum, enum_cls),
+        partial(_parse_enum, enum_cls),
+        lambda member: member.value,
+    )
+
+
+def _one_of(allowed: frozenset[str]) -> _FieldRule:
+    def check(value: object, label: str) -> None:
+        if not isinstance(value, str) or value not in allowed:
+            names = ", ".join(sorted(allowed))
+            raise FabricError(f"Invalid {label} {value!r}; expected one of: {names}")
+
+    return _rule(check)
+
+
+def _model(model: type[_Model]) -> _FieldRule:
+    article = "an" if model.__name__[0] in "AEIOU" else "a"
+
+    def check(value: object, label: str) -> None:
+        if not isinstance(value, model):
+            raise FabricError(
+                f"{label} must be {article} {model.__name__}, got {type(value).__name__}"
+            )
+
+    return _rule(
+        check,
+        lambda v, _: v if isinstance(v, model) else model.from_dict(v),
+        lambda v: v.to_dict(),
+    )
+
+
+def _models(model: type[_Model]) -> _FieldRule:
+    item = _model(model)["rule"]
+    return _tuple_of(
+        _rule(
+            item.check,
+            lambda v, label: (
+                v if isinstance(v, model) else model.from_dict(_require_mapping(v, label))
+            ),
+            item.dump,
+        )
+    )
+
+
+def _env_key(value: object, label: str) -> None:
+    if "=" in _validate_str(value, label):
+        raise FabricError(f"{label} must not contain '='")
+
+
+def _link_target(value: object, label: str) -> None:
+    if "\\" in _validate_str(value, label, max_len=MAX_PATH_LENGTH):
+        raise FabricError(f"{label} must not contain backslashes")
+
+
+def _require_dict(value: object, label: str) -> None:
+    if not isinstance(value, dict):
+        raise FabricError(f"{label} must be a dict, got {type(value).__name__}")
+
+
+def _parse_data(value: object, label: str) -> dict[Any, Any]:
+    if not isinstance(value, Mapping):
+        raise FabricError(f"{label} must be a mapping, got {type(value).__name__}")
+    return dict(value)
+
+
+_SLUG = _rule(validate_fabric_slug)
+_TOKEN = _rule(_validate_safe_token)
+_BOOL = _rule(_validate_bool)
+_SHA256 = _rule(_validate_sha256)
+_OPTIONAL_SLUG = _optional(_SLUG)
+_OPTIONAL_TOKEN = _optional(_TOKEN)
+_OPTIONAL_TEXT_128 = _optional(_text(128))
+_SLUGS = _tuple_of(_SLUG)
+_LABELS = _tuple_of(_rule(_validate_label))
+_WARNINGS = _tuple_of(_text(1024))
+_LONG_TEXT = _text(MAX_DETAIL_LENGTH, allow_empty=True, allow_newlines=True)
+_BACKEND = _enum(BackendKind)
+_BACKENDS = _tuple_of(_BACKEND)
+_STEP = _enum(StepKind)
+_STEPS = _tuple_of(_STEP)
+_POLICY_RULE = _enum(PolicyRule)
+_PROVENANCE = _enum(HardwareProvenance)
+_NON_NEGATIVE_INT = _integer(0)
+_POSITIVE_INT = _integer(1)
+_NON_NEGATIVE_NUMBER = _number(partial(_validate_float, minimum=0.0))
+_TIMESTAMP = _text(64, allow_empty=True)
+_ENV = _pairs(
+    _rule(_env_key, _validate_str),
+    _LONG_TEXT,
+    "(key, value) 2-tuple",
+    dict,
+    lambda key, label: f"Duplicate environment key {key!r} in {label}",
+)
+_STEP_RULES = _pairs(
+    _STEP,
+    _POLICY_RULE,
+    "(StepKind, PolicyRule) tuple",
+    lambda pairs: {step.value: rule.value for step, rule in pairs},
+    lambda step, label: f"Duplicate step rule for {step.value!r} in {label}",
+)
+_REJECTED_NODES = _pairs(
+    _SLUG, _text(512), "(node_id, reason) 2-tuple", lambda pairs: [list(pair) for pair in pairs]
+)
+
+
+@dataclass(frozen=True)
+class DeviceSpec(_Model):
+    """Declarative specification for a target simulator, VM, or physical device."""
+
+    name: str = field(metadata=_SLUG)
+    platform: str = field(metadata=_SLUG)
+    preset: str = field(metadata=_TOKEN)
+    runtime: str | None = field(default=None, metadata=_OPTIONAL_TOKEN)
+    backend: BackendKind | None = field(default=None, metadata=_optional(_BACKEND))
+    paired_with: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    env: tuple[tuple[str, str], ...] = field(default=(), metadata=_ENV)
+    permissions: tuple[str, ...] = field(default=(), metadata=_SLUGS)
+    locale: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    appearance: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    postures: tuple[str, ...] = field(default=(), metadata=_SLUGS)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.paired_with == self.name:
+            raise FabricError(f"DeviceSpec.paired_with cannot reference itself ({self.name!r})")
 
 
 DEFAULT_APPLE_HARDWARE_STEPS: tuple[StepKind, ...] = (
@@ -710,98 +749,17 @@ DEFAULT_APPLE_HARDWARE_STEPS: tuple[StepKind, ...] = (
 
 
 @dataclass(frozen=True)
-class PolicyConfig:
+class PolicyConfig(_Model):
     """Hardware-provenance and placement compliance policy."""
 
-    default_rule: PolicyRule = PolicyRule.ANY
-    require_apple_hardware_for: tuple[StepKind, ...] = DEFAULT_APPLE_HARDWARE_STEPS
-    step_rules: tuple[tuple[StepKind, PolicyRule], ...] = ()
-    allow_linux_emulation: bool = True
-    allow_linux_kvm: bool = True
-    require_provenance_audit: bool = True
-
-    def __post_init__(self) -> None:
-        _require_enum(PolicyRule, self.default_rule, "PolicyConfig.default_rule")
-        for idx, step in enumerate(
-            _require_tuple(
-                self.require_apple_hardware_for, "PolicyConfig.require_apple_hardware_for"
-            )
-        ):
-            _require_enum(StepKind, step, f"PolicyConfig.require_apple_hardware_for[{idx}]")
-        seen_steps: set[StepKind] = set()
-        for idx, entry in enumerate(_require_tuple(self.step_rules, "PolicyConfig.step_rules")):
-            if not isinstance(entry, tuple) or len(entry) != 2:
-                raise FabricError(
-                    f"PolicyConfig.step_rules[{idx}] must be a (StepKind, PolicyRule) tuple"
-                )
-            step, rule = entry
-            _require_enum(StepKind, step, f"PolicyConfig.step_rules[{idx}][0]")
-            _require_enum(PolicyRule, rule, f"PolicyConfig.step_rules[{idx}][1]")
-            if step in seen_steps:
-                raise FabricError(
-                    f"Duplicate step rule for {step.value!r} in PolicyConfig.step_rules"
-                )
-            seen_steps.add(step)
-        _validate_bool(self.allow_linux_emulation, "PolicyConfig.allow_linux_emulation")
-        _validate_bool(self.allow_linux_kvm, "PolicyConfig.allow_linux_kvm")
-        _validate_bool(self.require_provenance_audit, "PolicyConfig.require_provenance_audit")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "default_rule": self.default_rule.value,
-            "require_apple_hardware_for": [step.value for step in self.require_apple_hardware_for],
-            "step_rules": {step.value: rule.value for step, rule in self.step_rules},
-            "allow_linux_emulation": self.allow_linux_emulation,
-            "allow_linux_kvm": self.allow_linux_kvm,
-            "require_provenance_audit": self.require_provenance_audit,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PolicyConfig:
-        mapping = _require_mapping(data, "PolicyConfig")
-        default_rule = _parse_enum(
-            PolicyRule, mapping.get("default_rule", PolicyRule.ANY), "PolicyConfig.default_rule"
-        )
-        raw_req_apple = mapping.get("require_apple_hardware_for", DEFAULT_APPLE_HARDWARE_STEPS)
-        require_apple = _parse_validated_tuple(
-            raw_req_apple,
-            "PolicyConfig.require_apple_hardware_for",
-            lambda v, name: _parse_enum(StepKind, v, name),
-        )
-        raw_rules = mapping.get("step_rules", ())
-        parsed_rules: list[tuple[StepKind, PolicyRule]] = []
-        if isinstance(raw_rules, Mapping):
-            for idx, (k, v) in enumerate(raw_rules.items()):
-                step = _parse_enum(StepKind, k, f"PolicyConfig.step_rules[{idx}].key")
-                rule = _parse_enum(PolicyRule, v, f"PolicyConfig.step_rules[{idx}].value")
-                parsed_rules.append((step, rule))
-        else:
-            for idx, item in enumerate(
-                _require_sequence_items(raw_rules, "PolicyConfig.step_rules")
-            ):
-                pair = _require_sequence_items(item, f"PolicyConfig.step_rules[{idx}]")
-                if len(pair) != 2:
-                    raise FabricError(
-                        f"PolicyConfig.step_rules[{idx}] must have exactly 2 elements"
-                    )
-                step = _parse_enum(StepKind, pair[0], f"PolicyConfig.step_rules[{idx}][0]")
-                rule = _parse_enum(PolicyRule, pair[1], f"PolicyConfig.step_rules[{idx}][1]")
-                parsed_rules.append((step, rule))
-        return cls(
-            default_rule=default_rule,
-            require_apple_hardware_for=require_apple,
-            step_rules=tuple(parsed_rules),
-            allow_linux_emulation=_validate_bool(
-                mapping.get("allow_linux_emulation", True), "PolicyConfig.allow_linux_emulation"
-            ),
-            allow_linux_kvm=_validate_bool(
-                mapping.get("allow_linux_kvm", True), "PolicyConfig.allow_linux_kvm"
-            ),
-            require_provenance_audit=_validate_bool(
-                mapping.get("require_provenance_audit", True),
-                "PolicyConfig.require_provenance_audit",
-            ),
-        )
+    default_rule: PolicyRule = field(default=PolicyRule.ANY, metadata=_POLICY_RULE)
+    require_apple_hardware_for: tuple[StepKind, ...] = field(
+        default=DEFAULT_APPLE_HARDWARE_STEPS, metadata=_STEPS
+    )
+    step_rules: tuple[tuple[StepKind, PolicyRule], ...] = field(default=(), metadata=_STEP_RULES)
+    allow_linux_emulation: bool = field(default=True, metadata=_BOOL)
+    allow_linux_kvm: bool = field(default=True, metadata=_BOOL)
+    require_provenance_audit: bool = field(default=True, metadata=_BOOL)
 
 
 def enforce_mandatory_policy(policy: PolicyConfig | None) -> PolicyConfig:
@@ -821,110 +779,39 @@ def enforce_mandatory_policy(policy: PolicyConfig | None) -> PolicyConfig:
 
 
 @dataclass(frozen=True)
-class NodeSpec:
+class NodeSpec(_Model):
     """Declarative execution node definition."""
 
-    name: str
-    backend: BackendKind
-    endpoint: str | None = None
-    ssh_host: str | None = None
-    ssh_port: int | None = None
-    ssh_user: str | None = None
-    labels: tuple[str, ...] = ()
-    enabled: bool = True
-
-    def __post_init__(self) -> None:
-        validate_fabric_slug(self.name, "NodeSpec.name")
-        _require_enum(BackendKind, self.backend, "NodeSpec.backend")
-        _validate_optional_str(self.endpoint, "NodeSpec.endpoint", max_len=2048)
-        if self.ssh_host is not None:
-            _validate_ssh_host(self.ssh_host, "NodeSpec.ssh_host")
-        if self.ssh_port is not None:
-            validate_port(self.ssh_port, "NodeSpec.ssh_port", error_cls=FabricError)
-        if self.ssh_user is not None:
-            validate_ssh_user(self.ssh_user, error_cls=FabricError)
-        for idx, label in enumerate(_require_tuple(self.labels, "NodeSpec.labels")):
-            _validate_label(label, f"NodeSpec.labels[{idx}]")
-        _validate_bool(self.enabled, "NodeSpec.enabled")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "backend": self.backend.value,
-            "endpoint": self.endpoint,
-            "ssh_host": self.ssh_host,
-            "ssh_port": self.ssh_port,
-            "ssh_user": self.ssh_user,
-            "labels": list(self.labels),
-            "enabled": self.enabled,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> NodeSpec:
-        mapping = _require_mapping(data, "NodeSpec")
-        raw_port = mapping.get("ssh_port")
-        ssh_port = (
-            None
-            if raw_port is None
-            else validate_port(raw_port, "NodeSpec.ssh_port", error_cls=FabricError)
-        )
-        raw_user = mapping.get("ssh_user")
-        ssh_user = None if raw_user is None else validate_ssh_user(raw_user, error_cls=FabricError)
-        return cls(
-            name=validate_fabric_slug(_require_field(mapping, "name", "NodeSpec"), "NodeSpec.name"),
-            backend=_parse_enum(
-                BackendKind, _require_field(mapping, "backend", "NodeSpec"), "NodeSpec.backend"
-            ),
-            endpoint=_validate_optional_str(
-                mapping.get("endpoint"), "NodeSpec.endpoint", max_len=2048
-            ),
-            ssh_host=(
-                None
-                if mapping.get("ssh_host") is None
-                else _validate_ssh_host(mapping.get("ssh_host"), "NodeSpec.ssh_host")
-            ),
-            ssh_port=ssh_port,
-            ssh_user=ssh_user,
-            labels=_parse_validated_tuple(
-                mapping.get("labels", ()), "NodeSpec.labels", _validate_label
-            ),
-            enabled=_validate_bool(mapping.get("enabled", True), "NodeSpec.enabled"),
-        )
+    name: str = field(metadata=_SLUG)
+    backend: BackendKind = field(metadata=_BACKEND)
+    endpoint: str | None = field(default=None, metadata=_optional(_text(2048)))
+    ssh_host: str | None = field(default=None, metadata=_optional(_rule(_validate_ssh_host)))
+    ssh_port: int | None = field(
+        default=None, metadata=_optional(_rule(partial(validate_port, error_cls=FabricError)))
+    )
+    ssh_user: str | None = field(
+        default=None,
+        metadata=_optional(_rule(lambda v, _: validate_ssh_user(v, error_cls=FabricError))),
+    )
+    labels: tuple[str, ...] = field(default=(), metadata=_LABELS)
+    enabled: bool = field(default=True, metadata=_BOOL)
 
 
 @dataclass(frozen=True)
-class SweepAxisSpec:
+class SweepAxisSpec(_Model):
     """Declarative visual/UI verification matrix sweep configuration."""
 
-    name: str
-    devices: tuple[str, ...] = ()
-    postures: tuple[str, ...] = ("default",)
-    appearances: tuple[str, ...] = ("light", "dark")
-    dynamic_types: tuple[str, ...] = ("L",)
-    locales: tuple[str, ...] = ("en_US",)
-    max_diff_ratio: float = 0.01
-    launch_budget_ms: int | None = None
-    memory_budget_mb: int | None = None
-
-    def __post_init__(self) -> None:
-        validate_fabric_slug(self.name, "SweepAxisSpec.name")
-        for idx, device in enumerate(_require_tuple(self.devices, "SweepAxisSpec.devices")):
-            validate_fabric_slug(device, f"SweepAxisSpec.devices[{idx}]")
-        for idx, posture in enumerate(_require_tuple(self.postures, "SweepAxisSpec.postures")):
-            validate_fabric_slug(posture, f"SweepAxisSpec.postures[{idx}]")
-        for idx, app in enumerate(_require_tuple(self.appearances, "SweepAxisSpec.appearances")):
-            validate_fabric_slug(app, f"SweepAxisSpec.appearances[{idx}]")
-        for idx, dt in enumerate(_require_tuple(self.dynamic_types, "SweepAxisSpec.dynamic_types")):
-            validate_fabric_slug(dt, f"SweepAxisSpec.dynamic_types[{idx}]")
-        for idx, loc in enumerate(_require_tuple(self.locales, "SweepAxisSpec.locales")):
-            validate_fabric_slug(loc, f"SweepAxisSpec.locales[{idx}]")
-        _validate_float(
-            self.max_diff_ratio, "SweepAxisSpec.max_diff_ratio", minimum=0.0, maximum=1.0
-        )
-        if self.launch_budget_ms is not None:
-            _validate_int(self.launch_budget_ms, "SweepAxisSpec.launch_budget_ms", minimum=1)
-        if self.memory_budget_mb is not None:
-            _validate_int(self.memory_budget_mb, "SweepAxisSpec.memory_budget_mb", minimum=1)
+    name: str = field(metadata=_SLUG)
+    devices: tuple[str, ...] = field(default=(), metadata=_SLUGS)
+    postures: tuple[str, ...] = field(default=("default",), metadata=_SLUGS)
+    appearances: tuple[str, ...] = field(default=("light", "dark"), metadata=_SLUGS)
+    dynamic_types: tuple[str, ...] = field(default=("L",), metadata=_SLUGS)
+    locales: tuple[str, ...] = field(default=("en_US",), metadata=_SLUGS)
+    max_diff_ratio: float = field(
+        default=0.01, metadata=_number(partial(_validate_float, minimum=0.0, maximum=1.0))
+    )
+    launch_budget_ms: int | None = field(default=None, metadata=_optional(_POSITIVE_INT))
+    memory_budget_mb: int | None = field(default=None, metadata=_optional(_POSITIVE_INT))
 
     @property
     def empty_axes(self) -> tuple[str, ...]:
@@ -940,1327 +827,264 @@ class SweepAxisSpec:
             if not values
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "devices": list(self.devices),
-            "postures": list(self.postures),
-            "appearances": list(self.appearances),
-            "dynamic_types": list(self.dynamic_types),
-            "locales": list(self.locales),
-            "max_diff_ratio": float(self.max_diff_ratio),
-            "launch_budget_ms": self.launch_budget_ms,
-            "memory_budget_mb": self.memory_budget_mb,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SweepAxisSpec:
-        mapping = _require_mapping(data, "SweepAxisSpec")
-        raw_launch = mapping.get("launch_budget_ms")
-        raw_mem = mapping.get("memory_budget_mb")
-        return cls(
-            name=validate_fabric_slug(
-                _require_field(mapping, "name", "SweepAxisSpec"), "SweepAxisSpec.name"
-            ),
-            devices=_parse_validated_tuple(
-                mapping.get("devices", ()), "SweepAxisSpec.devices", validate_fabric_slug
-            ),
-            postures=_parse_validated_tuple(
-                mapping.get("postures", ("default",)),
-                "SweepAxisSpec.postures",
-                validate_fabric_slug,
-            ),
-            appearances=_parse_validated_tuple(
-                mapping.get("appearances", ("light", "dark")),
-                "SweepAxisSpec.appearances",
-                validate_fabric_slug,
-            ),
-            dynamic_types=_parse_validated_tuple(
-                mapping.get("dynamic_types", ("L",)),
-                "SweepAxisSpec.dynamic_types",
-                validate_fabric_slug,
-            ),
-            locales=_parse_validated_tuple(
-                mapping.get("locales", ("en_US",)),
-                "SweepAxisSpec.locales",
-                validate_fabric_slug,
-            ),
-            max_diff_ratio=_validate_float(
-                mapping.get("max_diff_ratio", 0.01),
-                "SweepAxisSpec.max_diff_ratio",
-                minimum=0.0,
-                maximum=1.0,
-            ),
-            launch_budget_ms=(
-                None
-                if raw_launch is None
-                else _validate_int(raw_launch, "SweepAxisSpec.launch_budget_ms", minimum=1)
-            ),
-            memory_budget_mb=(
-                None
-                if raw_mem is None
-                else _validate_int(raw_mem, "SweepAxisSpec.memory_budget_mb", minimum=1)
-            ),
-        )
-
 
 @dataclass(frozen=True)
-class WorkflowStepSpec:
+class WorkflowStepSpec(_Model):
     """Declarative workflow step bound to a step kind and placement preferences."""
 
-    name: str
-    kind: StepKind
-    command: tuple[str, ...] = ()
-    device: str | None = None
-    preferred_backends: tuple[BackendKind, ...] = ()
-    required_labels: tuple[str, ...] = ()
-    timeout_seconds: float = 300.0
+    name: str = field(metadata=_SLUG)
+    kind: StepKind = field(metadata=_STEP)
+    command: tuple[str, ...] = field(default=(), metadata=_tuple_of(_LONG_TEXT))
+    device: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    preferred_backends: tuple[BackendKind, ...] = field(default=(), metadata=_BACKENDS)
+    required_labels: tuple[str, ...] = field(default=(), metadata=_LABELS)
+    timeout_seconds: float = field(
+        default=300.0, metadata=_number(partial(_validate_float, strictly_positive=True))
+    )
 
     def __post_init__(self) -> None:
-        validate_fabric_slug(self.name, "WorkflowStepSpec.name")
-        _require_enum(StepKind, self.kind, "WorkflowStepSpec.kind")
+        super().__post_init__()
         if self.kind is StepKind.PREFLIGHT and (
             self.command or self.device or self.preferred_backends or self.required_labels
         ):
             raise FabricError("Offline preflight workflows cannot specify commands or placement")
-        for idx, arg in enumerate(_require_tuple(self.command, "WorkflowStepSpec.command")):
-            _validate_str(
-                arg,
-                f"WorkflowStepSpec.command[{idx}]",
-                allow_empty=True,
-                allow_newlines=True,
-                max_len=MAX_DETAIL_LENGTH,
-            )
-        if self.device is not None:
-            validate_fabric_slug(self.device, "WorkflowStepSpec.device")
-        for idx, backend in enumerate(
-            _require_tuple(self.preferred_backends, "WorkflowStepSpec.preferred_backends")
-        ):
-            _require_enum(BackendKind, backend, f"WorkflowStepSpec.preferred_backends[{idx}]")
-        for idx, label in enumerate(
-            _require_tuple(self.required_labels, "WorkflowStepSpec.required_labels")
-        ):
-            _validate_label(label, f"WorkflowStepSpec.required_labels[{idx}]")
-        _validate_float(
-            self.timeout_seconds, "WorkflowStepSpec.timeout_seconds", strictly_positive=True
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "kind": self.kind.value,
-            "command": list(self.command),
-            "device": self.device,
-            "preferred_backends": [b.value for b in self.preferred_backends],
-            "required_labels": list(self.required_labels),
-            "timeout_seconds": float(self.timeout_seconds),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> WorkflowStepSpec:
-        mapping = _require_mapping(data, "WorkflowStepSpec")
-        return cls(
-            name=validate_fabric_slug(
-                _require_field(mapping, "name", "WorkflowStepSpec"), "WorkflowStepSpec.name"
-            ),
-            kind=_parse_enum(
-                StepKind,
-                _require_field(mapping, "kind", "WorkflowStepSpec"),
-                "WorkflowStepSpec.kind",
-            ),
-            command=_parse_validated_tuple(
-                mapping.get("command", ()),
-                "WorkflowStepSpec.command",
-                lambda v, name: _validate_str(
-                    v, name, allow_empty=True, allow_newlines=True, max_len=MAX_DETAIL_LENGTH
-                ),
-            ),
-            device=(
-                None
-                if mapping.get("device") is None
-                else validate_fabric_slug(mapping.get("device"), "WorkflowStepSpec.device")
-            ),
-            preferred_backends=_parse_validated_tuple(
-                mapping.get("preferred_backends", ()),
-                "WorkflowStepSpec.preferred_backends",
-                lambda v, name: _parse_enum(BackendKind, v, name),
-            ),
-            required_labels=_parse_validated_tuple(
-                mapping.get("required_labels", ()),
-                "WorkflowStepSpec.required_labels",
-                _validate_label,
-            ),
-            timeout_seconds=_validate_float(
-                mapping.get("timeout_seconds", 300.0),
-                "WorkflowStepSpec.timeout_seconds",
-                strictly_positive=True,
-            ),
-        )
 
 
 @dataclass(frozen=True)
-class SimboxProjectSpec:
+class SimboxProjectSpec(_Model):
     """Top-level declarative ``simbox.toml`` project specification."""
 
-    schema_version: int = 1
-    project_name: str = "simbox-app"
-    policy: PolicyConfig = field(default_factory=PolicyConfig)
-    devices: tuple[DeviceSpec, ...] = ()
-    nodes: tuple[NodeSpec, ...] = ()
-    sweeps: tuple[SweepAxisSpec, ...] = ()
-    workflows: tuple[WorkflowStepSpec, ...] = ()
-    source_path: str | None = None
+    schema_version: int = field(default=1, metadata=_POSITIVE_INT)
+    project_name: str = field(default="simbox-app", metadata=_SLUG)
+    policy: PolicyConfig = field(default_factory=PolicyConfig, metadata=_model(PolicyConfig))
+    devices: tuple[DeviceSpec, ...] = field(default=(), metadata=_models(DeviceSpec))
+    nodes: tuple[NodeSpec, ...] = field(default=(), metadata=_models(NodeSpec))
+    sweeps: tuple[SweepAxisSpec, ...] = field(default=(), metadata=_models(SweepAxisSpec))
+    workflows: tuple[WorkflowStepSpec, ...] = field(default=(), metadata=_models(WorkflowStepSpec))
+    source_path: str | None = field(default=None, metadata=_optional(_text(MAX_PATH_LENGTH)))
 
     def __post_init__(self) -> None:
-        _validate_int(self.schema_version, "SimboxProjectSpec.schema_version", minimum=1)
-        validate_fabric_slug(self.project_name, "SimboxProjectSpec.project_name")
-        if not isinstance(self.policy, PolicyConfig):
-            raise FabricError(
-                f"SimboxProjectSpec.policy must be a PolicyConfig, got {type(self.policy).__name__}"
-            )
-        devices = _require_tuple(self.devices, "SimboxProjectSpec.devices")
-        for idx, dev in enumerate(devices):
-            if not isinstance(dev, DeviceSpec):
-                raise FabricError(
-                    f"SimboxProjectSpec.devices[{idx}] must be a DeviceSpec, "
-                    f"got {type(dev).__name__}"
-                )
-        _validate_unique_names(tuple(d.name for d in devices), "SimboxProjectSpec.devices")
-
-        nodes = _require_tuple(self.nodes, "SimboxProjectSpec.nodes")
-        for idx, node in enumerate(nodes):
-            if not isinstance(node, NodeSpec):
-                raise FabricError(
-                    f"SimboxProjectSpec.nodes[{idx}] must be a NodeSpec, got {type(node).__name__}"
-                )
-        _validate_unique_names(tuple(n.name for n in nodes), "SimboxProjectSpec.nodes")
-
-        sweeps = _require_tuple(self.sweeps, "SimboxProjectSpec.sweeps")
-        for idx, sweep in enumerate(sweeps):
-            if not isinstance(sweep, SweepAxisSpec):
-                raise FabricError(
-                    f"SimboxProjectSpec.sweeps[{idx}] must be a SweepAxisSpec, "
-                    f"got {type(sweep).__name__}"
-                )
-        _validate_unique_names(tuple(s.name for s in sweeps), "SimboxProjectSpec.sweeps")
-
-        workflows = _require_tuple(self.workflows, "SimboxProjectSpec.workflows")
-        for idx, wf in enumerate(workflows):
-            if not isinstance(wf, WorkflowStepSpec):
-                raise FabricError(
-                    f"SimboxProjectSpec.workflows[{idx}] must be a WorkflowStepSpec, "
-                    f"got {type(wf).__name__}"
-                )
-        _validate_unique_names(tuple(w.name for w in workflows), "SimboxProjectSpec.workflows")
-
-        _validate_optional_str(
-            self.source_path, "SimboxProjectSpec.source_path", max_len=MAX_PATH_LENGTH
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "project_name": self.project_name,
-            "policy": self.policy.to_dict(),
-            "devices": [d.to_dict() for d in self.devices],
-            "nodes": [n.to_dict() for n in self.nodes],
-            "sweeps": [s.to_dict() for s in self.sweeps],
-            "workflows": [w.to_dict() for w in self.workflows],
-            "source_path": self.source_path,
-        }
+        super().__post_init__()
+        for group in ("devices", "nodes", "sweeps", "workflows"):
+            seen: set[str] = set()
+            for item in getattr(self, group):
+                if item.name in seen:
+                    raise FabricError(f"Duplicate name {item.name!r} in SimboxProjectSpec.{group}")
+                seen.add(item.name)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimboxProjectSpec:
-        mapping = _require_mapping(data, "SimboxProjectSpec")
-        raw_policy = mapping.get("policy")
-        policy = (
-            PolicyConfig()
-            if raw_policy is None
-            else (
-                raw_policy
-                if isinstance(raw_policy, PolicyConfig)
-                else PolicyConfig.from_dict(raw_policy)
-            )
-        )
-        return cls(
-            schema_version=_validate_int(
-                mapping.get("schema_version", 1), "SimboxProjectSpec.schema_version", minimum=1
-            ),
-            project_name=validate_fabric_slug(
-                mapping.get("project_name", "simbox-app"), "SimboxProjectSpec.project_name"
-            ),
-            policy=policy,
-            devices=_parse_validated_tuple(
-                mapping.get("devices", ()),
-                "SimboxProjectSpec.devices",
-                lambda v, name: _parse_model(v, name, DeviceSpec, DeviceSpec.from_dict),
-            ),
-            nodes=_parse_validated_tuple(
-                mapping.get("nodes", ()),
-                "SimboxProjectSpec.nodes",
-                lambda v, name: _parse_model(v, name, NodeSpec, NodeSpec.from_dict),
-            ),
-            sweeps=_parse_validated_tuple(
-                mapping.get("sweeps", ()),
-                "SimboxProjectSpec.sweeps",
-                lambda v, name: _parse_model(v, name, SweepAxisSpec, SweepAxisSpec.from_dict),
-            ),
-            workflows=_parse_validated_tuple(
-                mapping.get("workflows", ()),
-                "SimboxProjectSpec.workflows",
-                lambda v, name: _parse_model(v, name, WorkflowStepSpec, WorkflowStepSpec.from_dict),
-            ),
-            source_path=_validate_optional_str(
-                mapping.get("source_path"), "SimboxProjectSpec.source_path", max_len=MAX_PATH_LENGTH
-            ),
-        )
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        mapping = _require_mapping(data, cls.__name__)
+        if "policy" in mapping and mapping["policy"] is None:
+            mapping = {**mapping, "policy": PolicyConfig()}
+        return super().from_dict(mapping)
 
 
 @dataclass(frozen=True)
-class NodeCapabilityManifest:
+class NodeCapabilityManifest(_Model):
     """Probed hardware, runtime, and step capabilities advertised by a fabric node."""
 
-    node_id: str
-    backend: BackendKind
-    provenance: HardwareProvenance
-    status: NodeStatus
-    host_os: str
-    host_arch: str
-    cpu_cores: int
-    memory_gb: float
-    gpu_available: bool = False
-    gpu_name: str | None = None
-    kvm_available: bool = False
-    xcode_version: str | None = None
-    engine_version: str | None = None
-    supported_platforms: tuple[str, ...] = ()
-    supported_runtimes: tuple[str, ...] = ()
-    supported_steps: tuple[StepKind, ...] = ()
-    labels: tuple[str, ...] = ()
-    warnings: tuple[str, ...] = ()
-    probed_at: str = ""
-
-    def __post_init__(self) -> None:
-        validate_fabric_slug(self.node_id, "NodeCapabilityManifest.node_id")
-        _require_enum(BackendKind, self.backend, "NodeCapabilityManifest.backend")
-        _require_enum(HardwareProvenance, self.provenance, "NodeCapabilityManifest.provenance")
-        _require_enum(NodeStatus, self.status, "NodeCapabilityManifest.status")
-        _validate_str(
-            self.host_os, "NodeCapabilityManifest.host_os", allow_empty=False, max_len=128
-        )
-        validate_fabric_slug(self.host_arch, "NodeCapabilityManifest.host_arch")
-        _validate_int(self.cpu_cores, "NodeCapabilityManifest.cpu_cores", minimum=0)
-        _validate_float(self.memory_gb, "NodeCapabilityManifest.memory_gb", minimum=0.0)
-        _validate_bool(self.gpu_available, "NodeCapabilityManifest.gpu_available")
-        _validate_optional_str(self.gpu_name, "NodeCapabilityManifest.gpu_name", max_len=256)
-        _validate_bool(self.kvm_available, "NodeCapabilityManifest.kvm_available")
-        _validate_optional_str(
-            self.xcode_version, "NodeCapabilityManifest.xcode_version", max_len=128
-        )
-        _validate_optional_str(
-            self.engine_version, "NodeCapabilityManifest.engine_version", max_len=128
-        )
-        for idx, plat in enumerate(
-            _require_tuple(self.supported_platforms, "NodeCapabilityManifest.supported_platforms")
-        ):
-            validate_fabric_slug(plat, f"NodeCapabilityManifest.supported_platforms[{idx}]")
-        for idx, rt in enumerate(
-            _require_tuple(self.supported_runtimes, "NodeCapabilityManifest.supported_runtimes")
-        ):
-            _validate_safe_token(rt, f"NodeCapabilityManifest.supported_runtimes[{idx}]")
-        for idx, step in enumerate(
-            _require_tuple(self.supported_steps, "NodeCapabilityManifest.supported_steps")
-        ):
-            _require_enum(StepKind, step, f"NodeCapabilityManifest.supported_steps[{idx}]")
-        for idx, label in enumerate(_require_tuple(self.labels, "NodeCapabilityManifest.labels")):
-            _validate_label(label, f"NodeCapabilityManifest.labels[{idx}]")
-        for idx, warn in enumerate(
-            _require_tuple(self.warnings, "NodeCapabilityManifest.warnings")
-        ):
-            _validate_str(
-                warn, f"NodeCapabilityManifest.warnings[{idx}]", allow_empty=False, max_len=1024
-            )
-        _validate_str(
-            self.probed_at, "NodeCapabilityManifest.probed_at", allow_empty=True, max_len=64
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "node_id": self.node_id,
-            "backend": self.backend.value,
-            "provenance": self.provenance.value,
-            "status": self.status.value,
-            "host_os": self.host_os,
-            "host_arch": self.host_arch,
-            "cpu_cores": self.cpu_cores,
-            "memory_gb": float(self.memory_gb),
-            "gpu_available": self.gpu_available,
-            "gpu_name": self.gpu_name,
-            "kvm_available": self.kvm_available,
-            "xcode_version": self.xcode_version,
-            "engine_version": self.engine_version,
-            "supported_platforms": list(self.supported_platforms),
-            "supported_runtimes": list(self.supported_runtimes),
-            "supported_steps": [s.value for s in self.supported_steps],
-            "labels": list(self.labels),
-            "warnings": list(self.warnings),
-            "probed_at": self.probed_at,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> NodeCapabilityManifest:
-        mapping = _require_mapping(data, "NodeCapabilityManifest")
-        return cls(
-            node_id=validate_fabric_slug(
-                _require_field(mapping, "node_id", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.node_id",
-            ),
-            backend=_parse_enum(
-                BackendKind,
-                _require_field(mapping, "backend", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.backend",
-            ),
-            provenance=_parse_enum(
-                HardwareProvenance,
-                _require_field(mapping, "provenance", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.provenance",
-            ),
-            status=_parse_enum(
-                NodeStatus,
-                _require_field(mapping, "status", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.status",
-            ),
-            host_os=_validate_str(
-                _require_field(mapping, "host_os", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.host_os",
-                allow_empty=False,
-                max_len=128,
-            ),
-            host_arch=validate_fabric_slug(
-                _require_field(mapping, "host_arch", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.host_arch",
-            ),
-            cpu_cores=_validate_int(
-                _require_field(mapping, "cpu_cores", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.cpu_cores",
-                minimum=0,
-            ),
-            memory_gb=_validate_float(
-                _require_field(mapping, "memory_gb", "NodeCapabilityManifest"),
-                "NodeCapabilityManifest.memory_gb",
-                minimum=0.0,
-            ),
-            gpu_available=_validate_bool(
-                mapping.get("gpu_available", False), "NodeCapabilityManifest.gpu_available"
-            ),
-            gpu_name=_validate_optional_str(
-                mapping.get("gpu_name"), "NodeCapabilityManifest.gpu_name", max_len=256
-            ),
-            kvm_available=_validate_bool(
-                mapping.get("kvm_available", False), "NodeCapabilityManifest.kvm_available"
-            ),
-            xcode_version=_validate_optional_str(
-                mapping.get("xcode_version"), "NodeCapabilityManifest.xcode_version", max_len=128
-            ),
-            engine_version=_validate_optional_str(
-                mapping.get("engine_version"), "NodeCapabilityManifest.engine_version", max_len=128
-            ),
-            supported_platforms=_parse_validated_tuple(
-                mapping.get("supported_platforms", ()),
-                "NodeCapabilityManifest.supported_platforms",
-                validate_fabric_slug,
-            ),
-            supported_runtimes=_parse_validated_tuple(
-                mapping.get("supported_runtimes", ()),
-                "NodeCapabilityManifest.supported_runtimes",
-                _validate_safe_token,
-            ),
-            supported_steps=_parse_validated_tuple(
-                mapping.get("supported_steps", ()),
-                "NodeCapabilityManifest.supported_steps",
-                lambda v, name: _parse_enum(StepKind, v, name),
-            ),
-            labels=_parse_validated_tuple(
-                mapping.get("labels", ()), "NodeCapabilityManifest.labels", _validate_label
-            ),
-            warnings=_parse_validated_tuple(
-                mapping.get("warnings", ()),
-                "NodeCapabilityManifest.warnings",
-                lambda v, name: _validate_str(v, name, allow_empty=False, max_len=1024),
-            ),
-            probed_at=_validate_str(
-                mapping.get("probed_at", ""),
-                "NodeCapabilityManifest.probed_at",
-                allow_empty=True,
-                max_len=64,
-            ),
-        )
+    node_id: str = field(metadata=_SLUG)
+    backend: BackendKind = field(metadata=_BACKEND)
+    provenance: HardwareProvenance = field(metadata=_PROVENANCE)
+    status: NodeStatus = field(metadata=_enum(NodeStatus))
+    host_os: str = field(metadata=_text(128))
+    host_arch: str = field(metadata=_SLUG)
+    cpu_cores: int = field(metadata=_NON_NEGATIVE_INT)
+    memory_gb: float = field(metadata=_NON_NEGATIVE_NUMBER)
+    gpu_available: bool = field(default=False, metadata=_BOOL)
+    gpu_name: str | None = field(default=None, metadata=_optional(_text(256)))
+    kvm_available: bool = field(default=False, metadata=_BOOL)
+    xcode_version: str | None = field(default=None, metadata=_OPTIONAL_TEXT_128)
+    engine_version: str | None = field(default=None, metadata=_OPTIONAL_TEXT_128)
+    supported_platforms: tuple[str, ...] = field(default=(), metadata=_SLUGS)
+    supported_runtimes: tuple[str, ...] = field(default=(), metadata=_tuple_of(_TOKEN))
+    supported_steps: tuple[StepKind, ...] = field(default=(), metadata=_STEPS)
+    labels: tuple[str, ...] = field(default=(), metadata=_LABELS)
+    warnings: tuple[str, ...] = field(default=(), metadata=_WARNINGS)
+    probed_at: str = field(default="", metadata=_TIMESTAMP)
 
 
 @dataclass(frozen=True)
-class ArtifactEntry:
+class ArtifactEntry(_Model):
     """Single canonical file, directory, or symlink entry inside a content-addressed artifact."""
 
-    rel_path: str
-    sha256: str
-    size_bytes: int
-    mode: int
-    is_symlink: bool = False
-    link_target: str | None = None
-    is_dir: bool = False
+    rel_path: str = field(metadata=_rule(_validate_rel_path))
+    sha256: str = field(metadata=_SHA256)
+    size_bytes: int = field(metadata=_NON_NEGATIVE_INT)
+    mode: int = field(metadata=_integer(0, MAX_POSIX_MODE))
+    is_symlink: bool = field(default=False, metadata=_BOOL)
+    link_target: str | None = field(default=None, metadata=_optional(_rule(_link_target)))
+    is_dir: bool = field(default=False, metadata=_BOOL)
 
     def __post_init__(self) -> None:
-        _validate_rel_path(self.rel_path, "ArtifactEntry.rel_path")
-        _validate_sha256(self.sha256, "ArtifactEntry.sha256")
-        _validate_int(self.size_bytes, "ArtifactEntry.size_bytes", minimum=0)
-        _validate_int(self.mode, "ArtifactEntry.mode", minimum=0, maximum=MAX_POSIX_MODE)
-        _validate_bool(self.is_symlink, "ArtifactEntry.is_symlink")
-        _validate_bool(self.is_dir, "ArtifactEntry.is_dir")
+        super().__post_init__()
         if self.is_dir and self.is_symlink:
             raise FabricError("ArtifactEntry cannot be both a directory and a symlink")
-        if self.link_target is not None:
-            target = _validate_str(
-                self.link_target,
-                "ArtifactEntry.link_target",
-                allow_empty=False,
-                max_len=MAX_PATH_LENGTH,
-            )
-            if "\\" in target:
-                raise FabricError("ArtifactEntry.link_target must not contain backslashes")
         if self.is_symlink and self.link_target is None:
             raise FabricError("ArtifactEntry.link_target is required when is_symlink is True")
         if not self.is_symlink and self.link_target is not None:
             raise FabricError("ArtifactEntry.link_target must be None when is_symlink is False")
-        if self.is_dir:
-            if self.size_bytes != 0:
-                raise FabricError("ArtifactEntry.size_bytes must be 0 when is_dir is True")
-            if self.sha256 != EMPTY_SHA256:
-                raise FabricError(
-                    f"ArtifactEntry.sha256 must be the empty SHA-256 ({EMPTY_SHA256}) "
-                    "when is_dir is True"
-                )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "rel_path": self.rel_path,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-            "mode": self.mode,
-            "is_symlink": self.is_symlink,
-            "link_target": self.link_target,
-            "is_dir": self.is_dir,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArtifactEntry:
-        mapping = _require_mapping(data, "ArtifactEntry")
-        return cls(
-            rel_path=_validate_rel_path(
-                _require_field(mapping, "rel_path", "ArtifactEntry"), "ArtifactEntry.rel_path"
-            ),
-            sha256=_validate_sha256(
-                _require_field(mapping, "sha256", "ArtifactEntry"), "ArtifactEntry.sha256"
-            ),
-            size_bytes=_validate_int(
-                _require_field(mapping, "size_bytes", "ArtifactEntry"),
-                "ArtifactEntry.size_bytes",
-                minimum=0,
-            ),
-            mode=_validate_int(
-                _require_field(mapping, "mode", "ArtifactEntry"),
-                "ArtifactEntry.mode",
-                minimum=0,
-                maximum=MAX_POSIX_MODE,
-            ),
-            is_symlink=_validate_bool(mapping.get("is_symlink", False), "ArtifactEntry.is_symlink"),
-            link_target=_validate_optional_str(
-                mapping.get("link_target"),
-                "ArtifactEntry.link_target",
-                max_len=MAX_PATH_LENGTH,
-            ),
-            is_dir=_validate_bool(mapping.get("is_dir", False), "ArtifactEntry.is_dir"),
-        )
+        if self.is_dir and self.size_bytes != 0:
+            raise FabricError("ArtifactEntry.size_bytes must be 0 when is_dir is True")
+        if self.is_dir and self.sha256 != EMPTY_SHA256:
+            raise FabricError(
+                f"ArtifactEntry.sha256 must be the empty SHA-256 ({EMPTY_SHA256}) "
+                "when is_dir is True"
+            )
 
 
 @dataclass(frozen=True)
-class ArtifactManifest:
+class ArtifactManifest(_Model):
     """Content-addressed manifest describing a packaged build or test artifact."""
 
-    schema_version: int
-    artifact_id: str
-    kind: str
-    name: str
-    bundle_id: str | None
-    arch: str | None
-    total_bytes: int
-    file_count: int
-    entries: tuple[ArtifactEntry, ...]
-    created_at: str
-    root_type: str = "file"
+    schema_version: int = field(metadata=_POSITIVE_INT)
+    artifact_id: str = field(metadata=_SHA256)
+    kind: str = field(metadata=_one_of(VALID_ARTIFACT_KINDS))
+    # Keyword-only fields sit where the saved JSON has them without moving positional arguments.
+    root_type: str = field(
+        default="file", kw_only=True, metadata=_one_of(VALID_ARTIFACT_ROOT_TYPES)
+    )
+    name: str = field(
+        metadata=_rule(partial(_validate_safe_token, max_len=MAX_ARTIFACT_NAME_LENGTH))
+    )
+    bundle_id: str | None = field(metadata=_optional(_rule(validate_bundle_identifier)))
+    arch: str | None = field(metadata=_OPTIONAL_SLUG)
+    total_bytes: int = field(metadata=_NON_NEGATIVE_INT)
+    file_count: int = field(metadata=_NON_NEGATIVE_INT)
+    entries: tuple[ArtifactEntry, ...] = field(metadata=_models(ArtifactEntry))
+    created_at: str = field(metadata=_TIMESTAMP)
 
     def __post_init__(self) -> None:
-        _validate_int(self.schema_version, "ArtifactManifest.schema_version", minimum=1)
-        _validate_sha256(self.artifact_id, "ArtifactManifest.artifact_id")
-        if not isinstance(self.kind, str) or self.kind not in VALID_ARTIFACT_KINDS:
-            allowed = ", ".join(sorted(VALID_ARTIFACT_KINDS))
-            raise FabricError(
-                f"Invalid ArtifactManifest.kind {self.kind!r}; expected one of: {allowed}"
-            )
-        if not isinstance(self.root_type, str) or self.root_type not in VALID_ARTIFACT_ROOT_TYPES:
-            allowed_roots = ", ".join(sorted(VALID_ARTIFACT_ROOT_TYPES))
-            raise FabricError(
-                f"Invalid ArtifactManifest.root_type {self.root_type!r}; "
-                f"expected one of: {allowed_roots}"
-            )
-        _validate_safe_token(self.name, "ArtifactManifest.name", max_len=MAX_ARTIFACT_NAME_LENGTH)
-        if self.bundle_id is not None:
-            validate_bundle_identifier(self.bundle_id, "ArtifactManifest.bundle_id")
-        if self.arch is not None:
-            validate_fabric_slug(self.arch, "ArtifactManifest.arch")
-        _validate_int(self.total_bytes, "ArtifactManifest.total_bytes", minimum=0)
-        _validate_int(self.file_count, "ArtifactManifest.file_count", minimum=0)
-        for idx, entry in enumerate(_require_tuple(self.entries, "ArtifactManifest.entries")):
-            if not isinstance(entry, ArtifactEntry):
-                raise FabricError(
-                    f"ArtifactManifest.entries[{idx}] must be an ArtifactEntry, "
-                    f"got {type(entry).__name__}"
-                )
-        expected_file_count = len(self.entries)
-        if self.file_count != expected_file_count:
+        super().__post_init__()
+        if self.file_count != len(self.entries):
             raise FabricError(
                 f"ArtifactManifest.file_count ({self.file_count}) does not match "
-                f"entry count ({expected_file_count})"
+                f"entry count ({len(self.entries)})"
             )
-        expected_total_bytes = sum(entry.size_bytes for entry in self.entries)
-        if self.total_bytes != expected_total_bytes:
+        if self.total_bytes != sum(entry.size_bytes for entry in self.entries):
             raise FabricError("ArtifactManifest.total_bytes does not match sum of entry sizes")
-        _validate_str(self.created_at, "ArtifactManifest.created_at", allow_empty=True, max_len=64)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "artifact_id": self.artifact_id,
-            "kind": self.kind,
-            "root_type": self.root_type,
-            "name": self.name,
-            "bundle_id": self.bundle_id,
-            "arch": self.arch,
-            "total_bytes": self.total_bytes,
-            "file_count": self.file_count,
-            "entries": [entry.to_dict() for entry in self.entries],
-            "created_at": self.created_at,
-        }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArtifactManifest:
-        mapping = _require_mapping(data, "ArtifactManifest")
-        raw_kind = _require_field(mapping, "kind", "ArtifactManifest")
-        if not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS:
-            allowed = ", ".join(sorted(VALID_ARTIFACT_KINDS))
-            raise FabricError(
-                f"Invalid ArtifactManifest.kind {raw_kind!r}; expected one of: {allowed}"
-            )
-        raw_root_type = mapping.get("root_type", "file")
-        if not isinstance(raw_root_type, str) or raw_root_type not in VALID_ARTIFACT_ROOT_TYPES:
-            allowed_roots = ", ".join(sorted(VALID_ARTIFACT_ROOT_TYPES))
-            raise FabricError(
-                f"Invalid ArtifactManifest.root_type {raw_root_type!r}; "
-                f"expected one of: {allowed_roots}"
-            )
-        return cls(
-            schema_version=_validate_int(
-                _require_field(mapping, "schema_version", "ArtifactManifest"),
-                "ArtifactManifest.schema_version",
-                minimum=1,
-            ),
-            artifact_id=_validate_sha256(
-                _require_field(mapping, "artifact_id", "ArtifactManifest"),
-                "ArtifactManifest.artifact_id",
-            ),
-            kind=raw_kind,
-            name=_validate_safe_token(
-                _require_field(mapping, "name", "ArtifactManifest"),
-                "ArtifactManifest.name",
-                max_len=MAX_ARTIFACT_NAME_LENGTH,
-            ),
-            bundle_id=(
-                None
-                if mapping.get("bundle_id") is None
-                else validate_bundle_identifier(
-                    mapping.get("bundle_id"), "ArtifactManifest.bundle_id"
-                )
-            ),
-            arch=(
-                None
-                if mapping.get("arch") is None
-                else validate_fabric_slug(mapping.get("arch"), "ArtifactManifest.arch")
-            ),
-            total_bytes=_validate_int(
-                _require_field(mapping, "total_bytes", "ArtifactManifest"),
-                "ArtifactManifest.total_bytes",
-                minimum=0,
-            ),
-            file_count=_validate_int(
-                _require_field(mapping, "file_count", "ArtifactManifest"),
-                "ArtifactManifest.file_count",
-                minimum=0,
-            ),
-            entries=_parse_validated_tuple(
-                _require_field(mapping, "entries", "ArtifactManifest"),
-                "ArtifactManifest.entries",
-                lambda v, name: _parse_model(v, name, ArtifactEntry, ArtifactEntry.from_dict),
-            ),
-            created_at=_validate_str(
-                _require_field(mapping, "created_at", "ArtifactManifest"),
-                "ArtifactManifest.created_at",
-                allow_empty=True,
-                max_len=64,
-            ),
-            root_type=raw_root_type,
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        # Manifests written without these two keys mean "none"; new code must still name them.
+        return super().from_dict(
+            {"bundle_id": None, "arch": None, **_require_mapping(data, cls.__name__)}
         )
 
 
 @dataclass(frozen=True)
-class RouteRequirements:
+class RouteRequirements(_Model):
     """Constraints and preferences supplied to the fabric router."""
 
-    step: StepKind
-    platform: str | None = None
-    runtime: str | None = None
-    required_arch: str | None = None
-    require_gpu: bool = False
-    preferred_backends: tuple[BackendKind, ...] = ()
-    required_labels: tuple[str, ...] = ()
-    exclude_nodes: tuple[str, ...] = ()
-    required_backends: tuple[BackendKind, ...] = ()
-
-    def __post_init__(self) -> None:
-        _require_enum(StepKind, self.step, "RouteRequirements.step")
-        if self.platform is not None:
-            validate_fabric_slug(self.platform, "RouteRequirements.platform")
-        if self.runtime is not None:
-            _validate_safe_token(self.runtime, "RouteRequirements.runtime")
-        if self.required_arch is not None:
-            validate_fabric_slug(self.required_arch, "RouteRequirements.required_arch")
-        _validate_bool(self.require_gpu, "RouteRequirements.require_gpu")
-        for idx, backend in enumerate(
-            _require_tuple(self.preferred_backends, "RouteRequirements.preferred_backends")
-        ):
-            _require_enum(BackendKind, backend, f"RouteRequirements.preferred_backends[{idx}]")
-        for idx, backend in enumerate(
-            _require_tuple(self.required_backends, "RouteRequirements.required_backends")
-        ):
-            _require_enum(BackendKind, backend, f"RouteRequirements.required_backends[{idx}]")
-        for idx, label in enumerate(
-            _require_tuple(self.required_labels, "RouteRequirements.required_labels")
-        ):
-            _validate_label(label, f"RouteRequirements.required_labels[{idx}]")
-        for idx, node_id in enumerate(
-            _require_tuple(self.exclude_nodes, "RouteRequirements.exclude_nodes")
-        ):
-            validate_fabric_slug(node_id, f"RouteRequirements.exclude_nodes[{idx}]")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "step": self.step.value,
-            "platform": self.platform,
-            "runtime": self.runtime,
-            "required_arch": self.required_arch,
-            "require_gpu": self.require_gpu,
-            "preferred_backends": [b.value for b in self.preferred_backends],
-            "required_backends": [b.value for b in self.required_backends],
-            "required_labels": list(self.required_labels),
-            "exclude_nodes": list(self.exclude_nodes),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RouteRequirements:
-        mapping = _require_mapping(data, "RouteRequirements")
-        return cls(
-            step=_parse_enum(
-                StepKind,
-                _require_field(mapping, "step", "RouteRequirements"),
-                "RouteRequirements.step",
-            ),
-            platform=(
-                None
-                if mapping.get("platform") is None
-                else validate_fabric_slug(mapping.get("platform"), "RouteRequirements.platform")
-            ),
-            runtime=(
-                None
-                if mapping.get("runtime") is None
-                else _validate_safe_token(mapping.get("runtime"), "RouteRequirements.runtime")
-            ),
-            required_arch=(
-                None
-                if mapping.get("required_arch") is None
-                else validate_fabric_slug(
-                    mapping.get("required_arch"), "RouteRequirements.required_arch"
-                )
-            ),
-            require_gpu=_validate_bool(
-                mapping.get("require_gpu", False), "RouteRequirements.require_gpu"
-            ),
-            preferred_backends=_parse_validated_tuple(
-                mapping.get("preferred_backends", ()),
-                "RouteRequirements.preferred_backends",
-                lambda v, name: _parse_enum(BackendKind, v, name),
-            ),
-            required_backends=_parse_validated_tuple(
-                mapping.get("required_backends", ()),
-                "RouteRequirements.required_backends",
-                lambda v, name: _parse_enum(BackendKind, v, name),
-            ),
-            required_labels=_parse_validated_tuple(
-                mapping.get("required_labels", ()),
-                "RouteRequirements.required_labels",
-                _validate_label,
-            ),
-            exclude_nodes=_parse_validated_tuple(
-                mapping.get("exclude_nodes", ()),
-                "RouteRequirements.exclude_nodes",
-                validate_fabric_slug,
-            ),
-        )
+    step: StepKind = field(metadata=_STEP)
+    platform: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    runtime: str | None = field(default=None, metadata=_OPTIONAL_TOKEN)
+    required_arch: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    require_gpu: bool = field(default=False, metadata=_BOOL)
+    preferred_backends: tuple[BackendKind, ...] = field(default=(), metadata=_BACKENDS)
+    required_backends: tuple[BackendKind, ...] = field(default=(), kw_only=True, metadata=_BACKENDS)
+    required_labels: tuple[str, ...] = field(default=(), metadata=_LABELS)
+    exclude_nodes: tuple[str, ...] = field(default=(), metadata=_SLUGS)
 
 
 @dataclass(frozen=True)
-class ProvenanceRecord:
+class ProvenanceRecord(_Model):
     """Immutable audit record proving where and under what policy a step ran."""
 
-    step: StepKind
-    node_id: str
-    backend: BackendKind
-    provenance: HardwareProvenance
-    policy_rule_applied: PolicyRule
-    compliant: bool
-    artifact_id: str | None = None
-    recorded_at: str = ""
-    host_os: str = ""
-    host_arch: str = ""
-    engine_version: str | None = None
-    xcode_version: str | None = None
-
-    def __post_init__(self) -> None:
-        _require_enum(StepKind, self.step, "ProvenanceRecord.step")
-        validate_fabric_slug(self.node_id, "ProvenanceRecord.node_id")
-        _require_enum(BackendKind, self.backend, "ProvenanceRecord.backend")
-        _require_enum(HardwareProvenance, self.provenance, "ProvenanceRecord.provenance")
-        _require_enum(PolicyRule, self.policy_rule_applied, "ProvenanceRecord.policy_rule_applied")
-        _validate_bool(self.compliant, "ProvenanceRecord.compliant")
-        if self.artifact_id is not None:
-            _validate_sha256(self.artifact_id, "ProvenanceRecord.artifact_id")
-        _validate_str(
-            self.recorded_at, "ProvenanceRecord.recorded_at", allow_empty=True, max_len=64
-        )
-        _validate_str(self.host_os, "ProvenanceRecord.host_os", allow_empty=True, max_len=128)
-        if self.host_arch != "":
-            validate_fabric_slug(self.host_arch, "ProvenanceRecord.host_arch")
-        _validate_optional_str(self.engine_version, "ProvenanceRecord.engine_version", max_len=128)
-        _validate_optional_str(self.xcode_version, "ProvenanceRecord.xcode_version", max_len=128)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "step": self.step.value,
-            "node_id": self.node_id,
-            "backend": self.backend.value,
-            "provenance": self.provenance.value,
-            "policy_rule_applied": self.policy_rule_applied.value,
-            "compliant": self.compliant,
-            "artifact_id": self.artifact_id,
-            "recorded_at": self.recorded_at,
-            "host_os": self.host_os,
-            "host_arch": self.host_arch,
-            "engine_version": self.engine_version,
-            "xcode_version": self.xcode_version,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ProvenanceRecord:
-        mapping = _require_mapping(data, "ProvenanceRecord")
-        raw_arch = mapping.get("host_arch", "")
-        host_arch = _validate_str(
-            raw_arch, "ProvenanceRecord.host_arch", allow_empty=True, max_len=MAX_SLUG_LENGTH
-        )
-        if host_arch != "":
-            validate_fabric_slug(host_arch, "ProvenanceRecord.host_arch")
-        return cls(
-            step=_parse_enum(
-                StepKind,
-                _require_field(mapping, "step", "ProvenanceRecord"),
-                "ProvenanceRecord.step",
-            ),
-            node_id=validate_fabric_slug(
-                _require_field(mapping, "node_id", "ProvenanceRecord"),
-                "ProvenanceRecord.node_id",
-            ),
-            backend=_parse_enum(
-                BackendKind,
-                _require_field(mapping, "backend", "ProvenanceRecord"),
-                "ProvenanceRecord.backend",
-            ),
-            provenance=_parse_enum(
-                HardwareProvenance,
-                _require_field(mapping, "provenance", "ProvenanceRecord"),
-                "ProvenanceRecord.provenance",
-            ),
-            policy_rule_applied=_parse_enum(
-                PolicyRule,
-                _require_field(mapping, "policy_rule_applied", "ProvenanceRecord"),
-                "ProvenanceRecord.policy_rule_applied",
-            ),
-            compliant=_validate_bool(
-                _require_field(mapping, "compliant", "ProvenanceRecord"),
-                "ProvenanceRecord.compliant",
-            ),
-            artifact_id=(
-                None
-                if mapping.get("artifact_id") is None
-                else _validate_sha256(mapping.get("artifact_id"), "ProvenanceRecord.artifact_id")
-            ),
-            recorded_at=_validate_str(
-                mapping.get("recorded_at", ""),
-                "ProvenanceRecord.recorded_at",
-                allow_empty=True,
-                max_len=64,
-            ),
-            host_os=_validate_str(
-                mapping.get("host_os", ""),
-                "ProvenanceRecord.host_os",
-                allow_empty=True,
-                max_len=128,
-            ),
-            host_arch=host_arch,
-            engine_version=_validate_optional_str(
-                mapping.get("engine_version"), "ProvenanceRecord.engine_version", max_len=128
-            ),
-            xcode_version=_validate_optional_str(
-                mapping.get("xcode_version"), "ProvenanceRecord.xcode_version", max_len=128
-            ),
-        )
+    step: StepKind = field(metadata=_STEP)
+    node_id: str = field(metadata=_SLUG)
+    backend: BackendKind = field(metadata=_BACKEND)
+    provenance: HardwareProvenance = field(metadata=_PROVENANCE)
+    policy_rule_applied: PolicyRule = field(metadata=_POLICY_RULE)
+    compliant: bool = field(metadata=_BOOL)
+    artifact_id: str | None = field(default=None, metadata=_optional(_SHA256))
+    recorded_at: str = field(default="", metadata=_TIMESTAMP)
+    host_os: str = field(default="", metadata=_text(128, allow_empty=True))
+    host_arch: str = field(
+        default="",
+        metadata=_rule(
+            lambda v, label: v if v == "" else validate_fabric_slug(v, label),
+            partial(_validate_str, allow_empty=True, max_len=MAX_SLUG_LENGTH),
+        ),
+    )
+    engine_version: str | None = field(default=None, metadata=_OPTIONAL_TEXT_128)
+    xcode_version: str | None = field(default=None, metadata=_OPTIONAL_TEXT_128)
 
 
 @dataclass(frozen=True)
-class RouteDecision:
+class RouteDecision(_Model):
     """Result of policy-aware node routing for a step."""
 
-    selected_node: NodeCapabilityManifest
-    policy_rule: PolicyRule
-    score: int
-    reasons: tuple[str, ...]
-    rejected_nodes: tuple[tuple[str, str], ...]
-    provenance: ProvenanceRecord
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.selected_node, NodeCapabilityManifest):
-            raise FabricError(
-                "RouteDecision.selected_node must be a NodeCapabilityManifest, "
-                f"got {type(self.selected_node).__name__}"
-            )
-        _require_enum(PolicyRule, self.policy_rule, "RouteDecision.policy_rule")
-        _validate_int(self.score, "RouteDecision.score")
-        for idx, reason in enumerate(_require_tuple(self.reasons, "RouteDecision.reasons")):
-            _validate_str(reason, f"RouteDecision.reasons[{idx}]", allow_empty=False, max_len=512)
-        for idx, item in enumerate(
-            _require_tuple(self.rejected_nodes, "RouteDecision.rejected_nodes")
-        ):
-            if not isinstance(item, tuple) or len(item) != 2:
-                raise FabricError(
-                    f"RouteDecision.rejected_nodes[{idx}] must be a (node_id, reason) 2-tuple"
-                )
-            validate_fabric_slug(item[0], f"RouteDecision.rejected_nodes[{idx}][0]")
-            _validate_str(
-                item[1],
-                f"RouteDecision.rejected_nodes[{idx}][1]",
-                allow_empty=False,
-                max_len=512,
-            )
-        if not isinstance(self.provenance, ProvenanceRecord):
-            raise FabricError(
-                "RouteDecision.provenance must be a ProvenanceRecord, "
-                f"got {type(self.provenance).__name__}"
-            )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "selected_node": self.selected_node.to_dict(),
-            "policy_rule": self.policy_rule.value,
-            "score": self.score,
-            "reasons": list(self.reasons),
-            "rejected_nodes": [[node_id, reason] for node_id, reason in self.rejected_nodes],
-            "provenance": self.provenance.to_dict(),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RouteDecision:
-        mapping = _require_mapping(data, "RouteDecision")
-        raw_node = _require_field(mapping, "selected_node", "RouteDecision")
-        selected_node = (
-            raw_node
-            if isinstance(raw_node, NodeCapabilityManifest)
-            else NodeCapabilityManifest.from_dict(raw_node)
-        )
-        raw_prov = _require_field(mapping, "provenance", "RouteDecision")
-        provenance = (
-            raw_prov
-            if isinstance(raw_prov, ProvenanceRecord)
-            else ProvenanceRecord.from_dict(raw_prov)
-        )
-        raw_rejected = _require_field(mapping, "rejected_nodes", "RouteDecision")
-        rejected: list[tuple[str, str]] = []
-        if isinstance(raw_rejected, Mapping):
-            for idx, (k, v) in enumerate(raw_rejected.items()):
-                node_id = validate_fabric_slug(k, f"RouteDecision.rejected_nodes[{idx}].key")
-                reason = _validate_str(
-                    v, f"RouteDecision.rejected_nodes[{idx}].value", allow_empty=False, max_len=512
-                )
-                rejected.append((node_id, reason))
-        else:
-            for idx, item in enumerate(
-                _require_sequence_items(raw_rejected, "RouteDecision.rejected_nodes")
-            ):
-                pair = _require_sequence_items(item, f"RouteDecision.rejected_nodes[{idx}]")
-                if len(pair) != 2:
-                    raise FabricError(
-                        f"RouteDecision.rejected_nodes[{idx}] must have exactly 2 elements"
-                    )
-                node_id = validate_fabric_slug(pair[0], f"RouteDecision.rejected_nodes[{idx}][0]")
-                reason = _validate_str(
-                    pair[1],
-                    f"RouteDecision.rejected_nodes[{idx}][1]",
-                    allow_empty=False,
-                    max_len=512,
-                )
-                rejected.append((node_id, reason))
-        return cls(
-            selected_node=selected_node,
-            policy_rule=_parse_enum(
-                PolicyRule,
-                _require_field(mapping, "policy_rule", "RouteDecision"),
-                "RouteDecision.policy_rule",
-            ),
-            score=_validate_int(
-                _require_field(mapping, "score", "RouteDecision"), "RouteDecision.score"
-            ),
-            reasons=_parse_validated_tuple(
-                _require_field(mapping, "reasons", "RouteDecision"),
-                "RouteDecision.reasons",
-                lambda v, name: _validate_str(v, name, allow_empty=False, max_len=512),
-            ),
-            rejected_nodes=tuple(rejected),
-            provenance=provenance,
-        )
+    selected_node: NodeCapabilityManifest = field(metadata=_model(NodeCapabilityManifest))
+    policy_rule: PolicyRule = field(metadata=_POLICY_RULE)
+    score: int = field(metadata=_integer())
+    reasons: tuple[str, ...] = field(metadata=_tuple_of(_text(512)))
+    rejected_nodes: tuple[tuple[str, str], ...] = field(metadata=_REJECTED_NODES)
+    provenance: ProvenanceRecord = field(metadata=_model(ProvenanceRecord))
 
 
 @dataclass(frozen=True)
-class DriverActionResult:
+class DriverActionResult(_Model):
     """Structured outcome of a single execution driver action."""
 
-    ok: bool
-    backend: BackendKind
-    node_id: str
-    action: str
-    device: str | None = None
-    detail: str = ""
-    duration_ms: float = 0.0
-    artifacts: tuple[str, ...] = ()
-    data: dict[str, Any] = field(default_factory=dict)
+    ok: bool = field(metadata=_BOOL)
+    backend: BackendKind = field(metadata=_BACKEND)
+    node_id: str = field(metadata=_SLUG)
+    action: str = field(metadata=_SLUG)
+    device: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
+    detail: str = field(default="", metadata=_LONG_TEXT)
+    duration_ms: float = field(default=0.0, metadata=_NON_NEGATIVE_NUMBER)
+    artifacts: tuple[str, ...] = field(default=(), metadata=_tuple_of(_text(MAX_PATH_LENGTH)))
+    data: dict[str, Any] = field(
+        default_factory=dict,
+        metadata=_rule(
+            _require_dict,
+            _parse_data,
+            partial(_clone_json_value, field_name="DriverActionResult.data"),
+        ),
+    )
 
     def __post_init__(self) -> None:
-        _validate_bool(self.ok, "DriverActionResult.ok")
-        _require_enum(BackendKind, self.backend, "DriverActionResult.backend")
-        validate_fabric_slug(self.node_id, "DriverActionResult.node_id")
-        validate_fabric_slug(self.action, "DriverActionResult.action")
-        if self.device is not None:
-            validate_fabric_slug(self.device, "DriverActionResult.device")
-        _validate_str(
-            self.detail,
-            "DriverActionResult.detail",
-            allow_empty=True,
-            allow_newlines=True,
-            max_len=MAX_DETAIL_LENGTH,
-        )
-        _validate_float(self.duration_ms, "DriverActionResult.duration_ms", minimum=0.0)
-        for idx, artifact in enumerate(
-            _require_tuple(self.artifacts, "DriverActionResult.artifacts")
-        ):
-            _validate_str(
-                artifact,
-                f"DriverActionResult.artifacts[{idx}]",
-                allow_empty=False,
-                max_len=MAX_PATH_LENGTH,
-            )
-        if not isinstance(self.data, dict):
-            raise FabricError(
-                f"DriverActionResult.data must be a dict, got {type(self.data).__name__}"
-            )
-        cloned_data = _clone_json_value(self.data, "DriverActionResult.data")
-        object.__setattr__(self, "data", cloned_data)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "backend": self.backend.value,
-            "node_id": self.node_id,
-            "action": self.action,
-            "device": self.device,
-            "detail": self.detail,
-            "duration_ms": float(self.duration_ms),
-            "artifacts": list(self.artifacts),
-            "data": _clone_json_value(self.data, "DriverActionResult.data"),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> DriverActionResult:
-        mapping = _require_mapping(data, "DriverActionResult")
-        raw_extra = mapping.get("data", {})
-        if not isinstance(raw_extra, Mapping):
-            raise FabricError(
-                f"DriverActionResult.data must be a mapping, got {type(raw_extra).__name__}"
-            )
-        cloned_data: dict[str, Any] = _clone_json_value(raw_extra, "DriverActionResult.data")
-        return cls(
-            ok=_validate_bool(
-                _require_field(mapping, "ok", "DriverActionResult"), "DriverActionResult.ok"
-            ),
-            backend=_parse_enum(
-                BackendKind,
-                _require_field(mapping, "backend", "DriverActionResult"),
-                "DriverActionResult.backend",
-            ),
-            node_id=validate_fabric_slug(
-                _require_field(mapping, "node_id", "DriverActionResult"),
-                "DriverActionResult.node_id",
-            ),
-            action=validate_fabric_slug(
-                _require_field(mapping, "action", "DriverActionResult"),
-                "DriverActionResult.action",
-            ),
-            device=(
-                None
-                if mapping.get("device") is None
-                else validate_fabric_slug(mapping.get("device"), "DriverActionResult.device")
-            ),
-            detail=_validate_str(
-                mapping.get("detail", ""),
-                "DriverActionResult.detail",
-                allow_empty=True,
-                allow_newlines=True,
-                max_len=MAX_DETAIL_LENGTH,
-            ),
-            duration_ms=_validate_float(
-                mapping.get("duration_ms", 0.0), "DriverActionResult.duration_ms", minimum=0.0
-            ),
-            artifacts=_parse_validated_tuple(
-                mapping.get("artifacts", ()),
-                "DriverActionResult.artifacts",
-                lambda v, name: _validate_str(v, name, allow_empty=False, max_len=MAX_PATH_LENGTH),
-            ),
-            data=cloned_data,
-        )
+        super().__post_init__()
+        object.__setattr__(self, "data", _clone_json_value(self.data, "DriverActionResult.data"))
 
 
 @dataclass(frozen=True)
-class TopologyAction:
+class TopologyAction(_Model):
     """Single planned reconciliation action for a device in a topology plan."""
 
-    device_name: str
-    action: str
-    node_id: str
-    backend: BackendKind
-    reason: str
-
-    def __post_init__(self) -> None:
-        validate_fabric_slug(self.device_name, "TopologyAction.device_name")
-        if not isinstance(self.action, str) or self.action not in VALID_TOPOLOGY_ACTIONS:
-            allowed = ", ".join(sorted(VALID_TOPOLOGY_ACTIONS))
-            raise FabricError(
-                f"Invalid TopologyAction.action {self.action!r}; expected one of: {allowed}"
-            )
-        validate_fabric_slug(self.node_id, "TopologyAction.node_id")
-        _require_enum(BackendKind, self.backend, "TopologyAction.backend")
-        _validate_str(self.reason, "TopologyAction.reason", allow_empty=False, max_len=512)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "device_name": self.device_name,
-            "action": self.action,
-            "node_id": self.node_id,
-            "backend": self.backend.value,
-            "reason": self.reason,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TopologyAction:
-        mapping = _require_mapping(data, "TopologyAction")
-        raw_action = _require_field(mapping, "action", "TopologyAction")
-        if not isinstance(raw_action, str) or raw_action not in VALID_TOPOLOGY_ACTIONS:
-            allowed = ", ".join(sorted(VALID_TOPOLOGY_ACTIONS))
-            raise FabricError(
-                f"Invalid TopologyAction.action {raw_action!r}; expected one of: {allowed}"
-            )
-        return cls(
-            device_name=validate_fabric_slug(
-                _require_field(mapping, "device_name", "TopologyAction"),
-                "TopologyAction.device_name",
-            ),
-            action=raw_action,
-            node_id=validate_fabric_slug(
-                _require_field(mapping, "node_id", "TopologyAction"),
-                "TopologyAction.node_id",
-            ),
-            backend=_parse_enum(
-                BackendKind,
-                _require_field(mapping, "backend", "TopologyAction"),
-                "TopologyAction.backend",
-            ),
-            reason=_validate_str(
-                _require_field(mapping, "reason", "TopologyAction"),
-                "TopologyAction.reason",
-                allow_empty=False,
-                max_len=512,
-            ),
-        )
+    device_name: str = field(metadata=_SLUG)
+    action: str = field(metadata=_one_of(VALID_TOPOLOGY_ACTIONS))
+    node_id: str = field(metadata=_SLUG)
+    backend: BackendKind = field(metadata=_BACKEND)
+    reason: str = field(metadata=_text(512))
 
 
 @dataclass(frozen=True)
-class TopologyPlan:
+class TopologyPlan(_Model):
     """Dry-run or executable plan reconciling desired devices against live nodes."""
 
-    project_name: str
-    actions: tuple[TopologyAction, ...]
-    routes: tuple[RouteDecision, ...]
-    warnings: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        validate_fabric_slug(self.project_name, "TopologyPlan.project_name")
-        for idx, action in enumerate(_require_tuple(self.actions, "TopologyPlan.actions")):
-            if not isinstance(action, TopologyAction):
-                raise FabricError(
-                    f"TopologyPlan.actions[{idx}] must be a TopologyAction, "
-                    f"got {type(action).__name__}"
-                )
-        for idx, route in enumerate(_require_tuple(self.routes, "TopologyPlan.routes")):
-            if not isinstance(route, RouteDecision):
-                raise FabricError(
-                    f"TopologyPlan.routes[{idx}] must be a RouteDecision, "
-                    f"got {type(route).__name__}"
-                )
-        for idx, warn in enumerate(_require_tuple(self.warnings, "TopologyPlan.warnings")):
-            _validate_str(warn, f"TopologyPlan.warnings[{idx}]", allow_empty=False, max_len=1024)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "project_name": self.project_name,
-            "actions": [a.to_dict() for a in self.actions],
-            "routes": [r.to_dict() for r in self.routes],
-            "warnings": list(self.warnings),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TopologyPlan:
-        mapping = _require_mapping(data, "TopologyPlan")
-        return cls(
-            project_name=validate_fabric_slug(
-                _require_field(mapping, "project_name", "TopologyPlan"),
-                "TopologyPlan.project_name",
-            ),
-            actions=_parse_validated_tuple(
-                _require_field(mapping, "actions", "TopologyPlan"),
-                "TopologyPlan.actions",
-                lambda v, name: _parse_model(v, name, TopologyAction, TopologyAction.from_dict),
-            ),
-            routes=_parse_validated_tuple(
-                _require_field(mapping, "routes", "TopologyPlan"),
-                "TopologyPlan.routes",
-                lambda v, name: _parse_model(v, name, RouteDecision, RouteDecision.from_dict),
-            ),
-            warnings=_parse_validated_tuple(
-                mapping.get("warnings", ()),
-                "TopologyPlan.warnings",
-                lambda v, name: _validate_str(v, name, allow_empty=False, max_len=1024),
-            ),
-        )
+    project_name: str = field(metadata=_SLUG)
+    actions: tuple[TopologyAction, ...] = field(metadata=_models(TopologyAction))
+    routes: tuple[RouteDecision, ...] = field(metadata=_models(RouteDecision))
+    warnings: tuple[str, ...] = field(default=(), metadata=_WARNINGS)
 
 
 @dataclass(frozen=True)
-class TopologyApplyResult:
+class TopologyApplyResult(_Model):
     """Outcome of executing (or dry-running) a :class:`TopologyPlan`."""
 
-    ok: bool
-    dry_run: bool
-    project_name: str
-    plan: TopologyPlan
-    results: tuple[DriverActionResult, ...] = ()
-    errors: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        _validate_bool(self.ok, "TopologyApplyResult.ok")
-        _validate_bool(self.dry_run, "TopologyApplyResult.dry_run")
-        validate_fabric_slug(self.project_name, "TopologyApplyResult.project_name")
-        if not isinstance(self.plan, TopologyPlan):
-            raise FabricError(
-                f"TopologyApplyResult.plan must be a TopologyPlan, got {type(self.plan).__name__}"
-            )
-        for idx, res in enumerate(_require_tuple(self.results, "TopologyApplyResult.results")):
-            if not isinstance(res, DriverActionResult):
-                raise FabricError(
-                    f"TopologyApplyResult.results[{idx}] must be a DriverActionResult, "
-                    f"got {type(res).__name__}"
-                )
-        for idx, err in enumerate(_require_tuple(self.errors, "TopologyApplyResult.errors")):
-            _validate_str(
-                err,
-                f"TopologyApplyResult.errors[{idx}]",
-                allow_empty=False,
-                allow_newlines=True,
-                max_len=MAX_PATH_LENGTH,
-            )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "dry_run": self.dry_run,
-            "project_name": self.project_name,
-            "plan": self.plan.to_dict(),
-            "results": [r.to_dict() for r in self.results],
-            "errors": list(self.errors),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> TopologyApplyResult:
-        mapping = _require_mapping(data, "TopologyApplyResult")
-        raw_plan = _require_field(mapping, "plan", "TopologyApplyResult")
-        plan = raw_plan if isinstance(raw_plan, TopologyPlan) else TopologyPlan.from_dict(raw_plan)
-        return cls(
-            ok=_validate_bool(
-                _require_field(mapping, "ok", "TopologyApplyResult"), "TopologyApplyResult.ok"
-            ),
-            dry_run=_validate_bool(
-                _require_field(mapping, "dry_run", "TopologyApplyResult"),
-                "TopologyApplyResult.dry_run",
-            ),
-            project_name=validate_fabric_slug(
-                _require_field(mapping, "project_name", "TopologyApplyResult"),
-                "TopologyApplyResult.project_name",
-            ),
-            plan=plan,
-            results=_parse_validated_tuple(
-                mapping.get("results", ()),
-                "TopologyApplyResult.results",
-                lambda v, name: _parse_model(
-                    v, name, DriverActionResult, DriverActionResult.from_dict
-                ),
-            ),
-            errors=_parse_validated_tuple(
-                mapping.get("errors", ()),
-                "TopologyApplyResult.errors",
-                lambda v, name: _validate_str(
-                    v, name, allow_empty=False, allow_newlines=True, max_len=MAX_PATH_LENGTH
-                ),
-            ),
-        )
+    ok: bool = field(metadata=_BOOL)
+    dry_run: bool = field(metadata=_BOOL)
+    project_name: str = field(metadata=_SLUG)
+    plan: TopologyPlan = field(metadata=_model(TopologyPlan))
+    results: tuple[DriverActionResult, ...] = field(
+        default=(), metadata=_models(DriverActionResult)
+    )
+    errors: tuple[str, ...] = field(
+        default=(), metadata=_tuple_of(_text(MAX_PATH_LENGTH, allow_newlines=True))
+    )
 
 
 __all__ = [

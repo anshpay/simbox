@@ -25,18 +25,20 @@ SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
 SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SURROGATES_RE = re.compile(r"[\ud800-\udfff]")
 
 _SAFE_INT_FORMAT_BITS = 1024
 
 
 def has_control_chars(value: str) -> bool:
     """Return True if value contains any ASCII control character (0x00-0x1F or 0x7F)."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return _CONTROL_CHARS_RE.search(value) is not None
 
 
 def has_surrogates(value: str) -> bool:
     """Return True if value contains lone UTF-16 surrogate code points."""
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+    return _SURROGATES_RE.search(value) is not None
 
 
 def safe_int_repr(value: object) -> str:
