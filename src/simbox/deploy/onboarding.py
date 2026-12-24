@@ -12,6 +12,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -130,6 +131,14 @@ def create_locked_stage_dir(
         unlock_and_close(root_lock_fd)
 
 
+def _own_mode(path: Path) -> int:
+    """Read the mode of ``path`` itself in one step, never of a link's target; 0 if unreadable."""
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return 0
+
+
 def cleanup_abandoned_staging_dirs(
     paths: SimboxPaths,
     *,
@@ -150,7 +159,7 @@ def cleanup_abandoned_staging_dirs(
         entries = [
             entry
             for entry in tmp_root.iterdir()
-            if entry.name.startswith(_STAGE_PREFIXES) and not entry.is_symlink() and entry.is_dir()
+            if entry.name.startswith(_STAGE_PREFIXES) and stat.S_ISDIR(_own_mode(entry))
         ]
         for entry in entries:
             # A held lock means a live process; an unreadable or symlinked one is left alone too.
@@ -158,6 +167,10 @@ def cleanup_abandoned_staging_dirs(
                 claimed.append((entry, acquire_stage_lock(entry)))
     except OSError:
         return 0
+    except BaseException:
+        for _entry, fd in claimed:
+            unlock_and_close(fd)
+        raise
     finally:
         # Release the root lock BEFORE recursive rmtree so slow disk I/O never stalls creators.
         unlock_and_close(root_lock_fd)
@@ -440,9 +453,10 @@ def _save_archive(
         )
 
     dest_path = dest_dir / f"xcode-import-{secrets.token_hex(6)}{suffix}"
-    fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:
-        with os.fdopen(fd, "wb") as raw_sink:
+        with open(
+            dest_path, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
+        ) as raw_sink:
             guarded = _DiskGuardedSink(raw_sink, dest_dir, stop_event)
             read_bounded_stream(
                 resp,
@@ -478,7 +492,7 @@ def download_user_xcode_url(
     ssl_ctx = ssl.create_default_context()
     current_url = url.strip()
 
-    for _ in range(MAX_REDIRECTS + 1):
+    for hop in range(MAX_REDIRECTS + 1):
         _download_time_left(deadline, stop_event)
         parsed, hostname, port, pinned_ips = validate_public_https_url(current_url)
         conn = _connect_pinned(
@@ -514,7 +528,8 @@ def download_user_xcode_url(
                     raise HostCheckError(
                         f"Redirect HTTP {resp.status} from {hostname!r} missing Location header"
                     )
-                current_url = urllib.parse.urljoin(current_url, location.strip())
+                if hop < MAX_REDIRECTS:
+                    current_url = urllib.parse.urljoin(current_url, location.strip())
         except (http.client.HTTPException, OSError, ValueError, OverflowError) as exc:
             raise HostCheckError(f"BYO Xcode download failed from {hostname!r}: {exc}") from exc
         except EngineInstallError as exc:
@@ -581,7 +596,10 @@ class OnboardingManager:
         # Use base socket.socket.shutdown() on SSLSocket so we never mutate sock._sslobj = None
         # concurrently with the worker thread's SSLSocket.read()/write().
         with contextlib.suppress(OSError):
-            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            if isinstance(sock, ssl.SSLSocket):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            else:
+                sock.shutdown(socket.SHUT_RDWR)
 
     def _register_transfer_socket(self, sock: socket.socket) -> None:
         with self._lock:
@@ -675,9 +693,7 @@ class OnboardingManager:
             return sorted(
                 entry.name
                 for entry in self._imports_dir().iterdir()
-                if entry.name.lower().endswith((".pkg", ".xip"))
-                and not entry.is_symlink()
-                and entry.is_file()
+                if entry.name.lower().endswith((".pkg", ".xip")) and stat.S_ISREG(_own_mode(entry))
             )
         except OSError:
             return []
@@ -1141,11 +1157,10 @@ class OnboardingManager:
 
                 readiness = client.status(timeout=20.0)
                 if "Apple's simulator parts" in readiness.missing_assets:
-                    local_imports = self.list_local_imports()
                     if self.config.xcode_url:
                         self._download_xcode_parts(self.config.xcode_url, "xcode-boot-")
                         steps.append("extracted BYO Xcode parts from SIMBOX_XCODE_URL")
-                    elif local_imports:
+                    elif local_imports := self.list_local_imports():
                         self._extract_xcode_parts(self._imports_dir() / local_imports[0])
                         steps.append(f"extracted BYO Xcode parts from imports/{local_imports[0]}")
 
