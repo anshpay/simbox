@@ -635,15 +635,13 @@ def _get_all_headers(headers: Any, name: str) -> list[str]:
     return []
 
 
+def _header_tokens(values: list[str]) -> set[str]:
+    return {token.strip().lower() for raw in values for token in raw.split(",")} - {""}
+
+
 def _connection_nominated_headers(headers: Any) -> set[str]:
     """Extract RFC 9110 §7.6.1 header names nominated in ``Connection`` header(s)."""
-    nominated: set[str] = set()
-    for raw in _get_all_headers(headers, "Connection"):
-        for token in raw.split(","):
-            cleaned = token.strip().lower()
-            if cleaned:
-                nominated.add(cleaned)
-    return nominated
+    return _header_tokens(_get_all_headers(headers, "Connection"))
 
 
 def _parse_proxy_upstream_content_length(resp: http.client.HTTPResponse) -> int | None:
@@ -771,6 +769,116 @@ def _fabric_error_fields(exc: FabricError) -> dict[str, Any]:
 
 def _open_private(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+class _BadHandshake(Exception):
+    """The simulator did not answer a WebSocket upgrade correctly."""
+
+
+def _limit_handshake(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
+    sock.settimeout(remaining)
+
+
+def _read_ws_handshake(sock: socket.socket, deadline: float) -> tuple[bytes, bytes]:
+    """Read the simulator's upgrade answer; return its header block and any bytes after it."""
+    limit = _WS_MAX_HANDSHAKE_BYTES + 4
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        _limit_handshake(sock, deadline)
+        if len(buf) >= limit:
+            raise _BadHandshake("Upstream WebSocket header too large")
+        chunk = sock.recv(min(4096, limit - len(buf)))
+        if not chunk:
+            raise _BadHandshake("Upstream closed during WebSocket handshake")
+        buf += chunk
+    head, _, leftover = buf.partition(b"\r\n\r\n")
+    return head, leftover
+
+
+def _checked_ws_answer(head: bytes, ws_key: str) -> bytes:
+    """Validate the simulator's RFC 6455 answer and return the header block safe to pass on."""
+    status_line, *lines = head.decode("iso-8859-1").split("\r\n")
+    status_parts = status_line.split(" ", 2)
+    if status_parts[:2] != ["HTTP/1.1", "101"] or not _is_printable_ascii(
+        status_line, allow_space=True
+    ):
+        shown = "".join(ch if " " <= ch <= "~" else "?" for ch in status_line[:80])
+        raise _BadHandshake(f"Upstream rejected WebSocket upgrade ({shown})")
+
+    values: dict[str, list[str]] = {}
+    passed_on = [status_line]
+    for line in lines:
+        raw_name, colon, raw_value = line.partition(":")
+        if not colon or not _is_printable_ascii(line, allow_space=True):
+            raise _BadHandshake("Malformed upstream WebSocket header")
+        name = raw_name.strip().lower()
+        if not _HEADER_NAME_RE.match(name):
+            raise _BadHandshake("Malformed upstream WebSocket header name")
+        if name in _WS_FORBIDDEN_RESP_HEADERS:
+            raise _BadHandshake("Upstream returned forbidden framing header on 101 response")
+        values.setdefault(name, []).append(raw_value.strip())
+        if name in _WS_ALLOWLIST_RESP_HEADERS:
+            passed_on.append(f"{raw_name.strip()}: {raw_value.strip()}")
+
+    digest = hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
+    accept = values.get("sec-websocket-accept", [])
+    if (
+        "websocket" not in _header_tokens(values.get("upgrade", []))
+        or "upgrade" not in _header_tokens(values.get("connection", []))
+        or len(accept) != 1
+        or not hmac.compare_digest(accept[0], base64.b64encode(digest).decode("ascii"))
+    ):
+        raise _BadHandshake("Upstream returned invalid RFC 6455 handshake response")
+    return ("\r\n".join(passed_on) + "\r\n\r\n").encode("ascii")
+
+
+class _TunnelFlow:
+    """One direction of a WebSocket tunnel: bytes read from ``source``, held for ``target``."""
+
+    def __init__(self, source: socket.socket, target: socket.socket, held: bytes = b"") -> None:
+        self._source, self._target = source, target
+        self.pending = bytearray(held)
+        self.waiting_since = time.monotonic() if held else None
+        self._ended = False
+        self.closed = False
+
+    def can_read(self) -> bool:
+        return not self._ended and len(self.pending) < _WS_MAX_BUFFER_BYTES
+
+    def pass_on_end(self) -> None:
+        """Half-close the target once the source has ended and every held byte is sent."""
+        if self._ended and not self.pending and not self.closed:
+            with contextlib.suppress(OSError):
+                self._target.shutdown(socket.SHUT_WR)
+            self.closed = True
+
+    def read(self) -> bool:
+        try:
+            chunk = self._source.recv(_PROXY_STREAM_CHUNK_BYTES)
+        except BlockingIOError:
+            return False
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self._ended = True
+            return False
+        self.pending += chunk
+        if self.waiting_since is None:
+            self.waiting_since = time.monotonic()
+        return True
+
+    def write(self) -> bool:
+        """Send held bytes; a broken target raises ``OSError``, which ends the tunnel."""
+        try:
+            sent = self._target.send(self.pending)
+        except BlockingIOError:
+            return False
+        del self.pending[:sent]
+        self.waiting_since = time.monotonic() if self.pending else None
+        return sent > 0
 
 
 class _Lease(TypedDict):
@@ -1151,14 +1259,14 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_simulator(self, parsed: urllib.parse.SplitResult) -> bool:
         """Proxy a simulator path to the local stream server; return False for other paths."""
-        under_sim = parsed.path == "/sim" or parsed.path.startswith("/sim/")
-        if not under_sim and not _is_upstream_root_path(parsed.path):
+        path = parsed.path
+        if path != "/sim" and not path.startswith("/sim/") and not _is_upstream_root_path(path):
             return False
         upgrade = self._is_websocket_upgrade()
         reads_only = self.command in {"GET", "HEAD"} and not upgrade
         if self._check_auth(require_same_origin=not reads_only):
             proxy = self._proxy_websocket if upgrade else self._proxy_to_upstream
-            proxy(parsed, strip_sim_prefix=under_sim)
+            proxy(parsed)
         return True
 
     def _handle_upstream_mutation(self) -> None:
@@ -1301,9 +1409,10 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         if action == "boot-device":
             name, preset, gpu = (_text_field(body, key) for key in ("name", "preset", "gpu"))
             return manager.trigger_boot_device(name=name, preset=preset, gpu=gpu)
-        return manager.trigger_freeze_or_thaw(
-            _required_text_field(body, "name"), freeze=action == "freeze-device"
-        )
+        if action in ("freeze-device", "thaw-device"):
+            name = _required_text_field(body, "name")
+            return manager.trigger_freeze_or_thaw(name, freeze=action == "freeze-device")
+        raise HostCheckError(f"Unknown action: {action}")
 
     def _send_fabric_error_response(self, exc: FabricError) -> None:
         error = exc.message
@@ -1853,17 +1962,12 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.server.unregister_active_upload()
 
     def _is_websocket_upgrade(self) -> bool:
-        if self.command != "GET" or self.request_version != "HTTP/1.1":
-            return False
-        upgrade_tokens: set[str] = set()
-        for raw in _get_all_headers(self.headers, "Upgrade"):
-            for part in raw.split(","):
-                tok = part.strip().lower()
-                if tok:
-                    upgrade_tokens.add(tok)
-        if "websocket" not in upgrade_tokens:
-            return False
-        return "upgrade" in _connection_nominated_headers(self.headers)
+        return (
+            self.command == "GET"
+            and self.request_version == "HTTP/1.1"
+            and "websocket" in _header_tokens(_get_all_headers(self.headers, "Upgrade"))
+            and "upgrade" in _connection_nominated_headers(self.headers)
+        )
 
     def _drain_rfile_buffered(self) -> bytes:
         """Drain ALL bytes already buffered in ``self.rfile`` in one bounded read1() call."""
@@ -1883,363 +1987,130 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         """Non-blocking bidirectional WebSocket TCP relay with backpressure and shutdown wakeup."""
         client_sock.setblocking(False)
         upstream_sock.setblocking(False)
-        to_upstream = bytearray(initial_to_upstream)
-        to_client = bytearray()
-        client_eof = False
-        upstream_eof = False
-        client_wr_closed = False
-        upstream_wr_closed = False
-        up_write_since: float | None = time.monotonic() if to_upstream else None
-        cl_write_since: float | None = None
+        up = _TunnelFlow(client_sock, upstream_sock, initial_to_upstream)
+        down = _TunnelFlow(upstream_sock, client_sock)
+        sides = ((client_sock, up, down), (upstream_sock, down, up))
         last_activity = time.monotonic()
 
-        selector = selectors.DefaultSelector()
-        shutdown_fd = self.server.open_shutdown_watch_fd()
-        if shutdown_fd < 0:
-            with contextlib.suppress(Exception):
-                selector.close()
-            return
-        try:
-            selector.register(shutdown_fd, selectors.EVENT_READ, data="shutdown")
+        with selectors.DefaultSelector() as selector:
+            shutdown_fd = self.server.open_shutdown_watch_fd()
+            if shutdown_fd < 0:
+                return
+            try:
+                selector.register(shutdown_fd, selectors.EVENT_READ)
+                while not self._stopping():
+                    now = time.monotonic()
+                    waits = [_WS_IDLE_TIMEOUT_SECONDS - (now - last_activity)]
+                    waits += [
+                        _WS_WRITE_STALL_SECONDS - (now - flow.waiting_since)
+                        for flow in (up, down)
+                        if flow.waiting_since is not None
+                    ]
+                    if min(waits) < 0:
+                        return
+                    up.pass_on_end()
+                    down.pass_on_end()
+                    if up.closed and down.closed:
+                        return
 
-            while True:
-                now = time.monotonic()
-                if self._stopping():
-                    break
-                if now - last_activity > _WS_IDLE_TIMEOUT_SECONDS:
-                    break
-                if up_write_since is not None and (now - up_write_since) > _WS_WRITE_STALL_SECONDS:
-                    break
-                if cl_write_since is not None and (now - cl_write_since) > _WS_WRITE_STALL_SECONDS:
-                    break
-
-                # Propagate half-close cleanly once buffered bytes flush.
-                if client_eof and not to_upstream and not upstream_wr_closed:
-                    with contextlib.suppress(OSError):
-                        upstream_sock.shutdown(socket.SHUT_WR)
-                    upstream_wr_closed = True
-                if upstream_eof and not to_client and not client_wr_closed:
-                    with contextlib.suppress(OSError):
-                        client_sock.shutdown(socket.SHUT_WR)
-                    client_wr_closed = True
-                if upstream_wr_closed and client_wr_closed:
-                    break
-
-                cl_mask = 0
-                if not client_eof and len(to_upstream) < _WS_MAX_BUFFER_BYTES:
-                    cl_mask |= selectors.EVENT_READ
-                if to_client and not client_wr_closed:
-                    cl_mask |= selectors.EVENT_WRITE
-
-                up_mask = 0
-                if not upstream_eof and len(to_client) < _WS_MAX_BUFFER_BYTES:
-                    up_mask |= selectors.EVENT_READ
-                if to_upstream and not upstream_wr_closed:
-                    up_mask |= selectors.EVENT_WRITE
-
-                if cl_mask == 0 and up_mask == 0:
-                    break
-
-                for sock, mask, tag in (
-                    (client_sock, cl_mask, "client"),
-                    (upstream_sock, up_mask, "upstream"),
-                ):
-                    try:
-                        existing = selector.get_key(sock)
-                    except KeyError:
-                        existing = None
-                    if mask == 0:
-                        if existing is not None:
+                    watching = False
+                    for sock, incoming, outgoing in sides:
+                        mask = selectors.EVENT_READ if incoming.can_read() else 0
+                        if outgoing.pending:
+                            mask |= selectors.EVENT_WRITE
+                        registered = selector.get_map().get(sock)
+                        if registered is None:
+                            if mask:
+                                selector.register(sock, mask, (incoming, outgoing))
+                        elif not mask:
                             selector.unregister(sock)
-                    elif existing is None:
-                        selector.register(sock, mask, data=tag)
-                    elif existing.events != mask:
-                        selector.modify(sock, mask, data=tag)
+                        elif registered.events != mask:
+                            selector.modify(sock, mask, (incoming, outgoing))
+                        watching = watching or mask != 0
+                    if not watching:
+                        return
 
-                wait_s = min(
-                    5.0,
-                    max(0.05, _WS_IDLE_TIMEOUT_SECONDS - (now - last_activity)),
-                )
-                if up_write_since is not None:
-                    wait_s = min(
-                        wait_s, max(0.05, _WS_WRITE_STALL_SECONDS - (now - up_write_since))
-                    )
-                if cl_write_since is not None:
-                    wait_s = min(
-                        wait_s, max(0.05, _WS_WRITE_STALL_SECONDS - (now - cl_write_since))
-                    )
+                    for key, mask in selector.select(timeout=max(0.05, min(5.0, *waits))):
+                        if key.data is None:
+                            return
+                        incoming, outgoing = key.data
+                        if mask & selectors.EVENT_READ and incoming.read():
+                            last_activity = time.monotonic()
+                        if mask & selectors.EVENT_WRITE and outgoing.write():
+                            last_activity = time.monotonic()
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(shutdown_fd)
 
-                events = selector.select(timeout=wait_s)
-                if not events:
-                    continue
-
-                abort = False
-                for key, mask in events:
-                    if key.data == "shutdown":
-                        abort = True
-                        break
-                    if key.data == "client":
-                        if mask & selectors.EVENT_READ:
-                            try:
-                                chunk = client_sock.recv(_PROXY_STREAM_CHUNK_BYTES)
-                            except BlockingIOError:
-                                chunk = None
-                            except OSError:
-                                client_eof = True
-                                chunk = None
-                            if chunk == b"":
-                                client_eof = True
-                            elif chunk:
-                                to_upstream.extend(chunk)
-                                last_activity = time.monotonic()
-                                if up_write_since is None:
-                                    up_write_since = last_activity
-                        if mask & selectors.EVENT_WRITE and to_client:
-                            try:
-                                sent = client_sock.send(to_client)
-                            except BlockingIOError:
-                                sent = 0
-                            except OSError:
-                                abort = True
-                                break
-                            if sent > 0:
-                                del to_client[:sent]
-                                last_activity = time.monotonic()
-                                cl_write_since = last_activity if to_client else None
-                    elif key.data == "upstream":
-                        if mask & selectors.EVENT_READ:
-                            try:
-                                chunk = upstream_sock.recv(_PROXY_STREAM_CHUNK_BYTES)
-                            except BlockingIOError:
-                                chunk = None
-                            except OSError:
-                                upstream_eof = True
-                                chunk = None
-                            if chunk == b"":
-                                upstream_eof = True
-                            elif chunk:
-                                to_client.extend(chunk)
-                                last_activity = time.monotonic()
-                                if cl_write_since is None:
-                                    cl_write_since = last_activity
-                        if mask & selectors.EVENT_WRITE and to_upstream:
-                            try:
-                                sent = upstream_sock.send(to_upstream)
-                            except BlockingIOError:
-                                sent = 0
-                            except OSError:
-                                abort = True
-                                break
-                            if sent > 0:
-                                del to_upstream[:sent]
-                                last_activity = time.monotonic()
-                                up_write_since = last_activity if to_upstream else None
-                if abort:
-                    break
-        finally:
-            with contextlib.suppress(Exception):
-                selector.close()
-            with contextlib.suppress(OSError):
-                os.close(shutdown_fd)
-
-    def _proxy_websocket(
-        self,
-        parsed: urllib.parse.SplitResult,
-        *,
-        strip_sim_prefix: bool,
-    ) -> None:
-        raw_subpath = (parsed.path[len("/sim") :] or "/") if strip_sim_prefix else parsed.path
+    def _proxy_target(self, parsed: urllib.parse.SplitResult, what: str) -> str | None:
+        """Return the path and query to ask the simulator for, or refuse and return None."""
+        subpath = parsed.path.removeprefix("/sim") or "/"
         if (
-            not _is_printable_ascii(raw_subpath)
-            or (parsed.query and not _is_printable_ascii(parsed.query))
-            or _has_unsafe_path_traversal(raw_subpath)
+            not _is_printable_ascii(subpath)
+            or not _is_printable_ascii(parsed.query)
+            or _has_unsafe_path_traversal(subpath)
         ):
-            self._send_json(400, {"ok": False, "error": "Invalid WebSocket proxy path or query"})
+            self._refuse(400, f"Invalid {what} proxy path or query")
+            return None
+        return f"{subpath}?{parsed.query}" if parsed.query else subpath
+
+    def _proxy_websocket(self, parsed: urllib.parse.SplitResult) -> None:
+        target = self._proxy_target(parsed, "WebSocket")
+        if target is None:
             return
-
         ws_keys = _get_all_headers(self.headers, "Sec-WebSocket-Key")
-        ws_vers = _get_all_headers(self.headers, "Sec-WebSocket-Version")
-        if (
-            len(ws_keys) != 1
-            or len(ws_vers) != 1
-            or not _WS_KEY_RE.match(ws_keys[0].strip())
-            or ws_vers[0].strip() != "13"
-        ):
-            self._send_json(400, {"ok": False, "error": "Invalid WebSocket upgrade headers"})
+        ws_vers = [raw.strip() for raw in _get_all_headers(self.headers, "Sec-WebSocket-Version")]
+        if len(ws_keys) != 1 or ws_vers != ["13"] or not _WS_KEY_RE.match(ws_keys[0].strip()):
+            self._refuse(400, "Invalid WebSocket upgrade headers")
             return
         ws_key = ws_keys[0].strip()
-
-        target = f"{raw_subpath}?{parsed.query}" if parsed.query else raw_subpath
+        upstream = ("127.0.0.1", self.server.config.upstream_port)
         req_lines = [
             f"GET {target} HTTP/1.1",
-            f"Host: 127.0.0.1:{self.server.config.upstream_port}",
+            f"Host: {upstream[0]}:{upstream[1]}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {ws_key}",
             "Sec-WebSocket-Version: 13",
         ]
-        for opt_hdr in ("Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"):
-            for raw_val in _get_all_headers(self.headers, opt_hdr):
-                cleaned = raw_val.strip()
-                if not cleaned:
-                    continue
-                if not _is_printable_ascii(cleaned, allow_space=True):
-                    self._send_json(400, {"ok": False, "error": f"Invalid {opt_hdr} header"})
+        for name in ("Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"):
+            for raw in _get_all_headers(self.headers, name):
+                value = raw.strip()
+                if not _is_printable_ascii(value, allow_space=True):
+                    self._refuse(400, f"Invalid {name} header")
                     return
-                req_lines.append(f"{opt_hdr}: {cleaned}")
-        handshake_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii")
-
-        expected_accept = base64.b64encode(
-            hashlib.sha1((ws_key + _WS_GUID).encode("ascii"), usedforsecurity=False).digest()
-        ).decode("ascii")
+                if value:
+                    req_lines.append(f"{name}: {value}")
 
         if not self.server._ws_semaphore.acquire(blocking=False):
-            self._send_json(
-                503,
-                {"ok": False, "error": "Too many concurrent WebSocket simulator connections"},
-            )
+            self._refuse(503, "Too many concurrent WebSocket simulator connections")
             return
-
         upstream_sock: socket.socket | None = None
         upgraded = False
         try:
             deadline = time.monotonic() + _PROXY_TIMEOUT_SECONDS
-            upstream_sock = socket.create_connection(
-                ("127.0.0.1", self.server.config.upstream_port),
-                timeout=_PROXY_TIMEOUT_SECONDS,
-            )
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
-            upstream_sock.settimeout(rem)
-            upstream_sock.sendall(handshake_req)
-
-            buf = bytearray()
-            while b"\r\n\r\n" not in buf:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
-                if len(buf) >= _WS_MAX_HANDSHAKE_BYTES + 4:
-                    self._send_json(
-                        502, {"ok": False, "error": "Upstream WebSocket header too large"}
-                    )
-                    return
-                upstream_sock.settimeout(rem)
-                chunk = upstream_sock.recv(min(4096, (_WS_MAX_HANDSHAKE_BYTES + 4) - len(buf)))
-                if not chunk:
-                    self._send_json(
-                        502,
-                        {"ok": False, "error": "Upstream closed during WebSocket handshake"},
-                    )
-                    return
-                buf.extend(chunk)
-
-            head_end = buf.index(b"\r\n\r\n")
-            if head_end > _WS_MAX_HANDSHAKE_BYTES:
-                self._send_json(502, {"ok": False, "error": "Upstream WebSocket header too large"})
-                return
-            head_bytes = bytes(buf[:head_end])
-            leftover = bytes(buf[head_end + 4 :])
-            head_lines = head_bytes.decode("iso-8859-1", errors="replace").split("\r\n")
-            status_line = head_lines[0] if head_lines else ""
-            status_parts = status_line.split(" ", 2)
-            if (
-                len(status_parts) < 2
-                or status_parts[0] != "HTTP/1.1"
-                or status_parts[1] != "101"
-                or not _is_printable_ascii(status_line, allow_space=True)
-            ):
-                safe_status = "".join(
-                    ch if _is_printable_ascii(ch, allow_space=True) else "?"
-                    for ch in status_line[:80]
-                )
-                self._send_json(
-                    502,
-                    {"ok": False, "error": f"Upstream rejected WebSocket upgrade ({safe_status})"},
-                )
-                return
-
-            parsed_hdrs: dict[str, list[str]] = {}
-            safe_resp_lines = [status_line]
-            for line in head_lines[1:]:
-                if ":" not in line or not _is_printable_ascii(line, allow_space=True):
-                    self._send_json(
-                        502, {"ok": False, "error": "Malformed upstream WebSocket header"}
-                    )
-                    return
-                raw_name, raw_val = line.split(":", 1)
-                h_name = raw_name.strip().lower()
-                if not h_name or not _HEADER_NAME_RE.match(h_name):
-                    self._send_json(
-                        502, {"ok": False, "error": "Malformed upstream WebSocket header name"}
-                    )
-                    return
-                if h_name in _WS_FORBIDDEN_RESP_HEADERS:
-                    self._send_json(
-                        502,
-                        {
-                            "ok": False,
-                            "error": "Upstream returned forbidden framing header on 101 response",
-                        },
-                    )
-                    return
-                h_val = raw_val.strip()
-                parsed_hdrs.setdefault(h_name, []).append(h_val)
-                if h_name in _WS_ALLOWLIST_RESP_HEADERS:
-                    safe_resp_lines.append(f"{raw_name.strip()}: {h_val}")
-
-            up_upgrade = {
-                tok.strip().lower()
-                for v in parsed_hdrs.get("upgrade", [])
-                for tok in v.split(",")
-                if tok.strip()
-            }
-            up_conn = {
-                tok.strip().lower()
-                for v in parsed_hdrs.get("connection", [])
-                for tok in v.split(",")
-                if tok.strip()
-            }
-            up_accept = parsed_hdrs.get("sec-websocket-accept", [])
-            if (
-                "websocket" not in up_upgrade
-                or "upgrade" not in up_conn
-                or len(up_accept) != 1
-                or not hmac.compare_digest(up_accept[0], expected_accept)
-            ):
-                self._send_json(
-                    502,
-                    {"ok": False, "error": "Upstream returned invalid RFC 6455 handshake response"},
-                )
-                return
+            upstream_sock = socket.create_connection(upstream, timeout=_PROXY_TIMEOUT_SECONDS)
+            _limit_handshake(upstream_sock, deadline)
+            upstream_sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+            head, leftover = _read_ws_handshake(upstream_sock, deadline)
+            answer = _checked_ws_answer(head, ws_key)
 
             self.close_connection = True
             upgraded = True
-            self.wfile.write(("\r\n".join(safe_resp_lines) + "\r\n\r\n").encode("ascii"))
-            if leftover:
-                self.wfile.write(leftover)
+            self.wfile.write(answer + leftover)
             self.wfile.flush()
-
-            client_sock = self.connection
-            client_sock.setblocking(False)
-            buffered_client = self._drain_rfile_buffered()
+            self.connection.setblocking(False)
             self._run_ws_relay(
-                client_sock,
-                upstream_sock,
-                initial_to_upstream=buffered_client,
+                self.connection, upstream_sock, initial_to_upstream=self._drain_rfile_buffered()
             )
-        except (OSError, TimeoutError) as exc:
+        except _BadHandshake as exc:
+            self._refuse(502, str(exc))
+        except OSError as exc:
             if not upgraded:
-                self._send_json(
+                self._refuse(
                     503,
-                    {
-                        "ok": False,
-                        "error": (
-                            "Simulator WebSocket upstream is not reachable on "
-                            f"127.0.0.1:{self.server.config.upstream_port}"
-                        ),
-                        "detail": str(exc),
-                    },
+                    f"Simulator WebSocket upstream is not reachable on {upstream[0]}:{upstream[1]}",
+                    detail=str(exc),
                 )
         finally:
             if upstream_sock is not None:
@@ -2247,119 +2118,82 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     upstream_sock.close()
             self.server._ws_semaphore.release()
 
-    def _proxy_to_upstream(
-        self,
-        parsed: urllib.parse.SplitResult,
-        *,
-        strip_sim_prefix: bool = True,
-    ) -> None:
-        raw_subpath = (parsed.path[len("/sim") :] or "/") if strip_sim_prefix else parsed.path
-        if (
-            not _is_printable_ascii(raw_subpath)
-            or (parsed.query and not _is_printable_ascii(parsed.query))
-            or _has_unsafe_path_traversal(raw_subpath)
-        ):
-            self._send_json(400, {"ok": False, "error": "Invalid simulator proxy path or query"})
+    def _proxy_to_upstream(self, parsed: urllib.parse.SplitResult) -> None:
+        target = self._proxy_target(parsed, "simulator")
+        if target is None:
             return
-        target = f"{raw_subpath}?{parsed.query}" if parsed.query else raw_subpath
-
         req_body: bytes | None = None
         if self.command in {"POST", "PUT", "DELETE", "PATCH"}:
             try:
-                req_body = self._read_exact_body(max_bytes=_MAX_PROXY_REQ_BYTES, required=False)
+                req_body = self._read_exact_body(max_bytes=_MAX_PROXY_REQ_BYTES)
             except SimboxError as exc:
-                self._send_json(400, {"ok": False, "error": exc.message})
+                self._refuse(400, exc.message)
                 return
 
-        nominated_req = _connection_nominated_headers(self.headers)
-        strip_req = _STRIP_UPSTREAM_REQ_HEADERS | nominated_req
-        fwd_headers: dict[str, str] = {}
-        for k, v in self.headers.items():
-            if k.lower() in strip_req:
-                continue
-            fwd_headers[k] = v
-        fwd_headers["Host"] = f"127.0.0.1:{self.server.config.upstream_port}"
+        port = self.server.config.upstream_port
+        strip_req = _STRIP_UPSTREAM_REQ_HEADERS | _connection_nominated_headers(self.headers)
+        fwd_headers = {k: v for k, v in self.headers.items() if k.lower() not in strip_req}
+        fwd_headers["Host"] = f"127.0.0.1:{port}"
 
-        conn = http.client.HTTPConnection(
-            "127.0.0.1",
-            self.server.config.upstream_port,
-            timeout=_PROXY_TIMEOUT_SECONDS,
-        )
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_PROXY_TIMEOUT_SECONDS)
         headers_sent = False
         try:
             conn.request(self.command, target, body=req_body, headers=fwd_headers)
             resp = conn.getresponse()
 
-            nominated_resp = _connection_nominated_headers(resp.headers)
-            strip_resp = _STRIP_UPSTREAM_RESP_HEADERS | nominated_resp
-            declared_resp_len = _parse_proxy_upstream_content_length(resp)
-            must_close = self._must_close_connection() or declared_resp_len is None
-
+            strip_resp = _STRIP_UPSTREAM_RESP_HEADERS | _connection_nominated_headers(resp.headers)
+            length = _parse_proxy_upstream_content_length(resp)
             # Prepare all forwarded headers BEFORE emitting any response bytes on the wire.
             out_headers: list[tuple[str, str]] = []
             for k, v in resp.getheaders():
-                kl = k.lower()
-                if kl in strip_resp or kl == "content-length":
+                name = k.lower()
+                if name in strip_resp or name == "content-length":
                     continue
-                if kl == "content-security-policy":
+                if name == "content-security-policy":
                     out_headers.append(("Content-Security-Policy", _rewrite_upstream_csp(v)))
-                    continue
-                if kl == "location":
-                    rewritten = _rewrite_upstream_location(v, self.server.config.upstream_port)
-                    if rewritten is not None:
-                        out_headers.append(("Location", rewritten))
-                    continue
-                out_headers.append((k, v))
-            if declared_resp_len is not None:
-                out_headers.append(("Content-Length", str(declared_resp_len)))
-
-            if must_close:
-                self.close_connection = True
+                elif name == "location":
+                    location = _rewrite_upstream_location(v, port)
+                    if location is not None:
+                        out_headers.append(("Location", location))
+                else:
+                    out_headers.append((k, v))
+            if length is not None:
+                out_headers.append(("Content-Length", str(length)))
 
             headers_sent = True
             self.send_response(resp.status, resp.reason)
             self._send_security_headers()
             for k, v in out_headers:
                 self.send_header(k, v)
-            if must_close:
+            if self._must_close_connection() or length is None:
                 self.send_header("Connection", "close")
             self.end_headers()
-
-            if self.command != "HEAD":
-                if declared_resp_len is not None:
-                    sent = 0
-                    while sent < declared_resp_len:
-                        chunk = resp.read(min(64 * 1024, declared_resp_len - sent))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                        sent += len(chunk)
-                    if sent != declared_resp_len:
-                        self.close_connection = True
-                else:
-                    # Stream live chunked/SSE/MJPEG responses immediately via read1().
-                    while True:
-                        chunk = resp.read1(_PROXY_STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            if self.command == "HEAD":
+                return
+            sent = 0
+            while length is None or sent < length:
+                # read1() passes on live chunked/SSE/MJPEG data at once.
+                chunk = (
+                    resp.read1(_PROXY_STREAM_CHUNK_BYTES)
+                    if length is None
+                    else resp.read(min(64 * 1024, length - sent))
+                )
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                sent += len(chunk)
+            if length is not None and sent != length:
+                self.close_connection = True
+        except (http.client.HTTPException, OSError) as exc:
             if headers_sent:
                 self.close_connection = True
                 return
-            self._send_json(
+            self._refuse(
                 503,
-                {
-                    "ok": False,
-                    "error": (
-                        "Simulator stream server is not reachable on "
-                        f"127.0.0.1:{self.server.config.upstream_port}"
-                    ),
-                    "detail": str(exc),
-                    "hint": "Boot a simulator device first from the console or CLI.",
-                },
+                f"Simulator stream server is not reachable on 127.0.0.1:{port}",
+                detail=str(exc),
+                hint="Boot a simulator device first from the console or CLI.",
             )
         finally:
             with contextlib.suppress(Exception):
