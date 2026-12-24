@@ -8,7 +8,6 @@ import inspect
 import json
 import math
 import os
-import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -106,10 +105,7 @@ _ROLLBACK_LIFECYCLE_TRANSITIONS: frozenset[str] = frozenset(
         "partial_boot",
     }
 )
-_CANONICAL_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
-    re.ASCII,
-)
+_IDENTITY_FIELDS = ("udid", "device_id", "device_uuid")
 _DeviceRecordKey = tuple[str, str, str, str]
 
 _BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
@@ -1197,19 +1193,13 @@ def _validate_device_state_entry(
 
     raw_device_id = raw_entry.get("device_id")
     raw_udid = raw_entry.get("udid")
-    if raw_device_id is not None:
-        explicit_id_source: object = raw_device_id
-        had_nonempty_explicit_id = isinstance(raw_device_id, str) and bool(raw_device_id.strip())
-    elif raw_udid is not None and not isinstance(raw_udid, str):
-        explicit_id_source = raw_udid
-        had_nonempty_explicit_id = False
-    elif isinstance(raw_udid, str) and raw_udid.strip():
-        explicit_id_source = raw_udid
-        had_nonempty_explicit_id = True
-    else:
-        explicit_id_source = device_name
-        had_nonempty_explicit_id = False
-    device_id = _validate_required_state_token(explicit_id_source, f"{field_prefix}.device_id")
+    # Only the legacy udid permits a blank string to mean "use the name".
+    explicit_id = raw_device_id
+    if explicit_id is None:
+        explicit_id = None if isinstance(raw_udid, str) and not raw_udid.strip() else raw_udid
+    device_id = _validate_required_state_token(
+        device_name if explicit_id is None else explicit_id, f"{field_prefix}.device_id"
+    )
     if raw_device_id is not None and raw_udid is not None:
         if not isinstance(raw_udid, str):
             raise FabricError(
@@ -1222,27 +1212,18 @@ def _validate_device_state_entry(
                     f"Contradictory {field_prefix} identifiers: device_id={device_id!r} "
                     f"disagrees with udid={clean_udid!r}"
                 )
-    if "device_id_kind" not in raw_entry:
-        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
-        device_id_kind = (
-            "uuid"
-            if had_nonempty_explicit_id
-            and device_id != device_name
-            and is_uuid_identifier(device_id)
-            else "name"
-        )
-    else:
-        raw_kind = raw_entry["device_id_kind"]
+    explicit_uuid = explicit_id is not None and is_uuid_identifier(device_id)
+    if "device_id_kind" in raw_entry:
+        device_id_kind = raw_entry["device_id_kind"]
         if (
-            not isinstance(raw_kind, str)
-            or raw_kind not in ("name", "uuid")
-            or (
-                raw_kind == "uuid"
-                and (not had_nonempty_explicit_id or not is_uuid_identifier(device_id))
-            )
+            not isinstance(device_id_kind, str)
+            or device_id_kind not in ("name", "uuid")
+            or (device_id_kind == "uuid" and not explicit_uuid)
         ):
             raise FabricError(f"Invalid {field_prefix}.device_id_kind for recorded device ID")
-        device_id_kind = raw_kind
+    else:
+        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
+        device_id_kind = "uuid" if explicit_uuid and device_id != device_name else "name"
 
     node_id = validate_fabric_slug(raw_entry.get("node_id"), f"{field_prefix}.node_id")
     raw_backend = raw_entry.get("backend")
@@ -1679,9 +1660,7 @@ def _boot_stop_pins(
 
 def _normalize_physical_id(raw: str) -> str:
     """Normalize canonical UUIDs to uppercase while preserving non-UUID identifiers verbatim."""
-    if _CANONICAL_UUID_RE.match(raw) is not None:
-        return raw.upper()
-    return raw
+    return raw.upper() if is_uuid_identifier(raw) else raw
 
 
 def _make_device_record_key(
@@ -1728,7 +1707,7 @@ def _resolve_transition_device_target(
     if isinstance(embedded_transition, Mapping) and embedded_transition is not transition:
         sources.append(embedded_transition)
     for src in sources:
-        for key in ("udid", "device_id", "device_uuid"):
+        for key in _IDENTITY_FIELDS:
             cleaned = _clean_transition_token(src.get(key))
             if cleaned is not None:
                 explicit_ids.append(cleaned)
@@ -1748,33 +1727,38 @@ def _resolve_transition_device_target(
     return fallback_id, bool(fallback_is_verified_uuid and is_uuid_identifier(fallback_id))
 
 
-def _extract_result_udid(res: DriverActionResult | None) -> str | None:
-    """Extract a physical device ID from ``udid``, ``device_id``, and/or ``device_uuid``.
+def _identity_fields(record: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str]]:
+    for key in _IDENTITY_FIELDS:
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            yield prefix + key, value.strip()
 
-    Raises :class:`FabricError` if multiple keys are non-empty strings whose normalized
-    physical identities disagree.
-    """
+
+def _consistent_id(
+    fields: Iterable[tuple[str, str]], action: str, device: str | None, hint: str
+) -> str | None:
+    first: str | None = None
+    for key, value in fields:
+        if first is None:
+            first_key, first = key, value
+        elif _normalize_physical_id(value) != _normalize_physical_id(first):
+            raise FabricError(
+                f"Driver device identity mismatch in {action} for {device!r}: "
+                f"{first_key}={first!r} disagrees with {key}={value!r}",
+                hint=hint,
+            )
+    return first
+
+
+def _extract_result_udid(res: DriverActionResult | None) -> str | None:
     if res is None or not isinstance(res.data, dict):
         return None
-    found: list[tuple[str, str]] = []
-    for key in ("udid", "device_id", "device_uuid"):
-        raw = res.data.get(key)
-        if isinstance(raw, str) and raw.strip():
-            found.append((key, raw.strip()))
-    if not found:
-        return None
-    norm_vals = {_normalize_physical_id(val) for _key, val in found}
-    if len(norm_vals) > 1:
-        k0, v0 = found[0]
-        k1, v1 = next(
-            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
-        )
-        raise FabricError(
-            f"Driver device identity mismatch in {res.action or 'action'} for "
-            f"{res.device or '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
-            hint="Ensure the driver reports a single consistent physical device identifier.",
-        )
-    return found[0][1]
+    return _consistent_id(
+        _identity_fields(res.data),
+        res.action or "action",
+        res.device or "<unknown>",
+        "Ensure the driver reports a single consistent physical device identifier.",
+    )
 
 
 def _is_prior_running(data: Mapping[str, Any]) -> bool:
@@ -1784,32 +1768,20 @@ def _is_prior_running(data: Mapping[str, Any]) -> bool:
     return data.get("already_booted") is True
 
 
-def _is_ensure_already_running(result: DriverActionResult) -> bool:
-    """Return True iff ``ensure_device`` reports the device was already running prior to boot."""
+def _ensure_running(result: DriverActionResult) -> bool | None:
+    """An absent observation cannot revoke or establish ownership."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
         return True
-    raw_state = data.get("state")
-    return isinstance(raw_state, str) and raw_state.strip().lower() in {"booted", "running"}
-
-
-def _is_ensure_observed_not_running(result: DriverActionResult) -> bool:
-    """Return True iff ``ensure_device`` positively observed a non-running state."""
-    if _is_ensure_already_running(result):
-        return False
-    data = result.data if isinstance(result.data, dict) else {}
     for key in ("state", "prior_state"):
         raw = data.get(key)
-        if isinstance(raw, str) and raw.strip().lower() in {
-            "shutdown",
-            "stopped",
-            "absent",
-            "frozen",
-            "paused",
-            "creating",
-        }:
-            return True
-    return False
+        if isinstance(raw, str):
+            state = raw.strip().lower()
+            if key == "state" and state in {"booted", "running"}:
+                return True
+            if state in {"shutdown", "stopped", "absent", "frozen", "paused", "creating"}:
+                return False
+    return None
 
 
 def _is_partial_boot_result(result: DriverActionResult) -> bool:
@@ -1820,11 +1792,17 @@ def _is_partial_boot_result(result: DriverActionResult) -> bool:
     return data.get("partial_boot") is True or transition == "partial_boot"
 
 
-def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
-    if data.get("cleanup_succeeded") is True:
-        return True
-    boot_transition = data.get("boot_transition")
-    return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
+def _transition_records(
+    data: Mapping[str, Any], scoped: Mapping[str, Any] | None
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """Check both sources for vetoes. Only the last can affirm a transition."""
+    records: list[tuple[str, Mapping[str, Any]]] = []
+    embedded = data.get("boot_transition")
+    if isinstance(embedded, Mapping):
+        records.append(("boot_transition", embedded))
+    if isinstance(scoped, Mapping) and scoped is not embedded:
+        records.append(("transition", scoped))
+    return records
 
 
 def _extract_scoped_boot_udid(
@@ -1841,35 +1819,17 @@ def _extract_scoped_boot_udid(
             f"Driver boot transition operation ID mismatch in {res.action if res else 'boot'} "
             f"for {res.device if res else '<unknown>'!r}"
         )
-    raw_op_id = data.get("boot_op_id")
-    clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
-    embedded_rec = data.get("boot_transition")
-    effective_rec = (
-        transition_rec
-        if isinstance(transition_rec, Mapping)
-        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
-    )
-    records_to_check: list[tuple[str, Mapping[str, Any]]] = []
-    if isinstance(embedded_rec, Mapping):
-        records_to_check.append(("boot_transition", embedded_rec))
-    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
-        records_to_check.append(("transition", effective_rec))
-    if clean_op_id is not None:
-        nested_boot = data.get("boot")
-        if isinstance(nested_boot, Mapping):
-            boot_op = nested_boot.get("op_id")
-            if boot_op is not None and (not isinstance(boot_op, str) or boot_op != clean_op_id):
-                raise FabricError(
-                    f"Driver boot transition op_id {boot_op!r} disagrees with "
-                    f"boot_op_id {clean_op_id!r}"
-                )
-        for _label, rec in records_to_check:
-            rec_op = rec.get("op_id")
-            if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
-                raise FabricError(
-                    f"Driver boot transition op_id {rec_op!r} disagrees with "
-                    f"boot_op_id {clean_op_id!r}"
-                )
+    records = _transition_records(data, transition_rec)
+    op_id = data.get("boot_op_id")
+    if isinstance(op_id, str) and op_id:
+        for _, record in [("boot", data.get("boot")), *records]:
+            if isinstance(record, Mapping):
+                observed = record.get("op_id")
+                if observed is not None and (not isinstance(observed, str) or observed != op_id):
+                    raise FabricError(
+                        f"Driver boot transition op_id {observed!r} disagrees with "
+                        f"boot_op_id {op_id!r}"
+                    )
     found: list[tuple[str, str]] = []
     if resolved_top_id is not None:
         found.append(("result", resolved_top_id))
@@ -1879,25 +1839,22 @@ def _extract_scoped_boot_udid(
             raise FabricError("Driver device identity mismatch in simulator boot result")
         if report.uuid:
             found.append(("boot", report.uuid))
-    for label, rec in records_to_check:
-        for key in ("udid", "device_id", "device_uuid"):
-            raw = rec.get(key)
-            if isinstance(raw, str) and raw.strip():
-                found.append((f"{label}.{key}", raw.strip()))
-    if not found:
-        return None
-    norm_vals = {_normalize_physical_id(val) for _k, val in found}
-    if len(norm_vals) > 1:
-        k0, v0 = found[0]
-        k1, v1 = next(
-            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
-        )
-        raise FabricError(
-            f"Driver device identity mismatch in {res.action if res else 'boot'} for "
-            f"{res.device if res else '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
-            hint="Ensure boot result and scoped transition report one consistent device identity.",
-        )
-    return resolved_top_id if resolved_top_id is not None else found[0][1]
+    for label, rec in records:
+        found.extend(_identity_fields(rec, f"{label}."))
+    return _consistent_id(
+        found,
+        res.action if res else "boot",
+        res.device if res else "<unknown>",
+        "Ensure boot result and scoped transition report one consistent device identity.",
+    )
+
+
+def _already_running(record: Mapping[str, Any]) -> bool:
+    transition = record.get("lifecycle_transition")
+    if isinstance(transition, str) and transition == "already_running":
+        return True
+    wake = record.get("wake")
+    return isinstance(wake, dict) and wake.get("action") == "already_running"
 
 
 def _should_rollback_boot_result(
@@ -1908,20 +1865,15 @@ def _should_rollback_boot_result(
 ) -> bool:
     """Return True iff ``result`` and its scoped transition authorize rollback of this run."""
     data = result.data if isinstance(result.data, dict) else {}
-    if _is_prior_running(data):
-        return False
-    if is_rollback_unauthorized(data):
+    if _is_prior_running(data) or is_rollback_unauthorized(data):
         return False
     if data.get("cleanup_succeeded") is True:
         return False
-    if not result.ok and _boot_result_cleaned_up(data):
-        return False
-    transition = data.get("lifecycle_transition")
-    if isinstance(transition, str) and transition == "already_running":
-        return False
-    wake_data = data.get("wake")
-    wake_action = wake_data.get("action") if isinstance(wake_data, dict) else None
-    if wake_action == "already_running":
+    if not result.ok:
+        embedded = data.get("boot_transition")
+        if isinstance(embedded, Mapping) and embedded.get("cleanup_succeeded") is True:
+            return False
+    if _already_running(data):
         return False
     if "did_transition" in data:
         outer_did = data.get("did_transition")
@@ -1931,36 +1883,18 @@ def _should_rollback_boot_result(
         _extract_scoped_boot_udid(result, transition_rec)
     except FabricError:
         return False
-    embedded_rec = data.get("boot_transition")
-    effective_rec = (
-        transition_rec
-        if isinstance(transition_rec, Mapping)
-        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
-    )
-    records_to_check: list[Mapping[str, Any]] = []
-    if isinstance(embedded_rec, Mapping):
-        records_to_check.append(embedded_rec)
-    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
-        records_to_check.append(effective_rec)
-    for rec in records_to_check:
-        if rec.get("rollback_unauthorized") is True:
+    records = _transition_records(data, transition_rec)
+    for label, rec in records:
+        if rec.get("rollback_unauthorized") is True or rec.get("cleanup_succeeded") is True:
             return False
-        if rec.get("cleanup_succeeded") is True:
-            return False
-        if _is_prior_running(rec):
-            return False
-        rec_lifecycle = rec.get("lifecycle_transition")
-        if isinstance(rec_lifecycle, str) and rec_lifecycle == "already_running":
-            return False
-        rec_wake = rec.get("wake")
-        if isinstance(rec_wake, dict) and rec_wake.get("action") == "already_running":
+        if _is_prior_running(rec) or _already_running(rec):
             return False
         if "did_transition" in rec:
             did_trans = rec.get("did_transition")
             if did_trans is None:
                 return False
             rec_is_authoritative = (
-                rec is embedded_rec
+                label == "boot_transition"
                 or (isinstance(rec.get("op_id"), str) and bool(rec.get("op_id")))
                 or rec.get("prior_state") != "unknown"
             )
@@ -1968,26 +1902,23 @@ def _should_rollback_boot_result(
                 rec_is_authoritative or data.get("partial_boot") is not True
             ):
                 return False
-    if isinstance(effective_rec, Mapping):
-        if effective_rec.get("did_transition") is True:
+    if records:
+        _, effective = records[-1]
+        if effective.get("did_transition") is True or effective.get("started_by_us") is True:
             return True
-        if effective_rec.get("started_by_us") is True:
-            return True
-    if data.get("did_transition") is True:
-        return True
-    if data.get("partial_boot") is True:
+    if data.get("did_transition") is True or data.get("partial_boot") is True:
         return True
     if data.get("started_by_us") is True or (
         "already_booted" in data and data.get("already_booted") is False
     ):
         return True
+    transition = data.get("lifecycle_transition")
     if isinstance(transition, str):
         return transition in _ROLLBACK_LIFECYCLE_TRANSITIONS
-    if wake_action in {"started", "resumed", "woken"}:
+    wake = data.get("wake")
+    if isinstance(wake, dict) and wake.get("action") in {"started", "resumed", "woken"}:
         return True
-    if require_affirmative:
-        return False
-    return bool(result.ok)
+    return not require_affirmative and bool(result.ok)
 
 
 def _node_id_mismatch_error(
@@ -2732,7 +2663,8 @@ def _execute_apply_boot_step(
     run.check_not_rebound(act, dev.name, resolved_id, compare_id=ensure_udid is not None)
     run.check_not_aliased(act, dev.name, resolved_id)
 
-    ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
+    running = _ensure_running(ensure_res)
+    ensure_observed_not_running = running is False
     prior_recs = _prior_records_for_name(run.prior, dev.name)
     prior_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, resolved_id)
     prior_same_record = run.prior.get(prior_key) if len(prior_recs) == 1 else None
@@ -2748,7 +2680,7 @@ def _execute_apply_boot_step(
     )
 
     provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
-    ensure_already_running = _is_ensure_already_running(ensure_res)
+    ensure_already_running = running is True
     created_by_ensure = ensure_res.data.get("created") is True
     _init_driver_last_boot_transition(driver, resolved_id)
 
