@@ -34,7 +34,6 @@ from simbox.fabric.interop import (
     release_simlock_lease,
 )
 from simbox.fabric.models import (
-    MAX_DETAIL_LENGTH,
     BackendKind,
     DriverActionResult,
     canonical_simlock_resource_key,
@@ -4805,7 +4804,11 @@ class _WarmCommit:
 
         sl_res = _check_simlock_for_owner(
             self.request.paths,
-            self.request.reply(pending),
+            replace(
+                self.request.reply(pending),
+                slot=self.slot,
+                previous_state=self.reservation.previous_state,
+            ),
             owner=owner,
             aliases=self.identity.guards,
             now=self.checked_at,
@@ -6802,12 +6805,9 @@ def release_warm_slot(
                 ambig_detail = (
                     "Multiple slots claim this lease ID. Specify a unique device UUID."
                     if uuid_distinguishes
-                    else sanitize_detail(
-                        f"Multiple slots ({len(matching_ids)}) claim this lease ID for "
-                        "overlapping identities; inspect and resolve the duplicate claims "
-                        f"using matching_slot_ids ({', '.join(matching_ids)}).",
-                        max_len=MAX_DETAIL_LENGTH,
-                    )
+                    else f"Multiple slots ({len(matching_ids)}) claim this lease ID for "
+                    "overlapping identities; inspect and resolve the duplicate claims "
+                    f"using matching_slot_ids ({', '.join(matching_ids)})."
                 )
                 return reply(
                     "identity_unresolved",
