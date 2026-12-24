@@ -277,19 +277,13 @@ def _completion_ack(
 
 
 def _check_run_step_completion(rec: _OpRecord, comp: WorkerCompletionPayload) -> None:
-    """Refuse a successful build that contradicts its exit code or committed upload."""
+    """Refuse a successful build whose artifact differs from the committed upload."""
     if not comp.result.ok:
         return
-    exit_code = comp.result.data.get("exit_code")
     requested = rec.request_dict.get("params", {}).get("output_artifact")
     reported = comp.result.data.get("artifact_id")
     problem = None
-    if exit_code is not None and (isinstance(exit_code, bool) or exit_code != 0):
-        problem = (
-            f"Successful run_step completion for op_id {comp.op_id!r} cannot report "
-            f"non-zero exit_code {exit_code!r}"
-        )
-    elif requested is None:
+    if requested is None:
         if reported is not None or rec.uploaded_artifact_id is not None:
             problem = (
                 f"Unexpected artifact_id {reported!r} on run_step op_id "
@@ -539,8 +533,8 @@ def _reported_build_facts(data: Mapping[str, Any]) -> dict[str, Any]:
     facts: dict[str, Any] = {}
     for name in _BUILD_FACTS:
         with contextlib.suppress(FabricError):
-            facts |= _build_facts({name: data.get(name)}, "worker result")
-    return facts
+            facts[name] = _build_fact(data, name, "worker result")
+    return {name: value for name, value in facts.items() if value is not None}
 
 
 def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
