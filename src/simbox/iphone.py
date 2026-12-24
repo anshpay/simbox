@@ -825,6 +825,56 @@ def _format_device_candidates(devices: Sequence[SimulatorDevice]) -> str:
     return ", ".join(f"{dev.name} ({dev.udid})" for dev in devices[:6])
 
 
+def _match_simulator(
+    available: Sequence[SimulatorDevice], requested: str, prefer_booted: bool
+) -> SimulatorDevice | None:
+    lowered = requested.lower()
+    for dev in available:
+        if dev.udid.lower() == lowered:
+            return dev
+
+    def pick(matches: list[SimulatorDevice], *, rank_ipads: bool = False) -> SimulatorDevice:
+        if len(matches) == 1:
+            return matches[0]
+        if prefer_booted:
+            booted = [dev for dev in matches if dev.state.lower() == "booted"]
+            if len(booted) == 1:
+                return booted[0]
+        if rank_ipads:
+            # Prefer a base model, then the newest generation. Resolve ties as usual.
+            base = [dev for dev in matches if "(16gb)" not in dev.name.lower()]
+            ranked = [(_device_version_sort_key(dev.name), dev) for dev in base or matches]
+            newest = max(key for key, _ in ranked)
+            return pick([dev for key, dev in ranked if key == newest])
+        raise IphoneBridgeError(
+            f"Ambiguous simulator name {requested!r} matches {len(matches)} devices: "
+            f"{_format_device_candidates(matches)}",
+            hint="Pass an explicit simulator UDID instead of its name.",
+        )
+
+    if exact := [dev for dev in available if dev.name == requested]:
+        return pick(exact)
+    if folded := [dev for dev in available if dev.name.lower() == lowered]:
+        return pick(folded)
+    key = _normalize_device_key(requested)
+    if normalized := [dev for dev in available if _normalize_device_key(dev.name) == key]:
+        return pick(normalized)
+    if alias := _EXACT_DEVICE_ALIASES.get(key):
+        named = [dev for dev in available if dev.name.lower() == alias.lower()]
+        if named:
+            return pick(named)
+    if size := _IPAD_SIZE_ALIASES.get(key):
+        sized = [
+            dev for dev in available if "ipad" in dev.name.lower() and size in dev.name.lower()
+        ]
+        if sized:
+            for model in ("ipad pro", "ipad air"):
+                if tier := [dev for dev in sized if model in dev.name.lower()]:
+                    return pick(tier, rank_ipads=True)
+            return pick(sized, rank_ipads=True)
+    return None
+
+
 def resolve_simulator_device(
     devices: Sequence[SimulatorDevice],
     requested: str | None,
@@ -847,136 +897,43 @@ def resolve_simulator_device(
         raise IphoneBridgeError("Simulator target must be a non-empty UDID, 'booted', or name")
 
     available = [dev for dev in devices if dev.is_available]
-    if not available:
-        if requested is not None and requested != "booted":
-            req_lower = requested.lower()
-            unavailable = [
-                dev
-                for dev in devices
-                if dev.name.lower() == req_lower or dev.udid.lower() == req_lower
-            ]
-            if unavailable:
-                raise IphoneBridgeError(
-                    f"Simulator {requested!r} exists but is marked unavailable",
-                    hint="Install the matching iOS Simulator runtime in Xcode.",
-                )
-        raise IphoneBridgeError(
-            "No available iOS Simulator devices found on guest",
-            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
-        )
-
-    if requested is not None:
-        if requested == "booted":
-            booted = [dev for dev in available if dev.state.lower() == "booted"]
-            if not booted:
-                raise IphoneBridgeError(
-                    "No currently booted iOS Simulator found",
-                    hint="Pass a specific device name/UDID or omit --device to auto-select.",
-                )
-            if len(booted) > 1:
-                raise IphoneBridgeError(
-                    f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
-                    hint="Pass an explicit simulator UDID with --device <UDID>.",
-                )
-            return booted[0]
-
-        requested_lower = requested.lower()
-        for dev in available:
-            if dev.udid.lower() == requested_lower:
-                return dev
-
-        def _pick_single(matches: list[SimulatorDevice], label: str) -> SimulatorDevice:
-            if len(matches) == 1:
-                return matches[0]
-            if prefer_booted:
-                booted = [dev for dev in matches if dev.state.lower() == "booted"]
-                if len(booted) == 1:
-                    return booted[0]
-            raise IphoneBridgeError(
-                f"Ambiguous simulator name {label!r} matches {len(matches)} devices: "
-                f"{_format_device_candidates(matches)}",
-                hint="Pass an explicit simulator UDID instead of its name.",
-            )
-
-        by_exact = [dev for dev in available if dev.name == requested]
-        if by_exact:
-            return _pick_single(by_exact, requested)
-
-        by_ci = [dev for dev in available if dev.name.lower() == requested_lower]
-        if by_ci:
-            return _pick_single(by_ci, requested)
-
-        norm_req = _normalize_device_key(requested)
-        by_norm = [dev for dev in available if _normalize_device_key(dev.name) == norm_req]
-        if by_norm:
-            return _pick_single(by_norm, requested)
-
-        exact_alias = _EXACT_DEVICE_ALIASES.get(norm_req)
-        if exact_alias is not None:
-            alias_matches = [dev for dev in available if dev.name.lower() == exact_alias.lower()]
-            if alias_matches:
-                return _pick_single(alias_matches, requested)
-
-        ipad_size = _IPAD_SIZE_ALIASES.get(norm_req)
-        if ipad_size is not None:
-            sized = [
-                dev
-                for dev in available
-                if "ipad" in dev.name.lower() and ipad_size in dev.name.lower()
-            ]
-            if sized:
-                pro_matches = [dev for dev in sized if "ipad pro" in dev.name.lower()]
-                tier = (
-                    pro_matches
-                    if pro_matches
-                    else [dev for dev in sized if "ipad air" in dev.name.lower()]
-                )
-                candidates = tier if tier else sized
-                if len(candidates) == 1:
-                    return candidates[0]
-                if prefer_booted:
-                    booted = [dev for dev in candidates if dev.state.lower() == "booted"]
-                    if len(booted) == 1:
-                        return booted[0]
-                # Prefer base (non-16GB) flagship model of the highest chip generation when unique.
-                base_tier = [dev for dev in candidates if "(16gb)" not in dev.name.lower()]
-                ranked_pool = base_tier if base_tier else candidates
-                max_key = max(_device_version_sort_key(dev.name) for dev in ranked_pool)
-                top_models = [
-                    dev for dev in ranked_pool if _device_version_sort_key(dev.name) == max_key
-                ]
-                return _pick_single(top_models, requested)
-
-        unavailable = [
-            dev
+    if requested is not None and requested != "booted":
+        match = _match_simulator(available, requested, prefer_booted) if available else None
+        if match is not None:
+            return match
+        lowered = requested.lower()
+        if any(
+            not dev.is_available and (dev.name.lower() == lowered or dev.udid.lower() == lowered)
             for dev in devices
-            if not dev.is_available
-            and (
-                dev.name == requested
-                or dev.name.lower() == requested_lower
-                or dev.udid.lower() == requested_lower
-            )
-        ]
-        if unavailable:
+        ):
             raise IphoneBridgeError(
                 f"Simulator {requested!r} exists but is marked unavailable",
                 hint="Install the matching iOS Simulator runtime in Xcode.",
             )
+        if available:
+            preview = ", ".join(sorted({dev.name for dev in available})[:6])
+            raise IphoneBridgeError(
+                f"No available iOS Simulator named {requested!r}",
+                hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
+            )
 
-        available_names = sorted({dev.name for dev in available})
-        preview = ", ".join(available_names[:6]) if available_names else "none"
+    if not available:
         raise IphoneBridgeError(
-            f"No available iOS Simulator named {requested!r}",
-            hint=f"Available simulators: {preview}. Run 'simbox iphone list <VM>'.",
+            "No available iOS Simulator devices found on guest",
+            hint="Install an iOS Simulator runtime in Xcode and run 'simbox vm bootstrap <VM>'.",
         )
-
-    booted_any = [dev for dev in available if dev.state.lower() == "booted"]
-    if len(booted_any) == 1:
-        return booted_any[0]
-    if len(booted_any) > 1:
+    booted = [dev for dev in available if dev.state.lower() == "booted"]
+    if len(booted) == 1:
+        return booted[0]
+    if booted:
         raise IphoneBridgeError(
-            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted_any)}",
+            f"Multiple booted iOS Simulators found: {_format_device_candidates(booted)}",
             hint="Pass an explicit simulator UDID with --device <UDID>.",
+        )
+    if requested == "booted":
+        raise IphoneBridgeError(
+            "No currently booted iOS Simulator found",
+            hint="Pass a specific device name/UDID or omit --device to auto-select.",
         )
 
     if len(available) == 1:
