@@ -88,14 +88,15 @@ _table = _typed(dict, "a TOML table", f"Define {{}} as a TOML table in {DEFAULT_
 _list = _typed(list, "a TOML array", "Set {} to an array (for example: [...]).")
 _bool = _typed(bool, "a boolean (true/false)", "Set {} to true or false.")
 _str = _typed(str, "a string", "Set {} to a valid string value.")
+_env_value = _typed(
+    str, "a string", "Quote all environment variable values as strings in simbox.toml."
+)
 
 
 def _enum(cls: type[StrEnum], value: Any, label: str) -> Any:
     allowed = ", ".join(cls)
     hint = f"Choose one of: {allowed}."
-    if not isinstance(value, str):
-        got = type(value).__name__
-        raise FabricError(f"Invalid {label}: expected a string ({allowed}), got {got}", hint=hint)
+    _typed(str, f"a string ({allowed})", hint)(value, label)
     try:
         return cls(value)  # BackendKind explains a removed backend itself
     except ValueError as exc:
@@ -107,17 +108,17 @@ def _each(parse: _Parser, value: Any, label: str) -> tuple[Any, ...]:
     return tuple(parse(item, f"{label}[{i}]") for i, item in enumerate(_list(value, label)))
 
 
-def _slug(value: Any, label: str) -> str:
-    with _hint(f"Fix {label} in {DEFAULT_SPEC_FILENAME}."):
+def _slug(value: Any, label: str, hint: str = f"Fix {{}} in {DEFAULT_SPEC_FILENAME}.") -> str:
+    with _hint(hint.format(label)):
         return validate_fabric_slug(_str(value, label), label)
 
 
-def _hinted(parse: _Parser, hint: str) -> _Parser:
-    def run(value: Any, label: str) -> Any:
-        with _hint(f"Set {label} to {hint}."):
-            return parse(value, label)
+def _checked(check: Callable[..., Any], expected: str, **limits: float) -> _Parser:
+    def parse(value: Any, label: str) -> Any:
+        with _hint(f"Set {label} to {expected}."):
+            return check(value, label=label, error_cls=FabricError, **limits)
 
-    return run
+    return parse
 
 
 def _env(value: Any, label: str) -> tuple[tuple[str, str], ...]:
@@ -127,11 +128,7 @@ def _env(value: Any, label: str) -> tuple[tuple[str, str], ...]:
                 f"Invalid environment variable name in {label}: {key!r}",
                 hint="Environment variable names must be non-empty strings without '='.",
             )
-        if not isinstance(val, str):
-            raise FabricError(
-                f"Invalid {label}.{key}: expected a string, got {type(val).__name__}",
-                hint="Quote all environment variable values as strings in simbox.toml.",
-            )
+        _env_value(val, f"{label}.{key}")
     return tuple(value.items())
 
 
@@ -145,26 +142,18 @@ def _step_rules(value: Any, _label: str) -> tuple[tuple[Any, Any], ...]:
 
 _strs, _slugs = partial(_each, _str), partial(_each, _slug)
 _backend = partial(_enum, BackendKind)
-_positive = _hinted(
-    lambda v, label: validate_int_range(v, label=label, minimum=1, error_cls=FabricError),
-    "a positive integer",
+_project_name = partial(_slug, hint="Use an ASCII identifier slug for {} (e.g. 'my-apple-app').")
+_positive = _checked(validate_int_range, "a positive integer", minimum=1)
+_ratio = _checked(
+    validate_finite_float, "a finite number between 0.0 and 1.0", minimum=0.0, maximum=1.0
 )
-_ratio = _hinted(
-    lambda v, label: validate_finite_float(
-        v, label=label, minimum=0.0, maximum=1.0, error_cls=FabricError
-    ),
-    "a finite number between 0.0 and 1.0",
-)
-_port = _hinted(
-    lambda v, label: validate_port(v, label, error_cls=FabricError),
-    "an integer between 1 and 65535",
-)
-_ssh_user = _hinted(
-    lambda v, label: validate_ssh_user(_str(v, label), error_cls=FabricError),
+_port = _checked(validate_port, "an integer between 1 and 65535")
+_ssh_user = _checked(
+    lambda value, label, **kw: validate_ssh_user(_str(value, label), **kw),
     "a valid POSIX SSH username",
 )
-_timeout = _hinted(
-    lambda v, label: validate_exec_timeout(v, field_name=label),
+_timeout = _checked(
+    lambda value, label, **_: validate_exec_timeout(value, field_name=label),
     "a finite number between 1 and 1800",
 )
 
@@ -266,13 +255,14 @@ def _entries[T](
     return tuple(out)
 
 
-def _check_version(version: int) -> None:
+def _check_version(version: int) -> int:
     if version != SUPPORTED_SCHEMA_VERSION:
         raise FabricError(
             f"Unsupported schema_version {safe_num_repr(version)}; supported version is "
             f"{SUPPORTED_SCHEMA_VERSION}",
             hint=_VERSION_HINT,
         )
+    return version
 
 
 def _parse_schema_version(raw: Any) -> int:
@@ -284,13 +274,7 @@ def _parse_schema_version(raw: Any) -> int:
         )
     with _hint(_VERSION_HINT):
         validate_int_range(raw, label="schema_version", minimum=1, error_cls=FabricError)
-    _check_version(raw)
-    return raw
-
-
-def _parse_project_name(value: Any, label: str) -> str:
-    with _hint(f"Use an ASCII identifier slug for {label} (e.g. 'my-apple-app')."):
-        return validate_fabric_slug(_str(value, label), label)
+    return _check_version(raw)
 
 
 def _check_references(spec: SimboxProjectSpec) -> dict[str, DeviceSpec]:
@@ -381,17 +365,20 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
     return warnings
 
 
+def _reject_bad_chars(text: str, what: str, hint: str) -> None:
+    if has_control_chars(text) or has_surrogates(text):
+        message = f"{what} contains disallowed control or surrogate characters"
+        raise FabricError(message, hint=hint)
+
+
 def _clean_path(path: Path | str, label: str) -> Path:
     raw = os.fspath(path)
     if not raw:
         raise FabricError(
             f"{label} must not be empty", hint=f"Provide a non-empty filesystem path for {label}."
         )
-    if has_control_chars(raw) or has_surrogates(raw):
-        raise FabricError(
-            f"{label} contains disallowed control or surrogate characters",
-            hint="Remove NUL, newline, control, or surrogate characters from the path.",
-        )
+    hint = "Remove NUL, newline, control, or surrogate characters from the path."
+    _reject_bad_chars(raw, label, hint)
     hint = f"Provide a valid local filesystem path for {label}."
     with _wrap(f"Invalid {label} {raw!r}", hint, _PATH_ERRORS):
         return Path(raw).expanduser()
@@ -401,13 +388,10 @@ def discover_project_spec(
     start_dir: Path | None = None, *, filename: str = DEFAULT_SPEC_FILENAME
 ) -> Path | None:
     """Walk upward from ``start_dir`` (or the current folder) looking for ``filename``."""
-    if not filename or has_control_chars(filename) or has_surrogates(filename):
-        raise FabricError(
-            "Spec filename contains disallowed control or surrogate characters"
-            if filename
-            else "Spec filename must be a non-empty string",
-            hint=f"Use a plain filename such as {DEFAULT_SPEC_FILENAME!r}.",
-        )
+    hint = f"Use a plain filename such as {DEFAULT_SPEC_FILENAME!r}."
+    if not filename:
+        raise FabricError("Spec filename must be a non-empty string", hint=hint)
+    _reject_bad_chars(filename, "Spec filename", hint)
     if filename in {".", ".."} or "/" in filename or "\\" in filename:
         raise FabricError(
             f"Spec filename {filename!r} must be a single filename without path separators",
@@ -442,11 +426,8 @@ def parse_project_spec_toml(text: str, *, source_path: str | None = None) -> Sim
             f"TOML spec content exceeds maximum allowed size of {MAX_SPEC_BYTES} bytes",
             hint="Keep simbox.toml under 1 MiB.",
         )
-    if source_path is not None and (has_control_chars(source_path) or has_surrogates(source_path)):
-        raise FabricError(
-            "source_path contains disallowed control or surrogate characters",
-            hint="Provide a clean filesystem path string without control characters.",
-        )
+    hint = "Provide a clean filesystem path string without control characters."
+    _reject_bad_chars(source_path or "", "source_path", hint)
     where = f" ({source_path})" if source_path else ""
     hint = "Fix the TOML syntax error near the reported line and column."
     with _wrap(
@@ -457,11 +438,11 @@ def parse_project_spec_toml(text: str, *, source_path: str | None = None) -> Sim
     allowed = dict.fromkeys(("schema_version", "project", "policy", *_REQUIRED))
     _reject_unknown_keys(doc, allowed, f"top-level {DEFAULT_SPEC_FILENAME}")
     version = _parse_schema_version(doc.get("schema_version", SUPPORTED_SCHEMA_VERSION))
-    project = _fields(doc.get("project", {}), {"name": _parse_project_name}, "[project]")
+    project = _fields(doc.get("project", {}), {"name": _project_name}, "[project]")
     policy = _fields(doc.get("policy", {}), _POLICY, "[policy]")
     with _hint(f"Fix [policy] settings in {DEFAULT_SPEC_FILENAME}."):
         policy_config = PolicyConfig(**policy)
-    tables = {
+    tables: dict[str, Any] = {
         "devices": _entries(doc, "devices", DeviceSpec, _DEVICE),
         "nodes": _entries(doc, "nodes", NodeSpec, _NODE),
         "sweeps": _entries(doc, "sweeps", SweepAxisSpec, _SWEEP),
@@ -473,7 +454,7 @@ def parse_project_spec_toml(text: str, *, source_path: str | None = None) -> Sim
             project_name=project.get("name", "simbox-app"),
             policy=policy_config,
             source_path=source_path,
-            **tables,  # type: ignore[arg-type]
+            **tables,
         )
     _check_references(spec)
     return spec
@@ -497,12 +478,9 @@ def _read_error(path: Path, exc: Exception) -> FabricError:
     elif code == errno.EINVAL:
         message = f"Spec path is not a regular file: {path}"
         hint = f"Point to a regular {name} file (not a FIFO or device)."
-    elif isinstance(exc, OSError):
+    else:
         message = f"Failed to read spec file {path}: {exc}"
         hint = f"Check file permissions and readability for {path}."
-    else:
-        message = f"Invalid spec file {path}: {exc}"
-        hint = f"Verify {name} path and contents."
     return FabricError(message, hint=hint)
 
 
@@ -526,7 +504,7 @@ def load_project_spec(
             found = clean.resolve()
     try:
         text = read_bounded_regular_bytes(found, MAX_SPEC_BYTES, follow_symlinks=True).decode()
-    except (OSError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise _read_error(found, exc) from exc
     return parse_project_spec_toml(text, source_path=str(found))
 
@@ -603,7 +581,7 @@ def render_default_simbox_toml(
     """Render a commented starter ``simbox.toml``."""
     return _TEMPLATE.format(
         version=SUPPORTED_SCHEMA_VERSION,
-        name=json.dumps(_parse_project_name(project_name, "project_name")),
+        name=json.dumps(_project_name(project_name, "project_name")),
         apple_steps=", ".join(json.dumps(step.value) for step in DEFAULT_APPLE_HARDWARE_STEPS),
         duo=_DUO if include_duo else "",
         mac=_MAC if include_mac_node else "",
