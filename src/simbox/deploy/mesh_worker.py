@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -441,15 +441,16 @@ class WorkerOpJournal:
 
     def bind_enrollment(self, enrollment_id: str) -> None:
         clean_id = validate_enrollment_id(enrollment_id)
-        renewed = self.enrollment_id is not None and self.enrollment_id != clean_id
-        self.enrollment_id = clean_id
-        if renewed:
-            # Re-enrolled under a brand-new enrollment_id: discard prior enrollment history.
+        if self.enrollment_id is not None and self.enrollment_id != clean_id:
+            # Re-enrolled under a brand-new enrollment_id: discard prior enrollment history. The
+            # new ID is taken last, so an interrupted attempt is started over by the next one.
             for entry in self._entries.values():
                 if entry.frame_stored:
                     self._drop_frame(entry.op_id)
             self._forget_history()
+            self.enrollment_id = clean_id
             self._save()
+        self.enrollment_id = clean_id
 
     def record_pending_session(self, session_id: str) -> None:
         """Persist establish session intent BEFORE contacting the broker for crash-safe retry."""
@@ -708,16 +709,19 @@ class WorkerOpJournal:
     def mark_delivery_abandoned(self, op_id: str) -> None:
         """Stop blocking startup/polling on a permanently 413-rejected completion while keeping it
         recoverable in the durable worker journal for deduplication."""
-        self._settle(op_id, "delivery_abandoned")
+        self._settle(op_id, abandoned=True)
 
     def mark_acked(self, op_id: str) -> None:
-        self._settle(op_id, "acked")
+        self._settle(op_id, abandoned=False)
 
-    def _settle(self, op_id: str, flag: str) -> None:
+    def _settle(self, op_id: str, *, abandoned: bool) -> None:
         entry = self._entries.get(op_id)
         if entry is None:
             return
-        setattr(entry, flag, True)
+        if abandoned:
+            entry.delivery_abandoned = True
+        else:
+            entry.acked = True
         entry.artifact_upload_pending = False
         had_frame = entry.frame_stored
         entry.frame_stored = False
@@ -1115,7 +1119,13 @@ def download_worker_artifact(
                 )
                 raise _transfer_refused("download", aid, clean_op_id, resp.status, raw)
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(tmp_path, flags, 0o600), "wb") as fh:
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                fh = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
                 rem_time = deadline - time.monotonic()
                 if rem_time <= 0.0:
                     raise FabricError(f"Timed out downloading CAS artifact {aid}")
@@ -1408,18 +1418,18 @@ def _take_screenshot(
         if not res.ok:
             return _from_action("screenshot", res)
         raw = read_bounded_regular_bytes(frame_path, MAX_MESH_FRAME_BYTES)
-    parsed, err = parse_and_validate_png_bytes(raw)
-    if parsed is None:
-        reason = err.get("reason", "malformed PNG") if isinstance(err, Mapping) else err
-        raise FabricError(f"Driver produced invalid PNG screenshot: {reason}")
-    size = {"width": parsed.width, "height": parsed.height, "size_bytes": len(raw)}
-    return _from_action(
-        "screenshot",
-        res,
-        data={**res.data, **size},
-        done=f"Captured screenshot for {device}",
-        png_b64=base64.b64encode(raw).decode("ascii"),
-    )
+        parsed, err = parse_and_validate_png_bytes(raw)
+        if parsed is None:
+            reason = err.get("reason", "malformed PNG") if isinstance(err, Mapping) else err
+            raise FabricError(f"Driver produced invalid PNG screenshot: {reason}")
+        size = {"width": parsed.width, "height": parsed.height, "size_bytes": len(raw)}
+        return _from_action(
+            "screenshot",
+            res,
+            data={**res.data, **size},
+            done=f"Captured screenshot for {device}",
+            png_b64=base64.b64encode(raw).decode("ascii"),
+        )
 
 
 def _install_artifact(
@@ -1427,7 +1437,7 @@ def _install_artifact(
     params: Mapping[str, Any],
     *,
     work_dir: Path,
-    store: ArtifactStore,
+    open_store: Callable[[], ArtifactStore],
     link: _ConsoleLink | None,
 ) -> MeshJobResult:
     op, device = "install_app", params["device_name"]
@@ -1436,6 +1446,7 @@ def _install_artifact(
         params.get("exec_timeout_seconds", DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS)
     )
     transfer = {"error_domain": "artifact_transfer", "artifact_id": aid}
+    store = open_store()
     cache_hit = store.verify(aid)
     if not cache_hit:
         if link is None:
@@ -1474,7 +1485,7 @@ def _run_build_step(
     params: Mapping[str, Any],
     *,
     exec_root: Path,
-    store: ArtifactStore,
+    open_store: Callable[[], ArtifactStore],
     link: _ConsoleLink | None,
 ) -> MeshJobResult:
     op, kind = "run_step", params["step_kind"]
@@ -1522,10 +1533,9 @@ def _run_build_step(
                 verify_git_source_rev(root, expected_rev=actual_rev, allow_dirty=True)
             except FabricError as exc:
                 return _failed_with(op, exc, data)
-        stored = store.put(
-            _resolve_contained_path(root, output, must_exist=True),
-            kind=params.get("output_kind"),
-        )
+        built = _resolve_contained_path(root, output, must_exist=True)
+        store = open_store()
+        stored = store.put(built, kind=params.get("output_kind"))
         if link is not None:
             link.upload(stored.artifact_id, store)
         data["artifact_id"] = stored.artifact_id
@@ -1646,7 +1656,7 @@ def execute_mesh_job(
             )
         if op == "install_app":
             return _install_artifact(
-                driver, params, work_dir=work_dir, store=artifact_store(), link=link
+                driver, params, work_dir=work_dir, open_store=artifact_store, link=link
             )
         if op == "run_step":
             if not allow_remote_exec or exec_root is None:
@@ -1672,7 +1682,7 @@ def execute_mesh_job(
             return _run_build_step(
                 params,
                 exec_root=exec_root,
-                store=artifact_store(),
+                open_store=artifact_store,
                 link=None if defer_artifact_upload else link,
             )
     except (MeshWorkerRejected, MeshLeaseSuperseded):
