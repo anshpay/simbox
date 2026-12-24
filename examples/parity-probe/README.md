@@ -65,7 +65,7 @@ bash examples/parity-probe/ios/build.sh phone
 bash examples/parity-probe/ios/build.sh simulator
 ```
 
-These apps are unsigned, so a real iPhone or iPad will not run them yet. Signing, installing and
+The phone app is unsigned, so a real iPhone or iPad will not run it yet. Signing, installing and
 fetching the recording are not part of this example yet. `compare` reads the same [file format](FORMAT.md).
 
 ## What is recorded

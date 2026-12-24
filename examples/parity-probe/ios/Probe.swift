@@ -8,6 +8,7 @@ final class App: UIResponder, UIApplicationDelegate {}
 final class Probe: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private let status = UILabel()
+    private let scroll = UIScrollView()
     private var buttons: [UIButton] = []
     private let manager = CMMotionManager()
     private var recording: Recording?
@@ -30,7 +31,7 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         let args = CommandLine.arguments
         if let index = args.firstIndex(of: "--auto") {
             guard index + 1 < args.count, isHex(args[index + 1], length: 32) else {
-                status.text = "Invalid automatic recording ID."
+                show("Invalid automatic recording ID.")
                 return
             }
             startOver(id: args[index + 1].lowercased())
@@ -41,7 +42,6 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
 
     private func buildScreen(_ view: UIView) {
         view.backgroundColor = .systemBackground
-        let scroll = UIScrollView()
         let stack = UIStackView(arrangedSubviews: [status])
         stack.axis = .vertical
         stack.spacing = 16
@@ -91,6 +91,12 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         ])
     }
 
+    private func show(_ text: String) {
+        status.text = text
+        // The buttons can fill a small screen, and the text is above them.
+        scroll.setContentOffset(.zero, animated: false)
+    }
+
     private func startOver(id: String? = nil) {
         watching = false
         automatic = id != nil
@@ -98,7 +104,7 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
               let build = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .newlines),
               isHex(build, length: 64), let screen = window?.windowScene?.screen,
               let device = identifyDevice() else {
-            status.text = "Missing build ID or device information."
+            show("Missing build ID or device information.")
             buttons.forEach { $0.isEnabled = false }
             return
         }
@@ -107,14 +113,14 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
             model: device.model)
         self.recording = recording
         recordFacts(recording, screen)
-        status.text = "Ready. Do the steps in order. You can save even if you skip some."
+        show("Ready. Do the steps in order. You can save even if you skip some.")
         if automatic { watchLifecycle() }
     }
 
     private func watchLifecycle() {
         recording?.resetLifecycle()
         watching = true
-        status.text = "Go to the home screen, then open this app again."
+        show("Go to the home screen, then open this app again.")
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
@@ -139,7 +145,7 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         }
         recording.note("active")
         watching = false
-        status.text = "Leave and come back complete." + stillToDo()
+        show("Leave and come back complete." + stillToDo())
         if automatic { countDown("still", seconds: 10) }
     }
 
@@ -151,12 +157,12 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
                                        gyroscope: manager.isGyroAvailable)
         motion = current
         buttons.forEach { $0.isEnabled = false }
-        status.text = getReady
+        show(getReady)
         timer = Task {
             do {
                 try await Task.sleep(for: .seconds(3))
                 try Task.checkCancellation()
-                status.text = "Recording \(step)…"
+                show("Recording \(step)…")
                 listen(current)
                 try await Task.sleep(for: .seconds(seconds))
                 try Task.checkCancellation()
@@ -209,7 +215,7 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         manager.stopAccelerometerUpdates()
         manager.stopGyroUpdates()
         buttons.forEach { $0.isEnabled = true }
-        status.text = message
+        show(message)
     }
 
     /// An automatic run never does every step, so it has nothing to remind anyone of.
@@ -224,11 +230,11 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         do {
             try recording.write(to: URL.documentsDirectory.appendingPathComponent(name))
             let missing = stillToDo()
-            status.text = message + "Saved \(name) in Documents."
-                + (missing.isEmpty ? "" : missing + " Then save again.")
+            show(message + "Saved \(name) in Documents."
+                + (missing.isEmpty ? "" : missing + " Then save again."))
             automatic = false  // Whatever is done next is done by hand.
         } catch {
-            status.text = message + "Could not save the recording. Please try again."
+            show(message + "Could not save the recording. Please try again.")
         }
     }
 

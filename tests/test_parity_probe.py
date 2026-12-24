@@ -910,7 +910,7 @@ let walk = Recording.Motion("walk", accelerometer: true, gyroscope: true)
 precondition(walk.add("accelerometer", seconds: 1, 0, 0, 1))
 recording.motions = [still, walk]
 precondition(recording.missing() == "1. Leave and come back, 3. Tilt, 4. Walk")
-recording.note("resign")
+for event in ["resign", "background", "foreground", "active"] { recording.note(event) }
 precondition(walk.add("gyroscope", seconds: 1, 0, 0, 1))
 recording.motions.append(Recording.Motion("tilt", accelerometer: false, gyroscope: false))
 precondition(recording.missing().isEmpty)
