@@ -47,26 +47,17 @@ _SERIAL_TAIL_LINES = 30
 _SERIAL_TAIL_CHARS = 2000
 
 
-def _has_ambrosia_version_prefix(segment: str) -> bool:
-    """Return True iff colon-free segment ends with 'Ambrosia<ws><non-empty version>' in O(N)."""
+def _ambrosia_version_prefix(segment: str) -> str:
+    """Keep only whether the version has started, even across a line break."""
     if "Ambrosia" not in segment:
-        return False
-    last_nl = max(segment.rfind("\n"), segment.rfind("\r"))
-    tail = segment[last_nl + 1 :]
-    if not tail:
-        return False
-    if last_nl != -1 and segment[: last_nl + 1].rstrip().endswith("Ambrosia"):
-        return True
-    pos = 0
-    tail_len = len(tail)
-    while True:
-        idx = tail.find("Ambrosia", pos)
-        if idx == -1:
-            return False
-        after = idx + 8
-        if after < tail_len and tail[after].isspace() and after + 1 < tail_len:
-            return True
-        pos = after
+        return ""
+    start = max(segment.rfind("\n"), segment.rfind("\r")) + 1
+    tail = segment[start:]
+    if start and segment[:start].rstrip().endswith("Ambrosia"):
+        return "Ambrosia x" if tail else "Ambrosia "
+    if match := re.search(r"Ambrosia\s", tail):
+        return "Ambrosia x" if match.end() < len(tail) else "Ambrosia "
+    return ""
 
 
 def _find_ambrosia_early_console_ends(text: str) -> list[int]:
@@ -81,7 +72,7 @@ def _find_ambrosia_early_console_ends(text: str) -> list[int]:
             continue
         prev_colon = text.rfind(":", last_match_end, colon_pos)
         seg_start = prev_colon + 1 if prev_colon != -1 else last_match_end
-        if _has_ambrosia_version_prefix(text[seg_start:colon_pos]):
+        if _ambrosia_version_prefix(text[seg_start:colon_pos]) == "Ambrosia x":
             ends.append(m.end())
             last_match_end = m.end()
     return ends
@@ -106,38 +97,15 @@ def _extract_pending_ambrosia_prefix(text: str, *, anchored: bool = False) -> st
             return "Ambrosia "
         return ""
 
-    last_colon = text.rfind(":")
-    if last_colon != -1:
-        after_raw = text[last_colon + 1 :]
-        after_stripped = after_raw.lstrip()
-        if (
-            "\r" not in after_stripped
-            and "\n" not in after_stripped
-            and (not after_stripped or "early console".startswith(after_stripped))
-        ):
-            prev_colon = text.rfind(":", 0, last_colon)
-            if _has_ambrosia_version_prefix(text[prev_colon + 1 : last_colon]):
-                return f"Ambrosia x: {after_stripped}"
-        ver_slice = after_raw
-    else:
-        ver_slice = text
-
-    if "Ambrosia" not in ver_slice:
-        return ""
-    last_nl = max(ver_slice.rfind("\n"), ver_slice.rfind("\r"))
-    tail = ver_slice[last_nl + 1 :]
-    if last_nl != -1 and ver_slice[: last_nl + 1].rstrip().endswith("Ambrosia"):
-        return "Ambrosia x" if tail else "Ambrosia "
-    pos = 0
-    tail_len = len(tail)
-    while True:
-        idx = tail.find("Ambrosia", pos)
-        if idx == -1:
-            return ""
-        after = idx + 8
-        if after < tail_len and tail[after].isspace():
-            return "Ambrosia x" if after + 1 < tail_len else "Ambrosia "
-        pos = after
+    before, colon, tail = text.rpartition(":")
+    suffix = tail.lstrip()
+    if (
+        colon
+        and "early console".startswith(suffix)
+        and _ambrosia_version_prefix(before.rpartition(":")[2]) == "Ambrosia x"
+    ):
+        return f"Ambrosia x: {suffix}"
+    return _ambrosia_version_prefix(tail)
 
 
 def _extract_pending_qemu_prefix(text: str, *, anchored: bool = False) -> str:
@@ -150,20 +118,11 @@ def _extract_pending_qemu_prefix(text: str, *, anchored: bool = False) -> str:
     return ""
 
 
-@dataclass(frozen=True)
-class _LogSnapshot:
-    inode: int | None
-    size: int
-    first_line: bytes
-
-
 @dataclass
 class _IncrementalLogCursor:
-    baseline_inode: int | None
-    baseline_size: int
-    baseline_first_line: bytes
     active_inode: int | None
     offset: int
+    baseline_first_line: bytes
     rotated: bool = False
     partial_line: str = ""
     partial_ambrosia_counted: int = 0
@@ -171,8 +130,7 @@ class _IncrementalLogCursor:
     pending_qemu_shutdown_prefix: str = ""
     partial_line_truncated: bool = False
     saw_qemu_separator: bool = False
-    pre_separator_shutdown_seen: bool = False
-    post_separator_shutdown_seen: bool = False
+    shutdown_seen: bool = False
     decoder: codecs.IncrementalDecoder = field(
         default_factory=lambda: codecs.getincrementaldecoder("utf-8")(errors="replace")
     )
@@ -188,8 +146,7 @@ class _IncrementalLogCursor:
         self.pending_qemu_shutdown_prefix = ""
         self.partial_line_truncated = False
         self.saw_qemu_separator = False
-        self.pre_separator_shutdown_seen = False
-        self.post_separator_shutdown_seen = False
+        self.shutdown_seen = False
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
 
@@ -199,41 +156,23 @@ class _AttemptLogState:
     qemu_cursor: _IncrementalLogCursor
     ambrosia_early_console_count: int = 0
     eacs_marker_seen: bool = False
-    shutdown_trace_seen: bool = False
     serial_tail_lines: deque[str] = field(default_factory=lambda: deque(maxlen=_SERIAL_TAIL_LINES))
     serial_tail: str = ""
 
     @classmethod
     def from_paths(cls, serial_log_path: Path, qemu_log_path: Path) -> _AttemptLogState:
-        s_snap = _snapshot_log(serial_log_path)
-        q_snap = _snapshot_log(qemu_log_path)
-        return cls(
-            serial_cursor=_IncrementalLogCursor(
-                baseline_inode=s_snap.inode,
-                baseline_size=s_snap.size,
-                baseline_first_line=s_snap.first_line,
-                active_inode=s_snap.inode,
-                offset=s_snap.size,
-            ),
-            qemu_cursor=_IncrementalLogCursor(
-                baseline_inode=q_snap.inode,
-                baseline_size=q_snap.size,
-                baseline_first_line=q_snap.first_line,
-                active_inode=q_snap.inode,
-                offset=q_snap.size,
-            ),
-        )
+        return cls(_snapshot_log(serial_log_path), _snapshot_log(qemu_log_path))
 
-    def _consume_serial_complete_line(
-        self, line: str, *, prior_partial_count: int = 0, display_line: str | None = None
-    ) -> None:
-        matches = len(_find_ambrosia_early_console_ends(line))
-        delta = matches - prior_partial_count
-        if delta > 0:
-            self.ambrosia_early_console_count += delta
-        if not self.eacs_marker_seen and any(marker in line for marker in _EACS_BOOT_MARKERS):
-            self.eacs_marker_seen = True
-        self.serial_tail_lines.append(line if display_line is None else display_line)
+    @property
+    def shutdown_trace_seen(self) -> bool:
+        return self.qemu_cursor.shutdown_seen
+
+    def _check_markers(self, line: str) -> None:
+        if not self.eacs_marker_seen:
+            for marker in _EACS_BOOT_MARKERS:
+                if marker in line:
+                    self.eacs_marker_seen = True
+                    break
 
     def _advance_pending_ambrosia(self, fragment: str, *, is_complete: bool) -> tuple[str, bool]:
         pending = self.serial_cursor.pending_ambrosia_prefix
@@ -254,41 +193,31 @@ class _AttemptLogState:
             )
         return fragment, False
 
-    def _consume_serial_partial_line(self, text: str) -> None:
-        all_ends = _find_ambrosia_early_console_ends(text)
-        matches = len(all_ends)
-        delta = matches - self.serial_cursor.partial_ambrosia_counted
-        if delta > 0:
-            self.ambrosia_early_console_count += delta
-        if not self.eacs_marker_seen and any(marker in text for marker in _EACS_BOOT_MARKERS):
-            self.eacs_marker_seen = True
-        if len(text) > _MAX_PARTIAL_LINE_CHARS:
-            last_end = all_ends[-1] if all_ends else 0
-            unmatched_tail = text[last_end:]
+    def _consume_serial_line(
+        self, text: str, *, complete: bool, display_line: str | None = None
+    ) -> None:
+        cur = self.serial_cursor
+        ends = _find_ambrosia_early_console_ends(text)
+        if len(ends) > cur.partial_ambrosia_counted:
+            self.ambrosia_early_console_count += len(ends) - cur.partial_ambrosia_counted
+        self._check_markers(text)
+        if complete:
+            cur.partial_line = ""
+            cur.partial_ambrosia_counted = 0
+            self.serial_tail_lines.append(text if display_line is None else display_line)
+        elif len(text) <= _MAX_PARTIAL_LINE_CHARS:
+            cur.partial_line = text
+            cur.partial_ambrosia_counted = len(ends)
+        else:
             trimmed = text[-_PARTIAL_OVERLAP_CHARS:]
-            self.serial_cursor.partial_line = trimmed
+            cur.partial_line = trimmed
             trimmed_ends = _find_ambrosia_early_console_ends(trimmed)
-            self.serial_cursor.partial_ambrosia_counted = len(trimmed_ends)
-            if not self.serial_cursor.pending_ambrosia_prefix:
-                trimmed_unmatched = trimmed[trimmed_ends[-1] :] if trimmed_ends else trimmed
-                pending = _extract_pending_ambrosia_prefix(unmatched_tail)
-                if pending and not _extract_pending_ambrosia_prefix(trimmed_unmatched):
-                    self.serial_cursor.pending_ambrosia_prefix = pending
-        else:
-            self.serial_cursor.partial_line = text
-            self.serial_cursor.partial_ambrosia_counted = matches
-
-    def _record_qemu_shutdown_hit(self) -> None:
-        cur = self.qemu_cursor
-        if cur.saw_qemu_separator:
-            cur.post_separator_shutdown_seen = True
-        else:
-            cur.pre_separator_shutdown_seen = True
-        self.shutdown_trace_seen = (
-            cur.post_separator_shutdown_seen
-            if cur.saw_qemu_separator
-            else cur.pre_separator_shutdown_seen
-        )
+            cur.partial_ambrosia_counted = len(trimmed_ends)
+            if not cur.pending_ambrosia_prefix:
+                unmatched = trimmed[trimmed_ends[-1] :] if trimmed_ends else trimmed
+                pending = _extract_pending_ambrosia_prefix(text[ends[-1] :] if ends else text)
+                if pending and not _extract_pending_ambrosia_prefix(unmatched):
+                    cur.pending_ambrosia_prefix = pending
 
     def _advance_pending_qemu_shutdown(self, fragment: str, *, is_complete: bool) -> None:
         cur = self.qemu_cursor
@@ -298,7 +227,7 @@ class _AttemptLogState:
         combined = pending + fragment
         if _QEMU_SHUTDOWN_PREFIX_RE.match(combined) is not None:
             cur.pending_qemu_shutdown_prefix = ""
-            self._record_qemu_shutdown_hit()
+            cur.shutdown_seen = True
             return
         if is_complete:
             cur.pending_qemu_shutdown_prefix = ""
@@ -322,61 +251,36 @@ class _AttemptLogState:
         cur = self.qemu_cursor
         if is_complete and not truncated and not cur.saw_qemu_separator and line.strip() == "----":
             cur.saw_qemu_separator = True
-            cur.pre_separator_shutdown_seen = False
-            self.shutdown_trace_seen = cur.post_separator_shutdown_seen
+            cur.shutdown_seen = False
             return
         if _QEMU_SHUTDOWN_TRACE_RE.search(line):
-            self._record_qemu_shutdown_hit()
+            cur.shutdown_seen = True
 
     def _ingest_serial_chunk(self, chunk_text: str) -> None:
         if not chunk_text:
             return
+        cur = self.serial_cursor
         parts = chunk_text.split("\n")
-        if len(parts) == 1:
-            part0, matched_pending = self._advance_pending_ambrosia(parts[0], is_complete=False)
-            if matched_pending:
-                prev_partial = self.serial_cursor.partial_line
-                self.serial_cursor.partial_line = ""
-                self.serial_cursor.partial_ambrosia_counted = 0
-                joined_for_markers = prev_partial + parts[0]
-                if not self.eacs_marker_seen and any(
-                    marker in joined_for_markers for marker in _EACS_BOOT_MARKERS
-                ):
-                    self.eacs_marker_seen = True
-                if part0:
-                    self._consume_serial_partial_line(part0)
-                return
-            combined = self.serial_cursor.partial_line + part0
-            self._consume_serial_partial_line(combined)
-            return
-
-        first_part = parts[0].rstrip("\r")
-        rem_part, matched_pending = self._advance_pending_ambrosia(first_part, is_complete=True)
-        if matched_pending:
-            prev_partial = self.serial_cursor.partial_line
-            self.serial_cursor.partial_line = ""
-            self.serial_cursor.partial_ambrosia_counted = 0
-            joined_for_markers = prev_partial + first_part
-            if not self.eacs_marker_seen and any(
-                marker in joined_for_markers for marker in _EACS_BOOT_MARKERS
-            ):
-                self.eacs_marker_seen = True
-            self._consume_serial_complete_line(
-                rem_part, prior_partial_count=0, display_line=first_part
-            )
+        complete = len(parts) > 1
+        first = parts[0].rstrip("\r") if complete else parts[0]
+        rest, matched = self._advance_pending_ambrosia(first, is_complete=complete)
+        joined = cur.partial_line + first
+        if matched:
+            # The retained overlap still matters for a boot marker spanning the boundary.
+            self._check_markers(joined)
+            cur.partial_line = ""
+            cur.partial_ambrosia_counted = 0
+            if complete or rest:
+                self._consume_serial_line(rest, complete=complete, display_line=first)
         else:
-            first_line = (self.serial_cursor.partial_line + first_part).rstrip("\r")
-            prior_partial = self.serial_cursor.partial_ambrosia_counted
-            self.serial_cursor.partial_line = ""
-            self.serial_cursor.partial_ambrosia_counted = 0
-            self._consume_serial_complete_line(first_line, prior_partial_count=prior_partial)
+            self._consume_serial_line(
+                joined.rstrip("\r") if complete else joined, complete=complete
+            )
 
         for middle in parts[1:-1]:
-            self._consume_serial_complete_line(middle.rstrip("\r"))
-
-        trailing = parts[-1]
-        if trailing:
-            self._consume_serial_partial_line(trailing)
+            self._consume_serial_line(middle.rstrip("\r"), complete=True)
+        if complete and parts[-1]:
+            self._consume_serial_line(parts[-1], complete=False)
 
     def _ingest_qemu_chunk(self, chunk_text: str) -> None:
         if not chunk_text:
@@ -424,26 +328,15 @@ class _AttemptLogState:
         deadline: float | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> bool:
-        timed_out = _poll_log_incremental(
-            serial_log_path,
-            self.serial_cursor,
-            self._ingest_serial_chunk,
-            deadline=deadline,
-            clock_fn=clock_fn,
-        )
-        if not timed_out:
+        for path, cursor, ingest in (
+            (serial_log_path, self.serial_cursor, self._ingest_serial_chunk),
+            (qemu_log_path, self.qemu_cursor, self._ingest_qemu_chunk),
+        ):
             timed_out = _poll_log_incremental(
-                qemu_log_path,
-                self.qemu_cursor,
-                self._ingest_qemu_chunk,
-                deadline=deadline,
-                clock_fn=clock_fn,
+                path, cursor, ingest, deadline=deadline, clock_fn=clock_fn
             )
-        self.shutdown_trace_seen = (
-            self.qemu_cursor.post_separator_shutdown_seen
-            if self.qemu_cursor.saw_qemu_separator
-            else self.qemu_cursor.pre_separator_shutdown_seen
-        )
+            if timed_out:
+                break
         self.format_serial_tail()
         return timed_out
 
@@ -585,15 +478,15 @@ def is_vm_process_running(vm_dir: Path) -> bool:
     return any(_arg_references_vm(arg, pid_strs, dir_strs) for arg in argv)
 
 
-def _snapshot_log(path: Path) -> _LogSnapshot:
+def _snapshot_log(path: Path) -> _IncrementalLogCursor:
     """Record (inode, size, first_line) before starting a VM so stale logs cannot false-trigger."""
     try:
         with path.open("rb") as fh:
             st = os.fstat(fh.fileno())
             first_line = fh.readline(_LOG_FIRST_LINE_CAP)
-        return _LogSnapshot(inode=st.st_ino, size=int(st.st_size), first_line=first_line)
     except OSError:
-        return _LogSnapshot(inode=None, size=0, first_line=b"")
+        return _IncrementalLogCursor(None, 0, b"")
+    return _IncrementalLogCursor(st.st_ino, int(st.st_size), first_line)
 
 
 def _poll_log_incremental(
@@ -622,7 +515,7 @@ def _poll_log_incremental(
             ):
                 first_line = fh.readline(_LOG_FIRST_LINE_CAP)
                 cursor.reset_stream(st.st_ino, first_line)
-            elif not cursor.rotated and cursor.baseline_inode is not None:
+            elif not cursor.rotated:
                 first_line = fh.readline(_LOG_FIRST_LINE_CAP)
                 if first_line != cursor.baseline_first_line:
                     if (
