@@ -88,6 +88,8 @@ _VALID_PLAN_ACTIONS: frozenset[str] = frozenset({"up", "down"})
 _OPERATIONAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
     {NodeStatus.READY, NodeStatus.DEGRADED}
 )
+_MALFORMED_STATE_HINT = "Remove the malformed topology-state.json file and re-run 'simbox up'."
+_CORRUPTED_STATE_HINT = "Remove the corrupted topology-state.json file and re-run 'simbox up'."
 _DISABLED_NODE_HINT = (
     "Re-enable the node in simbox.toml or remove 'enabled = false' before executing."
 )
@@ -1270,19 +1272,19 @@ def _validate_json_values_finite(obj: Any, *, max_depth: int = MAX_JSON_DEPTH) -
         if depth > max_depth:
             raise FabricError(
                 f"Topology state JSON exceeds maximum nesting depth of {max_depth}",
-                hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+                hint=_CORRUPTED_STATE_HINT,
             )
         if isinstance(current, float):
             if not math.isfinite(current):
                 raise FabricError(
                     f"Topology state JSON contains non-finite float value {current!r}",
-                    hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+                    hint=_CORRUPTED_STATE_HINT,
                 )
         elif isinstance(current, str):
             if "\x00" in current or has_surrogates(current):
                 raise FabricError(
                     "Topology state JSON contains NUL or surrogate characters",
-                    hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+                    hint=_CORRUPTED_STATE_HINT,
                 )
         elif isinstance(current, dict):
             for key, val in current.items():
@@ -1318,12 +1320,25 @@ def _validate_optional_state_token(value: object, field_name: str) -> str | None
     return _validate_required_state_token(value, field_name)
 
 
+def _clean_state_timestamp(
+    raw: object, field_name: str, *, wrong_type: str, hint: str | None = None
+) -> str:
+    """Return a saved timestamp without surrounding spaces, or ``""`` for an absent one."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise FabricError(f"{field_name}{wrong_type}", hint=hint)
+    if has_control_chars(raw) or has_surrogates(raw):
+        raise FabricError(f"{field_name} contains control characters", hint=hint)
+    return raw.strip()
+
+
 def _validate_device_state_entry(
     raw_entry: object,
     *,
     field_prefix: str,
+    fallback_updated_at: str,
     fallback_name: str | None = None,
-    fallback_updated_at: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(raw_entry, dict):
         raise FabricError(
@@ -1415,18 +1430,14 @@ def _validate_device_state_entry(
         )
 
     raw_updated = raw_entry.get("updated_at")
-    if raw_updated is None:
-        updated_at = fallback_updated_at or utc_now_iso()
-    else:
-        if not isinstance(raw_updated, str):
-            raise FabricError(
-                f"Invalid {field_prefix}.updated_at: expected string, "
-                f"got {type(raw_updated).__name__}"
-            )
-        if "\x00" in raw_updated or has_control_chars(raw_updated) or has_surrogates(raw_updated):
-            raise FabricError(f"Invalid {field_prefix}.updated_at: contains control characters")
-        cleaned_updated = raw_updated.strip()
-        updated_at = cleaned_updated if cleaned_updated else (fallback_updated_at or utc_now_iso())
+    updated_at = (
+        _clean_state_timestamp(
+            raw_updated,
+            f"Invalid {field_prefix}.updated_at:",
+            wrong_type=f" expected string, got {type(raw_updated).__name__}",
+        )
+        or fallback_updated_at
+    )
 
     entry: dict[str, Any] = {
         "device_name": device_name,
@@ -1464,200 +1475,145 @@ def _validate_device_state_entry(
     return entry
 
 
-def _validate_and_normalize_topology_state(
-    payload: Any,
-    state_path: Path,
+def _collect_unique_devices(
+    entries: Iterable[dict[str, Any]], where: str, *, hint: str | None = None
+) -> list[dict[str, Any]]:
+    """Refuse a saved project that lists one physical device twice."""
+    devices: dict[tuple[str, ...], dict[str, Any]] = {}
+    for entry in entries:
+        identity = _device_record_key(entry)[1:]
+        if identity in devices:
+            raise FabricError(
+                f"Duplicate device {entry['device_name']!r} ({entry['device_id']!r} on "
+                f"{entry['node_id']}/{entry['backend']}) in {where}",
+                hint=hint,
+            )
+        devices[identity] = entry
+    return list(devices.values())
+
+
+def _normalize_v1_projects(
+    payload: Mapping[str, Any], state_path: Path, top_updated: str
 ) -> dict[str, Any]:
+    """Read the single project of a schema v1 file."""
+    project_name = validate_fabric_slug(payload.get("project_name"), f"{state_path}.project_name")
+    raw_devices = payload.get("devices")
+    if not isinstance(raw_devices, dict):
+        raise FabricError(
+            f"Invalid v1 topology state in {state_path}: devices must be a JSON object",
+            hint=_MALFORMED_STATE_HINT,
+        )
+    updated_at = top_updated or utc_now_iso()
+
+    def entries() -> Iterator[dict[str, Any]]:
+        seen_names: set[str] = set()
+        for raw_name, raw_dev in raw_devices.items():
+            name = validate_fabric_slug(raw_name, f"{state_path}.devices key")
+            if name in seen_names:
+                raise FabricError(
+                    f"Duplicate device {name!r} in topology state {state_path}",
+                    hint=_CORRUPTED_STATE_HINT,
+                )
+            seen_names.add(name)
+            yield _validate_device_state_entry(
+                raw_dev,
+                field_prefix=f"devices.{name}",
+                fallback_name=name,
+                fallback_updated_at=updated_at,
+            )
+
+    devices = _collect_unique_devices(
+        entries(), f"v1 topology state {state_path}", hint=_CORRUPTED_STATE_HINT
+    )
+    source_path = payload.get("source_path")
+    if source_path is not None and not isinstance(source_path, str):
+        raise FabricError(
+            f"Invalid v1 topology state in {state_path}: source_path must be a string or null"
+        )
+    status = payload.get("status", "active" if devices else "stopped")
+    if not isinstance(status, str) or not status.strip():
+        raise FabricError(
+            f"Invalid v1 topology state in {state_path}: status must be a non-empty string"
+        )
+    if not devices:
+        return {}
+    return {project_name: _project_state(project_name, source_path, devices, status, updated_at)}
+
+
+def _normalize_project(name: str, raw: object, top_updated: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise FabricError(f"Invalid topology state for project {name!r}: expected a JSON object")
+    field = f"projects.{name}"
+    inner_name = validate_fabric_slug(raw.get("project_name"), f"{field}.project_name")
+    if inner_name != name:
+        raise FabricError(
+            f"Project name mismatch in topology state: key {name!r} != {inner_name!r}"
+        )
+    source_path = raw.get("source_path")
+    if source_path is not None and not isinstance(source_path, str):
+        raise FabricError(f"Invalid {field}.source_path: expected string or null")
+    status = raw.get("status", "active")
+    if not isinstance(status, str) or not status.strip():
+        raise FabricError(f"Invalid {field}.status: expected non-empty string")
+    updated_at = (
+        _clean_state_timestamp(
+            raw.get("updated_at"), f"Invalid {field}.updated_at:", wrong_type=" expected string"
+        )
+        or top_updated
+        or utc_now_iso()
+    )
+    raw_devices = raw.get("devices")
+    if not isinstance(raw_devices, list):
+        raise FabricError(
+            f"Invalid {field}.devices: expected a JSON array, got {type(raw_devices).__name__}"
+        )
+    devices = _collect_unique_devices(
+        (
+            _validate_device_state_entry(
+                raw_dev, field_prefix=f"{field}.devices[{idx}]", fallback_updated_at=updated_at
+            )
+            for idx, raw_dev in enumerate(raw_devices)
+        ),
+        f"{field}.devices",
+    )
+    return _project_state(name, source_path, devices, status, updated_at)
+
+
+def _validate_and_normalize_topology_state(payload: Any, state_path: Path) -> dict[str, Any]:
     """Validate persisted v1 or v2 topology state and normalize to schema v2."""
+    invalid = f"Invalid topology state in {state_path}:"
     if not isinstance(payload, dict):
         raise FabricError(
-            f"Invalid topology state in {state_path}: expected a JSON object, "
-            f"got {type(payload).__name__}",
-            hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
+            f"{invalid} expected a JSON object, got {type(payload).__name__}",
+            hint=_MALFORMED_STATE_HINT,
         )
-
     schema_version = payload.get("schema_version")
     if isinstance(schema_version, bool) or not isinstance(schema_version, int):
         raise FabricError(
-            f"Invalid topology state in {state_path}: missing or invalid schema_version",
-            hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
+            f"{invalid} missing or invalid schema_version", hint=_MALFORMED_STATE_HINT
         )
-
-    raw_top_updated = payload.get("updated_at")
-    if raw_top_updated is not None:
-        if not isinstance(raw_top_updated, str):
-            raise FabricError(
-                f"Invalid topology state in {state_path}: updated_at must be a string",
-                hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
-            )
-        if (
-            "\x00" in raw_top_updated
-            or has_control_chars(raw_top_updated)
-            or has_surrogates(raw_top_updated)
-        ):
-            raise FabricError(
-                f"Invalid topology state in {state_path}: updated_at contains control characters",
-                hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
-            )
-    top_updated = raw_top_updated.strip() if isinstance(raw_top_updated, str) else ""
-
+    top_updated = _clean_state_timestamp(
+        payload.get("updated_at"),
+        f"{invalid} updated_at",
+        wrong_type=" must be a string",
+        hint=_MALFORMED_STATE_HINT,
+    )
     if schema_version == 1:
-        project_name = validate_fabric_slug(
-            payload.get("project_name"), f"{state_path}.project_name"
-        )
-        raw_devices = payload.get("devices")
-        if not isinstance(raw_devices, dict):
-            raise FabricError(
-                f"Invalid v1 topology state in {state_path}: devices must be a JSON object",
-                hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
-            )
-        migrated_ts = top_updated or utc_now_iso()
-        normalized_devices: list[dict[str, Any]] = []
-        seen_names: set[str] = set()
-        seen_v1_physical_identities: set[tuple[str, str, str]] = set()
-        for dev_key, dev_val in raw_devices.items():
-            clean_key = validate_fabric_slug(dev_key, f"{state_path}.devices key")
-            if clean_key in seen_names:
-                raise FabricError(
-                    f"Duplicate device {clean_key!r} in topology state {state_path}",
-                    hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
-                )
-            seen_names.add(clean_key)
-            entry = _validate_device_state_entry(
-                dev_val,
-                field_prefix=f"devices.{clean_key}",
-                fallback_name=clean_key,
-                fallback_updated_at=migrated_ts,
-            )
-            v1_physical_key = (
-                entry["node_id"],
-                entry["backend"],
-                _normalize_physical_id(entry["device_id"]),
-            )
-            if v1_physical_key in seen_v1_physical_identities:
-                raise FabricError(
-                    f"Duplicate device {entry['device_name']!r} ({entry['device_id']!r} on "
-                    f"{entry['node_id']}/{entry['backend']}) in v1 topology state {state_path}",
-                    hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
-                )
-            seen_v1_physical_identities.add(v1_physical_key)
-            normalized_devices.append(entry)
-
-        source_path = payload.get("source_path")
-        if source_path is not None and not isinstance(source_path, str):
-            raise FabricError(
-                f"Invalid v1 topology state in {state_path}: source_path must be a string or null"
-            )
-        raw_status = payload.get("status", "active" if normalized_devices else "stopped")
-        if not isinstance(raw_status, str) or not raw_status.strip():
-            raise FabricError(
-                f"Invalid v1 topology state in {state_path}: status must be a non-empty string"
-            )
-
-        projects: dict[str, Any] = {}
-        if normalized_devices:
-            projects[project_name] = {
-                "project_name": project_name,
-                "source_path": source_path,
-                "status": raw_status,
-                "updated_at": migrated_ts,
-                "devices": normalized_devices,
-            }
-        return {
-            "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
-            "updated_at": top_updated,
-            "projects": projects,
-        }
-
+        projects = _normalize_v1_projects(payload, state_path, top_updated)
+        return _state_payload(projects, top_updated)
     if schema_version != TOPOLOGY_STATE_SCHEMA_VERSION:
         raise FabricError(
             f"Unsupported topology state schema_version {schema_version!r} in {state_path}",
             hint="Upgrade simbox or reset topology-state.json.",
         )
-
     raw_projects = payload.get("projects")
     if not isinstance(raw_projects, dict):
-        raise FabricError(
-            f"Invalid topology state in {state_path}: 'projects' must be a JSON object",
-            hint="Remove the malformed topology-state.json file and re-run 'simbox up'.",
-        )
-
-    normalized_projects: dict[str, Any] = {}
-    for proj_key, proj_val in raw_projects.items():
-        clean_proj = validate_fabric_slug(proj_key, "projects key")
-        if not isinstance(proj_val, dict):
-            raise FabricError(
-                f"Invalid topology state for project {clean_proj!r}: expected a JSON object"
-            )
-        inner_name = validate_fabric_slug(
-            proj_val.get("project_name"), f"projects.{clean_proj}.project_name"
-        )
-        if inner_name != clean_proj:
-            raise FabricError(
-                f"Project name mismatch in topology state: key {clean_proj!r} != {inner_name!r}"
-            )
-        proj_source = proj_val.get("source_path")
-        if proj_source is not None and not isinstance(proj_source, str):
-            raise FabricError(f"Invalid projects.{clean_proj}.source_path: expected string or null")
-        proj_status = proj_val.get("status", "active")
-        if not isinstance(proj_status, str) or not proj_status.strip():
-            raise FabricError(f"Invalid projects.{clean_proj}.status: expected non-empty string")
-        raw_proj_updated = proj_val.get("updated_at")
-        if raw_proj_updated is None:
-            proj_updated = top_updated or utc_now_iso()
-        else:
-            if not isinstance(raw_proj_updated, str):
-                raise FabricError(f"Invalid projects.{clean_proj}.updated_at: expected string")
-            if (
-                "\x00" in raw_proj_updated
-                or has_control_chars(raw_proj_updated)
-                or has_surrogates(raw_proj_updated)
-            ):
-                raise FabricError(
-                    f"Invalid projects.{clean_proj}.updated_at: contains control characters"
-                )
-            proj_updated = raw_proj_updated.strip() or (top_updated or utc_now_iso())
-
-        raw_proj_devices = proj_val.get("devices")
-        if not isinstance(raw_proj_devices, list):
-            raise FabricError(
-                f"Invalid projects.{clean_proj}.devices: expected a JSON array, "
-                f"got {type(raw_proj_devices).__name__}"
-            )
-        norm_proj_devices: list[dict[str, Any]] = []
-        seen_physical_identities: set[tuple[str, str, str]] = set()
-        for idx, raw_dev in enumerate(raw_proj_devices):
-            entry = _validate_device_state_entry(
-                raw_dev,
-                field_prefix=f"projects.{clean_proj}.devices[{idx}]",
-                fallback_updated_at=proj_updated,
-            )
-            physical_key = (
-                entry["node_id"],
-                entry["backend"],
-                _normalize_physical_id(entry["device_id"]),
-            )
-            if physical_key in seen_physical_identities:
-                raise FabricError(
-                    f"Duplicate device {entry['device_name']!r} ({entry['device_id']!r} on "
-                    f"{entry['node_id']}/{entry['backend']}) in projects.{clean_proj}.devices"
-                )
-            seen_physical_identities.add(physical_key)
-            norm_proj_devices.append(entry)
-
-        normalized_projects[clean_proj] = {
-            "project_name": clean_proj,
-            "source_path": proj_source,
-            "status": proj_status,
-            "updated_at": proj_updated,
-            "devices": norm_proj_devices,
-        }
-
-    return {
-        "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
-        "updated_at": top_updated,
-        "projects": normalized_projects,
-    }
+        raise FabricError(f"{invalid} 'projects' must be a JSON object", hint=_MALFORMED_STATE_HINT)
+    projects = {}
+    for raw_name, raw in raw_projects.items():
+        name = validate_fabric_slug(raw_name, "projects key")
+        projects[name] = _normalize_project(name, raw, top_updated)
+    return _state_payload(projects, top_updated)
 
 
 def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
@@ -1711,7 +1667,7 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         raise FabricError(
             f"Topology state file {state_path} is not valid UTF-8: {exc}",
-            hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+            hint=_CORRUPTED_STATE_HINT,
         ) from exc
 
     try:
@@ -1723,7 +1679,7 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
     except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         raise FabricError(
             f"Corrupted topology state JSON in {state_path}: {exc}",
-            hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+            hint=_CORRUPTED_STATE_HINT,
         ) from exc
 
 
@@ -1762,11 +1718,15 @@ def _write_topology_state_unlocked(paths: SimboxPaths, payload: dict[str, Any]) 
 
 
 def _project_state(
-    spec: SimboxProjectSpec, devices: Iterable[Mapping[str, Any]], status: str, timestamp: str
+    name: str,
+    source_path: str | None,
+    devices: Iterable[Mapping[str, Any]],
+    status: str,
+    timestamp: str,
 ) -> dict[str, Any]:
     return {
-        "project_name": spec.project_name,
-        "source_path": spec.source_path,
+        "project_name": name,
+        "source_path": source_path,
         "status": status,
         "updated_at": timestamp,
         "devices": list(devices),
@@ -1851,7 +1811,7 @@ def _check_recovery_capacity(
             row["expected_serials"] = ["x" * 128]
     projected = dict(projects)
     projected[spec.project_name] = _project_state(
-        spec, [*prior.values(), *planned], "degraded", stamp
+        spec.project_name, spec.source_path, [*prior.values(), *planned], "degraded", stamp
     )
     _check_state_capacity(paths, _state_payload(projected, stamp))
 
@@ -2592,7 +2552,9 @@ def _rollback_and_persist_apply_state(*, run: _ApplyRun, record_errors: bool) ->
                 if not devices:
                     projects.pop(name, None)
                 elif remaining or prior_changed:
-                    projects[name] = _project_state(run.spec, devices.values(), "degraded", now_ts)
+                    projects[name] = _project_state(
+                        name, run.spec.source_path, devices.values(), "degraded", now_ts
+                    )
                 try:
                     _write_topology_state_unlocked(run.paths, _state_payload(projects, now_ts))
                 except (FabricError, OSError) as exc:
@@ -3373,7 +3335,11 @@ def apply_topology(
                     for rec in devices
                 )
                 projects[clean_spec.project_name] = _project_state(
-                    clean_spec, devices, "degraded" if degraded else "active", now_ts
+                    clean_spec.project_name,
+                    clean_spec.source_path,
+                    devices,
+                    "degraded" if degraded else "active",
+                    now_ts,
                 )
             else:
                 projects.pop(clean_spec.project_name, None)
