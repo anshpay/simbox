@@ -420,14 +420,56 @@ def _device_type_matches_preset(device_type_id: str, preset: str) -> bool:
 
 
 def _format_candidate_devices(candidates: list[dict[str, Any]]) -> str:
-    """Format candidate simulator UDIDs, runtimes, and states for ambiguity diagnostics."""
-    parts: list[str] = []
-    for dev in candidates:
-        udid = str(dev.get("udid", ""))
-        runtime = str(dev.get("runtime", "unknown"))
-        state = str(dev.get("state", "Unknown"))
-        parts.append(f"{udid} (runtime={runtime}, state={state})")
-    return ", ".join(parts)
+    return ", ".join(
+        f"{dev.get('udid', '')} (runtime={dev.get('runtime', 'unknown')}, "
+        f"state={dev.get('state', 'Unknown')})"
+        for dev in candidates
+    )
+
+
+def _find_udid(devices: list[dict[str, Any]], udid: str) -> dict[str, Any] | None:
+    target = udid.lower()
+    return next((dev for dev in devices if str(dev["udid"]).lower() == target), None)
+
+
+def _available_udid(name: str, device: dict[str, Any]) -> str:
+    udid = _validate_udid(device["udid"])
+    if device.get("isAvailable") is not True:
+        raise FabricError(
+            f"macOS simulator {name!r} ({udid}) is not available",
+            hint="Inspect simulator availability with 'xcrun simctl list devices'.",
+        )
+    return udid
+
+
+def _matches_spec(
+    dev: dict[str, Any],
+    spec: DeviceSpec,
+    runtime_id: str | None,
+    accepted: set[str],
+    *,
+    pinned: str | None = None,
+) -> bool:
+    """Skip incompatible names, but explain the exact mismatch on a pinned device."""
+    runtime = str(dev.get("runtime") or "")
+    plat = _infer_runtime_platform("", runtime)
+    if plat and not _runtime_matches_platform(plat, spec.platform):
+        mismatch = (
+            f"uses runtime {runtime!r} which does not match requested platform {spec.platform!r}"
+        )
+        hint = "Specify a simulator matching the declared platform or update simbox.toml."
+    elif accepted and runtime.lower() not in accepted:
+        mismatch = f"uses runtime {runtime!r} which does not match requested runtime {runtime_id!r}"
+        hint = "Update the simulator runtime in simbox.toml or target a matching UDID."
+    else:
+        kind = dev.get("deviceTypeIdentifier")
+        if not isinstance(kind, str) or _device_type_matches_preset(kind, spec.preset):
+            return True
+        mismatch = f"has device type {kind!r} which does not match requested preset {spec.preset!r}"
+        hint = "Update the preset in simbox.toml or target a matching simulator UDID."
+    if pinned is not None:
+        raise FabricError(f"Simulator {pinned} {mismatch}", hint=hint)
+    return False
 
 
 def parse_xcode_version(stdout: str) -> str | None:
@@ -961,71 +1003,79 @@ class MacNativeDriver:
 
     def _resolve_device(
         self,
-        device_name: str,
-        *,
-        platform: str | None = None,
-        runtime: str | None = None,
-        allow_missing: bool = False,
+        selector: str | DeviceSpec,
+        runtime_id: str | None = None,
+        runtime_name: str = "",
     ) -> dict[str, Any] | None:
-        """Resolve a simulator device by canonical UDID or unique available name."""
-        validated = _validate_device_identifier(device_name)
+        spec = selector if isinstance(selector, DeviceSpec) else None
+        name = spec.name if spec is not None else _validate_device_identifier(selector)
+        accepted = {runtime_id.lower()} if runtime_id is not None else set()
+        if runtime_name:
+            accepted.add(runtime_name.lower())
         devices = self.list_devices()
-        if _UUID_RE.match(validated):
-            target_lower = validated.lower()
-            for dev in devices:
-                if str(dev["udid"]).lower() == target_lower:
-                    return dev
-            if allow_missing:
-                return None
-            raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="List available simulators with 'xcrun simctl list devices'.",
-            )
+        if _UUID_RE.match(name):
+            device = _find_udid(devices, name)
+            if spec is not None:
+                if device is None:
+                    raise FabricError(
+                        f"macOS simulator UDID {name!r} not found",
+                        hint=(
+                            "Specify an existing simulator UDID or a non-UDID "
+                            "device name to create."
+                        ),
+                    )
+                udid = _available_udid(name, device)
+                _matches_spec(device, spec, runtime_id, accepted, pinned=udid)
+            return device
 
-        matches: list[dict[str, Any]] = []
-        runtime_lower = runtime.lower() if runtime is not None else None
-        for dev in devices:
-            if dev["name"] != validated or dev.get("isAvailable") is not True:
-                continue
-            dev_runtime = str(dev.get("runtime") or "")
-            if platform is not None:
-                dev_plat = _infer_runtime_platform("", dev_runtime)
-                if dev_plat and not _runtime_matches_platform(dev_plat, platform):
-                    continue
-            if runtime_lower is not None and dev_runtime.lower() != runtime_lower:
-                continue
-            matches.append(dev)
-
-        if not matches:
-            if allow_missing:
-                return None
-            raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="Create the device with ensure_device() or check 'xcrun simctl list devices'.",
-            )
+        candidates = [d for d in devices if d["name"] == name and d.get("isAvailable") is True]
+        matches = candidates
+        if spec is not None and candidates:
+            matches = [d for d in candidates if _matches_spec(d, spec, runtime_id, accepted)]
+            if not matches:
+                raise FabricError(
+                    f"Simulator {name!r} already exists with mismatched configuration "
+                    f"(requested platform={spec.platform!r}, preset={spec.preset!r}, "
+                    f"runtime={runtime_id or spec.runtime!r}): "
+                    f"{_format_candidate_devices(candidates)}",
+                    hint=(
+                        "Refusing to silently reuse a simulator with a different runtime, "
+                        "platform, or device type. Delete/rename the conflicting simulator "
+                        "or choose a distinct device name."
+                    ),
+                )
         if len(matches) > 1:
-            candidates = _format_candidate_devices(matches)
-            raise FabricError(
-                f"Ambiguous macOS simulator name {validated!r}: matched {len(matches)} available "
-                f"devices: {candidates}",
-                hint=(
-                    "Specify the exact simulator UDID instead of the display name, "
-                    "or constrain the target runtime."
-                ),
+            remedy = (
+                "remove duplicate simulators"
+                if spec is not None
+                else "constrain the target runtime"
             )
-        return matches[0]
+            raise FabricError(
+                f"Ambiguous macOS simulator name {name!r}: matched {len(matches)} available "
+                f"devices: {_format_candidate_devices(matches)}",
+                hint=f"Specify the exact simulator UDID instead of the display name, or {remedy}.",
+            )
+        return matches[0] if matches else None
 
-    def _resolve_device_udid(self, device_name: str) -> str:
-        validated = _validate_device_identifier(device_name)
-        if _UUID_RE.match(validated):
-            return validated
-        found = self._resolve_device(validated, allow_missing=False)
+    def _require_device(self, name: str) -> dict[str, Any]:
+        found = self._resolve_device(name)
         if found is None:
             raise FabricError(
-                f"macOS simulator {validated!r} not found",
-                hint="Create the device with ensure_device() or check 'xcrun simctl list devices'.",
+                f"macOS simulator {name!r} not found",
+                hint=(
+                    "List available simulators with 'xcrun simctl list devices'."
+                    if _UUID_RE.match(name)
+                    else "Create the device with ensure_device() or check "
+                    "'xcrun simctl list devices'."
+                ),
             )
-        return _validate_udid(found["udid"])
+        return found
+
+    def _resolve_device_udid(self, device_name: str) -> str:
+        name = _validate_device_identifier(device_name)
+        if _UUID_RE.match(name):
+            return name
+        return _validate_udid(self._require_device(name)["udid"])
 
     def _resolve_runtime_entry(self, spec: DeviceSpec) -> dict[str, Any] | None:
         if spec.runtime is None:
@@ -1083,10 +1133,10 @@ class MacNativeDriver:
 
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure the declared CoreSimulator device exists, creating it if absent."""
-        if isinstance(spec, DeviceSpec) and spec.platform.lower() == "macos":
-            raise FabricError("mac-native cannot create macOS VMs with simctl")
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
+        if spec.platform.lower() == "macos":
+            raise FabricError("mac-native cannot create macOS VMs with simctl")
         _validate_dry_run(dry_run)
 
         started = time.monotonic()
@@ -1110,96 +1160,9 @@ class MacNativeDriver:
         preset = _validate_preset_or_runtime(spec.preset, "DeviceSpec.preset")
         target_rt = self._resolve_runtime_entry(spec)
         runtime_id = str(target_rt["identifier"]) if target_rt is not None else None
-        accepted_runtimes: set[str] = set()
-        if target_rt is not None:
-            accepted_runtimes.add(str(target_rt["identifier"]).lower())
-            rt_name = str(target_rt.get("name") or "").strip().lower()
-            if rt_name:
-                accepted_runtimes.add(rt_name)
-
-        devices = self.list_devices()
-        if _UUID_RE.match(spec.name):
-            target_lower = spec.name.lower()
-            matched_udid_dev = next(
-                (dev for dev in devices if str(dev["udid"]).lower() == target_lower),
-                None,
-            )
-            if matched_udid_dev is None:
-                raise FabricError(
-                    f"macOS simulator UDID {spec.name!r} not found",
-                    hint="Specify an existing simulator UDID or a non-UDID device name to create.",
-                )
-            udid = _validate_udid(matched_udid_dev["udid"])
-            if matched_udid_dev.get("isAvailable") is not True:
-                raise FabricError(
-                    f"macOS simulator {spec.name!r} ({udid}) is not available",
-                    hint="Inspect simulator availability with 'xcrun simctl list devices'.",
-                )
-            dev_runtime = str(matched_udid_dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if dev_plat and not _runtime_matches_platform(dev_plat, spec.platform):
-                raise FabricError(
-                    f"Simulator {udid} uses runtime {dev_runtime!r} which does not match "
-                    f"requested platform {spec.platform!r}",
-                    hint=(
-                        "Specify a simulator matching the declared platform or update simbox.toml."
-                    ),
-                )
-            if accepted_runtimes and dev_runtime.lower() not in accepted_runtimes:
-                raise FabricError(
-                    f"Simulator {udid} uses runtime {dev_runtime!r} which does not match "
-                    f"requested runtime {runtime_id!r}",
-                    hint="Update the simulator runtime in simbox.toml or target a matching UDID.",
-                )
-            dev_type = matched_udid_dev.get("deviceTypeIdentifier")
-            if isinstance(dev_type, str) and not _device_type_matches_preset(dev_type, preset):
-                raise FabricError(
-                    f"Simulator {udid} has device type {dev_type!r} which does not match "
-                    f"requested preset {preset!r}",
-                    hint="Update the preset in simbox.toml or target a matching simulator UDID.",
-                )
-            prior_state = _normalize_simctl_prior_state(matched_udid_dev.get("state"))
-            return self._result(
-                "ensure-device",
-                spec.name,
-                f"Simulator {spec.name!r} already exists ({udid})",
-                _elapsed(started, clamp=True),
-                created=False,
-                lifecycle_transition="already_exists",
-                prior_state=prior_state,
-                udid=udid,
-                state=matched_udid_dev["state"],
-                runtime=matched_udid_dev["runtime"],
-            )
-
-        same_name_available = [
-            dev for dev in devices if dev["name"] == spec.name and dev.get("isAvailable") is True
-        ]
-        exact_matches: list[dict[str, Any]] = []
-        for dev in same_name_available:
-            dev_runtime = str(dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if dev_plat and not _runtime_matches_platform(dev_plat, spec.platform):
-                continue
-            if accepted_runtimes and dev_runtime.lower() not in accepted_runtimes:
-                continue
-            dev_type = dev.get("deviceTypeIdentifier")
-            if isinstance(dev_type, str) and not _device_type_matches_preset(dev_type, preset):
-                continue
-            exact_matches.append(dev)
-
-        if len(exact_matches) > 1:
-            candidates = _format_candidate_devices(exact_matches)
-            raise FabricError(
-                f"Ambiguous macOS simulator name {spec.name!r}: matched {len(exact_matches)} "
-                f"available devices: {candidates}",
-                hint=(
-                    "Specify the exact simulator UDID instead of the display name, "
-                    "or remove duplicate simulators."
-                ),
-            )
-        if len(exact_matches) == 1:
-            existing = exact_matches[0]
+        runtime_name = str(target_rt.get("name") or "").strip() if target_rt else ""
+        existing = self._resolve_device(spec, runtime_id, runtime_name)
+        if existing is not None:
             udid = _validate_udid(existing["udid"])
             prior_state = _normalize_simctl_prior_state(existing.get("state"))
             return self._result(
@@ -1214,112 +1177,19 @@ class MacNativeDriver:
                 state=existing["state"],
                 runtime=existing["runtime"],
             )
-        if same_name_available:
-            mismatched = _format_candidate_devices(same_name_available)
-            raise FabricError(
-                f"Simulator {spec.name!r} already exists with mismatched configuration "
-                f"(requested platform={spec.platform!r}, preset={preset!r}, "
-                f"runtime={runtime_id or spec.runtime!r}): {mismatched}",
-                hint=(
-                    "Refusing to silently reuse a simulator with a different runtime, platform, "
-                    "or device type. Delete/rename the conflicting simulator or choose a "
-                    "distinct device name."
-                ),
-            )
 
-        cmd = [xcrun_bin, "simctl", "create", spec.name, preset]
-        if runtime_id is not None:
-            cmd.append(runtime_id)
-
-        proc = self._run_tool(
-            cmd,
-            timeout=self._simctl_timeout,
+        created_udid = self._create_device(
+            xcrun_bin,
+            spec.name,
+            preset,
+            runtime_id,
+            failure_hint="Verify the device preset and runtime identifier exist in CoreSimulator.",
+            truncated_hint=(
+                "Inspect 'xcrun simctl list devices' to verify whether the simulator was created."
+            ),
         )
-        if proc.returncode != 0:
-            detail = _detail(proc)
-            raise FabricError(
-                f"Failed to create simulator {spec.name!r} (exit {proc.returncode}): {detail}",
-                hint="Verify the device preset and runtime identifier exist in CoreSimulator.",
-            )
-        if _is_stdout_truncated(proc):
-            raise FabricError(
-                f"simctl create output was truncated while creating simulator {spec.name!r}",
-                hint=(
-                    "Inspect 'xcrun simctl list devices' to verify whether the simulator "
-                    "was created."
-                ),
-            )
-
-        created_udid = _validate_udid(proc.stdout.strip(), "created simulator udid")
-        created_runtime: str | None = runtime_id
         if runtime_id is None:
-
-            def _cleanup_hint(success: str) -> str:
-                try:
-                    deleted = self._run_tool(
-                        [xcrun_bin, "simctl", "delete", created_udid],
-                        timeout=min(self._simctl_timeout, 30.0),
-                    )
-                    if deleted.returncode == 0:
-                        return success
-                except (SimboxError, OSError):
-                    pass
-                return (
-                    f"Cleanup failed. Inspect simulator {created_udid} in CoreSimulator "
-                    "and remove it if it is still present."
-                )
-
-            try:
-                refreshed_devices = self.list_devices()
-            except FabricError as exc:
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) could not be verified "
-                    f"via 'xcrun simctl list devices': {exc}",
-                    hint=_cleanup_hint(
-                        "Deleted the unverified simulator; inspect CoreSimulator health or "
-                        "specify an explicit runtime in simbox.toml."
-                    ),
-                ) from exc
-
-            created_lower = created_udid.lower()
-            created_dev = next(
-                (dev for dev in refreshed_devices if str(dev["udid"]).lower() == created_lower),
-                None,
-            )
-            if created_dev is None:
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) was not found in "
-                    "'xcrun simctl list devices' output",
-                    hint=_cleanup_hint(
-                        "Deleted the unverified simulator; inspect CoreSimulator health or "
-                        "specify an explicit runtime in simbox.toml."
-                    ),
-                )
-
-            dev_runtime = str(created_dev.get("runtime") or "")
-            dev_plat = _infer_runtime_platform("", dev_runtime)
-            if not dev_plat or not _runtime_matches_platform(dev_plat, spec.platform):
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) resolved to runtime "
-                    f"{dev_runtime!r} (platform={dev_plat or 'unknown'!r}), which does not match "
-                    f"requested platform {spec.platform!r}",
-                    hint=_cleanup_hint(
-                        "Deleted the mismatched simulator. Ensure preset matches the declared "
-                        "platform or specify an explicit runtime in simbox.toml."
-                    ),
-                )
-
-            dev_type = created_dev.get("deviceTypeIdentifier")
-            if not isinstance(dev_type, str) or not _device_type_matches_preset(dev_type, preset):
-                raise FabricError(
-                    f"Created simulator {spec.name!r} ({created_udid}) has device type "
-                    f"{dev_type!r}, which does not match requested preset {preset!r}",
-                    hint=_cleanup_hint(
-                        "Deleted the mismatched simulator. Verify the device preset name or "
-                        "CoreSimulator deviceTypeIdentifier in simbox.toml."
-                    ),
-                )
-            created_runtime = dev_runtime
+            runtime_id = self._verify_created(xcrun_bin, spec, created_udid)
 
         return self._result(
             "ensure-device",
@@ -1332,8 +1202,93 @@ class MacNativeDriver:
             state="Shutdown",
             udid=created_udid,
             preset=preset,
-            runtime=created_runtime,
+            runtime=runtime_id,
         )
+
+    def _create_device(
+        self,
+        xcrun: str,
+        name: str,
+        preset: str,
+        runtime: str | None = None,
+        *,
+        failure_hint: str | None = None,
+        truncated_hint: str,
+    ) -> str:
+        cmd = [xcrun, "simctl", "create", name, preset]
+        if runtime is not None:
+            cmd.append(runtime)
+        proc = self._run_tool(cmd, timeout=self._simctl_timeout)
+        if proc.returncode != 0:
+            raise FabricError(
+                f"Failed to create simulator {name!r} (exit {proc.returncode}): {_detail(proc)}",
+                hint=failure_hint,
+            )
+        if _is_stdout_truncated(proc):
+            raise FabricError(
+                f"simctl create output was truncated while creating simulator {name!r}",
+                hint=truncated_hint,
+            )
+        return _validate_udid(proc.stdout.strip(), "created simulator udid")
+
+    def _verify_created(self, xcrun: str, spec: DeviceSpec, udid: str) -> str:
+        def cleanup_hint(success: str) -> str:
+            try:
+                deleted = self._run_tool(
+                    [xcrun, "simctl", "delete", udid], timeout=min(self._simctl_timeout, 30.0)
+                )
+                if deleted.returncode == 0:
+                    return success
+            except (SimboxError, OSError):
+                pass
+            return (
+                f"Cleanup failed. Inspect simulator {udid} in CoreSimulator "
+                "and remove it if it is still present."
+            )
+
+        created = f"Created simulator {spec.name!r} ({udid})"
+        unverified = (
+            "Deleted the unverified simulator; inspect CoreSimulator health or "
+            "specify an explicit runtime in simbox.toml."
+        )
+        try:
+            devices = self.list_devices()
+        except FabricError as exc:
+            raise FabricError(
+                f"{created} could not be verified via 'xcrun simctl list devices': {exc}",
+                hint=cleanup_hint(unverified),
+            ) from exc
+
+        device = _find_udid(devices, udid)
+        if device is None:
+            raise FabricError(
+                f"{created} was not found in 'xcrun simctl list devices' output",
+                hint=cleanup_hint(unverified),
+            )
+        runtime = str(device.get("runtime") or "")
+        plat = _infer_runtime_platform("", runtime)
+        if not plat or not _runtime_matches_platform(plat, spec.platform):
+            raise FabricError(
+                f"{created} resolved to runtime {runtime!r} (platform={plat or 'unknown'!r}), "
+                f"which does not match requested platform {spec.platform!r}",
+                hint=cleanup_hint(
+                    "Deleted the mismatched simulator. Ensure preset matches the declared "
+                    "platform or specify an explicit runtime in simbox.toml."
+                ),
+            )
+        device_type = device.get("deviceTypeIdentifier")
+        if not isinstance(device_type, str) or not _device_type_matches_preset(
+            device_type, spec.preset
+        ):
+            raise FabricError(
+                f"{created} has device type {device_type!r}, which does not match "
+                f"requested preset {spec.preset!r}",
+                hint=cleanup_hint(
+                    "Deleted the mismatched simulator. Verify the device preset name or "
+                    "CoreSimulator deviceTypeIdentifier in simbox.toml."
+                ),
+            )
+        return runtime
 
     def boot_device(
         self,
@@ -1382,44 +1337,28 @@ class MacNativeDriver:
 
         xcrun_bin = self._xcrun()
         resolve_selector = pin if pin is not None else name
-        device = self._resolve_device(resolve_selector, allow_missing=True)
+        device = self._resolve_device(resolve_selector)
         if device is None:
             if pin is not None:
                 raise FabricError(
                     f"Pinned macOS simulator {name!r} (expected_uuid={pin!r}) not found",
                     hint="Inspect available simulators with 'xcrun simctl list devices'.",
                 )
-            if preset is not None and not _UUID_RE.match(name):
-                create_proc = self._run_tool(
-                    [xcrun_bin, "simctl", "create", name, preset],
-                    timeout=self._simctl_timeout,
-                )
-                if create_proc.returncode != 0:
-                    detail = _detail(create_proc)
-                    raise FabricError(
-                        f"Failed to create simulator {name!r} "
-                        f"(exit {create_proc.returncode}): {detail}"
-                    )
-                if _is_stdout_truncated(create_proc):
-                    raise FabricError(
-                        f"simctl create output was truncated while creating simulator {name!r}",
-                        hint="Inspect 'xcrun simctl list devices' to check simulator state.",
-                    )
-                udid = _validate_udid(create_proc.stdout.strip(), "created simulator udid")
-                already_booted = False
-                prior_state = "absent"
-            else:
+            if preset is None or _UUID_RE.match(name):
                 raise FabricError(
                     f"macOS simulator {name!r} not found",
                     hint="Create the device with ensure_device() or provide a valid preset.",
                 )
+            udid = self._create_device(
+                xcrun_bin,
+                name,
+                preset,
+                truncated_hint="Inspect 'xcrun simctl list devices' to check simulator state.",
+            )
+            already_booted = False
+            prior_state = "absent"
         else:
-            udid = _validate_udid(device["udid"])
-            if device.get("isAvailable") is not True:
-                raise FabricError(
-                    f"macOS simulator {name!r} ({udid}) is not available",
-                    hint="Inspect simulator availability with 'xcrun simctl list devices'.",
-                )
+            udid = _available_udid(name, device)
             already_booted = str(device.get("state", "")).lower() == "booted"
             prior_state = _normalize_simctl_prior_state(device.get("state"))
 
@@ -1547,12 +1486,7 @@ class MacNativeDriver:
             )
 
         xcrun_bin = self._xcrun()
-        device = self._resolve_device(name, allow_missing=False)
-        if device is None:
-            raise FabricError(
-                f"macOS simulator {name!r} not found",
-                hint="List available simulators with 'xcrun simctl list devices'.",
-            )
+        device = self._require_device(name)
         udid = _validate_udid(device["udid"])
         already_stopped = str(device.get("state", "")).lower() == "shutdown"
         if already_stopped:
