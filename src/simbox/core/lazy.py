@@ -30,6 +30,7 @@ def lazy_api(package: str) -> tuple[Callable[[str], object], Callable[[], list[s
         raise AttributeError(f"module {package!r} has no attribute {name!r}")
 
     def listing() -> list[str]:
-        return sorted({*names(), *vars(sys.modules[package])})
+        found = names()  # first: this loads the package
+        return sorted({*found, *(n for n in vars(sys.modules[package]) if n[0] != "_")})
 
     return load, listing

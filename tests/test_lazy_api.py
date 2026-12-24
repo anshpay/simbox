@@ -53,6 +53,12 @@ def test_importing_a_package_loads_none_of_its_parts(facade: str) -> None:
     assert set(loaded) <= {"simbox.core", "simbox.core.lazy", facade}
 
 
+@pytest.mark.parametrize("facade", FACADES)
+def test_dir_lists_only_names_that_exist_in_a_fresh_process(facade: str) -> None:
+    code = f"import {facade} as m\nprint(json.dumps([n for n in dir(m) if not hasattr(m, n)]))"
+    assert _python(code) == []
+
+
 def test_submodules_are_reachable_after_a_plain_import() -> None:
     code = "import simbox.native\nprint(json.dumps(simbox.native.models.__name__))"
     assert _python(code) == "simbox.native.models"
