@@ -99,8 +99,8 @@ Exact case counts enumerated by the wired Rust tests:
   owners × running or stopped restore) and six cooldown finishes. Each scan
   pairs one of the three observation kinds with either the current revision
   or the previous one. This gives 5 × (13 + 6 × 11) cases.
-- `refinement_harness::route_step_matches_quint`: **8,736** single-candidate
-  policy cases (13 step kinds × 7 backends × 6 hardware provenances ×
+- `refinement_harness::route_step_matches_quint`: **7,488** single-candidate
+  policy cases (13 step kinds × 6 backends × 6 hardware provenances ×
   16 readiness/support/denial/extra-floor boolean combinations), plus
   `refinement_harness::mutation_control_detects_ignored_denial`.
 - `refinement_harness::abstract_addresses_round_trip` (abstract only):

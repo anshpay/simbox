@@ -1,4 +1,4 @@
-# Verify one source revision across six backends
+# Verify one source revision across five backends
 
 Use a dedicated test target and the same clean Git revision for every build.
 Review [Apple licensing risks](../../NOTICE.md#apple-licensing-risks) and use
@@ -78,6 +78,6 @@ simbox acceptance --revision "$REV" --receipt "$FIRST" --receipt "$SECOND" --jso
 ```
 
 Omit all receipts to see the empty matrix. The offline command returns nonzero
-until all six have live app evidence. Missing, mocked and failed rows cannot
+until all five have live app evidence. Missing, mocked and failed rows cannot
 pass. The separate signing column records policy limits. Even a complete app
 matrix leaves lifecycle, cloud CI and release approval as separate gates.

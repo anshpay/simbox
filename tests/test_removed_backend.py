@@ -11,6 +11,7 @@ import pytest
 from simbox.cli import main
 from simbox.deploy.mesh import MeshBroker
 from simbox.errors import FabricError
+from simbox.fabric.acceptance import PROVENANCE
 from simbox.fabric.models import BackendKind
 from simbox.fabric.topology import load_topology_state
 from simbox.fabric.warm_pool import get_warm_pool_status
@@ -121,6 +122,21 @@ def test_an_old_record_is_refused_and_kept(name: str, tmp_path: Path) -> None:
     assert str(refused.value) == REMOVED
     assert refused.value.hint is not None
     assert record.read_text(encoding="utf-8") == before
+
+
+def test_a_full_set_of_old_acceptance_receipts_is_told(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command = ["acceptance", "--revision", "ab" * 20]
+    for backend in [*PROVENANCE, "mac-tart-vm"]:
+        receipt = tmp_path / f"{backend}.json"
+        receipt.write_text(
+            json.dumps({"backend": backend, "status": "mocked", "revision": "ab" * 20}),
+            encoding="utf-8",
+        )
+        command += ["--receipt", str(receipt)]
+    assert main(command) == 1
+    assert REMOVED in capsys.readouterr().err
 
 
 def test_other_unknown_backends_are_not_called_removed() -> None:

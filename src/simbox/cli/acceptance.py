@@ -89,8 +89,6 @@ def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
             or args.manual
         ):
             raise FabricError("Select a backend for probe options")
-        if args.receipt and len(args.receipt) > 5:
-            raise FabricError("Provide at most one receipt per backend")
         try:
             receipts = [
                 json.loads(

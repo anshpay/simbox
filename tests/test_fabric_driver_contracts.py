@@ -840,7 +840,7 @@ preset = "macos26-x64"
                 "attempted": False,
                 "cleanup_succeeded": None,
             }
-            exc = FabricError(f"no address for for {device_name}")
+            exc = FabricError(f"no address for {device_name}")
             object.__setattr__(exc, "boot_op_id", "op-a")
             object.__setattr__(
                 exc,
