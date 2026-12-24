@@ -18,12 +18,12 @@ import tarfile
 import tempfile
 import tomllib
 import zlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from simbox import get_version
@@ -1281,11 +1281,7 @@ def create_simtrace(
 ) -> SimtraceBundle:
     """Redact, hash, and atomically write a deterministic tamper-evident ``.simtrace`` bundle."""
     dest = _validate_local_path(dest_path, "dest_path")
-    if os.path.lexists(dest):
-        if dest.is_symlink():
-            raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
-        if dest.is_dir():
-            raise FabricError(f"Destination path is a directory: {dest}")
+    BundleArchive.check_destination(dest)
 
     if not isinstance(classification, DivergenceKind):
         raise FabricError(
@@ -1517,73 +1513,18 @@ def create_simtrace(
             f"MAX_SIMTRACE_UNCOMPRESSED_BYTES ({MAX_SIMTRACE_UNCOMPRESSED_BYTES})"
         )
 
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise FabricError(f"Failed to create parent directory {dest.parent}: {exc}") from exc
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=dest.parent,
-            prefix=".simbox-",
-            suffix=".tmp",
-            delete=False,
-        ) as raw_fh:
-            tmp_path = Path(raw_fh.name)
-            with (
-                gzip.GzipFile(
-                    filename="",
-                    mode="wb",
-                    fileobj=raw_fh,
-                    compresslevel=6,
-                    mtime=0,
-                ) as gz_fh,
-                tarfile.open(fileobj=gz_fh, mode="w|", format=tarfile.PAX_FORMAT) as tf,
-            ):
-                for member_name, payload in sorted(archive_entries.items()):
-                    info = tarfile.TarInfo(name=member_name)
-                    info.size = len(payload)
-                    info.mtime = 0
-                    info.uid = 0
-                    info.gid = 0
-                    info.uname = ""
-                    info.gname = ""
-                    info.mode = 0o644
-                    info.type = tarfile.REGTYPE
-                    info.pax_headers = {}
-                    tf.addfile(info, io.BytesIO(payload))
-            raw_fh.flush()
-            wire_size = raw_fh.tell()
-            if wire_size > MAX_SIMTRACE_WIRE_BYTES:
-                raise FabricError(
-                    f"Compressed simtrace archive ({wire_size} bytes) exceeds "
-                    f"MAX_SIMTRACE_WIRE_BYTES ({MAX_SIMTRACE_WIRE_BYTES})"
-                )
-            os.fsync(raw_fh.fileno())
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, dest)
-        tmp_path = None
-        fsync_dir(dest.parent)
-    except FabricError:
-        raise
-    except (OSError, tarfile.TarError, zlib.error) as exc:
-        raise FabricError(f"Failed to write simtrace archive {dest}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
+    _archive().write(dest, archive_entries)
     return bundle
 
 
 class _BoundedStream(io.BufferedIOBase):
     """Read-only stream wrapper enforcing an upper bound on bytes read."""
 
-    def __init__(self, wrapped: Any, max_bytes: int, *, label: str) -> None:
+    def __init__(self, wrapped: Any, max_bytes: int, label: str, error: type[FabricError]) -> None:
         self._wrapped = wrapped
         self._max_bytes = max_bytes
         self._label = label
+        self._error = error
         self._total_read = 0
 
     def readable(self) -> bool:
@@ -1598,9 +1539,7 @@ class _BoundedStream(io.BufferedIOBase):
             chunk = bytes(chunk)
         self._total_read += len(chunk)
         if self._total_read > self._max_bytes:
-            raise _ArchiveLimitError(
-                f"Simtrace {self._label} exceeds maximum limit of {self._max_bytes} bytes"
-            )
+            raise self._error(f"{self._label} exceeds maximum limit of {self._max_bytes} bytes")
         return chunk
 
     def read1(self, size: int = -1) -> bytes:
@@ -1614,25 +1553,270 @@ class _BoundedStream(io.BufferedIOBase):
             super().close()
 
 
-def _open_staged_member_file(stage_dir: Path, rel_path: str) -> int:
-    parts = rel_path.split("/")
-    cur = stage_dir
-    for dirname in parts[:-1]:
-        cur = cur / dirname
-        if os.path.lexists(cur):
-            if cur.is_symlink() or not cur.is_dir():
-                raise FabricError(f"Unsafe staged parent path in simtrace extraction: {cur}")
-        else:
-            os.mkdir(cur, 0o755)
-    target = cur / parts[-1]
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+@dataclass(frozen=True)
+class BundleArchive:
+    """Deterministic tar.gz I/O shared by trace and app-state bundles."""
+
+    kind: Literal["simtrace", "simstate"]
+    wire_limit: int
+    uncompressed_limit: int
+    member_limit: int
+    limit_error: type[FabricError]
+    private_members: frozenset[str] = frozenset()
+
+    def _mode(self, name: str) -> int:
+        return 0o600 if name in self.private_members else 0o644
+
+    @staticmethod
+    def check_destination(dest: Path) -> None:
+        if os.path.lexists(dest):
+            if dest.is_symlink():
+                raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
+            if dest.is_dir():
+                raise FabricError(f"Destination path is a directory: {dest}")
+
+    def write(self, dest: Path, archive_entries: Mapping[str, bytes]) -> None:
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FabricError(f"Failed to create parent directory {dest.parent}: {exc}") from exc
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=dest.parent,
+                prefix=".simbox-" if self.kind == "simtrace" else ".simstate-",
+                suffix=".tmp",
+                delete=False,
+            ) as raw_fh:
+                tmp_path = Path(raw_fh.name)
+                with (
+                    gzip.GzipFile(
+                        filename="",
+                        mode="wb",
+                        fileobj=raw_fh,
+                        compresslevel=6,
+                        mtime=0,
+                    ) as gz_fh,
+                    tarfile.open(fileobj=gz_fh, mode="w|", format=tarfile.PAX_FORMAT) as tf,
+                ):
+                    for member_name, payload in sorted(archive_entries.items()):
+                        info = tarfile.TarInfo(name=member_name)
+                        info.size = len(payload)
+                        info.mtime = 0
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = ""
+                        info.gname = ""
+                        info.mode = self._mode(member_name)
+                        info.type = tarfile.REGTYPE
+                        info.pax_headers = {}
+                        tf.addfile(info, io.BytesIO(payload))
+                raw_fh.flush()
+                wire_size = raw_fh.tell()
+                if wire_size > self.wire_limit:
+                    raise FabricError(
+                        f"Compressed {self.kind} archive ({wire_size} bytes) exceeds "
+                        f"MAX_{self.kind.upper()}_WIRE_BYTES ({self.wire_limit})"
+                    )
+                os.fsync(raw_fh.fileno())
+            os.chmod(tmp_path, 0o644 if self.kind == "simtrace" else 0o600)
+            os.replace(tmp_path, dest)
+            tmp_path = None
+            fsync_dir(dest.parent)
+        except FabricError:
+            raise
+        except (OSError, tarfile.TarError, zlib.error) as exc:
+            raise FabricError(f"Failed to write {self.kind} archive {dest}: {exc}") from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def _open_staged_member_file(self, stage_dir: Path, rel_path: str) -> int:
+        parts = rel_path.split("/")
+        cur = stage_dir
+        for dirname in parts[:-1]:
+            cur = cur / dirname
+            if os.path.lexists(cur):
+                if cur.is_symlink() or not cur.is_dir():
+                    raise FabricError(f"Unsafe staged parent path in {self.kind} extraction: {cur}")
+            else:
+                os.mkdir(cur, 0o755)
+        target = cur / parts[-1]
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        return os.open(target, flags, self._mode(rel_path))
+
+    def _close(self, fd: int) -> None:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                if self.kind == "simstate":
+                    raise
+
+    @contextlib.contextmanager
+    def open(self, path: Path) -> Iterator[tarfile.TarFile]:
+        name = self.kind.capitalize()
+        stream_limit = (
+            self.uncompressed_limit
+            + self.member_limit * _TAR_HEADER_OVERHEAD_PER_MEMBER
+            + _TAR_TRAILER_OVERHEAD
+        )
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FabricError(
+                    f"Refusing to read {self.kind} through symlink: {path}",
+                    hint=f"Pass the real path to a regular .{self.kind} file.",
+                ) from exc
+            raise FabricError(f"Failed to open {self.kind} archive {path}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(f"{name} archive is not a regular file: {path}")
+            if st.st_size > self.wire_limit:
+                raise FabricError(
+                    f"{name} archive wire size ({st.st_size} bytes) exceeds "
+                    f"MAX_{self.kind.upper()}_WIRE_BYTES ({self.wire_limit})"
+                )
+
+            with os.fdopen(fd, "rb") as raw:
+                fd = -1
+                with (
+                    _BoundedStream(
+                        raw, self.wire_limit, f"{name} wire archive", self.limit_error
+                    ) as wire,
+                    gzip.GzipFile(fileobj=wire, mode="rb") as gz,
+                    _BoundedStream(
+                        gz, stream_limit, f"{name} decompressed stream", self.limit_error
+                    ) as stream,
+                ):
+                    with tarfile.open(fileobj=stream, mode="r|") as tf:
+                        yield tf
+                    # Drain through the gzip trailer to check CRC, length and trailing data.
+                    while stream.read(_STREAM_CHUNK_BYTES):
+                        pass
+        except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
+            reason = "Failed to read" if self.kind == "simtrace" else "Corrupt or unreadable"
+            raise FabricError(f"{reason} {self.kind} archive {path}: {exc}") from exc
+        finally:
+            self._close(fd)
+
+    def members(self, tf: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
+        label = f"{self.kind.capitalize()} archive"
+        count = 0
+        while (member := tf.next()) is not None:
+            count += 1
+            if count > self.member_limit:
+                raise FabricError(
+                    f"{label} exceeds MAX_{self.kind.upper()}_MEMBERS ({self.member_limit})"
+                )
+            if member.issym():
+                raise FabricError(f"{label} contains disallowed symlink: {member.name!r}")
+            if member.islnk():
+                raise FabricError(f"{label} contains disallowed hardlink: {member.name!r}")
+            if member.ischr() or member.isblk() or member.isfifo():
+                raise FabricError(f"{label} contains disallowed special node: {member.name!r}")
+            if not member.isreg():
+                raise FabricError(
+                    f"{label} contains disallowed non-regular member "
+                    f"{member.name!r} (type={member.type!r})"
+                )
+            if member.size < 0:
+                raise FabricError(f"{label} member {member.name!r} has negative size")
+            yield member
+
+    def check_total(self, size: int) -> None:
+        if size > self.uncompressed_limit:
+            label = (
+                "Simtrace archive uncompressed size"
+                if self.kind == "simtrace"
+                else "Simstate uncompressed payload"
+            )
+            raise FabricError(
+                f"{label} exceeds MAX_{self.kind.upper()}_UNCOMPRESSED_BYTES "
+                f"({self.uncompressed_limit})"
+            )
+
+    def read_member(
+        self,
+        tf: tarfile.TarFile,
+        member: tarfile.TarInfo,
+        path: str,
+        stage_dir: Path | None,
+        *,
+        buffer: bool,
+        previous: int,
+    ) -> tuple[str, bytes | None]:
+        extracted = tf.extractfile(member)
+        if extracted is None:
+            if self.kind == "simstate":
+                raise FabricError(f"Failed to read member {path!r} from simstate")
+            raise FabricError(f"Failed to stream member {path!r} from simtrace archive")
+
+        hasher = hashlib.sha256()
+        buf = bytearray() if buffer else None
+        fd = -1
+        size = 0
+        try:
+            if stage_dir is not None:
+                fd = self._open_staged_member_file(stage_dir, path)
+            # Trace closes the input before fsync. State closes it in the finalizer.
+            with extracted if self.kind == "simtrace" else contextlib.nullcontext():
+                while chunk := extracted.read(_STREAM_CHUNK_BYTES):
+                    size += len(chunk)
+                    if size > member.size:
+                        raise FabricError(
+                            f"{self.kind.capitalize()} member {path!r} exceeded declared size"
+                        )
+                    self.check_total(previous + size)
+                    hasher.update(chunk)
+                    if buf is not None:
+                        buf.extend(chunk)
+                    if fd >= 0:
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(fd, view)
+                            if written <= 0 and self.kind == "simtrace":
+                                raise FabricError(f"Short write staging simtrace member {path!r}")
+                            view = view[written:]
+            if size != member.size:
+                raise FabricError(
+                    f"Truncated {self.kind} member {path!r}: "
+                    f"expected {member.size} bytes, got {size}"
+                )
+            if fd >= 0:
+                os.fsync(fd)
+        finally:
+            if self.kind == "simstate" and (stage_dir is None or fd >= 0):
+                extracted.close()
+            self._close(fd)
+        return hasher.hexdigest(), bytes(buf) if buf is not None else None
+
+
+def _archive() -> BundleArchive:
+    return BundleArchive(
+        "simtrace",
+        MAX_SIMTRACE_WIRE_BYTES,
+        MAX_SIMTRACE_UNCOMPRESSED_BYTES,
+        MAX_SIMTRACE_MEMBERS,
+        _ArchiveLimitError,
     )
-    return os.open(target, flags, 0o644)
 
 
 def _read_diagnostics(
@@ -1696,209 +1880,66 @@ def _stream_verify_simtrace(
     stage_dir: Path | None = None,
 ) -> SimtraceBundle:
     """Stream-verify a ``.simtrace`` tar.gz bundle without ever calling ``tar.getmembers()``."""
-    wire_limit = MAX_SIMTRACE_WIRE_BYTES
-    uncompressed_limit = MAX_SIMTRACE_UNCOMPRESSED_BYTES
-    member_limit = MAX_SIMTRACE_MEMBERS
+    archive = _archive()
     json_limit = MAX_SIMTRACE_JSON_BYTES
-    decompressed_stream_limit = (
-        uncompressed_limit + member_limit * _TAR_HEADER_OVERHEAD_PER_MEMBER + _TAR_TRAILER_OVERHEAD
-    )
-
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(bundle_path, open_flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise FabricError(
-                f"Refusing to read simtrace through symlink: {bundle_path}",
-                hint="Pass the real path to a regular .simtrace file.",
-            ) from exc
-        raise FabricError(f"Failed to open simtrace archive {bundle_path}: {exc}") from exc
-
     trace_json_bytes: bytes | None = None
     diagnostics: dict[str, bytes] = {}
     crash_count = 0
     actual_hashes: dict[str, str] = {}
     validated_pngs: set[str] = set()
     seen_paths: set[str] = set()
-    member_count = 0
     total_uncompressed = 0
+    with archive.open(bundle_path) as tf:
+        for member in archive.members(tf):
+            norm_path = _normalize_archive_member_name(member.name)
+            if norm_path in seen_paths:
+                raise FabricError(
+                    f"Simtrace archive contains duplicate normalized path: {norm_path!r}"
+                )
+            seen_paths.add(norm_path)
 
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(f"Simtrace archive is not a regular file: {bundle_path}")
-        if st.st_size > wire_limit:
-            raise FabricError(
-                f"Simtrace archive wire size ({st.st_size} bytes) exceeds "
-                f"MAX_SIMTRACE_WIRE_BYTES ({wire_limit})"
+            is_trace_json = norm_path == "trace.json"
+            is_crash = norm_path.startswith("crashes/")
+            is_diagnostic_json = norm_path in (_DIAGNOSTIC_MANIFEST, _NETWORK_MEMBER)
+            if is_crash:
+                crash_count += 1
+                if (
+                    crash_count > MAX_SIMTRACE_CRASH_LOGS
+                    or member.size > MAX_SIMTRACE_CRASH_LOG_BYTES
+                ):
+                    raise FabricError("Crash logs exceed count or byte limit")
+            if is_diagnostic_json and member.size > json_limit:
+                raise FabricError("Diagnostic JSON exceeds MAX_SIMTRACE_JSON_BYTES")
+            is_png = norm_path.lower().endswith(".png")
+            if is_trace_json and member.size > json_limit:
+                raise FabricError(
+                    f"Simtrace trace.json ({member.size} bytes) exceeds "
+                    f"MAX_SIMTRACE_JSON_BYTES ({json_limit})"
+                )
+            if is_png and member.size > MAX_PNG_FILE_BYTES:
+                raise FabricError(
+                    f"Simtrace PNG member {norm_path!r} ({member.size} bytes) "
+                    f"exceeds maximum PNG size ({MAX_PNG_FILE_BYTES})"
+                )
+            archive.check_total(total_uncompressed + member.size)
+            digest, data = archive.read_member(
+                tf,
+                member,
+                norm_path,
+                stage_dir,
+                buffer=is_trace_json or is_png or is_crash or is_diagnostic_json,
+                previous=total_uncompressed,
             )
-
-        with os.fdopen(fd, "rb") as raw_fh:
-            fd = -1
-            with (
-                _BoundedStream(raw_fh, wire_limit, label="wire archive") as bounded_wire,
-                gzip.GzipFile(fileobj=bounded_wire, mode="rb") as gz_fh,
-                _BoundedStream(
-                    gz_fh, decompressed_stream_limit, label="decompressed stream"
-                ) as bounded_decomp,
-            ):
-                with tarfile.open(fileobj=bounded_decomp, mode="r|") as tf:
-                    while True:
-                        member = tf.next()
-                        if member is None:
-                            break
-                        member_count += 1
-                        if member_count > member_limit:
-                            raise FabricError(
-                                f"Simtrace archive exceeds MAX_SIMTRACE_MEMBERS ({member_limit})"
-                            )
-                        if member.issym():
-                            raise FabricError(
-                                f"Simtrace archive contains disallowed symlink: {member.name!r}"
-                            )
-                        if member.islnk():
-                            raise FabricError(
-                                f"Simtrace archive contains disallowed hardlink: {member.name!r}"
-                            )
-                        if member.ischr() or member.isblk() or member.isfifo():
-                            raise FabricError(
-                                "Simtrace archive contains disallowed special node: "
-                                f"{member.name!r}"
-                            )
-                        if not member.isreg():
-                            raise FabricError(
-                                "Simtrace archive contains disallowed non-regular member "
-                                f"{member.name!r} (type={member.type!r})"
-                            )
-                        if member.size < 0:
-                            raise FabricError(
-                                f"Simtrace archive member {member.name!r} has negative size"
-                            )
-
-                        norm_path = _normalize_archive_member_name(member.name)
-                        if norm_path in seen_paths:
-                            raise FabricError(
-                                f"Simtrace archive contains duplicate normalized path: "
-                                f"{norm_path!r}"
-                            )
-                        seen_paths.add(norm_path)
-
-                        is_trace_json = norm_path == "trace.json"
-                        is_crash = norm_path.startswith("crashes/")
-                        is_diagnostic_json = norm_path in (_DIAGNOSTIC_MANIFEST, _NETWORK_MEMBER)
-                        if is_crash:
-                            crash_count += 1
-                            if (
-                                crash_count > MAX_SIMTRACE_CRASH_LOGS
-                                or member.size > MAX_SIMTRACE_CRASH_LOG_BYTES
-                            ):
-                                raise FabricError("Crash logs exceed count or byte limit")
-                        if is_diagnostic_json and member.size > json_limit:
-                            raise FabricError("Diagnostic JSON exceeds MAX_SIMTRACE_JSON_BYTES")
-                        is_png = norm_path.lower().endswith(".png")
-                        if is_trace_json and member.size > json_limit:
-                            raise FabricError(
-                                f"Simtrace trace.json ({member.size} bytes) exceeds "
-                                f"MAX_SIMTRACE_JSON_BYTES ({json_limit})"
-                            )
-                        if is_png and member.size > MAX_PNG_FILE_BYTES:
-                            raise FabricError(
-                                f"Simtrace PNG member {norm_path!r} ({member.size} bytes) "
-                                f"exceeds maximum PNG size ({MAX_PNG_FILE_BYTES})"
-                            )
-                        if total_uncompressed + member.size > uncompressed_limit:
-                            raise FabricError(
-                                "Simtrace archive uncompressed size exceeds "
-                                f"MAX_SIMTRACE_UNCOMPRESSED_BYTES ({uncompressed_limit})"
-                            )
-
-                        extracted = tf.extractfile(member)
-                        if extracted is None:
-                            raise FabricError(
-                                f"Failed to stream member {norm_path!r} from simtrace archive"
-                            )
-
-                        hasher = hashlib.sha256()
-                        mem_buf: bytearray | None = (
-                            bytearray()
-                            if (is_trace_json or is_png or is_crash or is_diagnostic_json)
-                            else None
-                        )
-                        out_fd = -1
-                        member_read = 0
-                        try:
-                            if stage_dir is not None:
-                                out_fd = _open_staged_member_file(stage_dir, norm_path)
-                            with extracted:
-                                while True:
-                                    chunk = extracted.read(_STREAM_CHUNK_BYTES)
-                                    if not chunk:
-                                        break
-                                    member_read += len(chunk)
-                                    total_uncompressed += len(chunk)
-                                    if member_read > member.size:
-                                        raise FabricError(
-                                            f"Simtrace member {norm_path!r} exceeded declared size"
-                                        )
-                                    if total_uncompressed > uncompressed_limit:
-                                        raise FabricError(
-                                            "Simtrace archive uncompressed size exceeds "
-                                            "MAX_SIMTRACE_UNCOMPRESSED_BYTES "
-                                            f"({uncompressed_limit})"
-                                        )
-                                    hasher.update(chunk)
-                                    if mem_buf is not None:
-                                        mem_buf.extend(chunk)
-                                    if out_fd >= 0:
-                                        view = memoryview(chunk)
-                                        while view:
-                                            written = os.write(out_fd, view)
-                                            if written <= 0:
-                                                raise FabricError(
-                                                    f"Short write staging simtrace member "
-                                                    f"{norm_path!r}"
-                                                )
-                                            view = view[written:]
-                            if member_read != member.size:
-                                raise FabricError(
-                                    f"Truncated simtrace member {norm_path!r}: "
-                                    f"expected {member.size} bytes, got {member_read}"
-                                )
-                            if out_fd >= 0:
-                                os.fsync(out_fd)
-                        finally:
-                            if out_fd >= 0:
-                                with contextlib.suppress(OSError):
-                                    os.close(out_fd)
-
-                        if is_trace_json:
-                            trace_json_bytes = bytes(mem_buf) if mem_buf is not None else b""
-                        else:
-                            actual_hashes[norm_path] = hasher.hexdigest()
-                            if (is_crash or is_diagnostic_json) and mem_buf is not None:
-                                diagnostics[norm_path] = bytes(mem_buf)
-                            if is_png:
-                                png_data = bytes(mem_buf) if mem_buf is not None else b""
-                                _validate_png_payload(png_data, f"simtrace member {norm_path!r}")
-                                validated_pngs.add(norm_path)
-
-                # Drain through gzip EOF trailer to detect truncated/corrupted streams & bombs.
-                while bounded_decomp.read(_STREAM_CHUNK_BYTES):
-                    pass
-    except FabricError:
-        raise
-    except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
-        raise FabricError(f"Failed to read simtrace archive {bundle_path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+            total_uncompressed += member.size
+            if is_trace_json:
+                trace_json_bytes = data
+            else:
+                actual_hashes[norm_path] = digest
+                if (is_crash or is_diagnostic_json) and data is not None:
+                    diagnostics[norm_path] = data
+                if is_png:
+                    _validate_png_payload(data, f"simtrace member {norm_path!r}")
+                    validated_pngs.add(norm_path)
 
     if trace_json_bytes is None:
         raise FabricError("Simtrace archive is missing required 'trace.json'")

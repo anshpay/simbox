@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import gzip
 import hashlib
 import hmac
-import io
 import json
 import os
 import plistlib
@@ -15,10 +12,8 @@ import re
 import secrets
 import shutil
 import stat
-import tarfile
 import tempfile
 import xml.parsers.expat
-import zlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -84,7 +79,7 @@ from simbox.fabric.runner import (
     discover_fabric_executors,
     validate_executor_binding,
 )
-from simbox.fabric.simtrace import redact_sensitive_data, redact_sensitive_text
+from simbox.fabric.simtrace import BundleArchive, redact_sensitive_data, redact_sensitive_text
 from simbox.paths import SimboxPaths
 
 SIMSTATE_SCHEMA_VERSION = 1
@@ -92,9 +87,6 @@ MAX_SIMSTATE_WIRE_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
 MAX_SIMSTATE_UNCOMPRESSED_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
 MAX_SIMSTATE_MEMBERS = MAX_SIMSTATE_FILES
 
-_STREAM_CHUNK_BYTES = 64 * 1024
-_TAR_HEADER_OVERHEAD_PER_MEMBER = 4096
-_TAR_TRAILER_OVERHEAD = 65536
 _MAX_NOTES_LEN = 4096
 _MAX_JSON_DEPTH = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -124,43 +116,6 @@ _SIMSTATE_ALLOWED_KEYS: frozenset[str] = frozenset(
 
 class _StateLimitError(FabricError):
     """Internal sentinel raised when a streamed ``.simstate`` exceeds size caps."""
-
-
-class _BoundedStateStream(io.BufferedIOBase):
-    """Read-only bounded stream wrapper with Python 3.14 GC-safe flush/close semantics."""
-
-    def __init__(self, wrapped: Any, max_bytes: int, *, label: str) -> None:
-        self._wrapped = wrapped
-        self._max_bytes = max_bytes
-        self._label = label
-        self._total_read = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def read(self, size: int | None = -1) -> bytes:
-        req = -1 if size is None else size
-        remaining = self._max_bytes - self._total_read
-        to_read = remaining + 1 if req < 0 or req > remaining + 1 else req
-        chunk = self._wrapped.read(to_read)
-        if not isinstance(chunk, bytes):
-            chunk = bytes(chunk)
-        self._total_read += len(chunk)
-        if self._total_read > self._max_bytes:
-            raise _StateLimitError(
-                f"Simstate {self._label} exceeds maximum limit of {self._max_bytes} bytes"
-            )
-        return chunk
-
-    def read1(self, size: int = -1) -> bytes:
-        return self.read(size)
-
-    def flush(self) -> None:
-        return None
-
-    def close(self) -> None:
-        if not self.closed:
-            super().close()
 
 
 def _validate_iso_timestamp(value: object, label: str) -> str:
@@ -1037,11 +992,7 @@ def create_simstate(
     """
     dest = validate_driver_path(dest_path, "dest_path")
     clean_bundle = validate_driver_bundle_id(bundle_id)
-    if os.path.lexists(dest):
-        if dest.is_symlink():
-            raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
-        if dest.is_dir():
-            raise FabricError(f"Destination path is a directory: {dest}")
+    BundleArchive.check_destination(dest)
     if not isinstance(redact, bool):
         raise FabricError("redact must be a bool")
     if not isinstance(defaults_encoded, bool):
@@ -1221,85 +1172,19 @@ def create_simstate(
                 f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
             )
 
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise FabricError(f"Failed to create parent directory {dest.parent}: {exc}") from exc
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=dest.parent,
-            prefix=".simstate-",
-            suffix=".tmp",
-            delete=False,
-        ) as raw_fh:
-            tmp_path = Path(raw_fh.name)
-            with (
-                gzip.GzipFile(
-                    filename="",
-                    mode="wb",
-                    fileobj=raw_fh,
-                    compresslevel=6,
-                    mtime=0,
-                ) as gz_fh,
-                tarfile.open(fileobj=gz_fh, mode="w|", format=tarfile.PAX_FORMAT) as tf,
-            ):
-                for member_name, payload in sorted(archive_entries.items()):
-                    info = tarfile.TarInfo(name=member_name)
-                    info.size = len(payload)
-                    info.mtime = 0
-                    info.uid = 0
-                    info.gid = 0
-                    info.uname = ""
-                    info.gname = ""
-                    info.mode = 0o600 if member_name in _FIXTURE_MEMBERS else 0o644
-                    info.type = tarfile.REGTYPE
-                    info.pax_headers = {}
-                    tf.addfile(info, io.BytesIO(payload))
-            raw_fh.flush()
-            wire_size = raw_fh.tell()
-            if wire_size > MAX_SIMSTATE_WIRE_BYTES:
-                raise FabricError(
-                    f"Compressed simstate archive ({wire_size} bytes) exceeds "
-                    f"MAX_SIMSTATE_WIRE_BYTES ({MAX_SIMSTATE_WIRE_BYTES})"
-                )
-            os.fsync(raw_fh.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, dest)
-        tmp_path = None
-        fsync_dir(dest.parent)
-    except FabricError:
-        raise
-    except (OSError, tarfile.TarError, zlib.error) as exc:
-        raise FabricError(f"Failed to write simstate archive {dest}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
+    _archive().write(dest, archive_entries)
     return fixture
 
 
-def _open_staged_file(stage_dir: Path, rel_path: str) -> int:
-    parts = rel_path.split("/")
-    cur = stage_dir
-    for dirname in parts[:-1]:
-        cur = cur / dirname
-        if os.path.lexists(cur):
-            if cur.is_symlink() or not cur.is_dir():
-                raise FabricError(f"Unsafe staged parent path in simstate extraction: {cur}")
-        else:
-            os.mkdir(cur, 0o755)
-    target = cur / parts[-1]
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+def _archive() -> BundleArchive:
+    return BundleArchive(
+        "simstate",
+        MAX_SIMSTATE_WIRE_BYTES,
+        MAX_SIMSTATE_UNCOMPRESSED_BYTES,
+        MAX_SIMSTATE_MEMBERS,
+        _StateLimitError,
+        _FIXTURE_MEMBERS,
     )
-    return os.open(target, flags, 0o600 if rel_path in _FIXTURE_MEMBERS else 0o644)
 
 
 def _stream_verify_simstate(
@@ -1309,176 +1194,49 @@ def _stream_verify_simstate(
     extract_overrides: bool = True,
 ) -> SimstateFixture:
     """Stream-verify a ``.simstate`` tar.gz bundle without ever calling ``tar.getmembers()``."""
-    wire_limit = MAX_SIMSTATE_WIRE_BYTES
-    uncompressed_limit = MAX_SIMSTATE_UNCOMPRESSED_BYTES
-    member_limit = MAX_SIMSTATE_MEMBERS
+    archive = _archive()
     json_limit = MAX_SIMSTATE_JSON_BYTES
-    decompressed_stream_limit = (
-        uncompressed_limit + member_limit * _TAR_HEADER_OVERHEAD_PER_MEMBER + _TAR_TRAILER_OVERHEAD
-    )
-
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(bundle_path, open_flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise FabricError(
-                f"Refusing to read simstate through symlink: {bundle_path}",
-                hint="Pass the real path to a regular .simstate file.",
-            ) from exc
-        raise FabricError(f"Failed to open simstate archive {bundle_path}: {exc}") from exc
-
     state_json_bytes: bytes | None = None
     overrides: dict[str, bytes] = {}
     actual_hashes: dict[str, str] = {}
     actual_sizes: dict[str, int] = {}
     seen_paths: dict[str, str] = {}
     seen_dirs: dict[str, str] = {}
-    member_count = 0
     total_uncompressed = 0
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(f"Simstate archive is not a regular file: {bundle_path}")
-        if st.st_size > wire_limit:
-            raise FabricError(
-                f"Simstate archive wire size ({st.st_size} bytes) exceeds "
-                f"MAX_SIMSTATE_WIRE_BYTES ({wire_limit})"
+    with archive.open(bundle_path) as tf:
+        for member in archive.members(tf):
+            norm_path = _normalize_tar_member_path(member.name)
+            _register_member_path_no_conflict(
+                norm_path,
+                seen_paths,
+                seen_dirs,
+                label="Simstate archive",
             )
 
-        with os.fdopen(fd, "rb") as raw_fh:
-            fd = -1
-            with (
-                _BoundedStateStream(raw_fh, wire_limit, label="wire archive") as bounded_wire,
-                gzip.GzipFile(fileobj=bounded_wire, mode="rb") as gz_fh,
-                _BoundedStateStream(
-                    gz_fh, decompressed_stream_limit, label="decompressed stream"
-                ) as bounded_decomp,
-            ):
-                with tarfile.open(fileobj=bounded_decomp, mode="r|") as tf:
-                    while True:
-                        member = tf.next()
-                        if member is None:
-                            break
-                        member_count += 1
-                        if member_count > member_limit:
-                            raise FabricError(
-                                f"Simstate archive exceeds MAX_SIMSTATE_MEMBERS ({member_limit})"
-                            )
-                        if member.issym():
-                            raise FabricError(
-                                f"Simstate archive contains disallowed symlink: {member.name!r}"
-                            )
-                        if member.islnk():
-                            raise FabricError(
-                                f"Simstate archive contains disallowed hardlink: {member.name!r}"
-                            )
-                        if member.ischr() or member.isblk() or member.isfifo():
-                            raise FabricError(
-                                "Simstate archive contains disallowed special node: "
-                                f"{member.name!r}"
-                            )
-                        if not member.isreg():
-                            raise FabricError(
-                                "Simstate archive contains disallowed non-regular member "
-                                f"{member.name!r} (type={member.type!r})"
-                            )
-                        if member.size < 0:
-                            raise FabricError(
-                                f"Simstate archive member {member.name!r} has negative size"
-                            )
-
-                        norm_path = _normalize_tar_member_path(member.name)
-                        _register_member_path_no_conflict(
-                            norm_path,
-                            seen_paths,
-                            seen_dirs,
-                            label="Simstate archive",
-                        )
-
-                        total_uncompressed += member.size
-                        if total_uncompressed > uncompressed_limit:
-                            raise FabricError(
-                                "Simstate uncompressed payload exceeds "
-                                f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({uncompressed_limit})"
-                            )
-
-                        is_override = norm_path in _FIXTURE_MEMBERS
-                        is_json = is_override or norm_path == "state.json"
-                        if is_json and member.size > json_limit:
-                            raise FabricError(
-                                f"Simstate {norm_path} ({member.size} bytes) exceeds "
-                                f"MAX_SIMSTATE_JSON_BYTES ({json_limit})"
-                            )
-
-                        extracted = tf.extractfile(member)
-                        if extracted is None:
-                            raise FabricError(f"Failed to read member {norm_path!r} from simstate")
-
-                        hasher = hashlib.sha256()
-                        buf = bytearray() if is_json else None
-                        out_fd = (
-                            _open_staged_file(stage_dir, norm_path)
-                            if stage_dir is not None and (not is_override or extract_overrides)
-                            else -1
-                        )
-                        bytes_read = 0
-                        try:
-                            while True:
-                                chunk = extracted.read(_STREAM_CHUNK_BYTES)
-                                if not chunk:
-                                    break
-                                bytes_read += len(chunk)
-                                if bytes_read > member.size:
-                                    raise FabricError(
-                                        f"Simstate member {norm_path!r} exceeded declared size"
-                                    )
-                                hasher.update(chunk)
-                                if buf is not None:
-                                    buf.extend(chunk)
-                                if out_fd >= 0:
-                                    view = memoryview(chunk)
-                                    written = 0
-                                    while written < len(view):
-                                        written += os.write(out_fd, view[written:])
-                            if bytes_read != member.size:
-                                raise FabricError(
-                                    f"Truncated simstate member {norm_path!r}: "
-                                    f"expected {member.size} bytes, got {bytes_read}"
-                                )
-                            if out_fd >= 0:
-                                os.fsync(out_fd)
-                        finally:
-                            extracted.close()
-                            if out_fd >= 0:
-                                os.close(out_fd)
-
-                        if norm_path == "state.json" and buf is not None:
-                            state_json_bytes = bytes(buf)
-                        elif buf is not None:
-                            overrides[norm_path] = bytes(buf)
-                        else:
-                            actual_hashes[norm_path] = hasher.hexdigest()
-                            actual_sizes[norm_path] = member.size
-
-                # Drain trailing tar/gzip blocks so CRC32/ISIZE and EOF are verified.
-                while bounded_decomp.read(_STREAM_CHUNK_BYTES):
-                    pass
-    except _StateLimitError:
-        raise
-    except FabricError:
-        raise
-    except (OSError, tarfile.TarError, zlib.error, EOFError) as exc:
-        raise FabricError(f"Corrupt or unreadable simstate archive {bundle_path}: {exc}") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
+            archive.check_total(total_uncompressed + member.size)
+            is_override = norm_path in _FIXTURE_MEMBERS
+            is_json = is_override or norm_path == "state.json"
+            if is_json and member.size > json_limit:
+                raise FabricError(
+                    f"Simstate {norm_path} ({member.size} bytes) exceeds "
+                    f"MAX_SIMSTATE_JSON_BYTES ({json_limit})"
+                )
+            digest, data = archive.read_member(
+                tf,
+                member,
+                norm_path,
+                None if is_override and not extract_overrides else stage_dir,
+                buffer=is_json,
+                previous=total_uncompressed,
+            )
+            total_uncompressed += member.size
+            if norm_path == "state.json":
+                state_json_bytes = data
+            elif data is not None:
+                overrides[norm_path] = data
+            else:
+                actual_hashes[norm_path] = digest
+                actual_sizes[norm_path] = member.size
 
     if state_json_bytes is None:
         raise FabricError(f"Simstate archive {bundle_path} is missing required state.json manifest")
