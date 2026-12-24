@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 import unicodedata
@@ -160,15 +161,15 @@ def partition_test_targets(
         raise FabricError("Test targets exceed command argument capacity. Increase shard_count.")
     bins: list[list[str]] = [[] for _ in range(count)]
     loads = [0.0] * count
+    available = [(0.0, 0, i) for i in range(count)]
     for target in sorted(unique.values(), key=lambda t: (-t.weight, t.identifier)):
-        index = min(
-            (i for i in range(count) if len(bins[i]) < capacity),
-            key=lambda i: (loads[i], len(bins[i]), i),
-        )
+        load, size, index = heapq.heappop(available)
         bins[index].append(target.identifier)
-        loads[index] += target.weight
+        loads[index] = load + target.weight
         if not math.isfinite(loads[index]):
             raise FabricError("Combined shard weight is too large")
+        if size + 1 < capacity:
+            heapq.heappush(available, (loads[index], size + 1, index))
     return tuple(TestShardPlan(i, count, tuple(names), loads[i]) for i, names in enumerate(bins))
 
 
