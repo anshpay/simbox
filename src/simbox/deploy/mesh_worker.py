@@ -671,8 +671,8 @@ class WorkerOpJournal:
         entry.error_type = result.error_type
         entry.exec_ms = sanitize_optional_timing_ms(exec_ms)
         entry.frame_stored = frame_stored
-        entry.acked = False
         entry.compacted = compacted
+        entry.acked = False
         entry.delivery_abandoned = False
         entry.artifact_upload_pending = bool(artifact_upload_pending)
         try:
