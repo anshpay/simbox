@@ -1823,7 +1823,7 @@ def _poll(origin: str, key: str, action: str, session_id: str, **fields: Any) ->
 
 
 class _Backoff:
-    """Waits between retries, doubling up to the cap; either event ends a wait or prevents it."""
+    """Waits between retries, doubling up to the cap; only ``stop`` ends a wait early."""
 
     def __init__(self, stop: threading.Event, abort: threading.Event | None = None) -> None:
         self._stop, self._abort = stop, abort

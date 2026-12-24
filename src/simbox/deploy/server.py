@@ -24,8 +24,9 @@ import stat
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from simbox import get_version
 from simbox.core.fs import fsync_dir, unlock_and_close
@@ -768,6 +769,16 @@ def _fabric_error_fields(exc: FabricError) -> dict[str, Any]:
     return fields
 
 
+def _open_private(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+class _Lease(TypedDict):
+    session_id: str
+    lease_generation: int
+    op_id: str
+
+
 class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = _HANDLER_SOCKET_TIMEOUT
@@ -1024,6 +1035,13 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             extra_headers=[("Retry-After", str(int(_LOGIN_WINDOW_SECONDS)))],
         )
 
+    def _refuse_worker(self, error: str) -> None:
+        """Refuse a worker's credential, unless the console is only restarting."""
+        if self.server._shutdown_signaled:
+            self._refuse(503, "Restarting")
+        else:
+            self._refuse(401, error, close=True)
+
     def _stopping(self) -> bool:
         return self.server._shutdown_signaled or self.server.manager.stop_event.is_set()
 
@@ -1102,7 +1120,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             if self._check_auth():
                 self._handle_mesh_nodes()
         elif path.startswith("/api/mesh/artifacts/"):
-            self._handle_operator_cas_get(path)
+            self._handle_operator_cas(path, upload=False)
         elif path.startswith("/mesh/artifacts/"):
             self._handle_worker_cas_get(path)
         elif path == "/api/status":
@@ -1153,7 +1171,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path.startswith("/api/mesh/artifacts/"):
             if self._validate_request_framing():
-                self._handle_operator_cas_put(path)
+                self._handle_operator_cas(path, upload=True)
         elif path.startswith("/mesh/artifacts/"):
             if self._validate_request_framing():
                 self._handle_worker_cas_put(path)
@@ -1398,180 +1416,152 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self._send_json(500, {"error": "Worker registration or transport failed"})
 
-    def _mesh_worker_exchange(self, path: str) -> None:
+    def _worker_mesh(self) -> MeshBroker | None:
+        """Return the mesh for a worker request, or refuse the request and return None."""
         mesh = self.server.mesh
-        auth = self.headers.get("Authorization", "")
-        has_mesh_scheme = auth.startswith("Mesh ")
-        token = auth.removeprefix("Mesh ") if has_mesh_scheme else ""
-        valid_token = has_mesh_scheme and bool(token) and token.isascii()
-
         if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
-                self._send_json(
-                    503,
-                    {
-                        "ok": False,
-                        "code": "mesh_unavailable",
-                        "error": "Mesh broker unavailable",
-                    },
-                )
+            if self.server.mesh_init_error is not None and not self.server._shutdown_signaled:
+                self._refuse(503, "Mesh broker unavailable", code="mesh_unavailable")
             else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
-            return
+                self._refuse_worker("Mesh broker is not enabled")
+        return mesh
 
+    def _mesh_token(self) -> str:
+        """Return the worker's mesh credential, or an empty string when there is no usable one."""
+        auth = self.headers.get("Authorization", "")
+        token = auth.removeprefix("Mesh ") if auth.startswith("Mesh ") else ""
+        return token if token.isascii() else ""
+
+    def _mesh_worker_exchange(self, path: str) -> None:
+        mesh = self._worker_mesh()
+        if mesh is None:
+            return
+        token = self._mesh_token()
+        pairing = path == "/mesh/pair"
+        refusal = (
+            "Invalid or expired mesh join code" if pairing else "Invalid or revoked mesh credential"
+        )
+        limit = _MAX_JSON_BODY_BYTES if pairing else MAX_MESH_BODY_BYTES
         try:
-            if path == "/mesh/pair":
-                if not valid_token:
-                    if self.server._shutdown_signaled:
-                        self._send_json(503, {"ok": False, "error": "Restarting"})
-                    else:
-                        self.close_connection = True
-                        self._send_json(
-                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
-                        )
-                    return
-                declared = getattr(self, "_declared_body_len", 0)
-                if declared > _MAX_JSON_BODY_BYTES:
-                    self.close_connection = True
-                    self._send_json(
-                        413,
-                        {
-                            "ok": False,
-                            "error": (
-                                f"Mesh pair payload ({declared} bytes) exceeds "
-                                f"{_MAX_JSON_BODY_BYTES} byte limit"
-                            ),
-                        },
-                    )
-                    return
-                data = self._read_json_body(_MAX_JSON_BODY_BYTES)
+            if not token or (not pairing and mesh.authenticate_worker(token) is None):
+                self._refuse_worker(refusal)
+                return
+            if self._declared_body_len > limit:
+                self._refuse(
+                    413,
+                    f"Mesh {'pair' if pairing else 'poll'} payload "
+                    f"({self._declared_body_len} bytes) exceeds {limit} byte limit",
+                    close=True,
+                )
+                return
+            data = self._read_json_body(limit)
+            if pairing:
                 with self.server._shutdown_lock:
                     shutting_down = self.server._shutdown_signaled
                 if shutting_down:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                    self._refuse(503, "Restarting")
                     return
                 paired = mesh.pair(token, data)
-                if paired is None:
-                    if self.server._shutdown_signaled:
-                        self._send_json(503, {"ok": False, "error": "Restarting"})
-                    else:
-                        self.close_connection = True
-                        self._send_json(
-                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
-                        )
-                    return
-                self._send_json(200, {"ok": True, **paired})
-                return
-
-            if not valid_token or mesh.authenticate_worker(token) is None:
-                if self.server._shutdown_signaled:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
-                else:
-                    self.close_connection = True
-                    self._send_json(
-                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
-                    )
-                return
-
-            declared = getattr(self, "_declared_body_len", 0)
-            if declared > MAX_MESH_BODY_BYTES:
-                self.close_connection = True
-                self._send_json(
-                    413,
-                    {
-                        "ok": False,
-                        "error": (
-                            f"Mesh poll payload ({declared} bytes) exceeds "
-                            f"{MAX_MESH_BODY_BYTES} byte limit"
-                        ),
-                    },
-                )
-                return
-
-            data = self._read_json_body(MAX_MESH_BODY_BYTES)
-            response = mesh.poll(token, data)
+                response = None if paired is None else {"ok": True, **paired}
+            else:
+                response = mesh.poll(token, data)
             if response is None:
-                if self.server._shutdown_signaled:
-                    self._send_json(503, {"ok": False, "error": "Restarting"})
-                else:
-                    self.close_connection = True
-                    self._send_json(
-                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
-                    )
-                return
-            self._send_json(200, response)
+                self._refuse_worker(refusal)
+            else:
+                self._send_json(200, response)
         except MeshOperationError as exc:
-            worker_err: dict[str, Any] = {
-                "ok": False,
-                "error": exc.message,
-                "code": exc.code,
-                "hint": exc.hint,
-                "type": type(exc).__name__,
-            }
-            if exc.op_id is not None:
-                worker_err["op_id"] = exc.op_id
+            fields = _fabric_error_fields(exc)
+            fields.pop("outcome", None)
             with contextlib.suppress(OSError):
-                self._send_json(exc.http_status, worker_err)
+                self._refuse(exc.http_status, exc.message, **fields)
         except (SimboxError, ValueError, RecursionError) as exc:
             msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
             with contextlib.suppress(OSError):
-                self._send_json(400, {"ok": False, "error": msg})
+                self._refuse(400, msg)
         except ConnectionError:
             self.close_connection = True
         except OSError:
             with contextlib.suppress(OSError):
-                self._send_json(
-                    500, {"ok": False, "error": "Mesh worker registration or transport failed"}
-                )
+                self._refuse(500, "Mesh worker registration or transport failed")
 
-    def _require_enabled_mesh_for_operator(self) -> MeshBroker | None:
-        mesh = self.server.mesh
-        if mesh is not None:
-            return mesh
+    def _operator_mesh_ready(self) -> bool:
+        if self.server.mesh is not None:
+            return True
         if self.server.mesh_init_error is not None:
-            self._send_json(
+            self._refuse(
                 503,
-                {
-                    "ok": False,
-                    "code": "mesh_unavailable",
-                    "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
-                    "hint": "Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints.",
-                },
+                f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                code="mesh_unavailable",
+                hint=_MESH_REPAIR_HINT,
             )
-            return None
-        self._send_json(
-            400,
-            {
-                "ok": False,
-                "error": "Enable console authentication to use the multi-node mesh",
-            },
-        )
-        return None
+        else:
+            self._refuse(400, _MESH_NEEDS_AUTH)
+        return False
 
-    def _extract_worker_cas_headers(self) -> tuple[str, str, int, str] | None:
-        auth = self.headers.get("Authorization", "")
-        has_mesh_scheme = auth.startswith("Mesh ")
-        token = auth.removeprefix("Mesh ") if has_mesh_scheme else ""
-        if not has_mesh_scheme or not token or not token.isascii():
-            self.close_connection = True
-            self._send_json(401, {"ok": False, "error": "Invalid or revoked mesh credential"})
+    def _worker_artifact_request(self, path: str) -> tuple[MeshBroker, str, str, _Lease] | None:
+        """Read a worker's artifact id, credential and lease, or refuse and return None."""
+        mesh = self._worker_mesh()
+        if mesh is None:
             return None
-        raw_session = self.headers.get("X-Simbox-Session-Id", "")
+        raw_aid = path.removeprefix("/mesh/artifacts/")
+        if "/" in raw_aid:
+            self._refuse(404, "Not found")
+            return None
+        token = self._mesh_token()
+        if not token:
+            self._refuse(401, "Invalid or revoked mesh credential", close=True)
+            return None
         raw_gen = self.headers.get("X-Simbox-Lease-Generation", "")
-        raw_op_id = self.headers.get("X-Simbox-Op-Id", "")
         try:
-            session_id = validate_session_id(raw_session)
+            session_id = validate_session_id(self.headers.get("X-Simbox-Session-Id", ""))
             if not raw_gen.isascii() or not raw_gen.isdigit() or len(raw_gen) > 20:
                 raise FabricError("Invalid X-Simbox-Lease-Generation header")
-            lease_gen = validate_lease_generation(int(raw_gen))
-            op_id = validate_op_id(raw_op_id)
+            generation = validate_lease_generation(int(raw_gen))
+            op_id = validate_op_id(self.headers.get("X-Simbox-Op-Id", ""))
         except FabricError as exc:
-            self._send_json(400, {"ok": False, "error": exc.message, "code": "invalid_cas_headers"})
+            self._refuse(400, exc.message, code="invalid_cas_headers")
             return None
-        return token, session_id, lease_gen, op_id
+        lease = _Lease(session_id=session_id, lease_generation=generation, op_id=op_id)
+        return mesh, raw_aid, token, lease
+
+    @contextlib.contextmanager
+    def _cas_errors(self, failure: str, *, explain: bool = True) -> Iterator[None]:
+        """Answer a failed artifact transfer; ``explain`` adds the cause of a storage failure."""
+        try:
+            yield
+        except DiskSpaceError as exc:
+            with contextlib.suppress(OSError):
+                self._refuse(507, exc.message, hint=exc.hint)
+        except FabricError as exc:
+            if isinstance(exc, MeshOperationError) and exc.http_status == 401:
+                self.close_connection = True
+            self._send_fabric_error_response(exc)
+        except ConnectionError:
+            self.close_connection = True
+        except OSError as exc:
+            status = 507 if explain and exc.errno == errno.ENOSPC else 500
+            with contextlib.suppress(OSError):
+                self._refuse(status, f"{failure}: {exc}" if explain else failure)
+
+    @contextlib.contextmanager
+    def _own_socket_timeout(self) -> Iterator[None]:
+        """Restore the connection's timeout after a transfer that changes it."""
+        previous: list[float | None] = []
+        with contextlib.suppress(OSError):
+            previous.append(self.connection.gettimeout())
+        try:
+            yield
+        finally:
+            if previous:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(previous[0])
+
+    def _limit_next_io(self, deadline: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, max(0.05, remaining)))
 
     def _stream_cas_download(self, artifact_id: str) -> None:
         store = ArtifactStore(self.server.paths)
@@ -1581,138 +1571,69 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 pack_artifact_archive(store, artifact_id, tmp_path)
             except ArtifactUnavailable:
-                self._send_json(
-                    404,
-                    {
-                        "ok": False,
-                        "code": "artifact_not_found",
-                        "error": f"CAS artifact {artifact_id!r} not found",
-                    },
+                self._refuse(
+                    404, f"CAS artifact {artifact_id!r} not found", code="artifact_not_found"
                 )
                 return
             size = tmp_path.stat().st_size
-            must_close = self._must_close_connection()
-            if must_close:
-                self.close_connection = True
-            self.send_response(200)
-            self._send_security_headers(is_api=True)
-            self.send_header("Content-Type", "application/gzip")
-            self.send_header("Content-Length", str(size))
-            if must_close:
-                self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD":
-                deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
-                timeout_saved = False
-                prev_timeout: float | None = None
-                with contextlib.suppress(OSError):
-                    prev_timeout = self.connection.gettimeout()
-                    timeout_saved = True
+            headers = [("Content-Type", "application/gzip"), ("Content-Length", str(size))]
+            self._respond(200, headers, is_api=True)
+            if self.command == "HEAD":
+                return
+            deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
+            with self._own_socket_timeout(), tmp_path.open("rb") as fh:
                 try:
-                    with tmp_path.open("rb") as fh:
-                        while True:
-                            rem_time = deadline - time.monotonic()
-                            if rem_time <= 0.0:
-                                self.close_connection = True
-                                raise ConnectionError("CAS artifact download timed out")
-                            chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            with contextlib.suppress(OSError):
-                                self.connection.settimeout(
-                                    min(_HANDLER_SOCKET_TIMEOUT, max(0.05, rem_time))
-                                )
-                            try:
-                                self.wfile.write(chunk)
-                            except TimeoutError as exc:
-                                self.close_connection = True
-                                raise ConnectionError("CAS artifact download timed out") from exc
-                finally:
-                    if timeout_saved:
-                        with contextlib.suppress(OSError):
-                            self.connection.settimeout(prev_timeout)
+                    self._limit_next_io(deadline)
+                    while chunk := fh.read(_CAS_STREAM_CHUNK_BYTES):
+                        self.wfile.write(chunk)
+                        self._limit_next_io(deadline)
+                except TimeoutError as exc:
+                    raise ConnectionError("CAS artifact download timed out") from exc
         finally:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
     def _stream_cas_upload_to_store(self, artifact_id: str) -> dict[str, Any] | None:
-        declared = getattr(self, "_declared_body_len", 0)
-        if declared <= 0:
-            self._send_json(400, {"ok": False, "error": "Missing required CAS archive body"})
+        remaining = self._declared_body_len
+        if remaining <= 0:
+            self._refuse(400, "Missing required CAS archive body")
             return None
-        if declared > MAX_CAS_WIRE_BYTES:
-            self.close_connection = True
-            self._send_json(
+        if remaining > MAX_CAS_WIRE_BYTES:
+            self._refuse(
                 413,
-                {
-                    "ok": False,
-                    "code": "payload_too_large",
-                    "error": (
-                        f"CAS archive ({declared} bytes) exceeds "
-                        f"{MAX_CAS_WIRE_BYTES} byte wire limit"
-                    ),
-                },
+                f"CAS archive ({remaining} bytes) exceeds {MAX_CAS_WIRE_BYTES} byte wire limit",
+                close=True,
+                code="payload_too_large",
             )
             return None
         store = ArtifactStore(self.server.paths)
         store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp_path = store.root / f".cas-ul-{secrets.token_hex(8)}.tar.gz"
         if not self.server.register_active_upload(self.connection):
-            self._send_json(503, {"ok": False, "error": "Restarting"})
+            self._refuse(503, "Restarting")
             return None
         deadline = time.monotonic() + _CAS_TRANSFER_DEADLINE_SECONDS
-        remaining = declared
-        timeout_saved = False
-        prev_timeout: float | None = None
-        with contextlib.suppress(OSError):
-            prev_timeout = self.connection.gettimeout()
-            timeout_saved = True
         try:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(tmp_path, flags, 0o600)
-            try:
-                rfile_read = (
-                    self.rfile.read1
-                    if callable(getattr(self.rfile, "read1", None))
-                    else self.rfile.read
-                )
-                with os.fdopen(fd, "wb") as fh:
-                    fd = -1
+            with self._own_socket_timeout():
+                with open(tmp_path, "xb", opener=_open_private) as fh:
                     while remaining > 0:
-                        rem_time = deadline - time.monotonic()
-                        if rem_time <= 0.0:
-                            self._body_consumed = False
-                            raise MeshOperationError(
-                                "CAS artifact upload timed out",
-                                code="upload_timeout",
-                            )
-                        with contextlib.suppress(OSError):
-                            self.connection.settimeout(
-                                min(_HANDLER_SOCKET_TIMEOUT, max(0.05, rem_time))
-                            )
                         try:
-                            chunk = rfile_read(min(_CAS_STREAM_CHUNK_BYTES, remaining))
+                            self._limit_next_io(deadline)
+                            chunk = self.rfile.read1(min(_CAS_STREAM_CHUNK_BYTES, remaining))
                         except TimeoutError as exc:
-                            self._body_consumed = False
                             raise MeshOperationError(
-                                "CAS artifact upload timed out",
-                                code="upload_timeout",
+                                "CAS artifact upload timed out", code="upload_timeout"
                             ) from exc
                         if not chunk:
-                            self._body_consumed = False
                             raise FabricError("Truncated CAS artifact upload body")
                         fh.write(chunk)
                         remaining -= len(chunk)
                     fh.flush()
                     os.fsync(fh.fileno())
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-            self._body_consumed = True
-            stored = unpack_and_import_artifact_archive(
-                tmp_path, expected_artifact_id=artifact_id, store=store
-            )
+                self._body_consumed = True
+                stored = unpack_and_import_artifact_archive(
+                    tmp_path, expected_artifact_id=artifact_id, store=store
+                )
             return {
                 "ok": True,
                 "artifact_id": stored.artifact_id,
@@ -1724,196 +1645,73 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 "file_count": stored.file_count,
             }
         finally:
-            if timeout_saved:
-                with contextlib.suppress(OSError):
-                    self.connection.settimeout(prev_timeout)
             self.server.unregister_active_upload()
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
-    def _handle_operator_cas_get(self, path: str) -> None:
-        if not self._check_auth():
-            return
-        if self._require_enabled_mesh_for_operator() is None:
-            return
-        rest = path.removeprefix("/api/mesh/artifacts/")
-        is_exists = False
-        if rest.endswith("/exists"):
-            is_exists = True
-            raw_aid = rest.removesuffix("/exists")
-        else:
-            raw_aid = rest
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        try:
-            aid = validate_cas_artifact_id(raw_aid)
-            if is_exists:
-                store = ArtifactStore(self.server.paths)
-                exists = store.verify(aid)
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "artifact_id": aid,
-                        "exists": exists,
-                        "manifest": store.get_manifest(aid).to_dict() if exists else None,
-                    },
-                )
-                return
-            self._stream_cas_download(aid)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": f"CAS storage error: {exc}"})
-
-    def _handle_operator_cas_put(self, path: str) -> None:
-        if not self._check_auth(require_csrf_header=True, require_same_origin=True):
-            return
-        if self._require_enabled_mesh_for_operator() is None:
+    def _handle_operator_cas(self, path: str, *, upload: bool) -> None:
+        if (
+            not self._check_auth(require_csrf_header=upload, require_same_origin=upload)
+            or not self._operator_mesh_ready()
+        ):
             return
         raw_aid = path.removeprefix("/api/mesh/artifacts/")
+        check_only = not upload and raw_aid.endswith("/exists")
+        if check_only:
+            raw_aid = raw_aid.removesuffix("/exists")
         if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
+            self._refuse(404, "Not found")
             return
-        try:
+        with self._cas_errors("CAS storage error"):
             aid = validate_cas_artifact_id(raw_aid)
-            result = self._stream_cas_upload_to_store(aid)
-            if result is not None:
-                self._send_json(200, result)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(status, {"ok": False, "error": f"CAS storage error: {exc}"})
+            if upload:
+                result = self._stream_cas_upload_to_store(aid)
+                if result is not None:
+                    self._send_json(200, result)
+            elif check_only:
+                store = ArtifactStore(self.server.paths)
+                exists = store.verify(aid)
+                manifest = store.get_manifest(aid).to_dict() if exists else None
+                self._send_json(
+                    200, {"ok": True, "artifact_id": aid, "exists": exists, "manifest": manifest}
+                )
+            else:
+                self._stream_cas_download(aid)
 
     def _handle_worker_cas_get(self, path: str) -> None:
-        mesh = self.server.mesh
-        if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
-                self._send_json(
-                    503,
-                    {"ok": False, "code": "mesh_unavailable", "error": "Mesh broker unavailable"},
-                )
-            else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
+        request = self._worker_artifact_request(path)
+        if request is None:
             return
-        raw_aid = path.removeprefix("/mesh/artifacts/")
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        hdrs = self._extract_worker_cas_headers()
-        if hdrs is None:
-            return
-        token, session_id, lease_gen, op_id = hdrs
-        try:
+        mesh, raw_aid, token, lease = request
+        with self._cas_errors("CAS artifact download failed", explain=False):
             aid = validate_cas_artifact_id(raw_aid)
-            mesh.authorize_worker_artifact_download(
-                token,
-                session_id=session_id,
-                lease_generation=lease_gen,
-                op_id=op_id,
-                artifact_id=aid,
-            )
+            mesh.authorize_worker_artifact_download(token, artifact_id=aid, **lease)
             self._stream_cas_download(aid)
-        except MeshOperationError as exc:
-            if exc.http_status == 401:
-                self.close_connection = True
-            self._send_fabric_error_response(exc)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError:
-            with contextlib.suppress(OSError):
-                self._send_json(500, {"ok": False, "error": "CAS artifact download failed"})
 
     def _handle_worker_cas_put(self, path: str) -> None:
-        mesh = self.server.mesh
-        if mesh is None:
-            if self.server._shutdown_signaled:
-                self._send_json(503, {"ok": False, "error": "Restarting"})
-            elif self.server.mesh_init_error is not None:
-                self._send_json(
-                    503,
-                    {"ok": False, "code": "mesh_unavailable", "error": "Mesh broker unavailable"},
-                )
-            else:
-                self.close_connection = True
-                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
+        request = self._worker_artifact_request(path)
+        if request is None:
             return
-        raw_aid = path.removeprefix("/mesh/artifacts/")
-        if "/" in raw_aid:
-            self._send_json(404, {"ok": False, "error": "Not found"})
-            return
-        hdrs = self._extract_worker_cas_headers()
-        if hdrs is None:
-            return
-        token, session_id, lease_gen, op_id = hdrs
+        mesh, raw_aid, token, lease = request
         slot_reserved = False
-        committed_aid: str | None = None
         try:
-            aid = validate_cas_artifact_id(raw_aid)
-            mesh.begin_worker_artifact_upload(
-                token,
-                session_id=session_id,
-                lease_generation=lease_gen,
-                op_id=op_id,
-                artifact_id=aid,
-            )
-            slot_reserved = True
-            result = self._stream_cas_upload_to_store(aid)
-            if result is not None:
-                committed_aid = aid
-                slot_reserved = False
-                mesh.finish_worker_artifact_upload(
-                    op_id=op_id,
-                    committed_artifact_id=committed_aid,
-                    token=token,
-                    session_id=session_id,
-                    lease_generation=lease_gen,
-                )
-                self._send_json(200, result)
-        except MeshOperationError as exc:
-            if exc.http_status == 401:
-                self.close_connection = True
-            self._send_fabric_error_response(exc)
-        except DiskSpaceError as exc:
-            with contextlib.suppress(OSError):
-                self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
-        except FabricError as exc:
-            self._send_fabric_error_response(exc)
-        except ConnectionError:
-            self.close_connection = True
-        except OSError as exc:
-            status = 507 if exc.errno == errno.ENOSPC else 500
-            with contextlib.suppress(OSError):
-                self._send_json(
-                    status, {"ok": False, "error": f"CAS artifact upload failed: {exc}"}
-                )
+            with self._cas_errors("CAS artifact upload failed"):
+                aid = validate_cas_artifact_id(raw_aid)
+                mesh.begin_worker_artifact_upload(token, artifact_id=aid, **lease)
+                slot_reserved = True
+                result = self._stream_cas_upload_to_store(aid)
+                if result is not None:
+                    slot_reserved = False
+                    mesh.finish_worker_artifact_upload(
+                        committed_artifact_id=aid, token=token, **lease
+                    )
+                    self._send_json(200, result)
         finally:
             if slot_reserved:
-                with contextlib.suppress(MeshOperationError, FabricError):
-                    mesh.finish_worker_artifact_upload(op_id=op_id, committed_artifact_id=None)
+                with contextlib.suppress(FabricError):
+                    mesh.finish_worker_artifact_upload(
+                        op_id=lease["op_id"], committed_artifact_id=None
+                    )
 
     def _session_cookie(self, session_id: str, max_age: int) -> list[tuple[str, str]]:
         secure = "; Secure" if self._is_https_request() else ""
@@ -1992,45 +1790,31 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 stop_event=self.server.manager.stop_event,
             )
             staged_file = stage_dir / f"upload{suffix}"
-            fd = os.open(staged_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             received = 0
-            try:
-                with os.fdopen(fd, "wb") as sink:
-                    fd = -1
-                    while received < declared_len:
-                        if (
-                            self.server._shutdown_signaled
-                            or self.server.manager.stop_event.is_set()
-                        ):
-                            raise HostCheckError("Upload cancelled during server shutdown")
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise HostCheckError(
-                                "Xcode archive upload exceeded wall-clock deadline"
-                            )
-                        to_read = min(_UPLOAD_CHUNK_BYTES, declared_len - received)
-                        self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, remaining))
-                        try:
-                            # BufferedReader.read() can loop across many socket timeouts.
-                            chunk = self.rfile.read1(to_read)
-                        except TimeoutError as exc:
-                            raise HostCheckError("Xcode archive upload timed out") from exc
-                        if time.monotonic() >= deadline:
-                            raise HostCheckError(
-                                "Xcode archive upload exceeded wall-clock deadline"
-                            )
-                        if not chunk:
-                            raise HostCheckError(
-                                f"Upload truncated after {received} of {declared_len} bytes"
-                            )
-                        sink.write(chunk)
-                        received += len(chunk)
-                    sink.flush()
-                    os.fsync(sink.fileno())
-            finally:
-                if fd != -1:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
+            with open(staged_file, "xb", opener=_open_private) as sink:
+                while received < declared_len:
+                    if self._stopping():
+                        raise HostCheckError("Upload cancelled during server shutdown")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
+                    to_read = min(_UPLOAD_CHUNK_BYTES, declared_len - received)
+                    self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, remaining))
+                    try:
+                        # BufferedReader.read() can loop across many socket timeouts.
+                        chunk = self.rfile.read1(to_read)
+                    except TimeoutError as exc:
+                        raise HostCheckError("Xcode archive upload timed out") from exc
+                    if time.monotonic() >= deadline:
+                        raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
+                    if not chunk:
+                        raise HostCheckError(
+                            f"Upload truncated after {received} of {declared_len} bytes"
+                        )
+                    sink.write(chunk)
+                    received += len(chunk)
+                sink.flush()
+                os.fsync(sink.fileno())
 
             if time.monotonic() >= deadline:
                 raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
