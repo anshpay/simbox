@@ -11,7 +11,6 @@ import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
 import tomllib
 import xml.parsers.expat
 from collections.abc import Sequence
@@ -20,17 +19,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from simbox.core.dirswap import dir_swap
 from simbox.core.fs import (
     atomic_write_bytes,
     fsync_dir,
     read_bounded_regular_bytes,
-    try_atomic_dir_exchange,
+    remove_path_force,
 )
 from simbox.core.validate import has_control_chars
 from simbox.errors import DriverError
 from simbox.paths import SimboxPaths, atomic_write_json
 
-_try_atomic_dir_exchange = try_atomic_dir_exchange
 _has_control_chars = has_control_chars
 _fsync_dir = fsync_dir
 
@@ -773,29 +772,6 @@ def build_opencore_overlay_plist(
     }
 
 
-def _rmtree_writable(path: Path) -> None:
-    if not os.path.lexists(path):
-        return
-    if path.is_symlink() or not path.is_dir():
-        path.unlink(missing_ok=True)
-        return
-    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
-        cur = Path(dirpath)
-        for name in filenames:
-            fp = cur / name
-            if not fp.is_symlink():
-                with contextlib.suppress(OSError):
-                    os.chmod(fp, 0o600)
-        for name in dirnames:
-            dp = cur / name
-            if not dp.is_symlink():
-                with contextlib.suppress(OSError):
-                    os.chmod(dp, 0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o700)
-    shutil.rmtree(path)
-
-
 def _copy_regular_file_safely(src: Path, dst: Path) -> None:
     fd, fstat = _open_regular_nofollow(src)
     tmp_dst: Path | None = None
@@ -836,7 +812,7 @@ def _copy_artifact_safely(src: Path, dst: Path, *, allowed_src_root: Path) -> No
             st = os.lstat(src)
 
         if os.path.lexists(dst):
-            _rmtree_writable(dst)
+            remove_path_force(dst)
 
         if stat.S_ISREG(st.st_mode):
             _copy_regular_file_safely(src, dst)
@@ -1146,19 +1122,8 @@ def stage_hybrid_driver_overlay(
     except OSError as exc:
         raise DriverError(f"Failed to create parent directory for {out_dir}: {exc}") from exc
 
-    staging_dir: Path | None = None
-    backup_dir: Path | None = None
-    failed_dir: Path | None = None
-    committed_backup_swap = False
-
-    try:
-        try:
-            staging_dir = Path(tempfile.mkdtemp(prefix=".simbox-stage-", dir=out_dir.parent))
-        except OSError as exc:
-            raise DriverError(
-                f"Failed to create staging directory under {out_dir.parent}: {exc}"
-            ) from exc
-
+    with dir_swap(out_dir.parent, prefix=".simbox-stage-", error_cls=DriverError) as swap:
+        staging_dir = swap.stage
         staged_artifacts: list[DriverArtifact] = []
         staged_kext_paths: dict[str, Path] = {}
         for src_art in selected:
@@ -1219,74 +1184,6 @@ def stage_hybrid_driver_overlay(
         _fsync_dir(staging_dir)
 
         _validate_existing_output_dir(out_dir)
-        had_existing = os.path.lexists(out_dir)
-        if not had_existing:
-            try:
-                os.rename(staging_dir, out_dir)
-                staging_dir = None
-                _fsync_dir(out_dir.parent)
-            except OSError as exc:
-                raise DriverError(
-                    f"Failed to activate staged driver overlay at {out_dir}: {exc}"
-                ) from exc
-        else:
-            exchanged = False
-            if out_dir.is_dir() and not out_dir.is_symlink():
-                exchanged = _try_atomic_dir_exchange(staging_dir, out_dir)
-            if exchanged:
-                # staging_dir now holds the previous out_dir contents and will be cleaned up.
-                _fsync_dir(out_dir.parent)
-            else:
-                backup_dir = out_dir.parent / f".simbox-backup-{secrets.token_hex(6)}"
-                moved_to_backup = False
-                try:
-                    os.rename(out_dir, backup_dir)
-                    moved_to_backup = True
-                    os.rename(staging_dir, out_dir)
-                    staging_dir = None
-                    _fsync_dir(out_dir.parent)
-                    committed_backup_swap = True
-                except BaseException as swap_exc:
-                    if (
-                        backup_dir is not None
-                        and (moved_to_backup or os.path.lexists(backup_dir))
-                        and os.path.lexists(backup_dir)
-                    ):
-                        if os.path.lexists(out_dir):
-                            failed_dir = out_dir.parent / f".simbox-failed-{secrets.token_hex(6)}"
-                            try:
-                                os.rename(out_dir, failed_dir)
-                            except OSError:
-                                failed_dir = None
-                                with contextlib.suppress(OSError):
-                                    _rmtree_writable(out_dir)
-                        try:
-                            os.rename(backup_dir, out_dir)
-                            backup_dir = None
-                        except OSError as restore_exc:
-                            preserved = backup_dir
-                            backup_dir = None
-                            raise DriverError(
-                                f"Failed to swap staged driver overlay into {out_dir} ({swap_exc}) "
-                                f"and failed to restore previous directory; it remains preserved "
-                                f"at {preserved}: {restore_exc}"
-                            ) from restore_exc
-                    else:
-                        backup_dir = None
-                    if isinstance(swap_exc, OSError):
-                        raise DriverError(
-                            f"Failed to swap staged driver overlay into {out_dir}: {swap_exc}"
-                        ) from swap_exc
-                    raise
-    finally:
-        if committed_backup_swap and backup_dir is not None:
-            with contextlib.suppress(OSError):
-                _rmtree_writable(backup_dir)
-        if failed_dir is not None:
-            with contextlib.suppress(OSError):
-                _rmtree_writable(failed_dir)
-        if staging_dir is not None:
-            with contextlib.suppress(OSError):
-                _rmtree_writable(staging_dir)
+        swap.activate(staging_dir, out_dir)
 
     return manifest

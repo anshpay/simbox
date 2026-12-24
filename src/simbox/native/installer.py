@@ -6,11 +6,9 @@ import contextlib
 import json
 import logging
 import os
-import secrets
 import shutil
 import stat
 import struct
-import tempfile
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -19,6 +17,7 @@ from typing import Any
 
 from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.core.archive import parse_sha256sums, verify_sha256
+from simbox.core.dirswap import dir_swap
 from simbox.core.fs import (
     LockFileTypeError,
     atomic_write_json,
@@ -26,7 +25,6 @@ from simbox.core.fs import (
     open_locked,
     read_bounded_regular_bytes,
     remove_path_force,
-    try_atomic_dir_exchange,
     unlock_and_close,
 )
 from simbox.core.net import (
@@ -80,7 +78,6 @@ _validate_timeout = validate_timeout
 _build_url_opener = build_url_opener
 _read_bounded_stream = read_bounded_stream
 _remove_path_force = remove_path_force
-_try_atomic_dir_exchange = try_atomic_dir_exchange
 _fsync_dir = fsync_dir
 
 
@@ -418,27 +415,6 @@ def _x86sim_install_lock(x86sim_dir: Path) -> Iterator[None]:
         unlock_and_close(fd)
 
 
-def _atomic_swap_symlink(link_path: Path, target: Path) -> None:
-    try:
-        link_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to prepare symlink parent {link_path.parent}: {exc}"
-        ) from exc
-    tmp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
-    try:
-        os.symlink(str(target), tmp_link)
-        os.replace(tmp_link, link_path)
-        _fsync_dir(link_path.parent)
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to activate symlink {link_path} -> {target}: {exc}"
-        ) from exc
-    finally:
-        with contextlib.suppress(OSError):
-            tmp_link.unlink(missing_ok=True)
-
-
 def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
     """Inspect managed or system x86sim installation status without making network calls."""
     resolved_paths = paths or SimboxPaths()
@@ -541,47 +517,6 @@ def _rollback_x86sim_manifest(
     else:
         with contextlib.suppress(OSError):
             manifest_path.unlink(missing_ok=True)
-
-
-def _rollback_x86sim_current_link(
-    current_link: Path,
-    prev_link_stat: os.stat_result | None,
-    had_prev_link: bool,
-    prev_link_target: str | None,
-) -> tuple[bool, Exception | None]:
-    """Restore or remove the `current` symlink if a failed swap actually changed it."""
-    cur_link_stat: os.stat_result | None = None
-    link_restore_err: Exception | None = None
-    try:
-        cur_link_stat = os.lstat(current_link)
-    except FileNotFoundError:
-        cur_link_stat = None
-    except OSError as stat_link_exc:
-        cur_link_stat = None
-        link_restore_err = stat_link_exc
-    link_unchanged = link_restore_err is None and (
-        (
-            prev_link_stat is not None
-            and cur_link_stat is not None
-            and os.path.samestat(prev_link_stat, cur_link_stat)
-        )
-        or (prev_link_stat is None and cur_link_stat is None)
-    )
-    if link_unchanged:
-        return True, None
-    if prev_link_target is not None:
-        try:
-            _atomic_swap_symlink(current_link, Path(prev_link_target))
-            return True, None
-        except (EngineInstallError, OSError) as restore_link_exc:
-            return False, restore_link_exc
-    if not had_prev_link:
-        try:
-            current_link.unlink(missing_ok=True)
-            return True, None
-        except OSError as restore_link_exc:
-            return False, restore_link_exc
-    return False, OSError("previous current entry was not a symlink")
 
 
 def install_x86sim(
@@ -708,21 +643,10 @@ def install_x86sim(
                     host_note=reason,
                 )
 
-        try:
-            stage_dir: Path | None = Path(
-                tempfile.mkdtemp(prefix=".simbox-x86sim-", dir=releases_root)
-            )
-        except OSError as exc:
-            raise EngineInstallError(
-                f"Failed to create x86sim staging directory in {releases_root}: {exc}"
-            ) from exc
-
-        backup_dir: Path | None = None
-        failed_dir: Path | None = None
-        preserve_backup = False
-        try:
-            if stage_dir is None:
-                raise EngineInstallError("Internal error: staging directory was not created")
+        with dir_swap(
+            releases_root, prefix=".simbox-x86sim-", error_cls=EngineInstallError
+        ) as swap:
+            stage_dir = swap.stage
             sums_path = stage_dir / "SHA256SUMS"
             _download_x86sim_file(
                 selected.checksums_asset.download_url,
@@ -807,16 +731,6 @@ def install_x86sim(
             if before_activate is not None:
                 before_activate()
 
-            prev_link_stat: os.stat_result | None = None
-            prev_link_target: str | None = None
-            try:
-                prev_link_stat = os.lstat(paths.x86sim_current_link)
-            except FileNotFoundError:
-                prev_link_stat = None
-            had_prev_link = prev_link_stat is not None
-            if prev_link_stat is not None and stat.S_ISLNK(prev_link_stat.st_mode):
-                with contextlib.suppress(OSError):
-                    prev_link_target = os.readlink(paths.x86sim_current_link)
             prev_manifest_stat: os.stat_result | None = None
             try:
                 prev_manifest_stat = os.lstat(paths.x86sim_manifest_file)
@@ -829,127 +743,19 @@ def install_x86sim(
                 else None
             )
 
-            had_existing = os.path.lexists(release_dir)
-            exchanged = False
-            link_updated = False
-            manifest_updated = False
+            swap.activate(stage_dir, release_dir)
+            # A link-parent-relative target keeps relative SIMBOX_HOME paths working.
+            swap.point(paths.x86sim_current_link, Path("releases") / release_dir.name)
             try:
-                if had_existing:
-                    if release_dir.is_dir() and not release_dir.is_symlink():
-                        exchanged = _try_atomic_dir_exchange(stage_dir, release_dir)
-                    if exchanged:
-                        # stage_dir now holds the previous release_dir contents.
-                        backup_dir = stage_dir
-                    else:
-                        backup_dir = releases_root / (
-                            f".{release_dir.name}.bak-{secrets.token_hex(4)}"
-                        )
-                        os.rename(release_dir, backup_dir)
-
-                if not exchanged:
-                    os.rename(stage_dir, release_dir)
-                    stage_dir = None
-                _fsync_dir(releases_root)
-
-                # Publish a link-parent-relative target so relative SIMBOX_HOME paths work.
-                link_target = Path("releases") / release_dir.name
-                # Rename may have completed when SIGINT reaches Python.
-                link_updated = True
-                _atomic_swap_symlink(paths.x86sim_current_link, link_target)
-
-                try:
-                    manifest_updated = True
-                    atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
-                except OSError as exc:
+                atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
+            except BaseException as exc:
+                _rollback_x86sim_manifest(
+                    paths.x86sim_manifest_file, prev_manifest_stat, had_prev_manifest, prev_manifest
+                )
+                if isinstance(exc, OSError):
                     raise EngineInstallError(
                         f"Failed to write x86sim manifest {paths.x86sim_manifest_file}: {exc}"
                     ) from exc
-            except BaseException as exc:
-                # A second interruption during recovery must not discard the previous release.
-                preserve_backup = True
-                if manifest_updated:
-                    _rollback_x86sim_manifest(
-                        paths.x86sim_manifest_file,
-                        prev_manifest_stat,
-                        had_prev_manifest,
-                        prev_manifest,
-                    )
-                link_restored = True
-                link_restore_err: Exception | None = None
-                if link_updated:
-                    link_restored, link_restore_err = _rollback_x86sim_current_link(
-                        paths.x86sim_current_link,
-                        prev_link_stat,
-                        had_prev_link,
-                        prev_link_target,
-                    )
-
-                if not link_restored:
-                    # Never remove release_dir while `current` still points to it; retain both.
-                    preserved_backup_path = backup_dir
-                    preserve_backup = True
-                    backup_dir = None
-                    if exchanged:
-                        stage_dir = None
-                    recovery_note = (
-                        f"previous release preserved at {preserved_backup_path}; "
-                        if preserved_backup_path is not None
-                        else ""
-                    )
-                    raise EngineInstallError(
-                        f"x86sim activation failed ({exc}) and restoring "
-                        f"{paths.x86sim_current_link} failed ({link_restore_err}); "
-                        f"{recovery_note}active link still points to {release_dir}"
-                    ) from exc
-
-                if backup_dir is not None and os.path.lexists(backup_dir):
-                    restored = False
-                    if (
-                        exchanged
-                        and os.path.lexists(release_dir)
-                        and release_dir.is_dir()
-                        and not release_dir.is_symlink()
-                    ):
-                        restored = _try_atomic_dir_exchange(backup_dir, release_dir)
-                    if not restored:
-                        if os.path.lexists(release_dir):
-                            failed_dir = releases_root / (
-                                f".{release_dir.name}.failed-{secrets.token_hex(4)}"
-                            )
-                            try:
-                                os.rename(release_dir, failed_dir)
-                            except OSError:
-                                with contextlib.suppress(OSError):
-                                    _remove_path_force(release_dir)
-                        try:
-                            os.rename(backup_dir, release_dir)
-                        except OSError as restore_exc:
-                            preserved_path = backup_dir
-                            preserve_backup = True
-                            backup_dir = None
-                            if exchanged:
-                                stage_dir = None
-                            raise EngineInstallError(
-                                f"x86sim activation failed ({exc}) and rollback restore failed "
-                                f"({restore_exc}); previous installation preserved at "
-                                f"{preserved_path}"
-                            ) from exc
-                    else:
-                        failed_dir = backup_dir
-                        stage_dir = None
-                    backup_dir = None
-                elif not had_existing and os.path.lexists(release_dir):
-                    failed_dir = releases_root / (
-                        f".{release_dir.name}.failed-{secrets.token_hex(4)}"
-                    )
-                    try:
-                        os.rename(release_dir, failed_dir)
-                    except OSError:
-                        with contextlib.suppress(OSError):
-                            _remove_path_force(release_dir)
-                preserve_backup = False
-                if isinstance(exc, OSError):
-                    raise EngineInstallError(f"Failed to activate x86sim release: {exc}") from exc
                 raise
 
             return X86SimInstallStatus(
@@ -964,13 +770,3 @@ def install_x86sim(
                 host_supported=True,
                 host_note=reason,
             )
-        finally:
-            if not preserve_backup and backup_dir is not None and os.path.lexists(backup_dir):
-                with contextlib.suppress(OSError):
-                    _remove_path_force(backup_dir)
-            if failed_dir is not None and os.path.lexists(failed_dir):
-                with contextlib.suppress(OSError):
-                    _remove_path_force(failed_dir)
-            if not preserve_backup and stage_dir is not None and os.path.lexists(stage_dir):
-                with contextlib.suppress(OSError):
-                    _remove_path_force(stage_dir)

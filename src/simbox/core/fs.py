@@ -161,17 +161,19 @@ def atomic_update_symlink(
     error_cls: type[SimboxError] = EngineInstallError,
 ) -> None:
     """Atomically replace a symlink via temp-symlink + os.replace."""
-    link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".simbox-link-{secrets.token_hex(6)}.tmp"
     try:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(target, tmp_link)
         os.replace(tmp_link, link_path)
         fsync_dir(link_path.parent)
     except OSError as exc:
-        tmp_link.unlink(missing_ok=True)
         raise error_cls(
             f"Failed to atomically update symlink {link_path} -> {target}: {exc}"
         ) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_link.unlink(missing_ok=True)
 
 
 def remove_path_force(path: Path) -> None:
@@ -180,7 +182,17 @@ def remove_path_force(path: Path) -> None:
         return
     if path.is_symlink() or not path.is_dir():
         path.unlink(missing_ok=True)
-    else:
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    if path.is_dir():
+        # Read-only folders keep their contents until they are made writable.
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o700)
+        for folder, names, _ in os.walk(path):
+            for sub in (Path(folder) / name for name in names):
+                if not sub.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(sub, 0o700)
         shutil.rmtree(path, ignore_errors=True)
 
 

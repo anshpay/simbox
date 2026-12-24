@@ -81,6 +81,7 @@ flowchart TD
 ### Layer 1 — Shared Core Infrastructure (`simbox/core/`)
 - `validate.py` — Control-char checks, VM/snapshot/segment/port/timeout validators, strict JSON loading, ELF binary verification.
 - `fs.py` — Atomic text/bytes/JSON writers, `fsync_dir`, Linux `renameat2(RENAME_EXCHANGE)`, `dir_fd`-anchored staging/backup/rollback, `fcntl.flock` locks, bounded regular-file reads, disk-space guards.
+- `dirswap.py` — Swaps a freshly built folder into place, with its `current` link, and puts the previous one back if anything fails. The engine, x86Sim and driver-overlay installers all use it.
 - `net.py` — Strict HTTPS URL & redirect validator (`HTTPRedirectHandler`), bounded streaming downloads, GitHub Releases API client.
 - `archive.py` — Hardened `tarfile` extraction (`filter="data"`, backslash/symlink/cap enforcement) and SHA-256 checksum parsing/verification.
 - `subproc.py` — Safe argv subprocess execution, `LC_ALL=C` helper, bounded non-blocking `selectors` stream draining.

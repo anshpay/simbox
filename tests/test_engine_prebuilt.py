@@ -839,12 +839,12 @@ class TestEngineInstallLifecycle:
             assert status_v2.sha256 == sha_v2
             assert os.readlink(paths.engine_current_link) == "releases/2.0.0"
 
-            # Rollback when _atomic_update_symlink fails during --force reinstall
+            # Rollback when the link update fails during --force reinstall
             current_v2_blob["archive"] = archive_v2_new
             current_v2_blob["sha"] = sha_v2_new
             with (
                 patch(
-                    "simbox.engine.prebuilt._atomic_update_symlink",
+                    "simbox.core.dirswap.atomic_update_symlink",
                     side_effect=EngineInstallError("symlink failed"),
                 ),
                 pytest.raises(EngineInstallError, match="symlink failed"),
@@ -1170,9 +1170,9 @@ class TestEngineInstallLifecycle:
                 real_rename(src, dst)
 
             with (
-                patch("simbox.engine.prebuilt._try_atomic_dir_exchange", return_value=False),
+                patch("simbox.core.dirswap.try_atomic_dir_exchange", return_value=False),
                 patch(
-                    "simbox.engine.prebuilt._atomic_update_symlink",
+                    "simbox.core.dirswap.atomic_update_symlink",
                     side_effect=EngineInstallError("symlink failed"),
                 ),
                 patch("os.rename", side_effect=failing_restore_rename),
@@ -1181,9 +1181,7 @@ class TestEngineInstallLifecycle:
                 install_prebuilt_engine(paths, tag="v1.0.0", force=True)
 
             # Previous release backup must still exist on disk and contain original binary
-            backups = [
-                p for p in paths.engine_releases_dir.iterdir() if p.name.startswith(".backup-")
-            ]
+            backups = [p for p in paths.engine_releases_dir.iterdir() if ".backup-" in p.name]
             assert len(backups) == 1
             assert str(backups[0]) in str(exc_info.value)
             assert "old\n" in (backups[0] / "bin" / "reims-ctl").read_text(encoding="utf-8")

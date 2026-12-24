@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
 import platform
-import secrets
 import shutil
 import tempfile
 from datetime import UTC, datetime
@@ -19,12 +17,12 @@ from simbox.core.archive import (
     safe_extract_tar_gz,
     verify_sha256,
 )
+from simbox.core.dirswap import dir_swap
 from simbox.core.fs import (
     atomic_update_symlink,
     atomic_write_json,
     ensure_free_disk_space,
     remove_path_force,
-    try_atomic_dir_exchange,
 )
 from simbox.core.net import (
     ALLOWED_API_HOSTS,
@@ -66,7 +64,6 @@ _build_url_opener = build_url_opener
 _read_bounded_stream = read_bounded_stream
 _atomic_update_symlink = atomic_update_symlink
 _remove_path_force = remove_path_force
-_try_atomic_dir_exchange = try_atomic_dir_exchange
 
 
 def _ensure_free_disk_space(target_dir: Path, min_bytes: int) -> None:
@@ -114,14 +111,6 @@ def _normalize_host_arch(machine: str | None = None) -> str:
     if raw in ("aarch64", "arm64"):
         return "aarch64"
     return raw
-
-
-def _path_identity(path: Path) -> tuple[int, int] | None:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
 
 
 def _unlink_source_manifest(paths: SimboxPaths) -> None:
@@ -418,12 +407,6 @@ def install_prebuilt_engine(
                 f"Failed to create download staging directory under {paths.downloads_dir}: {exc}",
                 hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
             ) from exc
-        staging_dir: Path | None = None
-        backup_dir: Path | None = None
-        failed_dir: Path | None = None
-        committed = False
-        exchange_attempted = False
-
         try:
             checksums_path = _download_to_file(
                 release.checksums_asset.download_url,
@@ -451,165 +434,28 @@ def install_prebuilt_engine(
             )
             verified_sha256 = verify_sha256(archive_path, expected_sha256)
 
-            staging_dir = Path(
-                tempfile.mkdtemp(prefix=f".stage-{release.version}-", dir=paths.engine_releases_dir)
-            )
-            safe_extract_tar_gz(archive_path, staging_dir)
-            normalized_root = _normalize_extracted_release(staging_dir)
+            with dir_swap(
+                paths.engine_releases_dir,
+                prefix=f".stage-{release.version}-",
+                error_cls=EngineInstallError,
+            ) as swap:
+                safe_extract_tar_gz(archive_path, swap.stage)
+                normalized_root = _normalize_extracted_release(swap.stage)
 
-            manifest_payload = {
-                "version": release.version,
-                "tag": release.tag,
-                "sha256": verified_sha256,
-                "installed_at": datetime.now(UTC).isoformat(),
-                "source": "prebuilt",
-                "archive_name": release.archive_asset.name,
-            }
-            atomic_write_json(normalized_root / "engine-manifest.json", manifest_payload)
-
-            target_link = Path("releases") / release.version
-            had_prev_current_link = paths.engine_current_link.is_symlink()
-            prev_current_target: Path | None = None
-            if had_prev_current_link:
-                try:
-                    prev_current_target = Path(os.readlink(paths.engine_current_link))
-                except OSError as exc:
-                    raise EngineInstallError(
-                        f"Failed to read current engine link {paths.engine_current_link}: {exc}"
-                    ) from exc
-
-            staged_identity = _path_identity(normalized_root)
-            had_existing = os.path.lexists(release_dir)
-            existing_identity = _path_identity(release_dir) if had_existing else None
-            exchanged = False
-            moved_to_backup = False
-
-            try:
-                if had_existing:
-                    if release_dir.is_dir() and not release_dir.is_symlink():
-                        exchange_attempted = True
-                        exchanged = _try_atomic_dir_exchange(normalized_root, release_dir)
-                    if exchanged:
-                        # normalized_root now holds the previous release_dir contents.
-                        backup_dir = normalized_root
-                    else:
-                        backup_dir = paths.engine_releases_dir / (
-                            f".backup-{release.version}-{secrets.token_hex(4)}"
-                        )
-                        os.rename(release_dir, backup_dir)
-                        moved_to_backup = True
-                if not exchanged:
-                    os.rename(normalized_root, release_dir)
-                _atomic_update_symlink(paths.engine_current_link, target_link)
-                committed = True
-            except BaseException:
-                if exchange_attempted and backup_dir is None and os.path.lexists(normalized_root):
-                    norm_id = _path_identity(normalized_root)
-                    if norm_id is None or (
-                        existing_identity is not None and norm_id == existing_identity
-                    ):
-                        backup_dir = normalized_root
-                        exchanged = True
-                if (
-                    backup_dir is not None
-                    and (exchanged or moved_to_backup or os.path.lexists(backup_dir))
-                    and os.path.lexists(backup_dir)
-                ):
-                    backup_matches = (
-                        existing_identity is None or _path_identity(backup_dir) == existing_identity
-                    )
-                    restored = False
-                    if (
-                        backup_matches
-                        and exchanged
-                        and os.path.lexists(release_dir)
-                        and release_dir.is_dir()
-                        and not release_dir.is_symlink()
-                        and _path_identity(release_dir) == staged_identity
-                    ):
-                        restored = _try_atomic_dir_exchange(backup_dir, release_dir)
-                    if not restored and backup_matches:
-                        if (
-                            os.path.lexists(release_dir)
-                            and _path_identity(release_dir) == staged_identity
-                        ):
-                            failed_dir = paths.engine_releases_dir / (
-                                f".failed-{release.version}-{secrets.token_hex(4)}"
-                            )
-                            try:
-                                os.rename(release_dir, failed_dir)
-                            except OSError:
-                                failed_dir = None
-                                with contextlib.suppress(OSError):
-                                    _remove_path_force(release_dir)
-                        if not os.path.lexists(release_dir):
-                            try:
-                                os.rename(backup_dir, release_dir)
-                            except OSError as exc:
-                                preserved_backup = backup_dir
-                                backup_dir = None
-                                if exchanged:
-                                    # Previous release resides under staging_dir; keep it intact.
-                                    staging_dir = None
-                                raise EngineInstallError(
-                                    "Failed to restore previous engine release; "
-                                    f"it remains preserved at {preserved_backup}: {exc}"
-                                ) from exc
-                            backup_dir = None
-                        else:
-                            # Another directory now occupies release_dir; preserve backup.
-                            if exchanged:
-                                staging_dir = None
-                            backup_dir = None
-                    elif restored:
-                        failed_dir = backup_dir
-                        backup_dir = None
-                    else:
-                        if exchanged:
-                            staging_dir = None
-                        backup_dir = None
-                elif (
-                    not had_existing
-                    and os.path.lexists(release_dir)
-                    and _path_identity(release_dir) == staged_identity
-                ):
-                    failed_dir = paths.engine_releases_dir / (
-                        f".failed-{release.version}-{secrets.token_hex(4)}"
-                    )
-                    try:
-                        os.rename(release_dir, failed_dir)
-                    except OSError:
-                        failed_dir = None
-                        with contextlib.suppress(OSError):
-                            _remove_path_force(release_dir)
-
-                if prev_current_target is not None:
-                    current_target: str | None = None
-                    if paths.engine_current_link.is_symlink():
-                        with contextlib.suppress(OSError):
-                            current_target = os.readlink(paths.engine_current_link)
-                    if current_target != str(prev_current_target):
-                        with contextlib.suppress(OSError):
-                            _atomic_update_symlink(paths.engine_current_link, prev_current_target)
-                elif not had_prev_current_link and paths.engine_current_link.is_symlink():
-                    with contextlib.suppress(OSError):
-                        if os.readlink(paths.engine_current_link) == str(target_link):
-                            paths.engine_current_link.unlink(missing_ok=True)
-                raise
+                manifest_payload = {
+                    "version": release.version,
+                    "tag": release.tag,
+                    "sha256": verified_sha256,
+                    "installed_at": datetime.now(UTC).isoformat(),
+                    "source": "prebuilt",
+                    "archive_name": release.archive_asset.name,
+                }
+                atomic_write_json(normalized_root / "engine-manifest.json", manifest_payload)
+                swap.activate(normalized_root, release_dir)
+                swap.point(paths.engine_current_link, Path("releases") / release.version)
 
             _unlink_source_manifest(paths)
         finally:
             _remove_path_force(download_tmp_dir)
-            if committed and backup_dir is not None:
-                _remove_path_force(backup_dir)
-            if failed_dir is not None:
-                _remove_path_force(failed_dir)
-            if staging_dir is not None:
-                if committed or not exchange_attempted or not os.path.lexists(normalized_root):
-                    _remove_path_force(staging_dir)
-                else:
-                    norm_id = _path_identity(normalized_root)
-                    if staged_identity is not None and norm_id == staged_identity:
-                        _remove_path_force(staging_dir)
 
         return get_engine_status(paths)
