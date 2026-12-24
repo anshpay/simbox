@@ -2921,7 +2921,6 @@ def _execute_apply_boot_step(
     run.check_not_rebound(act, dev.name, resolved_id, compare_id=ensure_udid is not None)
     run.check_not_aliased(act, dev.name, resolved_id)
 
-    ensure_already_running = _is_ensure_already_running(ensure_res)
     ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
     prior_recs = _prior_records_for_name(run.prior, dev.name)
     prior_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, resolved_id)
@@ -2938,6 +2937,8 @@ def _execute_apply_boot_step(
     )
 
     provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
+    ensure_already_running = _is_ensure_already_running(ensure_res)
+    created_by_ensure = ensure_res.data.get("created") is True
     _init_driver_last_boot_transition(driver, resolved_id)
 
     boot_res: DriverActionResult | None = None
@@ -2972,7 +2973,7 @@ def _execute_apply_boot_step(
                 resolved_id=resolved_id,
                 resolved_is_verified_uuid=resolved_is_verified_uuid,
                 clear_if_unknown=reported and not isinstance(driver, RemoteMeshDriver),
-                created_by_ensure=ensure_res.data.get("created") is True,
+                created_by_ensure=created_by_ensure,
                 boot_exc=exc,
             )
             if not reported:
