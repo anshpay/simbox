@@ -90,6 +90,7 @@ MAX_RETIRED_SESSIONS_PER_NODE = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _PAIR_ATTEMPT_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)
 _TERMINAL_OP_STATES: frozenset[str] = frozenset({"completed", "failed", "uncertain"})
+_STEP_KINDS: frozenset[str] = frozenset(kind.value for kind in StepKind)
 _ALL_OP_STATES: frozenset[str] = frozenset({"queued", "dispatched", *_TERMINAL_OP_STATES})
 
 
@@ -172,30 +173,14 @@ class _OpRecord:
         return self.state in _TERMINAL_OP_STATES
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "op_id": self.op_id,
-            "node_id": self.node_id,
-            "enrollment_id": self.enrollment_id,
-            "op": self.op,
-            "request_digest": self.request_digest,
-            "request": self.request_dict,
-            "state": self.state,
-            "created_seq": self.created_seq,
-            "job_id": self.job_id,
-            "session_id": self.session_id,
-            "lease_generation": self.lease_generation,
-            "result_ok": self.result_ok,
-            "outcome": self.outcome,
-            "detail": self.detail,
-            "data": sanitize_json_data(self.data),
-            "error": self.error,
-            "error_type": self.error_type,
-            "frame_stored": self.frame_stored,
-            "frame_seq": self.frame_seq,
-            "timings_ms": dict(self.timings_ms),
-        }
-        if self.uploaded_artifact_id is not None:
-            payload["uploaded_artifact_id"] = self.uploaded_artifact_id
+        payload = dict(vars(self))
+        for name in ("accepted_mono", "queue_deadline_mono", "dispatched_mono"):
+            del payload[name]
+        if self.uploaded_artifact_id is None:
+            del payload["uploaded_artifact_id"]
+        payload["request"] = payload.pop("request_dict")
+        payload["data"] = sanitize_json_data(self.data)
+        payload["timings_ms"] = dict(self.timings_ms)
         return payload
 
 
@@ -215,40 +200,11 @@ class _OpTombstone:
     job_id: str | None
     timings_ms: dict[str, float | None]
     created_seq: int
-    artifact_id: str | None = None
-    artifact_kind: str | None = None
-    exit_code: int | None = None
-    source_rev: str | None = None
-    step_kind: str | None = None
+    build_facts: dict[str, Any] = field(default_factory=dict)
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "op_id": self.op_id,
-            "node_id": self.node_id,
-            "enrollment_id": self.enrollment_id,
-            "op": self.op,
-            "request_digest": self.request_digest,
-            "outcome": self.outcome,
-            "result_ok": self.result_ok,
-            "detail": self.detail,
-            "error": self.error,
-            "error_type": self.error_type,
-            "lease_generation": self.lease_generation,
-            "job_id": self.job_id,
-            "timings_ms": dict(self.timings_ms),
-            "created_seq": self.created_seq,
-        }
-        if self.artifact_id is not None:
-            payload["artifact_id"] = self.artifact_id
-        if self.artifact_kind is not None:
-            payload["artifact_kind"] = self.artifact_kind
-        if self.exit_code is not None:
-            payload["exit_code"] = self.exit_code
-        if self.source_rev is not None:
-            payload["source_rev"] = self.source_rev
-        if self.step_kind is not None:
-            payload["step_kind"] = self.step_kind
-        return payload
+        payload = dict(vars(self))
+        return payload | payload.pop("build_facts")
 
 
 @dataclass(frozen=True)
@@ -264,35 +220,11 @@ class _SessionReceipt:
     session_id: str
     lease_generation: int
     outcome: str
-    artifact_id: str | None = None
-    artifact_kind: str | None = None
-    exit_code: int | None = None
-    source_rev: str | None = None
-    step_kind: str | None = None
+    build_facts: dict[str, Any] = field(default_factory=dict)
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "node_id": self.node_id,
-            "op_id": self.op_id,
-            "job_id": self.job_id,
-            "op": self.op,
-            "request_digest": self.request_digest,
-            "enrollment_id": self.enrollment_id,
-            "session_id": self.session_id,
-            "lease_generation": self.lease_generation,
-            "outcome": self.outcome,
-        }
-        if self.artifact_id is not None:
-            payload["artifact_id"] = self.artifact_id
-        if self.artifact_kind is not None:
-            payload["artifact_kind"] = self.artifact_kind
-        if self.exit_code is not None:
-            payload["exit_code"] = self.exit_code
-        if self.source_rev is not None:
-            payload["source_rev"] = self.source_rev
-        if self.step_kind is not None:
-            payload["step_kind"] = self.step_kind
-        return payload
+        payload = dict(vars(self))
+        return payload | payload.pop("build_facts")
 
 
 def _strip_local_labels(labels: Sequence[object]) -> tuple[str, ...]:
@@ -426,74 +358,106 @@ def _parse_persisted_node(
     )
 
 
+def _saved_value(
+    entry: Mapping[str, Any],
+    name: str,
+    kind: type,
+    where: str,
+    default: object = None,
+    *,
+    optional: bool = False,
+) -> Any:
+    """Return one saved field of the expected JSON type; booleans never count as numbers."""
+    value = entry.get(name, default)
+    if optional and value is None:
+        return None
+    if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+        raise FabricError(f"Invalid {name} in {where}")
+    return value
+
+
+def _saved_optional(entry: Mapping[str, Any], name: str, validate: Callable[[object], Any]) -> Any:
+    raw = entry.get(name)
+    return None if raw is None else validate(raw)
+
+
+def _saved_sequence(entry: Mapping[str, Any], name: str, where: str, default: object = None) -> int:
+    value: int = _saved_value(entry, name, int, where, default)
+    if value < 0:
+        raise FabricError(f"Invalid {name} in {where}")
+    return value
+
+
+def _saved_op(entry: Mapping[str, Any], where: str) -> str:
+    op = entry.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise FabricError(f"Invalid op {op!r} in {where}")
+    return op
+
+
+_BUILD_FACTS = ("artifact_id", "artifact_kind", "exit_code", "source_rev", "step_kind")
+
+
+def _build_fact(entry: Mapping[str, Any], name: str, where: str) -> Any:
+    """Validate one optional fact about what an operation built or ran."""
+    if name == "artifact_id":
+        return _saved_optional(entry, name, validate_cas_artifact_id)
+    if name == "source_rev":
+        return _saved_optional(entry, name, validate_source_rev)
+    value = _saved_value(entry, name, int if name == "exit_code" else str, where, optional=True)
+    allowed = {"artifact_kind": VALID_ARTIFACT_KINDS, "step_kind": _STEP_KINDS}.get(name)
+    if value is not None and allowed is not None and value not in allowed:
+        raise FabricError(f"Invalid {name} in {where}")
+    return value
+
+
+def _build_facts(entry: Mapping[str, Any], where: str) -> dict[str, Any]:
+    facts = {name: _build_fact(entry, name, where) for name in _BUILD_FACTS}
+    return {name: value for name, value in facts.items() if value is not None}
+
+
+def _reported_build_facts(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the facts a worker reported correctly and leave out any malformed one."""
+    facts: dict[str, Any] = {}
+    for name in _BUILD_FACTS:
+        with contextlib.suppress(FabricError):
+            facts |= _build_facts({name: data.get(name)}, "worker result")
+    return facts
+
+
 def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
     op_id = validate_op_id(raw_op_id)
+    where, short = f"mesh op journal entry {op_id!r}", f"op {op_id!r}"
     if not isinstance(raw_entry, Mapping):
         raise FabricError(f"Corrupt mesh op journal entry for {op_id!r}")
     if raw_entry.get("op_id") != op_id:
-        raise FabricError(f"Mismatched op_id in mesh op journal entry {op_id!r}")
+        raise FabricError(f"Mismatched op_id in {where}")
     node_id = validate_fabric_slug(raw_entry.get("node_id"), "node_id")
     enrollment_id = validate_enrollment_id(raw_entry.get("enrollment_id"))
-    op = raw_entry.get("op")
-    if not isinstance(op, str) or op not in VALID_MESH_OPS:
-        raise FabricError(f"Invalid op {op!r} in mesh op journal entry {op_id!r}")
+    op = _saved_op(raw_entry, where)
     request_digest = validate_request_digest(raw_entry.get("request_digest"))
     raw_req = raw_entry.get("request")
     if not isinstance(raw_req, Mapping):
-        raise FabricError(f"Missing request snapshot in mesh op journal entry {op_id!r}")
+        raise FabricError(f"Missing request snapshot in {where}")
     validated_req = validate_mesh_job_request(raw_req)
     if validated_req.request_digest != request_digest:
-        raise FabricError(f"Digest mismatch in mesh op journal entry {op_id!r}")
+        raise FabricError(f"Digest mismatch in {where}")
     state = raw_entry.get("state")
     if not isinstance(state, str) or state not in _ALL_OP_STATES:
-        raise FabricError(f"Invalid state {state!r} in mesh op journal entry {op_id!r}")
-    created_seq = raw_entry.get("created_seq")
-    if isinstance(created_seq, bool) or not isinstance(created_seq, int) or created_seq < 0:
-        raise FabricError(f"Invalid created_seq in mesh op journal entry {op_id!r}")
-    raw_job = raw_entry.get("job_id")
-    job_id = validate_job_id(raw_job) if raw_job is not None else None
-    raw_sess = raw_entry.get("session_id")
-    session_id = validate_session_id(raw_sess) if raw_sess is not None else None
-    raw_gen = raw_entry.get("lease_generation")
-    lease_gen = validate_lease_generation(raw_gen) if raw_gen is not None else None
-    raw_ok = raw_entry.get("result_ok")
-    if raw_ok is not None and not isinstance(raw_ok, bool):
-        raise FabricError(f"Invalid result_ok in mesh op journal entry {op_id!r}")
-    raw_outcome = raw_entry.get("outcome")
-    outcome = validate_mesh_outcome(raw_outcome) if raw_outcome is not None else None
+        raise FabricError(f"Invalid state {state!r} in {where}")
+    created_seq = _saved_sequence(raw_entry, "created_seq", where)
+    job_id = _saved_optional(raw_entry, "job_id", validate_job_id)
+    session_id = _saved_optional(raw_entry, "session_id", validate_session_id)
+    lease_gen = _saved_optional(raw_entry, "lease_generation", validate_lease_generation)
+    result_ok = _saved_value(raw_entry, "result_ok", bool, where, optional=True)
+    outcome = _saved_optional(raw_entry, "outcome", validate_mesh_outcome)
     if state in _TERMINAL_OP_STATES:
         if outcome != state:
-            raise FabricError(f"Inconsistent terminal state/outcome in op {op_id!r}")
-        if raw_ok is None or (raw_ok is True and outcome != "completed"):
-            raise FabricError(f"Inconsistent result_ok/outcome in op {op_id!r}")
-        if raw_ok is False and outcome == "completed":
-            raise FabricError(f"Inconsistent result_ok/outcome in op {op_id!r}")
-    elif state == "dispatched" and (job_id is None or lease_gen is None or session_id is None):
-        raise FabricError(f"Dispatched op {op_id!r} missing job_id/session_id/lease_generation")
-
-    detail = raw_entry.get("detail", "")
-    if not isinstance(detail, str):
-        raise FabricError(f"Invalid detail in op {op_id!r}")
-    raw_data = raw_entry.get("data", {})
-    if not isinstance(raw_data, Mapping):
-        raise FabricError(f"Invalid data in op {op_id!r}")
-    raw_err = raw_entry.get("error")
-    if raw_err is not None and not isinstance(raw_err, str):
-        raise FabricError(f"Invalid error in op {op_id!r}")
-    raw_err_type = raw_entry.get("error_type")
-    if raw_err_type is not None and not isinstance(raw_err_type, str):
-        raise FabricError(f"Invalid error_type in op {op_id!r}")
-    frame_stored = raw_entry.get("frame_stored", False)
-    if not isinstance(frame_stored, bool):
-        raise FabricError(f"Invalid frame_stored in op {op_id!r}")
-    frame_seq = raw_entry.get("frame_seq", 0)
-    if isinstance(frame_seq, bool) or not isinstance(frame_seq, int) or frame_seq < 0:
-        raise FabricError(f"Invalid frame_seq in op {op_id!r}")
-    raw_uploaded = raw_entry.get("uploaded_artifact_id")
-    uploaded_artifact_id = (
-        validate_cas_artifact_id(raw_uploaded) if raw_uploaded is not None else None
-    )
-    timings = validate_mesh_timings(raw_entry.get("timings_ms", {}))
+            raise FabricError(f"Inconsistent terminal state/outcome in {short}")
+        if result_ok is not (outcome == "completed"):
+            raise FabricError(f"Inconsistent result_ok/outcome in {short}")
+    elif state == "dispatched" and None in (job_id, lease_gen, session_id):
+        raise FabricError(f"Dispatched {short} missing job_id/session_id/lease_generation")
     return _OpRecord(
         op_id=op_id,
         node_id=node_id,
@@ -506,128 +470,64 @@ def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
         job_id=job_id,
         session_id=session_id,
         lease_generation=lease_gen,
-        result_ok=raw_ok,
+        result_ok=result_ok,
         outcome=outcome,
-        detail=detail,
-        data=sanitize_json_data(dict(raw_data)),
-        error=raw_err,
-        error_type=raw_err_type,
-        frame_stored=frame_stored,
-        frame_seq=frame_seq,
-        uploaded_artifact_id=uploaded_artifact_id,
-        timings_ms=timings,
+        detail=_saved_value(raw_entry, "detail", str, short, ""),
+        data=sanitize_json_data(dict(_saved_value(raw_entry, "data", Mapping, short, {}))),
+        error=_saved_value(raw_entry, "error", str, short, optional=True),
+        error_type=_saved_value(raw_entry, "error_type", str, short, optional=True),
+        frame_stored=_saved_value(raw_entry, "frame_stored", bool, short, False),
+        frame_seq=_saved_sequence(raw_entry, "frame_seq", short, 0),
+        uploaded_artifact_id=_saved_optional(
+            raw_entry, "uploaded_artifact_id", validate_cas_artifact_id
+        ),
+        timings_ms=validate_mesh_timings(raw_entry.get("timings_ms", {})),
     )
 
 
 def _parse_persisted_tombstone(raw_op_id: object, raw_entry: object) -> _OpTombstone:
     op_id = validate_op_id(raw_op_id)
+    where = f"tombstone {op_id!r}"
     if not isinstance(raw_entry, Mapping):
-        raise FabricError(f"Corrupt mesh op tombstone {op_id!r}")
+        raise FabricError(f"Corrupt mesh op {where}")
     if raw_entry.get("op_id") != op_id:
-        raise FabricError(f"Mismatched op_id in tombstone {op_id!r}")
+        raise FabricError(f"Mismatched op_id in {where}")
     node_id = validate_fabric_slug(raw_entry.get("node_id"), "node_id")
     enrollment_id = validate_enrollment_id(raw_entry.get("enrollment_id"))
-    op = raw_entry.get("op")
-    if not isinstance(op, str) or op not in VALID_MESH_OPS:
-        raise FabricError(f"Invalid op {op!r} in tombstone {op_id!r}")
-    digest = validate_request_digest(raw_entry.get("request_digest"))
+    op = _saved_op(raw_entry, where)
+    request_digest = validate_request_digest(raw_entry.get("request_digest"))
     outcome = validate_mesh_outcome(raw_entry.get("outcome"))
-    result_ok = raw_entry.get("result_ok")
-    if not isinstance(result_ok, bool):
-        raise FabricError(f"Invalid result_ok in tombstone {op_id!r}")
-    if (result_ok and outcome != "completed") or (not result_ok and outcome == "completed"):
-        raise FabricError(f"Inconsistent result_ok/outcome in tombstone {op_id!r}")
-    detail = raw_entry.get("detail", "")
-    if not isinstance(detail, str):
-        raise FabricError(f"Invalid detail in tombstone {op_id!r}")
-    raw_err = raw_entry.get("error")
-    raw_err_type = raw_entry.get("error_type")
-    if raw_err is not None and not isinstance(raw_err, str):
-        raise FabricError(f"Invalid error in tombstone {op_id!r}")
-    if raw_err_type is not None and not isinstance(raw_err_type, str):
-        raise FabricError(f"Invalid error_type in tombstone {op_id!r}")
-    raw_gen = raw_entry.get("lease_generation")
-    lease_gen = validate_lease_generation(raw_gen) if raw_gen is not None else None
-    raw_job = raw_entry.get("job_id")
-    job_id = validate_job_id(raw_job) if raw_job is not None else None
-    timings = validate_mesh_timings(raw_entry.get("timings_ms", {}))
-    created_seq = raw_entry.get("created_seq")
-    if isinstance(created_seq, bool) or not isinstance(created_seq, int) or created_seq < 0:
-        raise FabricError(f"Invalid created_seq in tombstone {op_id!r}")
-    raw_aid = raw_entry.get("artifact_id")
-    artifact_id = validate_cas_artifact_id(raw_aid) if raw_aid is not None else None
-    raw_kind = raw_entry.get("artifact_kind")
-    if raw_kind is not None and (
-        not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS
-    ):
-        raise FabricError(f"Invalid artifact_kind in tombstone {op_id!r}")
-    raw_exit = raw_entry.get("exit_code")
-    if raw_exit is not None and (isinstance(raw_exit, bool) or not isinstance(raw_exit, int)):
-        raise FabricError(f"Invalid exit_code in tombstone {op_id!r}")
-    raw_rev = raw_entry.get("source_rev")
-    source_rev = validate_source_rev(raw_rev) if raw_rev is not None else None
-    raw_step = raw_entry.get("step_kind")
-    step_kind: str | None = None
-    if raw_step is not None:
-        if not isinstance(raw_step, str):
-            raise FabricError(f"Invalid step_kind in tombstone {op_id!r}")
-        try:
-            step_kind = StepKind(raw_step).value
-        except ValueError as exc:
-            raise FabricError(f"Invalid step_kind in tombstone {op_id!r}") from exc
+    result_ok = _saved_value(raw_entry, "result_ok", bool, where)
+    if result_ok is not (outcome == "completed"):
+        raise FabricError(f"Inconsistent result_ok/outcome in {where}")
     return _OpTombstone(
         op_id=op_id,
         node_id=node_id,
         enrollment_id=enrollment_id,
         op=op,
-        request_digest=digest,
+        request_digest=request_digest,
         outcome=outcome,
         result_ok=result_ok,
-        detail=detail,
-        error=raw_err,
-        error_type=raw_err_type,
-        lease_generation=lease_gen,
-        job_id=job_id,
-        timings_ms=timings,
-        created_seq=created_seq,
-        artifact_id=artifact_id,
-        artifact_kind=raw_kind,
-        exit_code=raw_exit,
-        source_rev=source_rev,
-        step_kind=step_kind,
+        detail=_saved_value(raw_entry, "detail", str, where, ""),
+        error=_saved_value(raw_entry, "error", str, where, optional=True),
+        error_type=_saved_value(raw_entry, "error_type", str, where, optional=True),
+        lease_generation=_saved_optional(raw_entry, "lease_generation", validate_lease_generation),
+        job_id=_saved_optional(raw_entry, "job_id", validate_job_id),
+        timings_ms=validate_mesh_timings(raw_entry.get("timings_ms", {})),
+        created_seq=_saved_sequence(raw_entry, "created_seq", where),
+        build_facts=_build_facts(raw_entry, where),
     )
 
 
 def _parse_persisted_receipt(raw_node_id: object, raw_entry: object) -> _SessionReceipt:
     node_id = validate_fabric_slug(raw_node_id, "node_id")
+    where = f"mesh session receipt {node_id!r}"
     if not isinstance(raw_entry, Mapping):
         raise FabricError(f"Corrupt mesh session receipt for node {node_id!r}")
     if raw_entry.get("node_id") != node_id:
-        raise FabricError(f"Mismatched node_id in mesh session receipt {node_id!r}")
-    op = raw_entry.get("op")
-    if not isinstance(op, str) or op not in VALID_MESH_OPS:
-        raise FabricError(f"Invalid op {op!r} in mesh session receipt {node_id!r}")
-    raw_aid = raw_entry.get("artifact_id")
-    artifact_id = validate_cas_artifact_id(raw_aid) if raw_aid is not None else None
-    raw_kind = raw_entry.get("artifact_kind")
-    if raw_kind is not None and (
-        not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS
-    ):
-        raise FabricError(f"Invalid artifact_kind in mesh session receipt {node_id!r}")
-    raw_exit = raw_entry.get("exit_code")
-    if raw_exit is not None and (isinstance(raw_exit, bool) or not isinstance(raw_exit, int)):
-        raise FabricError(f"Invalid exit_code in mesh session receipt {node_id!r}")
-    raw_rev = raw_entry.get("source_rev")
-    source_rev = validate_source_rev(raw_rev) if raw_rev is not None else None
-    raw_step = raw_entry.get("step_kind")
-    step_kind: str | None = None
-    if raw_step is not None:
-        if not isinstance(raw_step, str):
-            raise FabricError(f"Invalid step_kind in mesh session receipt {node_id!r}")
-        try:
-            step_kind = StepKind(raw_step).value
-        except ValueError as exc:
-            raise FabricError(f"Invalid step_kind in mesh session receipt {node_id!r}") from exc
+        raise FabricError(f"Mismatched node_id in {where}")
+    op = _saved_op(raw_entry, where)
+    build_facts = _build_facts(raw_entry, where)
     return _SessionReceipt(
         node_id=node_id,
         op_id=validate_op_id(raw_entry.get("op_id")),
@@ -638,11 +538,7 @@ def _parse_persisted_receipt(raw_node_id: object, raw_entry: object) -> _Session
         session_id=validate_session_id(raw_entry.get("session_id")),
         lease_generation=validate_lease_generation(raw_entry.get("lease_generation")),
         outcome=validate_mesh_outcome(raw_entry.get("outcome")),
-        artifact_id=artifact_id,
-        artifact_kind=raw_kind,
-        exit_code=raw_exit,
-        source_rev=source_rev,
-        step_kind=step_kind,
+        build_facts=build_facts,
     )
 
 
@@ -751,34 +647,46 @@ class MeshBroker:
         self._lock_fd = None
         unlock_and_close(fd)
 
-    def _load_nodes(self) -> tuple[dict[str, _EnrolledNode], int]:
+    def _load_state(
+        self, path: Path, *, label: str, version_label: str, max_bytes: int, version: int
+    ) -> Mapping[str, Any] | None:
+        """Read one bounded, versioned state file; ``None`` when it was never written."""
         self._verify_mesh_dir(create=False)
         try:
-            raw_bytes = read_bounded_regular_bytes(self.registry_path, MAX_REGISTRY_BYTES)
+            raw_bytes = read_bounded_regular_bytes(path, max_bytes)
         except FileNotFoundError:
-            return {}, 1
+            return None
         except OSError as exc:
             raise FabricError(
-                f"Failed to read mesh node registry {self.registry_path}: {exc}",
-                hint="Ensure nodes.json is a readable regular file (not a symlink or directory).",
+                f"Failed to read {label} {path}: {exc}",
+                hint=f"Ensure {path.name} is a readable regular file (not a symlink or directory).",
             ) from exc
-
         try:
             parsed = strict_json_loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise FabricError(
-                f"Corrupt mesh node registry {self.registry_path}: {exc}",
-                hint="Repair or remove the corrupted nodes.json file before restarting.",
+                f"Corrupt {label} {path}: {exc}",
+                hint=f"Repair or remove the corrupted {path.name} file before restarting.",
             ) from exc
-
         if not isinstance(parsed, Mapping):
-            raise FabricError(f"Corrupt mesh node registry {self.registry_path}: expected object")
-        version = parsed.get("schema_version")
-        if isinstance(version, bool) or version != MESH_REGISTRY_SCHEMA_VERSION:
+            raise FabricError(f"Corrupt {label} {path}: expected object")
+        found = parsed.get("schema_version")
+        if isinstance(found, bool) or found != version:
             raise FabricError(
-                f"Unsupported mesh registry schema_version {version!r} "
-                f"(expected {MESH_REGISTRY_SCHEMA_VERSION})"
+                f"Unsupported {version_label} schema_version {found!r} (expected {version})"
             )
+        return parsed
+
+    def _load_nodes(self) -> tuple[dict[str, _EnrolledNode], int]:
+        parsed = self._load_state(
+            self.registry_path,
+            label="mesh node registry",
+            version_label="mesh registry",
+            max_bytes=MAX_REGISTRY_BYTES,
+            version=MESH_REGISTRY_SCHEMA_VERSION,
+        )
+        if parsed is None:
+            return {}, 1
         next_gen = validate_lease_generation(
             parsed.get("next_lease_generation"), field_name="next_lease_generation"
         )
@@ -809,33 +717,15 @@ class MeshBroker:
     def _load_ops(
         self,
     ) -> tuple[dict[str, _OpRecord], dict[str, _OpTombstone], dict[str, _SessionReceipt], int, int]:
-        self._verify_mesh_dir(create=False)
-        try:
-            raw_bytes = read_bounded_regular_bytes(self.ops_path, MAX_OPS_JOURNAL_BYTES)
-        except FileNotFoundError:
+        parsed = self._load_state(
+            self.ops_path,
+            label="mesh op journal",
+            version_label="mesh op journal",
+            max_bytes=MAX_OPS_JOURNAL_BYTES,
+            version=MESH_OPS_SCHEMA_VERSION,
+        )
+        if parsed is None:
             return {}, {}, {}, 0, 0
-        except OSError as exc:
-            raise FabricError(
-                f"Failed to read mesh op journal {self.ops_path}: {exc}",
-                hint="Ensure ops.json is a readable regular file (not a symlink or directory).",
-            ) from exc
-
-        try:
-            parsed = strict_json_loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise FabricError(
-                f"Corrupt mesh op journal {self.ops_path}: {exc}",
-                hint="Repair or remove the corrupted ops.json file before restarting.",
-            ) from exc
-
-        if not isinstance(parsed, Mapping):
-            raise FabricError(f"Corrupt mesh op journal {self.ops_path}: expected object")
-        version = parsed.get("schema_version")
-        if isinstance(version, bool) or version != MESH_OPS_SCHEMA_VERSION:
-            raise FabricError(
-                f"Unsupported mesh op journal schema_version {version!r} "
-                f"(expected {MESH_OPS_SCHEMA_VERSION})"
-            )
         raw_ops = parsed.get("ops")
         raw_tombs = parsed.get("tombstones", {})
         raw_receipts = parsed.get("session_receipts", {})
@@ -920,8 +810,7 @@ class MeshBroker:
         self._nodes_dir_fsync_needed = False
         self._pending_revocations.clear()
 
-    def _sync_nodes_dir_unlocked(self) -> None:
-        """Retry directory fsync after an earlier post-replace nodes.json fsync failure."""
+    def _sync_mesh_dir_unlocked(self) -> None:
         self._ensure_broker_lock_unlocked()
         try:
             _fsync_dir_strict(self.mesh_dir)
@@ -932,6 +821,10 @@ class MeshBroker:
                 http_status=507,
                 hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
             ) from exc
+
+    def _sync_nodes_dir_unlocked(self) -> None:
+        """Retry directory fsync after an earlier post-replace nodes.json fsync failure."""
+        self._sync_mesh_dir_unlocked()
         self._nodes_dir_fsync_needed = False
         self._pending_revocations.clear()
 
@@ -953,38 +846,8 @@ class MeshBroker:
             },
         }
 
-    @staticmethod
-    def _extract_receipt_fields(
-        data: Mapping[str, Any],
-    ) -> tuple[str | None, str | None, int | None, str | None, str | None]:
-        aid: str | None = None
-        raw_aid = data.get("artifact_id")
-        if isinstance(raw_aid, str):
-            with contextlib.suppress(FabricError):
-                aid = validate_cas_artifact_id(raw_aid)
-        raw_kind = data.get("artifact_kind")
-        art_kind = (
-            raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_ARTIFACT_KINDS else None
-        )
-        raw_exit = data.get("exit_code")
-        exit_code = (
-            raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
-        )
-        source_rev: str | None = None
-        raw_rev = data.get("source_rev")
-        if isinstance(raw_rev, str):
-            with contextlib.suppress(FabricError):
-                source_rev = validate_source_rev(raw_rev)
-        step_kind: str | None = None
-        raw_step = data.get("step_kind")
-        if isinstance(raw_step, str):
-            with contextlib.suppress(ValueError):
-                step_kind = StepKind(raw_step).value
-        return aid, art_kind, exit_code, source_rev, step_kind
-
     def _to_tombstone(self, rec: _OpRecord) -> _OpTombstone:
         outcome = rec.outcome or ("completed" if rec.result_ok else "failed")
-        aid, art_kind, exit_code, source_rev, step_kind = self._extract_receipt_fields(rec.data)
         return _OpTombstone(
             op_id=rec.op_id,
             node_id=rec.node_id,
@@ -1000,11 +863,7 @@ class MeshBroker:
             job_id=rec.job_id,
             timings_ms=dict(rec.timings_ms),
             created_seq=rec.created_seq,
-            artifact_id=aid,
-            artifact_kind=art_kind,
-            exit_code=exit_code,
-            source_rev=source_rev,
-            step_kind=step_kind,
+            build_facts=_reported_build_facts(rec.data),
         )
 
     def _frame_path(self, op_id: str) -> Path:
@@ -1149,16 +1008,7 @@ class MeshBroker:
 
     def _sync_ops_dir_unlocked(self) -> None:
         """Retry directory fsync after an earlier post-replace ops.json fsync failure."""
-        self._ensure_broker_lock_unlocked()
-        try:
-            _fsync_dir_strict(self.mesh_dir)
-        except OSError as exc:
-            raise MeshOperationError(
-                f"Failed to fsync mesh state directory {self.mesh_dir}: {exc}",
-                code="journal_unavailable",
-                http_status=507,
-                hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
-            ) from exc
+        self._sync_mesh_dir_unlocked()
         self._ops_dir_fsync_needed = False
         self._cleanup_frames_unlocked()
 
@@ -1372,23 +1222,12 @@ class MeshBroker:
                 lease_generation=tomb.lease_generation,
                 timings_ms=tomb.timings_ms or None,
             ).to_dict()
-        tomb_data: dict[str, Any] = {"evicted_from_active_journal": True}
-        if tomb.artifact_id is not None:
-            tomb_data["artifact_id"] = tomb.artifact_id
-        if tomb.artifact_kind is not None:
-            tomb_data["artifact_kind"] = tomb.artifact_kind
-        if tomb.exit_code is not None:
-            tomb_data["exit_code"] = tomb.exit_code
-        if tomb.source_rev is not None:
-            tomb_data["source_rev"] = tomb.source_rev
-        if tomb.step_kind is not None:
-            tomb_data["step_kind"] = tomb.step_kind
         return MeshJobResult(
             ok=tomb.result_ok,
             op=tomb.op,
             outcome=tomb.outcome,
             detail=tomb.detail,
-            data=tomb_data,
+            data={"evicted_from_active_journal": True, **tomb.build_facts},
             error=tomb.error,
             error_type=tomb.error_type,
             op_id=tomb.op_id,
@@ -1780,23 +1619,15 @@ class MeshBroker:
                         op_id=op_id,
                         lease_generation=matching_receipt.lease_generation,
                     ).to_dict()
-                receipt_data: dict[str, Any] = {"evicted_from_active_journal": True}
-                if matching_receipt.artifact_id is not None:
-                    receipt_data["artifact_id"] = matching_receipt.artifact_id
-                if matching_receipt.artifact_kind is not None:
-                    receipt_data["artifact_kind"] = matching_receipt.artifact_kind
-                if matching_receipt.exit_code is not None:
-                    receipt_data["exit_code"] = matching_receipt.exit_code
-                if matching_receipt.source_rev is not None:
-                    receipt_data["source_rev"] = matching_receipt.source_rev
-                if matching_receipt.step_kind is not None:
-                    receipt_data["step_kind"] = matching_receipt.step_kind
                 return MeshJobResult(
                     ok=matching_receipt.outcome == "completed",
                     op=matching_receipt.op,
                     outcome=matching_receipt.outcome,
                     detail=f"Recovered {matching_receipt.outcome} receipt for {op_id!r}",
-                    data=receipt_data,
+                    data={
+                        "evicted_from_active_journal": True,
+                        **matching_receipt.build_facts,
+                    },
                     error=(
                         None
                         if matching_receipt.outcome == "completed"
@@ -2454,9 +2285,6 @@ class MeshBroker:
                 rec.error = comp.result.error
                 rec.error_type = comp.result.error_type
                 rec.timings_ms = validated_timings
-                receipt_aid, receipt_kind, receipt_exit, receipt_rev, receipt_step = (
-                    self._extract_receipt_fields(rec.data)
-                )
                 self._session_receipts[node_id] = _SessionReceipt(
                     node_id=node_id,
                     op_id=rec.op_id,
@@ -2467,11 +2295,7 @@ class MeshBroker:
                     session_id=session_id,
                     lease_generation=lease_gen,
                     outcome=comp.result.outcome,
-                    artifact_id=receipt_aid,
-                    artifact_kind=receipt_kind,
-                    exit_code=receipt_exit,
-                    source_rev=receipt_rev,
-                    step_kind=receipt_step,
+                    build_facts=_reported_build_facts(rec.data),
                 )
         except _PostReplaceFsyncError:
             # The replaced journal might survive a crash. Keep both generations
