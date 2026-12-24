@@ -2641,6 +2641,7 @@ class _BootProvisionalTracker:
         self._route = route
         self._had_prior_route = dev.name in run.routes
         self.stop_pins: dict[str, Any] = {}
+        self.settled = False
         self._rollback_key: _DeviceRecordKey | None = None
         self._active_key: _DeviceRecordKey | None = None
 
@@ -2697,6 +2698,34 @@ class _BootProvisionalTracker:
         if self._route is not None:
             self._run.routes[self._dev.name] = self._route
 
+    def drop(self) -> None:
+        """Neither stop nor claim the device: this run did not start it."""
+        self.remove_rollback()
+        self.remove_active()
+
+    def keep(self, target_id: str, boot_res: DriverActionResult, *, verified_uuid: bool) -> None:
+        """Stop and claim a device whose boot started it without succeeding."""
+        self.set_rollback(target_id)
+        self.set_active(
+            target_id,
+            state="partial_boot" if _is_partial_boot_result(boot_res) else "degraded",
+            verified_uuid=verified_uuid,
+        )
+
+    def fail(self, error: str | None) -> bool:
+        """End the step with the tracking as it now stands."""
+        if error is not None:
+            self._run.errors.append(error)
+        self.settled = True
+        return False
+
+    def claimed(self, device_id: str) -> bool:
+        """Return whether another project or device already owns ``device_id``."""
+        return (
+            self._run.other_owner(self._act, device_id) is not None
+            or self._run.alias(self._act, self._dev.name, device_id) is not None
+        )
+
     def reconcile_boot_exception(
         self,
         *,
@@ -2707,123 +2736,68 @@ class _BootProvisionalTracker:
         created_by_ensure: bool = False,
         boot_exc: BaseException | None = None,
     ) -> None:
-        transition = resolve_boot_transition_record(
-            driver,
-            boot_res=None,
-            boot_exc=boot_exc,
-        )
-        embedded_exc_rec = (
-            getattr(boot_exc, "boot_transition", None) if boot_exc is not None else None
-        )
-        if isinstance(transition, Mapping) and transition.get("_op_id_conflict") is True:
-            self.remove_rollback()
-            self.remove_active()
-            return
-        if isinstance(embedded_exc_rec, Mapping):
-            raw_exc_op = getattr(boot_exc, "boot_op_id", None)
-            clean_exc_op = raw_exc_op if isinstance(raw_exc_op, str) and raw_exc_op else None
-            emb_op = embedded_exc_rec.get("op_id")
+        resolved = resolve_boot_transition_record(driver, boot_res=None, boot_exc=boot_exc)
+        transition: Mapping[str, Any] = resolved if isinstance(resolved, Mapping) else {}
+        embedded = getattr(boot_exc, "boot_transition", None)
+        if not isinstance(embedded, Mapping):
+            embedded = None
+        if transition.get("_op_id_conflict") is True:
+            return self.drop()
+        if embedded is not None:
+            exc_op = getattr(boot_exc, "boot_op_id", None)
             if (
-                clean_exc_op is not None
-                and emb_op is not None
-                and (not isinstance(emb_op, str) or emb_op != clean_exc_op)
+                isinstance(exc_op, str)
+                and exc_op
+                and embedded.get("op_id") is not None
+                and embedded["op_id"] != exc_op
             ):
-                self.remove_rollback()
-                self.remove_active()
-                return
-            if (
-                is_rollback_unauthorized(embedded_exc_rec)
-                or _is_prior_running(embedded_exc_rec)
-                or embedded_exc_rec.get("cleanup_succeeded") is True
-            ):
-                self.remove_rollback()
-                self.remove_active()
-                if embedded_exc_rec.get("cleanup_succeeded") is True:
-                    cleaned_target = _resolve_transition_device_target(
-                        transition if isinstance(transition, Mapping) else embedded_exc_rec,
+                return self.drop()
+            cleaned_up = embedded.get("cleanup_succeeded") is True
+            if cleaned_up or is_rollback_unauthorized(embedded) or _is_prior_running(embedded):
+                self.drop()
+                if cleaned_up:
+                    cleaned = _resolve_transition_device_target(
+                        transition or embedded,
                         resolved_id,
                         fallback_is_verified_uuid=resolved_is_verified_uuid,
-                        embedded_transition=embedded_exc_rec,
+                        embedded_transition=embedded,
                     )
-                    if cleaned_target is not None:
-                        self._run.prior.pop(
-                            _make_device_record_key(
-                                self._dev.name,
-                                self._act.node_id,
-                                self._act.backend.value,
-                                cleaned_target[0],
-                            ),
-                            None,
-                        )
-                return
-        if isinstance(transition, Mapping):
-            if transition.get("_op_id_conflict") is True:
-                self.remove_rollback()
-                self.remove_active()
-                return
-            if is_rollback_unauthorized(transition):
-                self.remove_rollback()
-                self.remove_active()
-                return
-            did_transition = transition.get("did_transition")
-            attempted = transition.get("attempted") is True
-            if did_transition is False:
-                if (created_by_ensure or transition.get("prior_state") == "absent") and attempted:
-                    # A newly created simulator has no external owner; retain provisional
-                    # rollback/degraded tracking on uncertain/timed-out/interrupted boot.
-                    did_transition = True
-                else:
-                    self.remove_rollback()
-                    self.remove_active()
-                    return
-            if did_transition is True:
-                resolved_target = _resolve_transition_device_target(
-                    transition,
-                    resolved_id,
-                    fallback_is_verified_uuid=resolved_is_verified_uuid,
-                    embedded_transition=(
-                        embedded_exc_rec if isinstance(embedded_exc_rec, Mapping) else None
-                    ),
-                )
-                if resolved_target is None:
-                    self.remove_rollback()
-                    self.remove_active()
-                    return
-                trans_id, trans_verified = resolved_target
-                if (
-                    self._act.backend is BackendKind.LINUX_X86SIM
-                    and resolved_is_verified_uuid
-                    and _normalize_physical_id(trans_id) != _normalize_physical_id(resolved_id)
-                ):
-                    self.remove_rollback()
-                    self.remove_active()
-                    return
-                if transition.get("cleanup_succeeded") is True:
-                    self.remove_rollback()
-                    self.remove_active()
-                    self._run.prior.pop(
-                        _make_device_record_key(
-                            self._dev.name,
-                            self._act.node_id,
-                            self._act.backend.value,
-                            trans_id,
-                        ),
-                        None,
-                    )
-                    return
-                trans_other_owner = self._run.other_owner(self._act, trans_id)
-                trans_alias = self._run.alias(self._act, self._dev.name, trans_id)
-                if trans_other_owner is None and trans_alias is None:
-                    self.stop_pins = _boot_stop_pins(self._act.backend, transition)
-                    self.set_rollback(trans_id)
-                    self.set_active(trans_id, state="degraded", verified_uuid=trans_verified)
-                else:
-                    self.remove_rollback()
-                    self.remove_active()
-                return
-        if clear_if_unknown:
-            self.remove_rollback()
-            self.remove_active()
+                    if cleaned is not None:
+                        self._run.prior.pop(self.key(cleaned[0]), None)
+                return None
+        if is_rollback_unauthorized(transition):
+            return self.drop()
+        did_transition = transition.get("did_transition")
+        if did_transition is False:
+            # A newly created simulator has no external owner; retain provisional
+            # rollback/degraded tracking on uncertain/timed-out/interrupted boot.
+            newly_created = created_by_ensure or transition.get("prior_state") == "absent"
+            if not newly_created or transition.get("attempted") is not True:
+                return self.drop()
+        elif did_transition is not True:
+            return self.drop() if clear_if_unknown else None
+        target = _resolve_transition_device_target(
+            transition,
+            resolved_id,
+            fallback_is_verified_uuid=resolved_is_verified_uuid,
+            embedded_transition=embedded,
+        )
+        if target is None or (
+            self._act.backend is BackendKind.LINUX_X86SIM
+            and resolved_is_verified_uuid
+            and _normalize_physical_id(target[0]) != _normalize_physical_id(resolved_id)
+        ):
+            return self.drop()
+        target_id, target_verified = target
+        if transition.get("cleanup_succeeded") is True:
+            self._run.prior.pop(self.key(target_id), None)
+            return self.drop()
+        if self.claimed(target_id):
+            return self.drop()
+        self.stop_pins = _boot_stop_pins(self._act.backend, transition)
+        self.set_rollback(target_id)
+        self.set_active(target_id, verified_uuid=target_verified)
+        return None
 
     def reconcile_post_boot_interrupt(
         self,
@@ -2833,83 +2807,75 @@ class _BootProvisionalTracker:
         resolved_is_verified_uuid: bool = False,
         driver: SimboxDriver | None = None,
         transition_rec: Mapping[str, Any] | None = None,
-        transition_resolved: bool = False,
         ensure_already_running: bool = False,
     ) -> None:
-        """Reconcile rollback and active ownership from ``boot_res`` on post-boot interrupt."""
-        boot_mismatch = _node_id_mismatch_error(
-            boot_res,
-            expected_node_id=self._act.node_id,
-            action="boot-device",
-            device=self._dev.name,
-        )
-        effective_transition = transition_rec
-        if not transition_resolved and driver is not None:
-            effective_transition = resolve_boot_transition_record(
-                driver, boot_res=boot_res, boot_exc=None
-            )
-        boot_udid: str | None = None
-        boot_self_id_conflict = False
+        """Reconcile an interrupted step, resolving its transition from any ``driver`` first."""
+        if driver is not None:
+            transition_rec = resolve_boot_transition_record(driver, boot_res=boot_res)
         try:
-            boot_udid = _extract_scoped_boot_udid(boot_res, effective_transition)
+            boot_udid = _extract_scoped_boot_udid(boot_res, transition_rec)
         except FabricError:
-            boot_self_id_conflict = True
-
-        if (
-            boot_mismatch is not None
-            or boot_self_id_conflict
-            or (
-                self._act.backend is BackendKind.LINUX_X86SIM
-                and resolved_is_verified_uuid
-                and boot_udid is not None
-                and _normalize_physical_id(boot_udid) != _normalize_physical_id(resolved_id)
-            )
+            return self.drop()
+        if (boot_res.node_id and boot_res.node_id != self._act.node_id) or (
+            self._act.backend is BackendKind.LINUX_X86SIM
+            and resolved_is_verified_uuid
+            and boot_udid is not None
+            and _normalize_physical_id(boot_udid) != _normalize_physical_id(resolved_id)
         ):
-            self.remove_rollback()
-            self.remove_active()
-            return
+            return self.drop()
 
         target_id = boot_udid if boot_udid is not None else resolved_id
-        target_verified = bool(
-            (boot_udid is not None or resolved_is_verified_uuid) and is_uuid_identifier(target_id)
-        )
-        target_key = _make_device_record_key(
-            self._dev.name, self._act.node_id, self._act.backend.value, target_id
-        )
-        prior_entry = self._run.prior.get(target_key)
-        prior_is_unconfirmed = (
-            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
-        )
-        self.stop_pins = _boot_stop_pins(self._act.backend, effective_transition, boot_res)
+        target_verified = (
+            boot_udid is not None or resolved_is_verified_uuid
+        ) and is_uuid_identifier(target_id)
+        self.stop_pins = _boot_stop_pins(self._act.backend, transition_rec, boot_res)
         if boot_res.data.get("outcome") == "uncertain":
             self.set_rollback(target_id, confirmed=False)
             self.set_active(target_id, verified_uuid=target_verified, ownership_unconfirmed=True)
-            return
-        if not _should_rollback_boot_result(
+            return None
+        prior = self._run.prior.get(self.key(target_id), {})
+        if self.claimed(target_id) or not _should_rollback_boot_result(
             boot_res,
-            transition_rec=effective_transition,
-            require_affirmative=prior_is_unconfirmed or ensure_already_running,
+            transition_rec=transition_rec,
+            require_affirmative=prior.get("ownership_unconfirmed") is True
+            or ensure_already_running,
         ):
-            self.remove_rollback()
-            self.remove_active()
-            self._run.active.pop(target_key, None)
-            if not self._had_prior_route:
-                self._run.routes.pop(self._dev.name, None)
-            return
+            return self.drop()
+        return self.keep(target_id, boot_res, verified_uuid=target_verified)
 
-        other_owner = self._run.other_owner(self._act, target_id)
-        alias_dev = self._run.alias(self._act, self._dev.name, target_id)
-        if other_owner is not None or alias_dev is not None:
-            self.remove_rollback()
-            self.remove_active()
-            self._run.active.pop(target_key, None)
-            if not self._had_prior_route:
-                self._run.routes.pop(self._dev.name, None)
-            return
 
-        self.set_rollback(target_id)
-        provisional_state = "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-        self.set_active(target_id, state=provisional_state, verified_uuid=target_verified)
+def _boot_ensured_device(
+    driver: SimboxDriver,
+    dev: DeviceSpec,
+    backend: BackendKind,
+    resolved_id: str,
+    *,
+    is_verified_uuid: bool,
+    device_path: str | None,
+) -> DriverActionResult:
+    """Boot by ID, pinning a simulator to the identity that ensure saw where the driver can."""
+    boot_fn = driver.boot_device
+    if backend is BackendKind.LINUX_X86SIM:
+        try:
+            params = dict(inspect.signature(boot_fn).parameters)
+        except (TypeError, ValueError):
+            params = {}
+        uuid_param = params.get("expected_uuid")
+        accepts_uuid_pin = any(p.kind is p.VAR_KEYWORD for p in params.values()) or (
+            uuid_param is not None
+            and uuid_param.kind in (uuid_param.KEYWORD_ONLY, uuid_param.POSITIONAL_OR_KEYWORD)
+        )
+        if (is_verified_uuid and accepts_uuid_pin) or device_path is not None:
+            return call_driver_boot_device(
+                driver,
+                dev.name,
+                preset=dev.preset,
+                dry_run=False,
+                expected_uuid=resolved_id if is_verified_uuid else None,
+                expected_device_path=device_path,
+                boot_fn=boot_fn,
+            )
+    return boot_fn(resolved_id, preset=dev.preset, dry_run=False)
 
 
 def _execute_apply_boot_step(
@@ -2924,40 +2890,24 @@ def _execute_apply_boot_step(
     try:
         ensure_res = driver.ensure_device(dev, dry_run=False)
     except (SimboxError, OSError) as exc:
-        err_msg = _sanitize_error_message(
-            f"ensure-device failed for {dev.name!r} on {act.node_id}: {exc}"
+        _record_failure(
+            run.results,
+            run.errors,
+            backend=act.backend,
+            node_id=act.node_id,
+            action="ensure-device",
+            device=dev.name,
+            message=f"ensure-device failed for {dev.name!r} on {act.node_id}: {exc}",
+            data=_failure_data(exc),
         )
-        run.results.append(
-            DriverActionResult(
-                ok=False,
-                backend=act.backend,
-                node_id=act.node_id,
-                action="ensure-device",
-                device=dev.name,
-                detail=err_msg,
-                data=_failure_data(exc),
-            )
-        )
-        run.errors.append(err_msg)
         return False
 
     run.results.append(ensure_res)
-    ensure_mismatch = _node_id_mismatch_error(
-        ensure_res,
-        expected_node_id=act.node_id,
-        action="ensure-device",
-        device=dev.name,
+    ensure_error = _result_error(
+        ensure_res, node_id=act.node_id, action="ensure-device", device=dev.name
     )
-    if ensure_mismatch is not None:
-        run.errors.append(ensure_mismatch)
-        return False
-    if not ensure_res.ok:
-        run.errors.append(
-            _sanitize_error_message(
-                f"ensure-device failed for {dev.name!r} on {act.node_id}: "
-                f"{ensure_res.detail or 'driver reported failure'}"
-            )
-        )
+    if ensure_error is not None:
+        run.errors.append(ensure_error)
         return False
 
     try:
@@ -2967,47 +2917,36 @@ def _execute_apply_boot_step(
         run.errors.append(_sanitize_error_message(str(exc)))
         return False
     resolved_id = ensure_udid if ensure_udid is not None else dev.name
-    resolved_is_verified_uuid = bool(ensure_udid is not None and is_uuid_identifier(resolved_id))
+    resolved_is_verified_uuid = ensure_udid is not None and is_uuid_identifier(resolved_id)
     run.check_unclaimed(act, dev.name, resolved_id)
     run.check_not_rebound(act, dev.name, resolved_id, compare_id=ensure_udid is not None)
     run.check_not_aliased(act, dev.name, resolved_id)
 
-    prior_recs = _prior_records_for_name(run.prior, dev.name)
-    prior_same_record = (
-        prior_recs[0]
-        if (
-            len(prior_recs) == 1
-            and prior_recs[0]["node_id"] == act.node_id
-            and prior_recs[0]["backend"] == act.backend.value
-            and _normalize_physical_id(str(prior_recs[0].get("device_id") or dev.name))
-            == _normalize_physical_id(resolved_id)
-        )
-        else None
-    )
+    provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
+    ensure_already_running = _is_ensure_already_running(ensure_res)
     ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
+    prior_recs = _prior_records_for_name(run.prior, dev.name)
+    prior_key = provisional.key(resolved_id)
+    prior_same_record = run.prior.get(prior_key) if len(prior_recs) == 1 else None
     if (
         prior_same_record is not None
         and ensure_observed_not_running
         and act.backend is not BackendKind.PHYSICAL_IOS
     ):
-        prior_key = _device_record_key(prior_same_record)
         run.prior[prior_key] = dict(prior_same_record, ownership_unconfirmed=True, state="degraded")
     can_write_provisional_active = not prior_recs or (
         prior_same_record is not None
         and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
     )
-    provisional = _BootProvisionalTracker(run, driver=driver, dev=dev, act=act, route=route)
 
     _init_driver_last_boot_transition(driver, resolved_id)
-    created_by_ensure = ensure_res.data.get("created") is True
 
     boot_res: DriverActionResult | None = None
     boot_transition_rec: Mapping[str, Any] | None = None
     boot_transition_resolved = False
-    post_boot_finalized = False
     try:
         try:
-            if not _is_ensure_already_running(ensure_res):
+            if not ensure_already_running:
                 # Prior non-running observations from ensure_device cannot alone authorize an
                 # automatic stop after a race; keep provisional tracking unconfirmed until the
                 # boot call itself confirms a lifecycle transition.
@@ -3015,297 +2954,143 @@ def _execute_apply_boot_step(
                 if can_write_provisional_active:
                     provisional.set_active(
                         resolved_id,
-                        state="degraded",
                         verified_uuid=resolved_is_verified_uuid,
                         ownership_unconfirmed=True,
                     )
-            if act.backend is BackendKind.LINUX_X86SIM:
-                captured_boot_fn = driver.boot_device
-                try:
-                    boot_sig = inspect.signature(captured_boot_fn)
-                except (TypeError, ValueError):
-                    boot_sig = None
-                boot_params = boot_sig.parameters if boot_sig is not None else {}
-                x86sim_forwarding = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in boot_params.values()
-                )
-                accepts_uuid_pin = x86sim_forwarding or (
-                    (uuid_p := boot_params.get("expected_uuid")) is not None
-                    and uuid_p.kind
-                    in (
-                        inspect.Parameter.KEYWORD_ONLY,
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    )
-                )
-                if (resolved_is_verified_uuid and accepts_uuid_pin) or (
-                    ensure_device_path is not None
-                ):
-                    boot_res = call_driver_boot_device(
-                        driver,
-                        dev.name,
-                        preset=dev.preset,
-                        dry_run=False,
-                        expected_uuid=(resolved_id if resolved_is_verified_uuid else None),
-                        expected_device_path=ensure_device_path,
-                        boot_fn=captured_boot_fn,
-                    )
-                else:
-                    boot_res = captured_boot_fn(resolved_id, preset=dev.preset, dry_run=False)
-            else:
-                boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
-        except (SimboxError, OSError) as exc:
-            provisional.reconcile_boot_exception(
-                driver=driver,
-                resolved_id=resolved_id,
-                resolved_is_verified_uuid=resolved_is_verified_uuid,
-                clear_if_unknown=not isinstance(driver, RemoteMeshDriver),
-                created_by_ensure=created_by_ensure,
-                boot_exc=exc,
+            boot_res = _boot_ensured_device(
+                driver,
+                dev,
+                act.backend,
+                resolved_id,
+                is_verified_uuid=resolved_is_verified_uuid,
+                device_path=ensure_device_path,
             )
-            err_msg = _sanitize_error_message(
-                f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}"
-            )
-            run.results.append(
-                DriverActionResult(
-                    ok=False,
-                    backend=act.backend,
-                    node_id=act.node_id,
-                    action="boot-device",
-                    device=dev.name,
-                    detail=err_msg,
-                    data=_failure_data(exc),
-                )
-            )
-            run.errors.append(err_msg)
-            return False
         except BaseException as exc:
+            reported = isinstance(exc, (SimboxError, OSError))
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
                 resolved_is_verified_uuid=resolved_is_verified_uuid,
-                clear_if_unknown=False,
-                created_by_ensure=created_by_ensure,
+                clear_if_unknown=reported and not isinstance(driver, RemoteMeshDriver),
+                created_by_ensure=ensure_res.data.get("created") is True,
                 boot_exc=exc,
             )
-            raise
+            if not reported:
+                raise
+            _record_failure(
+                run.results,
+                run.errors,
+                backend=act.backend,
+                node_id=act.node_id,
+                action="boot-device",
+                device=dev.name,
+                message=f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}",
+                data=_failure_data(exc),
+            )
+            return False
 
         run.results.append(boot_res)
         boot_mismatch = _node_id_mismatch_error(
-            boot_res,
-            expected_node_id=act.node_id,
-            action="boot-device",
-            device=dev.name,
+            boot_res, expected_node_id=act.node_id, action="boot-device", device=dev.name
         )
-        boot_udid: str | None = None
-        udid_mismatch: str | None = None
-        boot_self_id_conflict = False
-        boot_transition_rec = resolve_boot_transition_record(
-            driver, boot_res=boot_res, boot_exc=None
-        )
+        boot_transition_rec = resolve_boot_transition_record(driver, boot_res=boot_res)
         boot_transition_resolved = True
         provisional.stop_pins = _boot_stop_pins(act.backend, boot_transition_rec, boot_res)
         try:
             boot_udid = _extract_scoped_boot_udid(boot_res, boot_transition_rec)
         except FabricError as exc:
-            udid_mismatch = _sanitize_error_message(str(exc))
-            boot_self_id_conflict = True
-
-        if (
-            udid_mismatch is None
-            and ensure_udid is not None
-            and boot_udid is not None
-            and _normalize_physical_id(boot_udid) != _normalize_physical_id(ensure_udid)
-        ):
-            udid_mismatch = _sanitize_error_message(
-                f"Driver device identity mismatch for boot-device on {dev.name!r}: "
-                f"ensure-device resolved {ensure_udid!r}, but boot-device returned {boot_udid!r}"
-            )
-
-        device_id = boot_udid if boot_udid is not None else resolved_id
-        device_id_is_verified_uuid = bool(
-            (boot_udid is not None or ensure_udid is not None) and is_uuid_identifier(device_id)
-        )
-
-        if boot_self_id_conflict:
             # Contradictory udid vs device_id leaves physical identity ambiguous: never
             # destructively stop an unconfirmed pre-boot provisional target.
-            provisional.remove_rollback()
-            provisional.remove_active()
-            if boot_mismatch is not None:
-                run.errors.append(boot_mismatch)
-                post_boot_finalized = True
-                return False
-            if udid_mismatch is not None:
-                run.errors.append(udid_mismatch)
-            post_boot_finalized = True
-            return False
+            provisional.drop()
+            return provisional.fail(boot_mismatch or _sanitize_error_message(str(exc)))
 
-        if boot_udid is not None and ensure_udid is None:
-            post_boot_owner = run.other_owner(act, device_id)
-            if post_boot_owner is not None:
-                provisional.remove_rollback()
-                provisional.remove_active()
-                post_boot_finalized = True
-                raise FabricError(
-                    f"Cannot apply project {run.spec.project_name!r}: device {dev.name!r} "
-                    f"resolved to {device_id!r} on {act.node_id}/{act.backend.value}, which is "
-                    f"already owned by project {post_boot_owner!r}",
-                    hint=(
-                        f"Tear down project {post_boot_owner!r} first or target a distinct "
-                        "simulator device."
-                    ),
-                )
-            post_boot_alias = run.alias(act, dev.name, device_id)
-            if post_boot_alias is not None:
-                provisional.remove_rollback()
-                provisional.remove_active()
-                post_boot_finalized = True
-                raise FabricError(
-                    f"Cannot apply project {run.spec.project_name!r}: device {dev.name!r} "
-                    f"resolved to {device_id!r} on {act.node_id}/{act.backend.value}, which "
-                    f"aliases already-tracked device {post_boot_alias!r}",
-                    hint="Use distinct physical simulator devices per spec entry.",
-                )
+        device_id = boot_udid if boot_udid is not None else resolved_id
+        verified_uuid = (boot_udid is not None or ensure_udid is not None) and is_uuid_identifier(
+            device_id
+        )
+        identity_changed = ensure_udid is not None and _normalize_physical_id(
+            device_id
+        ) != _normalize_physical_id(ensure_udid)
 
-        if prior_recs and udid_mismatch is None:
-            conflicting_prior: Mapping[str, Any] | None = None
-            for rec in prior_recs:
-                old_node_id = str(rec["node_id"])
-                old_backend = str(rec["backend"])
-                old_id = str(rec.get("device_id") or dev.name)
-                if (old_node_id, old_backend) != (act.node_id, act.backend.value) or (
-                    _normalize_physical_id(old_id) != _normalize_physical_id(device_id)
-                ):
-                    conflicting_prior = rec
-                    break
-            if conflicting_prior is not None:
-                old_node_id = str(conflicting_prior["node_id"])
-                old_backend = str(conflicting_prior["backend"])
-                old_id = str(conflicting_prior.get("device_id") or dev.name)
-                provisional.remove_rollback()
-                provisional.remove_active()
-                other_owner = run.other_owner(act, device_id)
-                alias_dev = run.alias(act, dev.name, device_id)
+        try:
+            if boot_udid is not None and ensure_udid is None:
+                run.check_unclaimed(act, dev.name, device_id)
+                run.check_not_aliased(act, dev.name, device_id)
+        except FabricError:
+            provisional.drop()
+            provisional.settled = True
+            raise
+        if not identity_changed:
+            try:
+                run.check_not_rebound(act, dev.name, device_id)
+            except FabricError:
+                provisional.drop()
                 if (
                     boot_mismatch is None
-                    and other_owner is None
-                    and alias_dev is None
+                    and not provisional.claimed(device_id)
                     and _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec)
                 ):
-                    provisional.set_rollback(device_id)
-                    provisional_state = (
-                        "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-                    )
-                    provisional.set_active(
-                        device_id,
-                        state=provisional_state,
-                        verified_uuid=device_id_is_verified_uuid,
-                    )
-                post_boot_finalized = True
-                raise FabricError(
-                    f"Cannot reapply project {run.spec.project_name!r}: device {dev.name!r} "
-                    f"resolved to {device_id!r} on {act.node_id}/{act.backend.value}, which "
-                    f"conflicts with active owned device {old_id!r} on {old_node_id}/{old_backend}",
-                    hint=(
-                        f"Run 'simbox down' for project {run.spec.project_name!r} first before "
-                        f"rebinding device {dev.name!r} to a different physical simulator or "
-                        "backend."
-                    ),
-                )
+                    provisional.keep(device_id, boot_res, verified_uuid=verified_uuid)
+                provisional.settled = True
+                raise
 
         if boot_mismatch is not None:
-            provisional.remove_rollback()
-            provisional.remove_active()
-            run.errors.append(boot_mismatch)
-            post_boot_finalized = True
-            return False
+            provisional.drop()
+            return provisional.fail(boot_mismatch)
 
-        if udid_mismatch is not None:
-            provisional.remove_rollback()
-            provisional.remove_active()
+        if identity_changed:
+            provisional.drop()
             if (
                 act.backend is not BackendKind.LINUX_X86SIM
-                and boot_udid is not None
                 and _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec)
+                and not provisional.claimed(device_id)
             ):
-                boot_other_owner = run.other_owner(act, boot_udid)
-                boot_alias = run.alias(act, dev.name, boot_udid)
-                if boot_other_owner is None and boot_alias is None:
-                    provisional.set_rollback(boot_udid)
-                    provisional_state = (
-                        "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-                    )
-                    provisional.set_active(
-                        boot_udid,
-                        state=provisional_state,
-                        verified_uuid=is_uuid_identifier(boot_udid),
-                    )
-                    run.device_ids[dev.name] = boot_udid
-            run.errors.append(udid_mismatch)
-            post_boot_finalized = True
-            return False
+                provisional.keep(device_id, boot_res, verified_uuid=verified_uuid)
+            return provisional.fail(
+                _sanitize_error_message(
+                    f"Driver device identity mismatch for boot-device on {dev.name!r}: "
+                    f"ensure-device resolved {ensure_udid!r}, but boot-device returned "
+                    f"{boot_udid!r}"
+                )
+            )
 
         if isinstance(driver, RemoteMeshDriver) and boot_res.data.get("outcome") == "uncertain":
             # A lost reply cannot authorize stop, even if ensure observed a running device.
             provisional.set_rollback(device_id, confirmed=False)
             provisional.set_active(
-                device_id, verified_uuid=device_id_is_verified_uuid, ownership_unconfirmed=True
+                device_id, verified_uuid=verified_uuid, ownership_unconfirmed=True
             )
-            run.errors.append(
+            return provisional.fail(
                 _sanitize_error_message(
                     f"Uncertain remote boot for {dev.name!r} on {act.node_id}: {boot_res.detail}"
                 )
             )
-            post_boot_finalized = True
-            return False
 
-        final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
-        prior_entry = run.prior.get(final_key)
+        prior_entry = run.prior.get(provisional.key(device_id))
         prior_is_unconfirmed = (
-            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
+            prior_entry is not None and prior_entry.get("ownership_unconfirmed") is True
         )
-        did_confirm_transition = _should_rollback_boot_result(
+        started_here = _should_rollback_boot_result(
             boot_res,
             transition_rec=boot_transition_rec,
-            require_affirmative=prior_is_unconfirmed or _is_ensure_already_running(ensure_res),
+            require_affirmative=prior_is_unconfirmed or ensure_already_running,
         )
-        if did_confirm_transition:
+        if not boot_res.ok:
+            if started_here:
+                provisional.keep(device_id, boot_res, verified_uuid=verified_uuid)
+            else:
+                provisional.drop()
+            return provisional.fail(
+                _result_error(boot_res, node_id=act.node_id, action="boot-device", device=dev.name)
+            )
+
+        if started_here:
             provisional.set_rollback(device_id)
-            if not boot_res.ok:
-                provisional_state = (
-                    "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-                )
-                provisional.set_active(
-                    device_id,
-                    state=provisional_state,
-                    verified_uuid=device_id_is_verified_uuid,
-                )
-                run.device_ids[dev.name] = device_id
-                run.errors.append(
-                    _sanitize_error_message(
-                        f"boot-device failed for {dev.name!r} on {act.node_id}: "
-                        f"{boot_res.detail or 'driver reported failure'}"
-                    )
-                )
-                post_boot_finalized = True
-                return False
         else:
             provisional.remove_rollback()
-            if not boot_res.ok:
-                provisional.remove_active()
-                run.errors.append(
-                    _sanitize_error_message(
-                        f"boot-device failed for {dev.name!r} on {act.node_id}: "
-                        f"{boot_res.detail or 'driver reported failure'}"
-                    )
-                )
-                post_boot_finalized = True
-                return False
-
-        provisional.remove_active()
         preserve_unconfirmed = (
             act.backend is not BackendKind.PHYSICAL_IOS
-            and not did_confirm_transition
+            and not started_here
             and (
                 prior_entry is None
                 or prior_is_unconfirmed
@@ -3313,33 +3098,24 @@ def _execute_apply_boot_step(
                 or any(prior_entry.get(k) != v for k, v in provisional.stop_pins.items())
             )
         )
-        run.active[final_key] = _build_device_state_entry(
-            dev,
-            driver=driver,
-            device_id=device_id,
-            device_id_kind="uuid" if device_id_is_verified_uuid else "name",
-            node_id=act.node_id,
-            backend=act.backend,
-            timestamp=utc_now_iso(),
+        provisional.set_active(
+            device_id,
             state="degraded" if preserve_unconfirmed else "running",
+            verified_uuid=verified_uuid,
             ownership_unconfirmed=preserve_unconfirmed,
         )
-        run.active[final_key].update(provisional.stop_pins)
         run.device_ids[dev.name] = device_id
-        if route is not None:
-            run.routes[dev.name] = route
-        post_boot_finalized = True
+        provisional.settled = True
         return True
     except BaseException:
-        if boot_res is not None and not post_boot_finalized:
+        if boot_res is not None and not provisional.settled:
             provisional.reconcile_post_boot_interrupt(
                 boot_res=boot_res,
                 resolved_id=resolved_id,
                 resolved_is_verified_uuid=resolved_is_verified_uuid,
-                driver=driver,
+                driver=None if boot_transition_resolved else driver,
                 transition_rec=boot_transition_rec,
-                transition_resolved=boot_transition_resolved,
-                ensure_already_running=_is_ensure_already_running(ensure_res),
+                ensure_already_running=ensure_already_running,
             )
         raise
 

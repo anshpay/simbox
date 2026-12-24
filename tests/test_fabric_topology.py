@@ -3846,7 +3846,7 @@ class TestRound9RegressionFixes:
             nonlocal injected
             if event == "line" and not injected:
                 src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-                if "driver.boot_device(" in src_line:
+                if "_boot_ensured_device(" in src_line:
                     injected = True
                     raise KeyboardInterrupt("simulated ctrl-c right before driver.boot_device")
             return _local_trace
