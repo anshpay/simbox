@@ -67,23 +67,21 @@ def open_locked(path: str | Path, *, private: bool = False, blocking: bool = Tru
     Failures surface as ``OSError``: ``ELOOP`` for a symlink, ``LockFileTypeError`` for any other
     non-regular file, ``BlockingIOError`` when not ``blocking`` and the lock is held elsewhere.
     """
-    while True:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise LockFileTypeError(f"Not a regular file: {path}")
-            if private:
-                os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # A lock on a file that was removed or replaced meanwhile excludes nobody.
-            with contextlib.suppress(FileNotFoundError):
-                if os.path.samestat(os.fstat(fd), os.lstat(path)):
-                    return fd
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
-        os.close(fd)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LockFileTypeError(f"Not a regular file: {path}")
+        if private:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A lock on a file that was removed or replaced meanwhile excludes nobody.
+        if not os.path.samestat(os.fstat(fd), os.lstat(path)):
+            raise OSError(errno.ESTALE, "Lock file was replaced, try again", str(path))
+        return fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def unlock_and_close(fd: int | None) -> None:

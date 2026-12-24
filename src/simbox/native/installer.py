@@ -423,19 +423,19 @@ def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
 def _x86sim_install_lock(x86sim_dir: Path) -> Iterator[None]:
     """Serialize concurrent x86sim installations under SIMBOX_HOME/engine/x86sim."""
     lock_path = x86sim_dir / ".install.lock"
+    fd = -1
     try:
-        x86sim_dir.mkdir(parents=True, exist_ok=True)
-        fd = open_locked(lock_path)
-    except LockFileTypeError as exc:
-        raise EngineInstallError(
-            f"x86sim install lock path is not a regular file: {lock_path}"
-        ) from exc
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to acquire x86sim install lock {lock_path}: {exc}"
-        ) from exc
-
-    try:
+        try:
+            x86sim_dir.mkdir(parents=True, exist_ok=True)
+            fd = open_locked(lock_path)
+        except LockFileTypeError as exc:
+            raise EngineInstallError(
+                f"x86sim install lock path is not a regular file: {lock_path}"
+            ) from exc
+        except OSError as exc:
+            raise EngineInstallError(
+                f"Failed to acquire x86sim install lock {lock_path}: {exc}"
+            ) from exc
         yield
     finally:
         unlock_and_close(fd)

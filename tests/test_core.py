@@ -1219,7 +1219,7 @@ def test_open_locked_refuses_unsafe_files_and_tightens_private_ones(tmp_path: Pa
     unlock_and_close(open_locked(lock, blocking=False))
 
 
-def test_open_locked_locks_the_new_file_when_the_old_one_is_removed_while_waiting(
+def test_open_locked_refuses_a_lock_file_replaced_while_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lock = tmp_path / "lock"
@@ -1228,12 +1228,10 @@ def test_open_locked_locks_the_new_file_when_the_old_one_is_removed_while_waitin
     def flock_after_removal(fd: int, operation: int) -> None:
         monkeypatch.setattr(fcntl, "flock", real_flock)
         lock.unlink()
+        lock.touch()
         real_flock(fd, operation)
 
     monkeypatch.setattr(fcntl, "flock", flock_after_removal)
-    fd = open_locked(lock)
-    try:
-        with pytest.raises(BlockingIOError):
-            open_locked(lock, blocking=False)
-    finally:
-        unlock_and_close(fd)
+    with pytest.raises(OSError, match="Lock file was replaced"):
+        open_locked(lock)
+    unlock_and_close(open_locked(lock, blocking=False))
