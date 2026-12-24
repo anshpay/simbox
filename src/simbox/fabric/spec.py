@@ -397,8 +397,22 @@ def _clean_path(path: Path | str, label: str) -> Path:
         return Path(raw).expanduser()
 
 
-def discover_project_spec(start_dir: Path | None = None) -> Path | None:
-    """Walk upward from ``start_dir`` (or the current folder) looking for ``simbox.toml``."""
+def discover_project_spec(
+    start_dir: Path | None = None, *, filename: str = DEFAULT_SPEC_FILENAME
+) -> Path | None:
+    """Walk upward from ``start_dir`` (or the current folder) looking for ``filename``."""
+    if not filename or has_control_chars(filename) or has_surrogates(filename):
+        raise FabricError(
+            "Spec filename contains disallowed control or surrogate characters"
+            if filename
+            else "Spec filename must be a non-empty string",
+            hint=f"Use a plain filename such as {DEFAULT_SPEC_FILENAME!r}.",
+        )
+    if filename in {".", ".."} or "/" in filename or "\\" in filename:
+        raise FabricError(
+            f"Spec filename {filename!r} must be a single filename without path separators",
+            hint=f"Pass a bare filename such as {DEFAULT_SPEC_FILENAME!r}.",
+        )
     if start_dir is None:
         hint = "Pass an explicit start_dir or spec path."
         with _wrap("Failed to determine current working directory", hint, _PATH_ERRORS):
@@ -411,8 +425,8 @@ def discover_project_spec(start_dir: Path | None = None) -> Path | None:
     # A start_dir that is a file is harmless: nothing can exist below it.
     for directory in (current, *current.parents):
         with contextlib.suppress(OSError):
-            if (directory / DEFAULT_SPEC_FILENAME).is_file():
-                return directory / DEFAULT_SPEC_FILENAME
+            if (directory / filename).is_file():
+                return directory / filename
     return None
 
 
@@ -608,6 +622,10 @@ def init_project_spec(
     include_duo: bool = True,
 ) -> Path:
     """Atomically write a starter ``simbox.toml``; replace an existing file only with ``force``."""
+    if not isinstance(force, bool):  # force="false" must never replace a file
+        raise FabricError(
+            f"Invalid force: expected a boolean (true/false), got {type(force).__name__}"
+        )
     target = _clean_path(target_path, "target_path")
     content = render_default_simbox_toml(
         project_name, include_mac_node=include_mac_node, include_duo=include_duo
