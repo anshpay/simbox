@@ -5922,7 +5922,7 @@ def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object
 
 
 def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty_udid_guard(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CR R68 #6, #7 & body c131a52cc004223e03084981: Provisional partial-boot rollback preserves
     verified UUID provenance (including degraded records on failed rollback), exception tracker
@@ -5997,6 +5997,19 @@ def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty
             assert target == (expected_target, True)
             rows = [(r["device_id"], r["device_id_kind"]) for r in run.active.values()]
             assert rows == [(name, "name") if mode == "name" else (udid_a, "uuid")]
+
+    # An interruption while the resolved ID replaces the provisional one keeps the device tracked.
+    before = dict(run.rollback_targets), dict(run.active)
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(topo_mod, "_make_device_record_key", interrupt)
+        for replace_target in (tracker.set_rollback, tracker.set_active):
+            with pytest.raises(KeyboardInterrupt):
+                replace_target(udid_b)
+    assert before[0] and before == (run.rollback_targets, run.active)
 
     # 3. Empty udid with device_id_kind="uuid" is rejected instead of falling back to device_name.
     paths_e = SimboxPaths(home=tmp_path / "empty-udid")

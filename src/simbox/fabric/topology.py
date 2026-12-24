@@ -2655,9 +2655,13 @@ class _BootProvisionalTracker:
             self._rollback_key = None
 
     def set_rollback(self, target_id: str, *, confirmed: bool = True) -> None:
-        self.remove_rollback()
-        self._rollback_key = self.key(target_id)
-        self._run.rollback_targets[self._rollback_key] = (target_id, confirmed)
+        # Publish the new target before dropping the old one: an interruption in
+        # between must not lose a device that this run started.
+        previous, key = self._rollback_key, self.key(target_id)
+        self._run.rollback_targets[key] = (target_id, confirmed)
+        self._rollback_key = key
+        if previous is not None and previous != key:
+            self._run.rollback_targets.pop(previous, None)
 
     def remove_active(self) -> None:
         if self._active_key is not None:
@@ -2674,7 +2678,6 @@ class _BootProvisionalTracker:
         verified_uuid: bool = False,
         ownership_unconfirmed: bool = False,
     ) -> None:
-        self.remove_active()
         entry = _build_device_state_entry(
             self._dev,
             driver=self._driver,
@@ -2687,8 +2690,10 @@ class _BootProvisionalTracker:
             ownership_unconfirmed=ownership_unconfirmed,
         )
         entry.update(self.stop_pins)
-        self._active_key = self.key(target_id)
-        self._run.active[self._active_key] = entry
+        key = self.key(target_id)
+        self.remove_active()
+        self._active_key = key
+        self._run.active[key] = entry
         if self._route is not None:
             self._run.routes[self._dev.name] = self._route
 
