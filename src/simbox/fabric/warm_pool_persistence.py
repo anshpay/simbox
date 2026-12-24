@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import json
 import os
 import stat
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
-from simbox.core.fs import atomic_write_json, fsync_dir, read_bounded_regular_bytes
+from simbox.core.fs import (
+    LockFileTypeError,
+    atomic_write_json,
+    fsync_dir,
+    open_locked,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
 from simbox.core.validate import (
     strict_json_loads,
 )
@@ -84,35 +90,15 @@ def warm_pool_lock(paths: SimboxPaths) -> Iterator[None]:
     clean_paths = validate_paths(paths)
     fabric_dir = pool_directory(clean_paths)
     lock_path = warm_pool_lock_path(clean_paths)
-    flags = (
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
         ensure_fabric_dir(fabric_dir)
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(
-                f"Refusing to use non-regular warm pool lock file: {lock_path}",
-                hint="Remove the unexpected non-regular lock file and retry.",
-            )
-        if stat.S_IMODE(st.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except FabricError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
+        fd = open_locked(lock_path, private=True)
+    except LockFileTypeError as exc:
+        raise FabricError(
+            f"Refusing to use non-regular warm pool lock file: {lock_path}",
+            hint="Remove the unexpected non-regular lock file and retry.",
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         if exc.errno == errno.ELOOP:
             raise FabricError(
                 f"Refusing to use symlink warm pool lock file: {lock_path}",
@@ -122,20 +108,12 @@ def warm_pool_lock(paths: SimboxPaths) -> Iterator[None]:
             f"Failed to acquire warm pool lock {lock_path}: {exc}",
             hint="Verify permissions on SIMBOX_HOME/fabric.",
         ) from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     # Never wrap `yield` inside the setup `except OSError` block above.
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 def load_snapshot_locked(paths: SimboxPaths, *, max_bytes: int) -> WarmPoolSnapshot:

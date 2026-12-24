@@ -13,6 +13,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from simbox.core.fs import unlock_and_close
 from simbox.errors import SshError
 from simbox.ssh.config import (
     format_ssh_config_path,
@@ -264,10 +265,7 @@ def _control_dir_lock(control_dir: Path, *, deadline: float | None = None) -> It
     try:
         yield dir_fd
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(lock_fd)
+        unlock_and_close(lock_fd)
         with contextlib.suppress(OSError):
             os.close(dir_fd)
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -21,10 +20,13 @@ from typing import Any
 from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.core.archive import parse_sha256sums, verify_sha256
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_json,
     fsync_dir,
+    open_locked,
     remove_path_force,
     try_atomic_dir_exchange,
+    unlock_and_close,
 )
 from simbox.core.net import (
     ALLOWED_API_HOSTS,
@@ -421,36 +423,22 @@ def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
 def _x86sim_install_lock(x86sim_dir: Path) -> Iterator[None]:
     """Serialize concurrent x86sim installations under SIMBOX_HOME/engine/x86sim."""
     lock_path = x86sim_dir / ".install.lock"
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = -1
-    locked = False
     try:
-        try:
-            x86sim_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, open_flags, 0o600)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise EngineInstallError(
-                    f"x86sim install lock path is not a regular file: {lock_path}"
-                )
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
-        except EngineInstallError:
-            raise
-        except OSError as exc:
-            raise EngineInstallError(
-                f"Failed to acquire x86sim install lock {lock_path}: {exc}"
-            ) from exc
+        x86sim_dir.mkdir(parents=True, exist_ok=True)
+        fd = open_locked(lock_path)
+    except LockFileTypeError as exc:
+        raise EngineInstallError(
+            f"x86sim install lock path is not a regular file: {lock_path}"
+        ) from exc
+    except OSError as exc:
+        raise EngineInstallError(
+            f"Failed to acquire x86sim install lock {lock_path}: {exc}"
+        ) from exc
+
+    try:
         yield
     finally:
-        if fd >= 0:
-            try:
-                if locked:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        unlock_and_close(fd)
 
 
 def _atomic_swap_symlink(link_path: Path, target: Path) -> None:

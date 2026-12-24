@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from simbox.cli import build_parser, main
+from simbox.core.fs import unlock_and_close
 from simbox.deploy.models import (
     DeployConfig,
     HostCapabilityReport,
@@ -38,7 +39,6 @@ from simbox.deploy.onboarding import (
     acquire_stage_lock,
     cleanup_abandoned_staging_dirs,
     download_user_xcode_url,
-    release_stage_lock,
     validate_public_https_url,
 )
 from simbox.deploy.probe import (
@@ -1821,11 +1821,11 @@ class TestDeployHttpServer:
                 assert cleanup_abandoned_staging_dirs(paths, timeout=0.05) == 0
                 assert deferred.exists()
             finally:
-                release_stage_lock(root_fd)
+                unlock_and_close(root_fd)
             assert cleanup_abandoned_staging_dirs(paths) == 1
             assert not deferred.exists()
         finally:
-            release_stage_lock(live_lock_fd)
+            unlock_and_close(live_lock_fd)
 
         # 2. Trusted proxy XFF isolates per-client rate limiting without locking out other users.
         tok = "trusted-proxy-secret-token-12345"

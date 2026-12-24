@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import inspect
 import json
 import math
 import os
 import re
-import stat
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
+from simbox.core.fs import (
+    LockFileTypeError,
+    atomic_write_json,
+    open_locked,
+    read_bounded_regular_bytes,
+    unlock_and_close,
+)
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError, PolicyViolationError, ProfileError, SimboxError
 from simbox.fabric.drivers import build_default_registry
@@ -209,35 +213,15 @@ def _ensure_fabric_dir(fabric_dir: Path) -> None:
 def _topology_state_lock(fabric_dir: Path) -> Iterator[None]:
     """Acquire an exclusive advisory flock guarding topology mutations and state persistence."""
     lock_path = fabric_dir / TOPOLOGY_LOCK_FILENAME
-    flags = (
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
         _ensure_fabric_dir(fabric_dir)
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(
-                f"Refusing to use non-regular topology lock file: {lock_path}",
-                hint="Remove the unexpected non-regular lock file and retry.",
-            )
-        if stat.S_IMODE(st.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except FabricError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
+        fd = open_locked(lock_path, private=True)
+    except LockFileTypeError as exc:
+        raise FabricError(
+            f"Refusing to use non-regular topology lock file: {lock_path}",
+            hint="Remove the unexpected non-regular lock file and retry.",
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         if exc.errno == errno.ELOOP:
             raise FabricError(
                 f"Refusing to use symlink topology lock file: {lock_path}",
@@ -247,19 +231,11 @@ def _topology_state_lock(fabric_dir: Path) -> Iterator[None]:
             f"Failed to acquire topology state lock {lock_path}: {exc}",
             hint="Verify permissions on SIMBOX_HOME/fabric.",
         ) from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 def _probe_registry_parallel(registry: DriverRegistry) -> list[NodeCapabilityManifest]:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -25,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from simbox.core.fs import LockFileTypeError, open_locked, unlock_and_close
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native.models import validate_non_neg_int, validate_path
@@ -954,35 +954,19 @@ def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
                 depths.pop(lock_key, None)
         return
     lock_path = directory / lock_name
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = -1
-    locked = False
     try:
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, open_flags, 0o600)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise HostCheckError(f"Lock path is not a regular file: {lock_path}")
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
-            depths[lock_key] = 1
-        except HostCheckError:
-            raise
-        except OSError as exc:
-            raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = open_locked(lock_path)
+    except LockFileTypeError as exc:
+        raise HostCheckError(f"Lock path is not a regular file: {lock_path}") from exc
+    except OSError as exc:
+        raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
+    depths[lock_key] = 1
+    try:
         yield
     finally:
-        if locked:
-            depths.pop(lock_key, None)
-        if fd >= 0:
-            try:
-                if locked:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        depths.pop(lock_key, None)
+        unlock_and_close(fd)
 
 
 # ---------------------------------------------------------------------------

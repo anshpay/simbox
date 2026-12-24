@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from simbox.core.fs import unlock_and_close
 from simbox.core.net import MAX_REDIRECTS, USER_AGENT, read_bounded_stream
 from simbox.deploy.models import (
     DeployConfig,
@@ -153,16 +154,7 @@ def create_locked_stage_dir(
                 shutil.rmtree(stage_dir)
         raise
     finally:
-        release_stage_lock(root_lock_fd)
-
-
-def release_stage_lock(fd: int | None) -> None:
-    if fd is None or fd < 0:
-        return
-    with contextlib.suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    with contextlib.suppress(OSError):
-        os.close(fd)
+        unlock_and_close(root_lock_fd)
 
 
 def cleanup_abandoned_staging_dirs(
@@ -213,11 +205,11 @@ def cleanup_abandoned_staging_dirs(
             claimed.append((entry, fd))
     except BaseException:
         for _entry, fd in claimed:
-            release_stage_lock(fd)
+            unlock_and_close(fd)
         raise
     finally:
         # Release the root lock BEFORE recursive rmtree so slow disk I/O never stalls creators.
-        release_stage_lock(root_lock_fd)
+        unlock_and_close(root_lock_fd)
 
     removed = 0
     for entry, fd in claimed:
@@ -226,7 +218,7 @@ def cleanup_abandoned_staging_dirs(
             if not os.path.lexists(entry):
                 removed += 1
         finally:
-            release_stage_lock(fd)
+            unlock_and_close(fd)
     return removed
 
 
@@ -1138,7 +1130,7 @@ class OnboardingManager:
                     with contextlib.suppress(OSError):
                         shutil.rmtree(stage_dir)
                 finally:
-                    release_stage_lock(stage_lock_fd)
+                    unlock_and_close(stage_lock_fd)
 
         return self.start_job(
             "setup-xcode-url",
@@ -1173,7 +1165,7 @@ class OnboardingManager:
                     with contextlib.suppress(OSError):
                         shutil.rmtree(stage_dir)
                 finally:
-                    release_stage_lock(stage_lock_fd)
+                    unlock_and_close(stage_lock_fd)
 
         try:
             return self.start_job(
@@ -1189,7 +1181,7 @@ class OnboardingManager:
                 with contextlib.suppress(OSError):
                     shutil.rmtree(stage_dir)
             finally:
-                release_stage_lock(stage_lock_fd)
+                unlock_and_close(stage_lock_fd)
             raise
 
     def trigger_setup_dev(self, mode: str = "no-xcode") -> dict[str, Any]:
@@ -1321,7 +1313,7 @@ class OnboardingManager:
                                 with contextlib.suppress(OSError):
                                     shutil.rmtree(stage_dir)
                             finally:
-                                release_stage_lock(stage_lock_fd)
+                                unlock_and_close(stage_lock_fd)
                     else:
                         local_imports = self.list_local_imports()
                         if local_imports:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import inspect
 import math
@@ -29,10 +28,13 @@ from typing import Any
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import (
     MAX_PNG_FILE_BYTES,
+    LockFileTypeError,
     atomic_write_bytes,
     atomic_write_json,
     fsync_dir,
+    open_locked,
     read_bounded_regular_bytes,
+    unlock_and_close,
 )
 from simbox.core.host import HostVulkanGpuProbe, probe_host_vulkan_gpu
 from simbox.core.subproc import c_locale_env
@@ -2183,30 +2185,16 @@ def _avd_create_lock(simbox_home: Path) -> Iterator[None]:
     """Acquire an exclusive cross-process flock guarding AVD creation under SIMBOX_HOME."""
     android_dir = simbox_home / "android"
     lock_path = android_dir / _AVD_CREATE_LOCK_FILENAME
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = -1
     try:
         simbox_home.mkdir(parents=True, exist_ok=True)
         _ensure_private_dir(android_dir)
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(
-                f"Refusing non-regular Android AVD creation lock file: {lock_path}",
-                hint="Remove the conflicting lock file under SIMBOX_HOME/android and retry.",
-            )
-        if stat.S_IMODE(st.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except FabricError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
+        fd = open_locked(lock_path, private=True)
+    except LockFileTypeError as exc:
+        raise FabricError(
+            f"Refusing non-regular Android AVD creation lock file: {lock_path}",
+            hint="Remove the conflicting lock file under SIMBOX_HOME/android and retry.",
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         if exc.errno == errno.ELOOP:
             raise FabricError(
                 f"Refusing symlinked Android AVD creation lock file: {lock_path}",
@@ -2215,19 +2203,11 @@ def _avd_create_lock(simbox_home: Path) -> Iterator[None]:
         raise FabricError(
             f"Failed to acquire Android AVD creation lock {lock_path}: {exc}"
         ) from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 class AndroidDriver:

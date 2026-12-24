@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import logging
@@ -22,12 +21,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_json,
     fsync_dir,
     fsync_dir_strict,
+    open_locked,
     read_bounded_regular_bytes,
     remove_path_force,
     try_atomic_dir_exchange,
+    unlock_and_close,
 )
 from simbox.core.fs import try_rename_noreplace as _try_rename_noreplace
 from simbox.core.validate import (
@@ -1262,38 +1264,19 @@ def _backup_manifest_file(src: Path, dst: Path) -> int | None:
 def _store_advisory_lock(store_root: Path) -> Iterator[None]:
     """Acquire an exclusive advisory lock guarding artifact store mutations."""
     lock_path = store_root / ".simbox-artifacts.lock"
-    flags = (
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise FabricError(f"Refusing to use non-regular artifact store lock file {lock_path}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = open_locked(lock_path)
+    except LockFileTypeError as exc:
+        raise FabricError(
+            f"Refusing to use non-regular artifact store lock file {lock_path}"
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         raise FabricError(f"Failed to acquire artifact store lock {lock_path}: {exc}") from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 class ArtifactStore:

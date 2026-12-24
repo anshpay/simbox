@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import hashlib
 import heapq
 import json
@@ -21,8 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_bytes,
     atomic_write_json,
+    open_locked,
     read_bounded_regular_bytes,
     unlock_and_close,
 )
@@ -721,17 +722,10 @@ class MeshBroker:
     def _acquire_broker_lock(self) -> None:
         # Always create mesh_dir and lock on startup so two fresh-home brokers cannot race.
         self._verify_mesh_dir(create=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = -1
         try:
-            fd = os.open(self.lock_path, flags, 0o600)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise FabricError(f"Refusing non-regular mesh lock file {self.lock_path}")
-            os.chmod(self.lock_path, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._lock_fd = fd
-            fd = -1
+            self._lock_fd = open_locked(self.lock_path, private=True, blocking=False)
+        except LockFileTypeError as exc:
+            raise FabricError(f"Refusing non-regular mesh lock file {self.lock_path}") from exc
         except BlockingIOError as exc:
             raise MeshOperationError(
                 f"Another Simbox mesh broker already holds {self.lock_path}",
@@ -743,10 +737,6 @@ class MeshBroker:
             raise FabricError(
                 f"Failed to acquire mesh broker lock {self.lock_path}: {exc}"
             ) from exc
-        finally:
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
 
     def _ensure_broker_lock_unlocked(self) -> None:
         if self._closed or self._lock_fd is None:

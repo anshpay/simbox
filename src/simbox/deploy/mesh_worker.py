@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
-import fcntl
 import hashlib
 import http.client
 import io
@@ -29,8 +28,10 @@ from typing import Any
 
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import (
+    LockFileTypeError,
     atomic_write_bytes,
     atomic_write_json,
+    open_locked,
     read_bounded_regular_bytes,
     unlock_and_close,
 )
@@ -315,16 +316,10 @@ class WorkerOpJournal:
 
     def _acquire_lock(self) -> None:
         self._ensure_dir()
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = -1
         try:
-            fd = os.open(self.lock_path, flags, 0o600)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise FabricError(f"Refusing non-regular worker lock file {self.lock_path}")
-            os.chmod(self.lock_path, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._lock_fd = fd
-            fd = -1
+            self._lock_fd = open_locked(self.lock_path, private=True, blocking=False)
+        except LockFileTypeError as exc:
+            raise FabricError(f"Refusing non-regular worker lock file {self.lock_path}") from exc
         except BlockingIOError as exc:
             raise MeshOperationError(
                 f"Another Simbox mesh worker already owns local journal {self.journal_path}",
@@ -334,10 +329,6 @@ class WorkerOpJournal:
             ) from exc
         except OSError as exc:
             raise FabricError(f"Failed to acquire worker journal lock: {exc}") from exc
-        finally:
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
 
     def close(self) -> None:
         fd = self._lock_fd

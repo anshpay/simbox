@@ -31,6 +31,7 @@ from simbox.core.fs import (
     fsync_dir_strict,
     read_bounded_regular_bytes,
     remove_path_force,
+    unlock_and_close,
 )
 from simbox.core.subproc import run_argv
 from simbox.core.validate import (
@@ -472,7 +473,6 @@ def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Ite
         if exc.errno == errno.ELOOP:
             raise FabricError(f"Refusing symlink simlock registry lock: {lock_path}") from exc
         raise FabricError(f"Cannot open simlock registry lock: {exc}") from exc
-    locked = False
     try:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -484,7 +484,6 @@ def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Ite
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -494,11 +493,7 @@ def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Ite
                 time.sleep(0.02)
         yield
     finally:
-        if locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 def _is_local_pid_dead(pid: int | None, hostname: str | None) -> bool:
@@ -1428,10 +1423,7 @@ class SimlockCoolingBarrier:
                     cur_entry = _ACTIVE_COOL_BARRIERS.get(ino_key)
                     if cur_entry is not None and cur_entry[2] == barrier_token:
                         _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+                unlock_and_close(fd)
 
     def __enter__(self) -> SimlockCoolingBarrier:
         return self

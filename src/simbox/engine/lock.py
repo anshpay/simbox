@@ -11,6 +11,7 @@ import stat
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
+from simbox.core.fs import unlock_and_close
 from simbox.errors import EngineInstallError
 from simbox.paths import SimboxPaths
 
@@ -41,7 +42,6 @@ def acquire_dir_lock(
     )
     dir_fd = -1
     fd = -1
-    acquired = False
     try:
         try:
             dir_fd = os.open(lock_dir, dir_flags)
@@ -112,7 +112,6 @@ def acquire_dir_lock(
                     f"Failed to acquire {lock_label} lock {lock_path}: {exc}",
                     hint="Verify filesystem lock support and permissions.",
                 ) from exc
-            acquired = True
     except BaseException:
         if dir_fd >= 0:
             with contextlib.suppress(OSError):
@@ -125,12 +124,7 @@ def acquire_dir_lock(
     try:
         yield
     finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        unlock_and_close(fd)
 
 
 @contextlib.contextmanager

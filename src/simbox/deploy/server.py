@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox import get_version
-from simbox.core.fs import fsync_dir
+from simbox.core.fs import fsync_dir, unlock_and_close
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.models import (
@@ -45,7 +45,6 @@ from simbox.deploy.onboarding import (
     cleanup_abandoned_staging_dirs,
     create_locked_stage_dir,
     ensure_runtime_dirs,
-    release_stage_lock,
 )
 from simbox.deploy.relay import MAX_FRAME, Relay, ValidatedFrame, targetable
 from simbox.deploy.ui import CONSOLE_HTML
@@ -2253,9 +2252,9 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                         with contextlib.suppress(OSError):
                             shutil.rmtree(stage_dir)
                     finally:
-                        release_stage_lock(stage_lock_fd)
+                        unlock_and_close(stage_lock_fd)
                 elif stage_lock_fd is not None:
-                    release_stage_lock(stage_lock_fd)
+                    unlock_and_close(stage_lock_fd)
             finally:
                 with contextlib.suppress(OSError):
                     self.connection.settimeout(previous_timeout)

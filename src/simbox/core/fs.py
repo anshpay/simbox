@@ -57,6 +57,38 @@ def fsync_dir_strict(directory: Path, *, follow_symlinks: bool = True) -> None:
         os.close(dir_fd)
 
 
+class LockFileTypeError(OSError):
+    """Something other than a regular file sits at a lock file's path."""
+
+
+def open_locked(
+    path: str | Path,
+    *,
+    dir_fd: int | None = None,
+    private: bool = False,
+    blocking: bool = True,
+) -> int:
+    """Open and exclusively ``flock`` a lock file; release it with ``unlock_and_close``.
+
+    Failures surface as ``OSError``: ``ELOOP`` for a symlink, ``LockFileTypeError`` for any other
+    non-regular file, ``BlockingIOError`` when not ``blocking`` and the lock is held elsewhere.
+    """
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(path, flags, 0o600, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LockFileTypeError(f"Not a regular file: {path}")
+        if private and stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
+
+
 def unlock_and_close(fd: int | None) -> None:
     """Release a held ``flock`` descriptor, leaving its lock file in place."""
     if fd is None or fd < 0:
@@ -327,48 +359,26 @@ def ensure_free_disk_space(
 def vm_lifecycle_lock(vm_dir: Path, *, action: str) -> Iterator[None]:
     """Acquire a non-blocking exclusive advisory lock guarding VM start/--defrag concurrency."""
     lock_path = vm_dir / VM_LIFECYCLE_LOCK_NAME
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = -1
     try:
-        fd = os.open(lock_path, flags, 0o600)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise VmError(
-                f"Refusing to use non-regular VM lifecycle lock file {lock_path}",
-                hint="Remove the unexpected non-regular lock file and retry.",
-            )
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise VmError(
-                f"Cannot {action}: another VM lifecycle operation (such as start or --defrag) "
-                f"is currently in progress for {vm_dir.name!r}",
-                hint="Wait for the concurrent operation to finish and retry.",
-            ) from exc
+        fd = open_locked(lock_path, blocking=False)
+    except LockFileTypeError as exc:
+        raise VmError(
+            f"Refusing to use non-regular VM lifecycle lock file {lock_path}",
+            hint="Remove the unexpected non-regular lock file and retry.",
+        ) from exc
+    except BlockingIOError as exc:
+        raise VmError(
+            f"Cannot {action}: another VM lifecycle operation (such as start or --defrag) "
+            f"is currently in progress for {vm_dir.name!r}",
+            hint="Wait for the concurrent operation to finish and retry.",
+        ) from exc
     except OSError as exc:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-            raise VmError(
-                f"Cannot {action}: another VM lifecycle operation (such as start or --defrag) "
-                f"is currently in progress for {vm_dir.name!r}",
-                hint="Wait for the concurrent operation to finish and retry.",
-            ) from exc
         raise VmError(f"Failed to acquire VM lifecycle lock {lock_path}: {exc}") from exc
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        raise
 
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        unlock_and_close(fd)
 
 
 _CONFIG_LOCK_STATE = threading.local()
@@ -568,7 +578,6 @@ def screenshot_dir_lock(dir_fd: int) -> Iterator[None]:
 
     with mutex.lock:
         lock_fd = -1
-        locked = False
         try:
             open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
@@ -577,21 +586,13 @@ def screenshot_dir_lock(dir_fd: int) -> Iterator[None]:
                 if (int(lock_st.st_dev), int(lock_st.st_ino)) != key:
                     raise OSError("Opened directory lock descriptor does not match target inode")
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                locked = True
             except OSError as exc:
                 raise IphoneBridgeError(
                     f"Failed to acquire shared screenshot directory lock: {exc}"
                 ) from exc
             yield
         finally:
-            if lock_fd >= 0:
-                try:
-                    if locked:
-                        with contextlib.suppress(OSError):
-                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.close(lock_fd)
+            unlock_and_close(lock_fd)
 
 
 @contextlib.contextmanager
