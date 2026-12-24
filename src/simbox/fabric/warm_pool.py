@@ -5367,6 +5367,350 @@ def acquire_warm_slot(
     )
 
 
+@dataclass(frozen=True)
+class _Release:
+    """One checked request to end a lease and, when asked, cool the row it was on."""
+
+    paths: SimboxPaths
+    name: str
+    backend: BackendKind
+    lease_id: str | None
+    owner: str | None
+    force: bool
+    cool_after: bool
+    allow_stop: bool
+    started: float
+
+    @property
+    def uuid(self) -> str | None:
+        return None if self.backend is BackendKind.ANDROID else _extract_uuid(self.name)
+
+    @property
+    def keep_warm(self) -> bool:
+        """A mac-native simulator is only ever stopped by an explicit ``allow_stop``."""
+        return self.backend is BackendKind.MAC_NATIVE and not self.allow_stop
+
+    def candidates(self, snapshot: WarmPoolSnapshot) -> list[WarmPoolSlot]:
+        def matching(names: tuple[str, ...], uid: str | None) -> list[WarmPoolSlot]:
+            return _find_matching_slots(
+                snapshot, self.backend, names, device_name=self.name, target_uuid=uid
+            )
+
+        found = matching((self.name,), self.uuid)
+        # One hop over recorded UUIDs, so an unleased display row still leads to the
+        # leased row that is named by its UUID.
+        if self.backend is not BackendKind.ANDROID:
+            known = [uid for slot in found if (uid := slot.canonical_uuid()) is not None]
+            if known:
+                only = known[0] if len(set(known)) == 1 else None
+                found = matching((self.name, *known), self.uuid or only)
+        # A rename can remove the original selector from live inventory. Only the same
+        # selector and lease ID may identify a previous release here.
+        if (
+            self.cool_after
+            and self.lease_id is not None
+            and self.backend in _UUID_SIMULATOR_BACKENDS
+            and self.uuid is None
+        ):
+            found.extend(
+                slot
+                for slot in snapshot.slots
+                if slot.backend is self.backend
+                and slot.last_released_lease_id == self.lease_id
+                and (slot.cooling_pending or slot.late_cool_eligible)
+                and slot.last_released_selector == self.name
+                and slot not in found
+            )
+        return found
+
+    def ambiguous(self, slots: tuple[WarmPoolSlot, ...]) -> WarmPoolActionResult:
+        slot_id = canonical_slot_id(self.backend, self.name)
+        reply = SlotReply("release", self.backend, self.started, slot_id, self.name)
+        ids = sorted(slot.slot_id for slot in slots)
+        data = {"released": False, "dispatched": False, "matching_slot_ids": ids}
+        if self.lease_id is not None:
+            claims = [
+                _uuids((slot.device_name, *slot.aliases, slot.last_released_uuid or ""))
+                for slot in slots
+            ]
+            uuid_distinguishes = (
+                self.uuid is None
+                and all(len(claim) == 1 for claim in claims)
+                and len(set().union(*claims)) == len(slots)
+            )
+            return reply(
+                "identity_unresolved",
+                "Multiple slots claim this lease ID. Specify a unique device UUID."
+                if uuid_distinguishes
+                else f"Multiple slots ({len(ids)}) claim this lease ID for "
+                "overlapping identities; inspect and resolve the duplicate claims "
+                f"using matching_slot_ids ({', '.join(ids)}).",
+                state="unknown",
+                data={**data, "ambiguous_lease_id": True},
+            )
+        data |= {"readiness_observed": False, "ambiguous_pending": True}
+        if self.keep_warm:
+            return reply(
+                "noop",
+                f"No warm pool lease held for {self.name!r}; no stop requested for "
+                f"{len(ids)} matching mac-native simulator row(s) (allow_stop=False).",
+                ok=True,
+                state="unknown",
+                data={**data, "kept_warm": False, "no_stop_policy": True},
+            )
+        return reply(
+            "identity_unresolved",
+            f"Refused ambiguous pending cooling retry for {self.name!r}: "
+            f"{len(ids)} matching pending rows ({', '.join(ids)}); "
+            "specify an exact lease_id or device UUID.",
+            state="unknown",
+            warn=f"Ambiguous pending cooling retry for {self.name!r}: "
+            f"{len(ids)} pending rows match.",
+            data={**data, "cool_failed": True},
+        )
+
+    def cooling_claim(self, slot: WarmPoolSlot | None) -> Literal["pending", "late"] | None:
+        """How this caller may still cool a row whose lease has already ended.
+
+        A cooldown that never completed can be retried by its owner or lease ID. One that
+        was never asked for can only be added by the exact lease ID that ended last.
+        """
+        if (
+            slot is None
+            or not self.cool_after
+            or not _owner_matches_released_slot(slot, owner=self.owner, force=self.force)
+        ):
+            return None
+        same_lease = slot.last_released_lease_id == self.lease_id
+        if slot.cooling_pending:
+            return "pending" if self.lease_id is None or same_lease else None
+        return "late" if slot.late_cool_eligible and self.lease_id and same_lease else None
+
+    def stop_uuid(self, slot: WarmPoolSlot, *, bound: bool) -> str | None:
+        """The one UUID that names the released simulator, so a reused name stops nothing.
+
+        ``bound`` also requires that UUID to be the one recorded when the lease ended.
+        """
+        uid = slot.canonical_uuid()
+        if _slot_aliases_have_multiple_uuids(self.backend, slot.all_aliases()) or (
+            bound and (not slot.last_released_uuid or _extract_uuid(slot.last_released_uuid) != uid)
+        ):
+            return None
+        return uid
+
+    def unidentified(
+        self,
+        reply: SlotReply,
+        detail: str,
+        warn: str,
+        *,
+        slot: WarmPoolSlot,
+        released: bool,
+        lease_id: str | None,
+        owner: str | None,
+    ) -> WarmPoolActionResult:
+        return reply(
+            "identity_unresolved",
+            detail,
+            slot=slot,
+            warn=warn,
+            data={
+                "released": released,
+                "cool_failed": True,
+                "dispatched": False,
+                "identity_unresolved": True,
+                "previous_lease_id": lease_id,
+                "previous_owner": owner,
+            },
+        )
+
+    def settle(self, slot: WarmPoolSlot | None) -> WarmPoolActionResult | WarmPoolSlot:
+        """Decide under the pool lock: a final answer, or the row as it must now be stored."""
+        reply = SlotReply.about("release", self.backend, self.started, self.name, slot)
+        if slot is not None and _holds_lease(slot):
+            if not self.force:
+                if self.lease_id is not None and slot.lease_id != self.lease_id:
+                    return reply(
+                        "lease_mismatch",
+                        f"Lease ID mismatch for {slot.slot_id!r}: held by "
+                        f"{slot.lease_id!r}, not {self.lease_id!r}.",
+                        data={"expected_lease_id": slot.lease_id},
+                    )
+                if self.owner is not None and slot.lease_owner != self.owner:
+                    return reply(
+                        "owner_mismatch",
+                        f"Lease owner mismatch for {slot.slot_id!r}: held by "
+                        f"{slot.lease_owner!r}, not {self.owner!r}.",
+                        data={"expected_owner": slot.lease_owner},
+                    )
+            return plan_lease_release(
+                slot,
+                selector=self.name,
+                cool_after=self.cool_after,
+                allow_stop=self.allow_stop,
+                observed_at=utc_now_iso(),
+            )
+        claim = self.cooling_claim(slot)
+        if slot is None or claim is None:
+            return reply(
+                "noop",
+                f"No warm pool lease held for {reply.slot_id!r}.",
+                ok=True,
+                data={"released": False},
+            )
+        if claim == "pending" or self.keep_warm:
+            return slot
+        simulator = self.backend in _UUID_SIMULATOR_BACKENDS
+        if simulator and self.stop_uuid(slot, bound=True) is None:
+            return self.unidentified(
+                reply,
+                f"Refused late cooling for {slot.slot_id!r}: lease {self.lease_id!r} was not "
+                "bound to a unique canonical UUID at release time.",
+                f"Refusing late cool for {slot.slot_id!r}: release {self.lease_id!r} has no "
+                "unique canonical UUID bound at release.",
+                slot=slot,
+                released=False,
+                lease_id=self.lease_id,
+                owner=slot.last_released_owner,
+            )
+        selector = slot.last_released_selector
+        if selector is None and simulator and self.uuid is None and self.name != slot.device_name:
+            selector = self.name
+        return replace(
+            slot,
+            cooling_pending=True,
+            late_cool_eligible=False,
+            revision=slot.revision + 1,
+            lease_generation=slot.lease_generation + 1,
+            last_released_selector=selector,
+            updated_at=utc_now_iso(),
+        )
+
+    def cool(
+        self,
+        reply: SlotReply,
+        slot: WarmPoolSlot,
+        *,
+        released: bool,
+        driver: SimboxDriver | Any | None,
+        registry: DriverRegistry | None,
+    ) -> WarmPoolActionResult:
+        lease_id = slot.last_released_lease_id if released else None
+        owner = slot.last_released_owner if released else None
+        lease_outcome = (
+            f"Released lease {lease_id or 'none'} for {slot.slot_id!r}"
+            if released
+            else f"Lease already released for {slot.slot_id!r}"
+        )
+        dispatch_name = slot.device_name
+        if (
+            self.backend in _UUID_SIMULATOR_BACKENDS
+            and self.backend is not BackendKind.PHYSICAL_IOS
+            and not self.keep_warm
+        ):
+            uid = self.stop_uuid(slot, bound=self.backend is BackendKind.MAC_NATIVE)
+            if uid is None:
+                return self.unidentified(
+                    reply,
+                    f"{lease_outcome}, but refused release-driven cooling because the simulator "
+                    "row has no unique canonical UUID.",
+                    f"Refusing to cool {slot.slot_id!r} after release: released simulator "
+                    "row has no unique canonical UUID.",
+                    slot=slot,
+                    released=released,
+                    lease_id=lease_id,
+                    owner=owner,
+                )
+            dispatch_name = next((a for a in slot.all_aliases() if _extract_uuid(a) == uid), uid)
+        cooled = _cool_pool_device_impl(
+            self.paths,
+            device_name=dispatch_name,
+            backend=self.backend,
+            driver=driver,
+            registry=registry,
+            allow_stop=self.allow_stop,
+            preferred_slot_id=slot.slot_id,
+            released_lease_id=slot.last_released_lease_id,
+            released_lease_generation=slot.lease_generation,
+        )
+        completed = bool(cooled.data.get("cooling_completed"))
+        unconfirmed = cooled.data.get("identity_unconfirmed")
+        unrelated = cooled.data.get("unrelated_freeze_record")
+        manual_recovery = _resolve_release_manual_recovery(
+            self.paths,
+            backend=self.backend,
+            cool_res=cooled,
+            cool_completed=completed,
+            cool_target_slot=slot,
+            cool_dispatch_name=dispatch_name,
+        )
+        if cooled.data.get("stale_release"):
+            detail = (
+                f"{lease_outcome}, and skipped cooling: {cooled.detail}"
+                if released
+                else f"Skipped cooling for {slot.slot_id!r}: {cooled.detail}"
+            )
+        elif cooled.ok and self.keep_warm and cooled.transition == "noop":
+            detail = f"{lease_outcome}; no stop requested: {cooled.detail}"
+        elif cooled.ok:
+            detail = (
+                f"Released lease {lease_id or 'none'} and cooled: {cooled.detail}"
+                if released
+                else f"Lease already released; cooled {slot.slot_id!r}: {cooled.detail}"
+            )
+        elif completed and not unconfirmed:
+            detail = (
+                f"{lease_outcome}; cooling completed, but guard verification failed "
+                f"({cooled.detail})."
+            )
+        else:
+            problem = (
+                "cooling target identity was not confirmed" if unconfirmed else "cooling failed"
+            )
+            if manual_recovery:
+                next_step = (
+                    "manual recovery required (verify device identity before running "
+                    f"'simbox turbo thaw {dispatch_name}')"
+                )
+            elif unconfirmed:
+                next_step = "cooldown remains pending"
+            elif unrelated:
+                problem = "cooling is blocked by an unrelated freeze record"
+                next_step = (
+                    "an operator must resolve the conflicting record before cooling can proceed"
+                )
+            else:
+                next_step = "retry cool_pool_device() to complete cooling"
+            detail = f"{lease_outcome}, but {problem} ({cooled.detail}); {next_step}."
+        data: dict[str, Any] = {
+            "released": released,
+            "cool_failed": not cooled.ok and not completed,
+            "cool_completed": completed,
+            "previous_lease_id": lease_id,
+            "previous_owner": owner,
+            "cool_result": cooled.to_dict(),
+        }
+        if manual_recovery:
+            data["manual_recovery_required"] = True
+        if unrelated:
+            data["unrelated_freeze_record"] = True
+            if cooled.data.get("blocking_freeze_uuid") is not None:
+                data["blocking_freeze_uuid"] = cooled.data["blocking_freeze_uuid"]
+        return reply(
+            cooled.transition,
+            detail,
+            ok=cooled.ok,
+            state=cooled.state,
+            slot=cooled.slot,
+            warnings=cooled.warnings,
+            data=data,
+        )
+
+
+def _holds_lease(slot: WarmPoolSlot) -> bool:
+    return slot.state == "leased" or slot.lease_owner is not None or slot.lease_id is not None
+
+
 def release_warm_slot(
     paths: SimboxPaths,
     *,
@@ -5384,443 +5728,52 @@ def release_warm_slot(
     started = time.monotonic()
     clean_paths = _validate_paths(paths)
     clean_backend = _validate_backend(backend)
-    clean_name = validate_driver_device_name(device_name)
-    clean_lease_id = validate_fabric_slug(lease_id, "lease_id") if lease_id is not None else None
-    clean_owner = validate_fabric_slug(owner, "owner") if owner is not None else None
-    clean_force = _validate_bool(force, "force")
-    clean_cool_after = _validate_bool(cool_after, "cool_after")
-    clean_allow_stop = _validate_bool(allow_stop, "allow_stop")
-
-    # CodeRabbit 3280: Require lease_id, owner, or explicit force=True before mutating state!
-    if clean_lease_id is None and clean_owner is None and not clean_force:
+    request = _Release(
+        paths=clean_paths,
+        name=validate_driver_device_name(device_name),
+        backend=clean_backend,
+        lease_id=validate_fabric_slug(lease_id, "lease_id") if lease_id is not None else None,
+        owner=validate_fabric_slug(owner, "owner") if owner is not None else None,
+        force=_validate_bool(force, "force"),
+        cool_after=_validate_bool(cool_after, "cool_after"),
+        allow_stop=_validate_bool(allow_stop, "allow_stop"),
+        started=started,
+    )
+    if request.lease_id is None and request.owner is None and not request.force:
         raise FabricError(
             "Refusing to release warm pool lease without lease_id, owner, or force=True",
             hint="Pass lease_id=..., owner=..., or explicit force=True to release.",
         )
-
-    slot_id = canonical_slot_id(clean_backend, clean_name)
-
-    released_now = False
-    prev_lease_id: str | None = None
-    prev_owner: str | None = None
-    released_slot: WarmPoolSlot | None = None
-    cool_target_slot: WarmPoolSlot | None
-
     with warm_pool_lock(clean_paths):
         snapshot = _load_snapshot_locked(clean_paths)
-        direct_uuid = (
-            _extract_uuid(clean_name) if clean_backend is not BackendKind.ANDROID else None
-        )
-        matched_slots = _find_matching_slots(
-            snapshot,
-            clean_backend,
-            (clean_name,),
-            device_name=clean_name,
-            target_uuid=direct_uuid,
-        )
-        # Expand one hop across canonical UUIDs recorded on matched slots so an unleased display
-        # row ("phone" with aliases=("phone", UDID)) still discovers a leased UUID row!
-        if matched_slots and clean_backend is not BackendKind.ANDROID:
-            expanded_uuids = [u for s in matched_slots if (u := s.canonical_uuid()) is not None]
-            if expanded_uuids:
-                expanded_target_uuid = direct_uuid or (
-                    expanded_uuids[0] if len(set(expanded_uuids)) == 1 else None
-                )
-                matched_slots = _find_matching_slots(
-                    snapshot,
-                    clean_backend,
-                    (clean_name, *expanded_uuids),
-                    device_name=clean_name,
-                    target_uuid=expanded_target_uuid,
-                )
-        # A rename can remove the original selector from live inventory. Only
-        # the same selector AND lease ID may identify a previous release here.
-        if (
-            clean_cool_after
-            and clean_lease_id is not None
-            and clean_backend in _UUID_SIMULATOR_BACKENDS
-            and direct_uuid is None
-        ):
-            matched_slots.extend(
-                slot
-                for slot in snapshot.slots
-                if slot.backend is clean_backend
-                and slot.last_released_lease_id == clean_lease_id
-                and (slot.cooling_pending or slot.late_cool_eligible)
-                and slot.last_released_selector == clean_name
-                and slot not in matched_slots
-            )
         choice = _select_slot_for_release(
-            matched_slots,
-            lease_id=clean_lease_id,
-            owner=clean_owner,
-            force=clean_force,
-            cool_after=clean_cool_after,
+            request.candidates(snapshot),
+            lease_id=request.lease_id,
+            owner=request.owner,
+            force=request.force,
+            cool_after=request.cool_after,
         )
         if choice.ambiguous:
-            reply = SlotReply("release", clean_backend, started, slot_id, clean_name)
-            matching_ids = sorted(s.slot_id for s in choice.ambiguous)
-            if clean_lease_id is not None:
-                claimant_uuid_sets = [
-                    {
-                        u
-                        for a in (s.device_name, *s.aliases, s.last_released_uuid or "")
-                        if (u := _extract_uuid(a)) is not None
-                    }
-                    for s in choice.ambiguous
-                ]
-                uuid_distinguishes = (
-                    direct_uuid is None
-                    and all(len(u_set) == 1 for u_set in claimant_uuid_sets)
-                    and len(set().union(*claimant_uuid_sets)) == len(choice.ambiguous)
-                )
-                ambig_detail = (
-                    "Multiple slots claim this lease ID. Specify a unique device UUID."
-                    if uuid_distinguishes
-                    else f"Multiple slots ({len(matching_ids)}) claim this lease ID for "
-                    "overlapping identities; inspect and resolve the duplicate claims "
-                    f"using matching_slot_ids ({', '.join(matching_ids)})."
-                )
-                return reply(
-                    "identity_unresolved",
-                    ambig_detail,
-                    state="unknown",
-                    data={
-                        "released": False,
-                        "dispatched": False,
-                        "ambiguous_lease_id": True,
-                        "matching_slot_ids": matching_ids,
-                    },
-                )
-            if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
-                return reply(
-                    "noop",
-                    f"No warm pool lease held for {clean_name!r}; no stop requested for "
-                    f"{len(matching_ids)} matching mac-native simulator row(s) "
-                    "(allow_stop=False).",
-                    ok=True,
-                    state="unknown",
-                    data={
-                        "released": False,
-                        "kept_warm": False,
-                        "dispatched": False,
-                        "no_stop_policy": True,
-                        "readiness_observed": False,
-                        "ambiguous_pending": True,
-                        "matching_slot_ids": matching_ids,
-                    },
-                )
-            raw_ambig = (
-                f"Refused ambiguous pending cooling retry for {clean_name!r}: "
-                f"{len(matching_ids)} matching pending rows ({', '.join(matching_ids)}); "
-                "specify an exact lease_id or device UUID."
-            )
-            return reply(
-                "identity_unresolved",
-                raw_ambig,
-                state="unknown",
-                warn=f"Ambiguous pending cooling retry for {clean_name!r}: "
-                f"{len(matching_ids)} pending rows match.",
-                data={
-                    "released": False,
-                    "cool_failed": True,
-                    "dispatched": False,
-                    "readiness_observed": False,
-                    "ambiguous_pending": True,
-                    "matching_slot_ids": matching_ids,
-                },
-            )
-        existing = choice.target
-        reply = SlotReply.about("release", clean_backend, started, clean_name, existing)
-        target_device_name, target_slot_id = reply.device_name, reply.slot_id
-        if existing is None or (
-            existing.state != "leased"
-            and existing.lease_owner is None
-            and existing.lease_id is None
-        ):
-            is_mac_keep_warm_noop = clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop
-            owner_matches_release = _owner_matches_released_slot(
-                existing, owner=clean_owner, force=clean_force
-            )
-            can_retry_pending_cool = (
-                existing is not None
-                and existing.cooling_pending
-                and owner_matches_release
-                and (clean_lease_id is None or existing.last_released_lease_id == clean_lease_id)
-            )
-            can_arm_late_cool = (
-                existing is not None
-                and not existing.cooling_pending
-                and existing.late_cool_eligible
-                and owner_matches_release
-                and clean_lease_id is not None
-                and existing.last_released_lease_id == clean_lease_id
-            )
-            # CodeRabbit 2186, R15 #11, R16 #9, R50 & R51: Retry already-pending cooling
-            # (exact ID, owner-only, or legacy persisted ID-less rows) OR arm late cooling when
-            # the exact latest released lease ID requests cooling on a release that has never
-            # completed a cooldown. Never allow completed cooldowns, UUID-less/rebound simulator
-            # rows, or unqualified callers without a matching lease_id to arm late cooling.
-            if not (clean_cool_after and (can_retry_pending_cool or can_arm_late_cool)):
-                return reply(
-                    "noop",
-                    f"No warm pool lease held for {target_slot_id!r}.",
-                    ok=True,
-                    data={"released": False},
-                )
-            if existing is not None and can_arm_late_cool and not is_mac_keep_warm_noop:
-                if clean_backend in _UUID_SIMULATOR_BACKENDS:
-                    bound_uuid = (
-                        _extract_uuid(existing.last_released_uuid)
-                        if existing.last_released_uuid is not None
-                        else None
-                    )
-                    current_uuid = existing.canonical_uuid()
-                    has_ambig = _slot_aliases_have_multiple_uuids(
-                        clean_backend, existing.all_aliases()
-                    )
-                    if bound_uuid is None or current_uuid != bound_uuid or has_ambig:
-                        raw_refuse = (
-                            f"Refused late cooling for {target_slot_id!r}: lease "
-                            f"{clean_lease_id!r} was not bound to a unique canonical UUID at "
-                            "release time."
-                        )
-                        return reply(
-                            "identity_unresolved",
-                            raw_refuse,
-                            warn=f"Refusing late cool for {target_slot_id!r}: release "
-                            f"{clean_lease_id!r} has no unique canonical UUID bound at release.",
-                            data={
-                                "released": False,
-                                "cool_failed": True,
-                                "dispatched": False,
-                                "identity_unresolved": True,
-                                "previous_lease_id": clean_lease_id,
-                                "previous_owner": existing.last_released_owner,
-                            },
-                        )
-                armed_slot = replace(
-                    existing,
-                    cooling_pending=True,
-                    late_cool_eligible=False,
-                    revision=existing.revision + 1,
-                    lease_generation=existing.lease_generation + 1,
-                    last_released_selector=(
-                        existing.last_released_selector
-                        if existing.last_released_selector is not None
-                        else (
-                            clean_name
-                            if clean_backend in _UUID_SIMULATOR_BACKENDS
-                            and direct_uuid is None
-                            and clean_name != existing.device_name
-                            else None
-                        )
-                    ),
-                    updated_at=utc_now_iso(),
-                )
-                _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, armed_slot))
-                cool_target_slot = armed_slot
-            else:
-                cool_target_slot = existing
-        else:
-            if not clean_force:
-                if clean_lease_id is not None and existing.lease_id != clean_lease_id:
-                    return reply(
-                        "lease_mismatch",
-                        f"Lease ID mismatch for {target_slot_id!r}: held by "
-                        f"{existing.lease_id!r}, not {clean_lease_id!r}.",
-                        data={"expected_lease_id": existing.lease_id},
-                    )
-                if clean_owner is not None and existing.lease_owner != clean_owner:
-                    return reply(
-                        "owner_mismatch",
-                        f"Lease owner mismatch for {target_slot_id!r}: held by "
-                        f"{existing.lease_owner!r}, not {clean_owner!r}.",
-                        data={"expected_owner": existing.lease_owner},
-                    )
+            return request.ambiguous(choice.ambiguous)
+        slot = request.settle(choice.target)
+        if isinstance(slot, WarmPoolActionResult):
+            return slot
+        if slot is not choice.target:
+            _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, slot))
 
-            prev_lease_id = existing.lease_id
-            prev_owner = existing.lease_owner
-            released_slot = plan_lease_release(
-                existing,
-                selector=clean_name,
-                cool_after=clean_cool_after,
-                allow_stop=clean_allow_stop,
-                observed_at=utc_now_iso(),
-            )
-            _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, released_slot))
-            cool_target_slot = released_slot
-            released_now = True
-
-    if clean_cool_after:
-        lease_outcome = (
-            f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}"
-            if released_now
-            else f"Lease already released for {target_slot_id!r}"
-        )
-        cool_dispatch_name = target_device_name
-        # CodeRabbit R18 #5 & R19 #5: Require a unique canonical UUID from the released simulator
-        # row ONLY when the cooling policy permits stopping (allow_stop=True on mac-native); allow
-        # mac-native allow_stop=False to complete its keep_warm no-op without calling stop_device!
-        requires_simulator_stop_uuid = (
-            clean_backend in _UUID_SIMULATOR_BACKENDS
-            and clean_backend is not BackendKind.PHYSICAL_IOS
-            and not (clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop)
-        )
-        if requires_simulator_stop_uuid:
-            stable_uuid = (
-                cool_target_slot.canonical_uuid() if cool_target_slot is not None else None
-            )
-            released_uuid = (
-                _extract_uuid(cool_target_slot.last_released_uuid)
-                if cool_target_slot is not None and cool_target_slot.last_released_uuid is not None
-                else None
-            )
-            has_ambiguous_uuids = (
-                cool_target_slot is not None
-                and _slot_aliases_have_multiple_uuids(clean_backend, cool_target_slot.all_aliases())
-            )
-            missing_or_mismatched_release_uuid = clean_backend is BackendKind.MAC_NATIVE and (
-                released_uuid is None or released_uuid != stable_uuid
-            )
-            if stable_uuid is None or has_ambiguous_uuids or missing_or_mismatched_release_uuid:
-                # CodeRabbit R18 #5: Require a unique canonical UUID from the released row before
-                # dispatching a simulator release-driven stop, preventing a reused display name
-                # from stopping a different simulator while preserving cooling_pending!
-                raw_refuse = (
-                    f"{lease_outcome}, but refused release-driven cooling because the simulator "
-                    "row has no unique canonical UUID."
-                )
-                return reply(
-                    "identity_unresolved",
-                    raw_refuse,
-                    slot=cool_target_slot,
-                    warn=f"Refusing to cool {target_slot_id!r} after release: released simulator "
-                    "row has no unique canonical UUID.",
-                    data={
-                        "released": released_now,
-                        "cool_failed": True,
-                        "dispatched": False,
-                        "identity_unresolved": True,
-                        "previous_lease_id": prev_lease_id,
-                        "previous_owner": prev_owner,
-                    },
-                )
-            cool_dispatch_name = next(
-                (
-                    a
-                    for a in (
-                        cool_target_slot.all_aliases() if cool_target_slot is not None else ()
-                    )
-                    if is_uuid_identifier(a) and _extract_uuid(a) == stable_uuid
-                ),
-                stable_uuid,
-            )
-        cool_res = _cool_pool_device_impl(
-            clean_paths,
-            device_name=cool_dispatch_name,
-            backend=clean_backend,
-            driver=driver,
-            registry=registry,
-            allow_stop=clean_allow_stop,
-            preferred_slot_id=target_slot_id,
-            released_lease_id=cool_target_slot.last_released_lease_id if cool_target_slot else None,
-            released_lease_generation=(
-                cool_target_slot.lease_generation if cool_target_slot is not None else None
-            ),
-        )
-        cool_completed = bool(cool_res.data.get("cooling_completed"))
-        is_intentional_no_stop = (
-            cool_res.ok
-            and clean_backend is BackendKind.MAC_NATIVE
-            and not clean_allow_stop
-            and cool_res.transition == "noop"
-        )
-        manual_recovery_required = _resolve_release_manual_recovery(
-            clean_paths,
-            backend=clean_backend,
-            cool_res=cool_res,
-            cool_completed=cool_completed,
-            cool_target_slot=cool_target_slot,
-            cool_dispatch_name=cool_dispatch_name,
-        )
-        if cool_res.data.get("stale_release"):
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                f"and skipped cooling: {cool_res.detail}"
-                if released_now
-                else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
-            )
-        elif is_intentional_no_stop:
-            raw_detail = f"{lease_outcome}; no stop requested: {cool_res.detail}"
-        elif cool_res.ok:
-            raw_detail = (
-                f"Released lease {prev_lease_id or 'none'} and cooled: {cool_res.detail}"
-                if released_now
-                else f"Lease already released; cooled {target_slot_id!r}: {cool_res.detail}"
-            )
-        elif cool_completed and not cool_res.data.get("identity_unconfirmed"):
-            raw_detail = (
-                f"{lease_outcome}; cooling completed, but guard verification failed "
-                f"({cool_res.detail})."
-            )
-        else:
-            identity_unconfirmed = cool_res.data.get("identity_unconfirmed")
-            problem = (
-                f"cooling target identity was not confirmed ({cool_res.detail})"
-                if identity_unconfirmed
-                else f"cooling failed ({cool_res.detail})"
-            )
-            if manual_recovery_required:
-                next_step = (
-                    "manual recovery required (verify device identity before running "
-                    f"'simbox turbo thaw {cool_dispatch_name}')"
-                )
-            elif identity_unconfirmed:
-                next_step = "cooldown remains pending"
-            elif cool_res.data.get("unrelated_freeze_record"):
-                problem = f"cooling is blocked by an unrelated freeze record ({cool_res.detail})"
-                next_step = (
-                    "an operator must resolve the conflicting record before cooling can proceed"
-                )
-            else:
-                next_step = "retry cool_pool_device() to complete cooling"
-            raw_detail = f"{lease_outcome}, but {problem}; {next_step}."
-        rel_data: dict[str, Any] = {
-            "released": released_now,
-            "cool_failed": not cool_res.ok and not cool_completed,
-            "cool_completed": cool_completed,
-            "previous_lease_id": prev_lease_id,
-            "previous_owner": prev_owner,
-            "cool_result": cool_res.to_dict(),
-        }
-        if manual_recovery_required:
-            rel_data["manual_recovery_required"] = True
-        if cool_res.data.get("unrelated_freeze_record"):
-            rel_data["unrelated_freeze_record"] = True
-            if cool_res.data.get("blocking_freeze_uuid") is not None:
-                rel_data["blocking_freeze_uuid"] = cool_res.data["blocking_freeze_uuid"]
-        return reply(
-            cool_res.transition,
-            raw_detail,
-            ok=cool_res.ok,
-            state=cool_res.state,
-            slot=cool_res.slot,
-            warnings=cool_res.warnings,
-            data=rel_data,
-        )
-
-    if released_slot is None:
-        raise FabricError(f"Internal error: missing released slot state for {target_slot_id!r}")
+    released = choice.target is not None and _holds_lease(choice.target)
+    reply = SlotReply.about("release", clean_backend, started, request.name, choice.target)
+    if request.cool_after:
+        return request.cool(reply, slot, released=released, driver=driver, registry=registry)
     return reply(
         "released",
-        f"Released warm pool lease {prev_lease_id or 'none'} for {target_slot_id!r}.",
+        f"Released warm pool lease {slot.last_released_lease_id or 'none'} for {slot.slot_id!r}.",
         ok=True,
-        slot=released_slot,
+        slot=slot,
         data={
             "released": True,
-            "previous_lease_id": prev_lease_id,
-            "previous_owner": prev_owner,
+            "previous_lease_id": slot.last_released_lease_id,
+            "previous_owner": slot.last_released_owner,
         },
     )
 
