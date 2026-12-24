@@ -3074,437 +3074,197 @@ class LinuxX86SimDriver:
         use_uuid = parsed_uuid is not None if by_uuid is None else by_uuid
         target_uuid = parsed_uuid if use_uuid else None
 
-        started = time.monotonic()
+        action = _Action(self, "stop-device", clean_name, time.monotonic())
+        mode = "uuid" if use_uuid else "name"
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=f"Dry-run: would stop x86sim device {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data={
+            return action.result(
+                True,
+                f"Dry-run: would stop x86sim device {clean_name!r}",
+                {
                     "dry_run": True,
                     "lifecycle_transition": "noop",
                     "prior_state": "unknown",
-                    "selector_mode": "uuid" if use_uuid else "name",
+                    "selector_mode": mode,
                 },
             )
-
         was_frozen = False if use_uuid else self._is_device_frozen(clean_name)
-        prior_state = "frozen" if was_frozen else "unknown"
+        prior = "frozen" if was_frozen else "unknown"
+        resolved_name: str | None = None
+        uid = target_uuid
+
+        def conflict(reason: str, **extra: Any) -> DriverActionResult:
+            selector = f"UUID {target_uuid}" if use_uuid else f"name {clean_name!r}"
+            data: dict[str, Any] = {"lifecycle_transition": "noop", "prior_state": "unknown"}
+            if use_uuid:
+                data.update(_uuid_fields(target_uuid))
+            data["selector_mode"] = mode
+            data.update(extra)
+            return action.result(
+                False, f"Refusing to stop x86sim device {selector}: {reason}", data
+            )
+
+        def outcome(
+            detail: str,
+            lifecycle: str,
+            state: str,
+            output: str = "",
+            **extra: Any,
+        ) -> DriverActionResult:
+            absent = lifecycle == "already_stopped" and state == "absent"
+            data: dict[str, Any] = {
+                "output": output,
+                "lifecycle_transition": lifecycle,
+                "prior_state": state,
+            }
+            if absent:
+                data.update(_uuid_fields(uid))
+            data["selector_mode"] = mode
+            data.update(extra)
+            if not absent and uid is not None:
+                data.update(_uuid_fields(uid))
+                if resolved_name is not None:
+                    data["resolved_device"] = resolved_name
+            return action.result(lifecycle != "noop", detail, data)
+
+        def refuse(detail: str) -> DriverActionResult:
+            return outcome(
+                detail,
+                "noop",
+                prior,
+                ambiguous_cli_selector=True,
+                dispatched=False,
+                manual_recovery_required=True,
+            )
+
         try:
             client = self._get_client()
-            stop_target = clean_name
-            resolved_device_name: str | None = None
-            resolved_uuid: str | None = target_uuid
-            existing: Any = None
             with self._device_mutation_lock():
-                exclusive_stop_fn = (
+                stop_uuid = (
                     getattr(client, "stop_device_by_uuid", None)
                     if getattr(client, "supports_exclusive_uuid_stop", False) is True
                     else None
                 )
-                has_exclusive_uuid_stop = callable(exclusive_stop_fn)
+                exclusive = callable(stop_uuid)
                 if target_uuid is not None:
                     inventory = list(client.list_devices())
                     matches = [d for d in inventory if _device_uuid(d) == target_uuid]
-                    sibling_claims = (
-                        [
-                            d
-                            for d in inventory
-                            if d is not matches[0] and _row_claims_uuid(d, target_uuid)
-                        ]
-                        if len(matches) == 1
-                        else []
-                    )
-                    if len(matches) > 1 or sibling_claims:
-                        claim_count = len(matches) + len(sibling_claims)
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing to stop x86sim device UUID {target_uuid}: "
-                                f"multiple devices matched ({claim_count})."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "lifecycle_transition": "noop",
-                                "prior_state": "unknown",
-                                "udid": target_uuid,
-                                "device_uuid": target_uuid,
-                                "selector_mode": "uuid",
-                            },
-                        )
-                    if not matches:
-                        unresolved_claims = [
-                            d for d in inventory if _row_claims_uuid(d, target_uuid)
-                        ]
-                        if unresolved_claims:
-                            return DriverActionResult(
-                                ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="stop-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Refusing to stop x86sim device UUID {target_uuid}: "
-                                    "an inventory row claims that UUID with unresolved or "
-                                    "conflicting identity."
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": "unknown",
-                                    "udid": target_uuid,
-                                    "device_uuid": target_uuid,
-                                    "selector_mode": "uuid",
-                                    "identity_conflict": True,
-                                    "dispatched": False,
-                                },
-                            )
-                        return DriverActionResult(
-                            ok=True,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"x86sim device UUID {target_uuid} is not present in live inventory"
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "output": "",
-                                "lifecycle_transition": "already_stopped",
-                                "prior_state": "absent",
-                                "udid": target_uuid,
-                                "device_uuid": target_uuid,
-                                "selector_mode": "uuid",
-                            },
-                        )
-                    if not has_exclusive_uuid_stop:
-                        name_collisions = [
-                            d
-                            for d in inventory
-                            if _extract_x86sim_uuid(d.name) == target_uuid
-                            and _device_uuid(d) != target_uuid
-                        ]
-                        if name_collisions:
-                            return DriverActionResult(
-                                ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="stop-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Refusing to stop x86sim device UUID {target_uuid}: another "
-                                    "simulator uses that UUID as its display name."
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": "unknown",
-                                    "udid": target_uuid,
-                                    "device_uuid": target_uuid,
-                                    "selector_mode": "uuid",
-                                },
-                            )
-                    existing = matches[0]
-                    resolved_device_name = validate_driver_device_name(existing.name)
-                    was_frozen = self._is_device_frozen(
-                        resolved_device_name, expected_uuid=target_uuid
-                    )
-                    # Note: Upstream x86sim 0.12.6 CLI (`x86sim stop <arg>`) has no
-                    # identity-exclusive --udid flag and resolves display names before UDIDs.
-                    # Holding _device_mutation_lock() serializes simbox-managed create/stop
-                    # operations against collisions; out-of-band external renames remain an
-                    # upstream CLI boundary.
-                    stop_target = target_uuid
-                elif parsed_uuid is not None:
-                    # F3b/F3d: Explicit display-name stop (`by_uuid=False`) for a UUID-shaped name.
-                    # Unattended stops without verified UUID provenance must fail closed because
-                    # a mutable UUID-shaped display name cannot distinguish a renamed holder from
-                    # an unrelated simulator bearing that UUID.
-                    if not allow_ambiguous_cli:
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing unattended automatic stop for UUID-shaped display "
-                                f"name {clean_name!r} without verified UUID provenance; inspect "
-                                "'simbox native list' and stop explicitly."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "output": "",
-                                "lifecycle_transition": "noop",
-                                "prior_state": prior_state,
-                                "selector_mode": "name",
-                                "ambiguous_cli_selector": True,
-                                "dispatched": False,
-                                "manual_recovery_required": True,
-                            },
-                        )
-                    inventory = list(client.list_devices())
-                    name_matches = [d for d in inventory if d.name == clean_name]
-                    if len(name_matches) > 1:
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing to stop x86sim device name {clean_name!r}: "
-                                f"multiple devices matched ({len(name_matches)})."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "lifecycle_transition": "noop",
-                                "prior_state": "unknown",
-                                "selector_mode": "name",
-                            },
-                        )
-                    if not name_matches:
-                        return DriverActionResult(
-                            ok=True,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"x86sim device name {clean_name!r} is not present in live "
-                                "inventory"
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "output": "",
-                                "lifecycle_transition": "already_stopped",
-                                "prior_state": "absent",
-                                "selector_mode": "name",
-                            },
-                        )
-                    existing = name_matches[0]
-                    resolved_device_name = clean_name
-                    resolved_uuid = _device_uuid(existing)
-                    if resolved_uuid is not None and any(
-                        _row_claims_uuid(d, resolved_uuid) for d in inventory if d is not existing
-                    ):
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing to stop x86sim device name {clean_name!r}: "
-                                f"resolved UUID {resolved_uuid} matched multiple devices."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "lifecycle_transition": "noop",
-                                "prior_state": "unknown",
-                                "selector_mode": "name",
-                                "udid": resolved_uuid,
-                                "device_uuid": resolved_uuid,
-                                "dispatched": False,
-                            },
-                        )
-                    was_frozen = self._is_device_frozen(
-                        resolved_device_name, expected_uuid=resolved_uuid
-                    )
-                else:
-                    try:
-                        plain_inventory = list(client.list_devices())
-                        plain_matches = [d for d in plain_inventory if d.name == clean_name]
-                    except (SimboxError, OSError):
-                        plain_inventory = None
-                        plain_matches = []
-                    if (
-                        plain_inventory is not None
-                        and len(plain_matches) > 1
-                        and (not allow_ambiguous_cli or has_exclusive_uuid_stop)
-                    ):
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing to stop x86sim device name {clean_name!r}: "
-                                f"multiple devices matched ({len(plain_matches)})."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "lifecycle_transition": "noop",
-                                "prior_state": "unknown",
-                                "selector_mode": "name",
-                                "dispatched": False,
-                            },
-                        )
-                    existing = plain_matches[0] if len(plain_matches) == 1 else None
+                    existing = _unique(matches)
+                    claims = len(matches)
                     if existing is not None:
-                        resolved_device_name = clean_name
-                        resolved_uuid = _device_uuid(existing)
+                        claims += sum(
+                            1
+                            for d in inventory
+                            if d is not existing and _row_claims_uuid(d, target_uuid)
+                        )
+                    if claims > 1:
+                        return conflict(f"multiple devices matched ({claims}).")
+                    if existing is None:
+                        if sum(1 for d in inventory if _row_claims_uuid(d, target_uuid)):
+                            return conflict(
+                                "an inventory row claims that UUID with unresolved or "
+                                "conflicting identity.",
+                                identity_conflict=True,
+                                dispatched=False,
+                            )
+                        return outcome(
+                            f"x86sim device UUID {target_uuid} is not present in live inventory",
+                            "already_stopped",
+                            "absent",
+                        )
+                    # The CLI checks names before UUIDs, even with the device lock held.
+                    if not exclusive and [
+                        d
+                        for d in inventory
+                        if _extract_x86sim_uuid(d.name) == target_uuid
+                        and _device_uuid(d) != target_uuid
+                    ]:
+                        return conflict("another simulator uses that UUID as its display name.")
+                    resolved_name = validate_driver_device_name(existing.name)
+                else:
+                    shaped = parsed_uuid is not None
+                    if shaped and not allow_ambiguous_cli:
+                        return refuse(
+                            f"Refusing unattended automatic stop for UUID-shaped display "
+                            f"name {clean_name!r} without verified UUID provenance; inspect "
+                            "'simbox native list' and stop explicitly."
+                        )
+                    strict = shaped or not allow_ambiguous_cli or exclusive
+                    dispatch_info: dict[str, Any] = {} if shaped else {"dispatched": False}
+                    try:
+                        inventory = list(client.list_devices())
+                        matches = _named(inventory, clean_name)
+                    except (SimboxError, OSError):
+                        if shaped:
+                            raise
+                        # A failed best-effort inventory is not evidence of absence.
+                        inventory = []
+                        matches = []
+                    else:
+                        if len(matches) > 1 and strict:
+                            return conflict(
+                                f"multiple devices matched ({len(matches)}).",
+                                **dispatch_info,
+                            )
+                        if not matches and (shaped or not allow_ambiguous_cli):
+                            label = "name " if shaped else ""
+                            return outcome(
+                                f"x86sim device {label}{clean_name!r} is not present "
+                                "in live inventory",
+                                "already_stopped",
+                                "absent",
+                                **dispatch_info,
+                            )
+                    existing = _unique(matches)
+                    if existing is not None:
+                        resolved_name = clean_name
+                        uid = _device_uuid(existing)
                         if (
-                            plain_inventory is not None
-                            and resolved_uuid is not None
-                            and (not allow_ambiguous_cli or has_exclusive_uuid_stop)
+                            uid is not None
+                            and strict
                             and any(
-                                _row_claims_uuid(d, resolved_uuid)
-                                for d in plain_inventory
-                                if d is not existing
+                                _row_claims_uuid(d, uid) for d in inventory if d is not existing
                             )
                         ):
-                            return DriverActionResult(
-                                ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="stop-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Refusing to stop x86sim device name {clean_name!r}: "
-                                    f"resolved UUID {resolved_uuid} matched multiple devices."
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": "unknown",
-                                    "selector_mode": "name",
-                                    "udid": resolved_uuid,
-                                    "device_uuid": resolved_uuid,
-                                    "dispatched": False,
-                                },
+                            return conflict(
+                                f"resolved UUID {uid} matched multiple devices.",
+                                udid=uid,
+                                device_uuid=uid,
+                                dispatched=False,
                             )
-                        was_frozen = self._is_device_frozen(
-                            resolved_device_name, expected_uuid=resolved_uuid
-                        )
-                    if not allow_ambiguous_cli and plain_inventory is not None and existing is None:
-                        return DriverActionResult(
-                            ok=True,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=(
-                                f"x86sim device {clean_name!r} is not present in live inventory"
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "output": "",
-                                "lifecycle_transition": "already_stopped",
-                                "prior_state": "absent",
-                                "selector_mode": "name",
-                                "dispatched": False,
-                            },
-                        )
-                if existing is not None:
-                    prior_state = _normalize_x86sim_state(existing.state, frozen=was_frozen)
-                    if prior_state == "stopped":
-                        stopped_data: dict[str, Any] = {
-                            "output": "",
-                            "lifecycle_transition": "already_stopped",
-                            "prior_state": "stopped",
-                            "selector_mode": "uuid" if use_uuid else "name",
-                        }
-                        if resolved_uuid is not None:
-                            stopped_data["udid"] = resolved_uuid
-                            stopped_data["device_uuid"] = resolved_uuid
-                            if resolved_device_name is not None:
-                                stopped_data["resolved_device"] = resolved_device_name
-                        return DriverActionResult(
-                            ok=True,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="stop-device",
-                            device=clean_name,
-                            detail=f"x86sim device {clean_name!r} is already stopped",
-                            duration_ms=self._duration_ms(started),
-                            data=stopped_data,
-                        )
 
-                if (
-                    has_exclusive_uuid_stop
-                    and resolved_uuid is not None
-                    and callable(exclusive_stop_fn)
-                ):
-                    output = exclusive_stop_fn(resolved_uuid)
+                if existing is not None and resolved_name is not None:
+                    was_frozen = self._is_device_frozen(resolved_name, expected_uuid=uid)
+                    prior = _normalize_x86sim_state(existing.state, frozen=was_frozen)
+                    if prior == "stopped":
+                        return outcome(
+                            f"x86sim device {clean_name!r} is already stopped",
+                            "already_stopped",
+                            prior,
+                        )
+                if exclusive and uid is not None and callable(stop_uuid):
+                    output = stop_uuid(uid)
                 elif not allow_ambiguous_cli:
-                    refuse_data: dict[str, Any] = {
-                        "output": "",
-                        "lifecycle_transition": "noop",
-                        "prior_state": prior_state,
-                        "selector_mode": "uuid" if use_uuid else "name",
-                        "ambiguous_cli_selector": True,
-                        "dispatched": False,
-                        "manual_recovery_required": True,
-                    }
-                    if resolved_uuid is not None:
-                        refuse_data["udid"] = resolved_uuid
-                        refuse_data["device_uuid"] = resolved_uuid
-                        if resolved_device_name is not None:
-                            refuse_data["resolved_device"] = resolved_device_name
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=(
-                            f"Refusing unattended automatic stop for x86sim device {clean_name!r}: "
-                            "upstream x86sim CLI resolves display names before UDIDs and cannot "
-                            "guarantee identity-exclusive stop under concurrent external renames; "
-                            "inspect 'simbox native list' and stop explicitly if still running."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data=refuse_data,
+                    return refuse(
+                        f"Refusing unattended automatic stop for x86sim device {clean_name!r}: "
+                        "upstream x86sim CLI resolves display names before UDIDs and cannot "
+                        "guarantee identity-exclusive stop under concurrent external renames; "
+                        "inspect 'simbox native list' and stop explicitly if still running."
                     )
                 else:
-                    output = client.stop_device(stop_target)
+                    output = client.stop_device(target_uuid or clean_name)
             clean_out = sanitize_detail(output)
-            res_data: dict[str, Any] = {
-                "output": clean_out,
-                "lifecycle_transition": "stopped",
-                "prior_state": prior_state,
-                "selector_mode": "uuid" if use_uuid else "name",
-            }
-            if resolved_uuid is not None:
-                res_data["udid"] = resolved_uuid
-                res_data["device_uuid"] = resolved_uuid
-                if resolved_device_name is not None:
-                    res_data["resolved_device"] = resolved_device_name
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=clean_out or f"Stopped x86sim device {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data=res_data,
+            return outcome(
+                clean_out or f"Stopped x86sim device {clean_name!r}", "stopped", prior, clean_out
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
+            return action.result(
+                False,
+                sanitize_detail(str(exc)),
+                {
                     "error_type": type(exc).__name__,
                     "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                    "state": prior_state,
+                    "prior_state": prior,
+                    "state": prior,
                 },
             )
 
