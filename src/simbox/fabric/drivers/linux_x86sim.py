@@ -556,6 +556,13 @@ def _uuid_fields(uid: str | None) -> dict[str, str]:
     return {"udid": uid, "device_uuid": uid} if uid is not None else {}
 
 
+def _reservation(uid: str | None, path: Path | None) -> dict[str, str]:
+    fields = _uuid_fields(uid)
+    if path is not None:
+        fields["device_path"] = str(path)
+    return fields
+
+
 def _device_fields(device: Any) -> dict[str, Any]:
     return {"device": sanitize_action_field(device.to_dict())} if device is not None else {}
 
@@ -1180,392 +1187,230 @@ class LinuxX86SimDriver:
                 hint="Align DeviceSpec.platform and DeviceSpec.preset in simbox.toml.",
             )
 
-        started = time.monotonic()
+        action = _Action(self, "ensure-device", spec.name, time.monotonic())
+        name, runtime, platform = spec.name, spec.runtime, spec.platform
+        prior = "unknown"
+
+        def unchanged(
+            ok: bool,
+            detail: str,
+            row: X86SimDevice | None = None,
+            **data: Any,
+        ) -> DriverActionResult:
+            data.update(lifecycle_transition="noop", prior_state=prior, state=prior)
+            data.update(_device_fields(row))
+            return action.result(ok, detail, data)
+
         if dry_run:
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=(
-                    f"Dry-run: would ensure x86sim device {spec.name!r} "
-                    f"(preset={spec.preset!r}, platform={spec.platform!r})"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "preset": spec.preset,
-                    "platform": spec.platform,
-                    "runtime": spec.runtime,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                    "state": "unknown",
-                },
+            return unchanged(
+                True,
+                f"Dry-run: would ensure x86sim device {name!r} "
+                f"(preset={spec.preset!r}, platform={platform!r})",
+                dry_run=True,
+                preset=spec.preset,
+                platform=platform,
+                runtime=runtime,
             )
 
-        prior_state = "unknown"
         created_here = False
         created_result: Any = None
         try:
             client = self._get_client()
             inventory = list(client.list_devices())
-            existing = next((d for d in inventory if d.name == spec.name), None)
+            existing = next((d for d in inventory if d.name == name), None)
             if existing is not None:
-                prior_state = _normalize_x86sim_state(
+                prior = _normalize_x86sim_state(
                     existing.state,
-                    frozen=self._is_device_frozen(spec.name, expected_uuid=_device_uuid(existing)),
+                    frozen=self._is_device_frozen(name, expected_uuid=_device_uuid(existing)),
                 )
                 if existing.model.strip() and not _models_match(spec.preset, existing.model):
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=(
-                            f"Existing x86sim device {spec.name!r} has model {existing.model!r}, "
-                            f"which conflicts with requested preset {spec.preset!r}. "
-                            "Delete or rename the existing device before re-applying."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "conflict": True,
-                            "conflict_field": "preset",
-                            "expected_preset": spec.preset,
-                            "actual_model": existing.model,
-                            "lifecycle_transition": "noop",
-                            "prior_state": prior_state,
-                            "state": prior_state,
-                            "device": sanitize_action_field(existing.to_dict()),
-                        },
+                    return unchanged(
+                        False,
+                        f"Existing x86sim device {name!r} has model {existing.model!r}, "
+                        f"which conflicts with requested preset {spec.preset!r}. "
+                        "Delete or rename the existing device before re-applying.",
+                        existing,
+                        created=False,
+                        conflict=True,
+                        conflict_field="preset",
+                        expected_preset=spec.preset,
+                        actual_model=existing.model,
                     )
-
-                if spec.runtime is not None:
-                    actual_os = existing.os_version.strip()
-                    installed_rts: list[X86SimRuntime] = []
+                if runtime is not None:
+                    actual = existing.os_version.strip()
+                    installed: list[X86SimRuntime] = []
                     if (
-                        actual_os
-                        and _extract_runtime_build(spec.runtime) is not None
-                        and _extract_runtime_build(actual_os) is None
+                        actual
+                        and _extract_runtime_build(runtime) is not None
+                        and _extract_runtime_build(actual) is None
                     ):
                         try:
-                            installed_rts = self._list_runtimes_json(client)
+                            installed = self._list_runtimes_json(client)
                         except (SimboxError, OSError) as exc:
-                            return DriverActionResult(
-                                ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="ensure-device",
-                                device=spec.name,
-                                detail=sanitize_detail(
+                            return unchanged(
+                                False,
+                                sanitize_detail(
                                     f"Failed to probe x86sim runtimes while verifying existing "
-                                    f"device {spec.name!r} against runtime {spec.runtime!r}: {exc}"
+                                    f"device {name!r} against runtime {runtime!r}: {exc}"
                                 ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "created": False,
-                                    "runtime": spec.runtime,
-                                    "error_type": type(exc).__name__,
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": prior_state,
-                                    "state": prior_state,
-                                    "device": sanitize_action_field(existing.to_dict()),
-                                },
+                                existing,
+                                created=False,
+                                runtime=runtime,
+                                error_type=type(exc).__name__,
                             )
-                    existing_runtime_tokens = _device_runtime_tokens(
-                        actual_os,
-                        spec_platform=spec.platform,
-                        installed_runtimes=installed_rts,
+                    tokens = _device_runtime_tokens(
+                        actual, spec_platform=platform, installed_runtimes=installed
                     )
-                    if not existing_runtime_tokens:
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="ensure-device",
-                            device=spec.name,
-                            detail=(
-                                f"Existing x86sim device {spec.name!r} has no verifiable "
-                                f"runtime/OS metadata to satisfy requested runtime "
-                                f"{spec.runtime!r}. Recreate the device with the required runtime."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "created": False,
-                                "conflict": True,
-                                "conflict_field": "runtime",
-                                "expected_runtime": spec.runtime,
-                                "actual_os_version": existing.os_version,
-                                "lifecycle_transition": "noop",
-                                "prior_state": prior_state,
-                                "state": prior_state,
-                                "device": sanitize_action_field(existing.to_dict()),
-                            },
+                    if not tokens or not runtime_matches(runtime, tokens, platform=platform):
+                        reason = (
+                            f"uses runtime/OS {existing.os_version!r}, which conflicts with "
+                            f"requested runtime {runtime!r}. Delete or recreate the device "
+                            "with the required runtime."
+                            if tokens
+                            else "has no verifiable runtime/OS metadata to satisfy requested "
+                            f"runtime {runtime!r}. Recreate the device with the required runtime."
                         )
-                    if not runtime_matches(
-                        spec.runtime,
-                        existing_runtime_tokens,
-                        platform=spec.platform,
-                    ):
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="ensure-device",
-                            device=spec.name,
-                            detail=(
-                                f"Existing x86sim device {spec.name!r} uses runtime/OS "
-                                f"{existing.os_version!r}, which conflicts with requested "
-                                f"runtime {spec.runtime!r}. Delete or recreate the device "
-                                "with the required runtime."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "created": False,
-                                "conflict": True,
-                                "conflict_field": "runtime",
-                                "expected_runtime": spec.runtime,
-                                "actual_os_version": existing.os_version,
-                                "lifecycle_transition": "noop",
-                                "prior_state": prior_state,
-                                "state": prior_state,
-                                "device": sanitize_action_field(existing.to_dict()),
-                            },
+                        return unchanged(
+                            False,
+                            f"Existing x86sim device {name!r} {reason}",
+                            existing,
+                            created=False,
+                            conflict=True,
+                            conflict_field="runtime",
+                            expected_runtime=runtime,
+                            actual_os_version=existing.os_version,
                         )
-
-                existing_uuid = _device_uuid(existing)
-                if existing_uuid is not None and any(
-                    _row_claims_uuid(d, existing_uuid) for d in inventory if d is not existing
+                uid = _device_uuid(existing)
+                if uid is not None and any(
+                    _row_claims_uuid(d, uid) for d in inventory if d is not existing
                 ):
-                    existing_uuid = None
-                existing_path = _device_path(existing)
-                if (
-                    existing_path is not None
-                    and sum(1 for d in inventory if _device_path(d) == existing_path) != 1
-                ):
-                    existing_path = None
-                existing_data: dict[str, Any] = {
-                    "created": False,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                    "state": prior_state,
-                    "device": sanitize_action_field(existing.to_dict()),
-                }
-                if existing_uuid is not None:
-                    existing_data["udid"] = existing_uuid
-                    existing_data["device_uuid"] = existing_uuid
-                if existing_path is not None:
-                    existing_data["device_path"] = str(existing_path)
-                return DriverActionResult(
-                    ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="ensure-device",
-                    device=spec.name,
-                    detail=f"Device {spec.name!r} already exists (state={existing.state})",
-                    duration_ms=self._duration_ms(started),
-                    data=existing_data,
+                    uid = None
+                path = _device_path(existing)
+                if path is not None and sum(1 for d in inventory if _device_path(d) == path) != 1:
+                    path = None
+                return action.result(
+                    True,
+                    f"Device {name!r} already exists (state={existing.state})",
+                    {
+                        "created": False,
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior,
+                        "state": prior,
+                        **_device_fields(existing),
+                        **_reservation(uid, path),
+                    },
                 )
 
-            prior_state = "absent"
-            installed_rts_for_create: list[X86SimRuntime] = []
-            if spec.runtime is not None:
-                # NativeSimulatorClient.create_device does not accept a runtime selector;
-                # verify the requested runtime is installed upfront and verify the created
-                # device's actual runtime post-creation so mismatched or unverifiable
-                # constraints fail closed.
+            prior = "absent"
+            # Create has no runtime selector. Require an installed match now and
+            # independent device evidence after creation.
+            if runtime is not None:
                 try:
-                    installed_rts_for_create = self._list_runtimes_json(client)
+                    installed = self._list_runtimes_json(client)
                 except (SimboxError, OSError) as exc:
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=sanitize_detail(
+                    return unchanged(
+                        False,
+                        sanitize_detail(
                             f"Failed to probe x86sim runtimes before creating device "
-                            f"{spec.name!r} for runtime {spec.runtime!r}: {exc}"
+                            f"{name!r} for runtime {runtime!r}: {exc}"
                         ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "runtime": spec.runtime,
-                            "error_type": type(exc).__name__,
-                            "lifecycle_transition": "noop",
-                            "prior_state": "absent",
-                            "state": "absent",
-                        },
+                        created=False,
+                        runtime=runtime,
+                        error_type=type(exc).__name__,
                     )
-                matched_rt = _match_installed_runtime(
-                    spec.runtime, installed_rts_for_create, spec_platform=spec.platform
-                )
-                if matched_rt is None:
-                    downloaded_tokens = [
-                        tok
-                        for rt in installed_rts_for_create
+                if _match_installed_runtime(runtime, installed, spec_platform=platform) is None:
+                    downloaded = [
+                        token
+                        for rt in installed
                         if rt.downloaded
-                        for tok in _canonical_runtime_tokens(rt)
+                        for token in _canonical_runtime_tokens(rt)
                     ]
-                    installed_desc = (
-                        ", ".join(downloaded_tokens) if downloaded_tokens else "none detected"
+                    description = ", ".join(downloaded) if downloaded else "none detected"
+                    return unchanged(
+                        False,
+                        f"Requested x86sim runtime {runtime!r} for platform "
+                        f"{platform!r} is not installed (installed: {description}). "
+                        "Fetch the runtime with 'simbox native runtime fetch <build>' first.",
+                        created=False,
+                        runtime=runtime,
+                        installed_runtimes=downloaded,
                     )
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=(
-                            f"Requested x86sim runtime {spec.runtime!r} for platform "
-                            f"{spec.platform!r} is not installed (installed: {installed_desc}). "
-                            "Fetch the runtime with 'simbox native runtime fetch <build>' first."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "runtime": spec.runtime,
-                            "installed_runtimes": downloaded_tokens,
-                            "lifecycle_transition": "noop",
-                            "prior_state": "absent",
-                            "state": "absent",
-                        },
-                    )
-
-            created, collision_res = self._create_device_locked(
-                client=client,
-                device_name=spec.name,
-                preset=spec.preset,
-                action="ensure-device",
-                prior_state="absent",
-                started=started,
-                boot_transition=None,
-            )
-            if collision_res is not None:
-                return collision_res
+            created, collision = self._create_device_locked(action, client, spec.preset, prior)
+            if collision is not None:
+                return collision
             created_here = True
             created_result = sanitize_action_field(created)
-            created_uuid = _device_uuid(created)
-            created_path = _device_path(created)
-            created_data: dict[str, Any] = {
+            data: dict[str, Any] = {
                 "created": True,
                 "lifecycle_transition": "noop",
-                "prior_state": "absent",
+                "prior_state": prior,
                 "state": "stopped",
                 "result": created_result,
+                **_reservation(_device_uuid(created), _device_path(created)),
             }
-            if created_uuid is not None:
-                created_data["udid"] = created_uuid
-                created_data["device_uuid"] = created_uuid
-            if created_path is not None:
-                created_data["device_path"] = str(created_path)
-            if spec.runtime is not None:
-                created_dev = next(
-                    (d for d in client.list_devices() if d.name == spec.name),
-                    None,
-                )
-                if created_dev is None:
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=(
-                            f"Created x86sim device {spec.name!r}, but post-creation inspection "
-                            f"could not locate it to verify requested runtime {spec.runtime!r}. "
-                            "Inspect the device before retrying."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            **created_data,
-                            "manual_recovery_required": True,
-                            "conflict": True,
-                            "conflict_field": "runtime",
-                            "expected_runtime": spec.runtime,
-                            "actual_os_version": "",
-                        },
+            if runtime is not None:
+                detail: str | None = None
+                row = next((d for d in client.list_devices() if d.name == name), None)
+                if row is None:
+                    detail = (
+                        f"Created x86sim device {name!r}, but post-creation inspection "
+                        f"could not locate it to verify requested runtime {runtime!r}. "
+                        "Inspect the device before retrying."
                     )
-                created_data["state"] = _normalize_x86sim_state(created_dev.state)
-                created_runtime_tokens = _device_runtime_tokens(
-                    created_dev.os_version,
-                    spec_platform=spec.platform,
-                    installed_runtimes=self._list_runtimes_json(client),
-                )
-                if not created_runtime_tokens or not runtime_matches(
-                    spec.runtime,
-                    created_runtime_tokens,
-                    platform=spec.platform,
-                ):
-                    reason = (
-                        "reports no verifiable runtime/OS metadata"
-                        if not created_runtime_tokens
-                        else f"resolved to runtime/OS {created_dev.os_version!r}, which does not "
-                        f"match requested runtime {spec.runtime!r}"
+                else:
+                    data["state"] = _normalize_x86sim_state(row.state)
+                    tokens = _device_runtime_tokens(
+                        row.os_version,
+                        spec_platform=platform,
+                        installed_runtimes=self._list_runtimes_json(client),
                     )
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=(
-                            f"Created x86sim device {spec.name!r} {reason} "
-                            f"(requested runtime {spec.runtime!r}). Inspect and remove the "
+                    if tokens and runtime_matches(runtime, tokens, platform=platform):
+                        data.update(
+                            requested_runtime=runtime,
+                            verified_runtime_build=_verified_runtime_build_from_evidence(
+                                row.os_version, tokens
+                            ),
+                            **_device_fields(row),
+                        )
+                    else:
+                        reason = (
+                            "reports no verifiable runtime/OS metadata"
+                            if not tokens
+                            else f"resolved to runtime/OS {row.os_version!r}, "
+                            f"which does not match requested runtime {runtime!r}"
+                        )
+                        detail = (
+                            f"Created x86sim device {name!r} {reason} "
+                            f"(requested runtime {runtime!r}). Inspect and remove the "
                             "new device if still present before retrying."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            **created_data,
-                            "manual_recovery_required": True,
-                            "conflict": True,
-                            "conflict_field": "runtime",
-                            "expected_runtime": spec.runtime,
-                            "actual_os_version": created_dev.os_version,
-                            "device": sanitize_action_field(created_dev.to_dict()),
-                        },
+                        )
+                if detail is not None:
+                    data.update(
+                        manual_recovery_required=True,
+                        conflict=True,
+                        conflict_field="runtime",
+                        expected_runtime=runtime,
+                        actual_os_version=row.os_version if row is not None else "",
+                        **_device_fields(row),
                     )
-                verified_runtime_build = _verified_runtime_build_from_evidence(
-                    created_dev.os_version,
-                    created_runtime_tokens,
-                )
-                created_data["requested_runtime"] = spec.runtime
-                created_data["verified_runtime_build"] = verified_runtime_build
-                created_data["device"] = sanitize_action_field(created_dev.to_dict())
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=f"Created x86sim device {spec.name!r} with preset {spec.preset!r}",
-                duration_ms=self._duration_ms(started),
-                data=created_data,
+                    return action.result(False, detail, data)
+            return action.result(
+                True,
+                f"Created x86sim device {name!r} with preset {spec.preset!r}",
+                data,
             )
         except (SimboxError, OSError) as exc:
-            err_data: dict[str, Any] = {
+            error: dict[str, Any] = {
                 "error_type": type(exc).__name__,
                 "lifecycle_transition": "noop",
-                "prior_state": prior_state,
-                "state": "unknown" if created_here else prior_state,
+                "prior_state": prior,
+                "state": "unknown" if created_here else prior,
             }
             if created_here:
-                err_data["created"] = True
-                err_data["manual_recovery_required"] = True
+                error.update(created=True, manual_recovery_required=True)
                 if created_result is not None:
-                    err_data["result"] = created_result
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=spec.name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data=err_data,
-            )
+                    error["result"] = created_result
+            return action.result(False, sanitize_detail(str(exc)), error)
 
     @contextlib.contextmanager
     def _device_mutation_lock(self) -> Iterator[None]:
@@ -1575,17 +1420,10 @@ class LinuxX86SimDriver:
             yield
 
     def _create_device_locked(
-        self,
-        *,
-        client: Any,
-        device_name: str,
-        preset: str,
-        action: str,
-        prior_state: str,
-        started: float,
-        boot_transition: dict[str, Any] | None,
+        self, action: _Action, client: Any, preset: str, prior_state: str
     ) -> tuple[Any, DriverActionResult | None]:
-        """Create a simulator under the device lock, rejecting UUID-shadowing display names."""
+        """Create under the device lock, rejecting UUID-shadowing display names."""
+        device_name = action.name
         target_uuid = _extract_x86sim_uuid(device_name)
         with self._device_mutation_lock():
             if target_uuid is not None:
@@ -1599,8 +1437,8 @@ class LinuxX86SimDriver:
                     None,
                 )
                 if uuid_collision is not None:
-                    if boot_transition is not None:
-                        boot_transition["did_transition"] = False
+                    if isinstance(action, _Boot):
+                        action.transition["did_transition"] = False
                     collision_data: dict[str, Any] = {
                         "conflict": True,
                         "conflict_field": "device_name",
@@ -1608,28 +1446,17 @@ class LinuxX86SimDriver:
                         "lifecycle_transition": "noop",
                         "prior_state": prior_state,
                     }
-                    if action == "ensure-device":
+                    if action.action == "ensure-device":
                         collision_data["created"] = False
                         collision_data["state"] = prior_state
                     else:
                         collision_data["action"] = "booted"
                         collision_data["partial_boot"] = False
-                    return (
-                        None,
-                        DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action=action,
-                            device=device_name,
-                            detail=(
-                                f"Refusing to create x86sim device {device_name!r}: another "
-                                f"simulator ({uuid_collision.name!r}) already has UUID "
-                                f"{target_uuid}."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data=collision_data,
-                        ),
+                    return None, action.result(
+                        False,
+                        f"Refusing to create x86sim device {device_name!r}: another "
+                        f"simulator ({uuid_collision.name!r}) already has UUID {target_uuid}.",
+                        collision_data,
                     )
             return client.create_device(device_name, preset), None
 
@@ -2620,15 +2447,7 @@ class LinuxX86SimDriver:
         if preset is None or boot.fallback:
             return (boot.authorized if boot.fallback else None), None
 
-        created, collision = self._create_device_locked(
-            client=client,
-            device_name=name,
-            preset=preset,
-            action="boot-device",
-            prior_state=boot.prior,
-            started=boot.started,
-            boot_transition=boot.transition,
-        )
+        created, collision = self._create_device_locked(boot, client, preset, boot.prior)
         if collision is not None:
             return collision
         # Bind the returned folder directly. A display name can already have changed owners.
