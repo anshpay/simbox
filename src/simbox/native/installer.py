@@ -12,6 +12,7 @@ import struct
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,8 @@ from simbox.core.dirswap import dir_swap
 from simbox.core.fs import (
     LockFileTypeError,
     atomic_write_json,
-    fsync_dir,
     open_locked,
     read_bounded_regular_bytes,
-    remove_path_force,
     unlock_and_close,
 )
 from simbox.core.net import (
@@ -77,8 +76,6 @@ _validate_https_url = validate_https_url
 _validate_timeout = validate_timeout
 _build_url_opener = build_url_opener
 _read_bounded_stream = read_bounded_stream
-_remove_path_force = remove_path_force
-_fsync_dir = fsync_dir
 
 
 def _verify_elf64_x86_64(file_path: Path) -> None:
@@ -743,20 +740,22 @@ def install_x86sim(
                 else None
             )
 
+            swap.undo_first = partial(
+                _rollback_x86sim_manifest,
+                paths.x86sim_manifest_file,
+                prev_manifest_stat,
+                had_prev_manifest,
+                prev_manifest,
+            )
             swap.activate(stage_dir, release_dir)
             # A link-parent-relative target keeps relative SIMBOX_HOME paths working.
             swap.point(paths.x86sim_current_link, Path("releases") / release_dir.name)
             try:
                 atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
-            except BaseException as exc:
-                _rollback_x86sim_manifest(
-                    paths.x86sim_manifest_file, prev_manifest_stat, had_prev_manifest, prev_manifest
-                )
-                if isinstance(exc, OSError):
-                    raise EngineInstallError(
-                        f"Failed to write x86sim manifest {paths.x86sim_manifest_file}: {exc}"
-                    ) from exc
-                raise
+            except OSError as exc:
+                raise EngineInstallError(
+                    f"Failed to write x86sim manifest {paths.x86sim_manifest_file}: {exc}"
+                ) from exc
 
             return X86SimInstallStatus(
                 installed=True,

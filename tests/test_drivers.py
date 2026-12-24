@@ -537,7 +537,7 @@ class TestStageHybridDriverOverlay:
             dst_p = Path(str(d))
             if dst_p == out_dir and src_p.name.startswith(".simbox-stage-"):
                 raise OSError("swap failed")
-            if dst_p == out_dir and src_p.name.startswith(f".{out_dir.name}.backup-"):
+            if dst_p == out_dir and src_p.name.startswith(".simbox-backup-"):
                 raise OSError("restore failed")
             real_rename(s, d)
 
@@ -548,7 +548,7 @@ class TestStageHybridDriverOverlay:
         ):
             stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
 
-        backups = [p for p in tmp_path.iterdir() if p.name.startswith(f".{out_dir.name}.backup-")]
+        backups = [p for p in tmp_path.iterdir() if p.name.startswith(".simbox-backup-")]
         assert len(backups) == 1
         assert str(backups[0]) in str(exc_info.value)
         assert (backups[0] / "sentinel.txt").read_text(encoding="utf-8") == "original-live"
@@ -774,7 +774,7 @@ class TestStageHybridDriverOverlay:
             src_p = Path(str(s))
             dst_p = Path(str(d))
             real_rename(s, d)
-            if src_p == out_dir and dst_p.name.startswith(f".{out_dir.name}.backup-"):
+            if src_p == out_dir and dst_p.name.startswith(".simbox-backup-"):
                 raise KeyboardInterrupt("simulated ctrl-c right after backup rename")
 
         with (
@@ -785,7 +785,7 @@ class TestStageHybridDriverOverlay:
             stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
 
         assert (out_dir / "keep.txt").read_text(encoding="utf-8") == "original"
-        assert not any(p.name.startswith(f".{out_dir.name}.backup-") for p in tmp_path.iterdir())
+        assert not any(p.name.startswith(".simbox-backup-") for p in tmp_path.iterdir())
 
     def test_set_toml_min_kernel_validation_and_empty_allowed(self, tmp_path: Path) -> None:
         prebuilt = tmp_path / "prebuilt"

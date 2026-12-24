@@ -6,13 +6,13 @@ import contextlib
 import os
 import secrets
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from simbox.core.fs import (
     atomic_update_symlink,
     fsync_dir,
-    remove_path_force,
+    remove_tree_writable,
     try_atomic_dir_exchange,
 )
 from simbox.errors import SimboxError
@@ -31,16 +31,19 @@ class DirSwap:
 
     def __init__(self, stage: Path, error_cls: type[SimboxError]) -> None:
         self.stage = stage
+        self._owned = {_identity(stage)}
+        self.undo_first: Callable[[], None] | None = None
         self._error_cls = error_cls
         self._dest: Path | None = None
-        self._link: tuple[Path, Path, Path | None] | None = None
+        self._link: tuple[Path, Path, Path | None, bool] | None = None
 
     def activate(self, new: Path, dest: Path) -> None:
         """Move ``new`` (the stage or a folder inside it) to ``dest``, keeping what was there."""
         try:
             self._new, self._new_id = new, _identity(new)
             self._old_id = _identity(dest)
-            self._backup = dest.parent / f".{dest.name}.backup-{secrets.token_hex(6)}"
+            self._owned |= {self._new_id, self._old_id}
+            self._backup = dest.parent / f".simbox-backup-{secrets.token_hex(6)}"
             self._dest = dest
             exchanged = (
                 dest.is_dir() and not dest.is_symlink() and try_atomic_dir_exchange(new, dest)
@@ -57,9 +60,10 @@ class DirSwap:
         """Point the symlink ``link`` at ``target``."""
         try:
             previous = Path(os.readlink(link)) if link.is_symlink() else None
+            unrestorable = previous is None and os.path.lexists(link)
         except OSError as exc:
             raise self._error_cls(f"Failed to read current link {link}: {exc}") from exc
-        self._link = (link, target, previous)
+        self._link = (link, target, previous, unrestorable)
         atomic_update_symlink(link, target, error_cls=self._error_cls)
 
     def _previous_folder(self) -> Path | None:
@@ -73,12 +77,16 @@ class DirSwap:
     def undo(self, cause: BaseException) -> None:
         """Restore the link, then the folder; raise saying where things are if that fails."""
         reason = str(cause) or type(cause).__name__
+        if self.undo_first is not None:
+            self.undo_first()
         if self._link is not None:
-            link, target, previous_target = self._link
+            link, target, previous_target, unrestorable = self._link
             try:
                 current = Path(os.readlink(link)) if link.is_symlink() else None
                 if current == previous_target:
                     pass
+                elif unrestorable:
+                    raise OSError("what was there before was not a symlink")
                 elif previous_target is None and current == target:
                     link.unlink()
                 elif previous_target is not None and current in {None, target}:
@@ -102,7 +110,7 @@ class DirSwap:
                 try:
                     os.rename(dest, self._backup if previous == self._new else self._new)
                 except OSError:
-                    remove_path_force(dest)
+                    remove_tree_writable(dest)
             if self._old_id is None:
                 return
             if previous is None:
@@ -118,9 +126,9 @@ class DirSwap:
 
     def cleanup(self) -> None:
         for leftover in (self._backup if self._dest else None, self.stage):
-            if leftover is not None:
-                with contextlib.suppress(OSError):
-                    remove_path_force(leftover)
+            with contextlib.suppress(OSError):
+                if leftover is not None and _identity(leftover) in self._owned - {None}:
+                    remove_tree_writable(leftover)
 
 
 @contextlib.contextmanager

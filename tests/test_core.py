@@ -1016,6 +1016,23 @@ class TestCoreSubprocAndHost:
         assert parse_mount_fstype(mounts, Path("/home/user/vms")) == "btrfs"
         assert parse_mount_fstype(mounts, Path("/var/lib")) == "ext4"
 
+    def test_remove_tree_writable_never_changes_a_symlink_target(self, tmp_path: Path) -> None:
+        from simbox.core.fs import remove_tree_writable
+
+        outside = tmp_path / "outside"
+        outside.mkdir(mode=0o755)
+        (outside / "keep").touch()
+        tree = tmp_path / "tree"
+        (tree / "locked" / "inner").mkdir(parents=True)
+        (tree / "locked" / "link").symlink_to(outside)
+        (tree / "locked").chmod(0o500)
+
+        remove_tree_writable(tree)
+
+        assert not tree.exists()
+        assert (outside / "keep").exists()
+        assert outside.stat().st_mode & 0o777 == 0o755
+
     def test_review_fixes_long_names_empty_argv_timeout_and_download_cleanup(
         self, tmp_path: Path
     ) -> None:

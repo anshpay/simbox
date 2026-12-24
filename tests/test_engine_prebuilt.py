@@ -1165,7 +1165,7 @@ class TestEngineInstallLifecycle:
             release_dir = paths.engine_releases_dir / "1.0.0"
 
             def failing_restore_rename(src: object, dst: object) -> None:
-                if Path(str(dst)) == release_dir and ".backup-" in Path(str(src)).name:
+                if Path(str(dst)) == release_dir and "-backup-" in Path(str(src)).name:
                     raise OSError("simulated restore failure")
                 real_rename(src, dst)
 
@@ -1181,7 +1181,7 @@ class TestEngineInstallLifecycle:
                 install_prebuilt_engine(paths, tag="v1.0.0", force=True)
 
             # Previous release backup must still exist on disk and contain original binary
-            backups = [p for p in paths.engine_releases_dir.iterdir() if ".backup-" in p.name]
+            backups = list(paths.engine_releases_dir.glob(".simbox-backup-*"))
             assert len(backups) == 1
             assert str(backups[0]) in str(exc_info.value)
             assert "old\n" in (backups[0] / "bin" / "reims-ctl").read_text(encoding="utf-8")

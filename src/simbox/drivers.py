@@ -24,7 +24,7 @@ from simbox.core.fs import (
     atomic_write_bytes,
     fsync_dir,
     read_bounded_regular_bytes,
-    remove_path_force,
+    remove_tree_writable,
 )
 from simbox.core.validate import has_control_chars
 from simbox.errors import DriverError
@@ -812,7 +812,7 @@ def _copy_artifact_safely(src: Path, dst: Path, *, allowed_src_root: Path) -> No
             st = os.lstat(src)
 
         if os.path.lexists(dst):
-            remove_path_force(dst)
+            remove_tree_writable(dst)
 
         if stat.S_ISREG(st.st_mode):
             _copy_regular_file_safely(src, dst)
