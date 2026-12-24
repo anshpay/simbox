@@ -89,6 +89,8 @@ class DirSwap:
                     link.unlink()
                 elif previous_target is not None and current in {None, target}:
                     atomic_update_symlink(link, previous_target, error_cls=self._error_cls)
+                else:
+                    self.undo_after_link = None  # another writer moved the link; leave it theirs
             except (OSError, SimboxError) as exc:
                 kept = self._previous_folder()
                 note = f"; previous version preserved at {kept}" if kept else ""
