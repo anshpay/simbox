@@ -1709,15 +1709,10 @@ def _build_device_state_entry(
 
 
 def _check_recovery_capacity(
-    paths: SimboxPaths,
-    spec: SimboxProjectSpec,
-    actions: Sequence[TopologyAction],
-    projects: Mapping[str, Any],
-    prior: Mapping[_DeviceRecordKey, dict[str, Any]],
-    bindings: _BoundDrivers,
+    run: _ApplyRun, actions: Sequence[TopologyAction], devices: Mapping[str, DeviceSpec]
 ) -> None:
     """Budget for every new boot failing to roll back alongside the prior inventory."""
-    devices = {dev.name: dev for dev in spec.devices}
+    spec = run.spec
     # The longest generated ISO timestamp includes microseconds. Reserve a full
     # fabric slug for native names, canonical UUIDs and emulator serials.
     stamp = "2000-01-01T00:00:00.000000+00:00"
@@ -1727,7 +1722,7 @@ def _check_recovery_capacity(
             device_id="x" * MAX_SLUG_LENGTH,
             node_id=act.node_id,
             backend=act.backend,
-            driver=bindings[act.node_id, act.backend][0],
+            driver=run.bindings[act.node_id, act.backend][0],
             ownership_unconfirmed=True,
             timestamp=stamp,
             state="partial_boot",
@@ -1740,11 +1735,11 @@ def _check_recovery_capacity(
     for row in planned:
         if row["backend"] == BackendKind.ANDROID.value:
             row["expected_serials"] = ["x" * 128]
-    projected = dict(projects)
+    projected = dict(run.projects)
     projected[spec.project_name] = _project_state(
-        spec.project_name, spec.source_path, [*prior.values(), *planned], "degraded", stamp
+        spec.project_name, spec.source_path, [*run.prior.values(), *planned], "degraded", stamp
     )
-    _check_state_capacity(paths, _state_payload(projected, stamp))
+    _check_state_capacity(run.paths, _state_payload(projected, stamp))
 
 
 def _boot_stop_pins(
@@ -1764,13 +1759,6 @@ def _boot_stop_pins(
             [rec["serial"] for rec in records if rec.get("serial") is not None]
         )
         return {"expected_serials": sorted(serials) if serials and len(serials) == 1 else []}
-    return {}
-
-
-def _stop_options(backend: BackendKind, rec: Mapping[str, Any] | None) -> dict[str, Any]:
-    if backend is BackendKind.ANDROID:
-        # An empty allowlist permits confirming absence, never killing a replacement.
-        return {"expected_serials": tuple((rec or {}).get("expected_serials", ()))}
     return {}
 
 
@@ -2087,13 +2075,6 @@ def _should_rollback_boot_result(
     return bool(result.ok)
 
 
-def _failure_data(exc: BaseException) -> dict[str, Any]:
-    data: dict[str, Any] = {"error_type": type(exc).__name__}
-    if isinstance(exc, MeshOperationError):
-        data.update(op_id=exc.op_id, outcome=exc.outcome, code=exc.code)
-    return data
-
-
 def _node_id_mismatch_error(
     result: DriverActionResult,
     *,
@@ -2109,59 +2090,85 @@ def _node_id_mismatch_error(
     return None
 
 
-def _record_failure(
-    results: list[DriverActionResult],
-    errors: list[str],
-    *,
-    backend: BackendKind,
-    node_id: str,
-    action: str,
-    device: str,
-    message: str,
-    data: dict[str, Any],
-) -> None:
-    """Report an action that never got an answer from its driver."""
-    detail = _sanitize_error_message(message)
-    results.append(
-        DriverActionResult(
-            ok=False,
-            backend=backend,
-            node_id=node_id,
-            action=action,
-            device=device,
-            detail=detail,
-            data=data,
+@dataclass(slots=True)
+class _Step:
+    """One driver operation, including the identity to check on its reply."""
+
+    run: _Run
+    action: str
+    device: str
+    node_id: str
+    backend: BackendKind
+    partner: str | None = None
+
+    @property
+    def failure(self) -> str:
+        label = "Rollback stop-device" if self.action == "rollback-stop" else self.action
+        pair = f" <-> {self.partner!r}" if self.partner is not None else ""
+        return f"{label} failed for {self.device!r}{pair} on {self.node_id}"
+
+    def refuse(self, message: str, **data: Any) -> None:
+        detail = _sanitize_error_message(message)
+        self.run.results.append(
+            DriverActionResult(
+                False,
+                self.backend,
+                self.node_id,
+                self.action,
+                self.device,
+                detail=detail,
+                data=data,
+            )
         )
-    )
-    errors.append(detail)
+        self.run.errors.append(detail)
+
+    def failed(self, exc: BaseException, **data: Any) -> None:
+        data["error_type"] = type(exc).__name__
+        if isinstance(exc, MeshOperationError):
+            data.update(op_id=exc.op_id, outcome=exc.outcome, code=exc.code)
+        self.refuse(f"{self.failure}: {exc}", **data)
+
+    def error(self, result: DriverActionResult) -> str | None:
+        mismatch = _node_id_mismatch_error(
+            result, expected_node_id=self.node_id, action=self.action, device=self.device
+        )
+        if mismatch is not None or result.ok:
+            return mismatch
+        return _sanitize_error_message(
+            f"{self.failure}: {result.detail or 'driver reported failure'}"
+        )
+
+    def stop(
+        self,
+        driver: SimboxDriver,
+        target: str,
+        rec: Mapping[str, Any] | None,
+        *,
+        by_uuid: bool,
+        dry_run: bool,
+    ) -> DriverActionResult:
+        # An empty Android allowlist permits confirming absence, never killing a replacement.
+        pins: dict[str, Any] = {}
+        if self.backend is BackendKind.ANDROID:
+            pins["expected_serials"] = tuple((rec or {}).get("expected_serials", ()))
+        return call_driver_stop_device(
+            driver, target, dry_run=dry_run, by_uuid=by_uuid, allow_ambiguous_cli=False, **pins
+        )
+
+    def call(self, dispatch: Callable[[], DriverActionResult]) -> DriverActionResult | None:
+        try:
+            result = dispatch()
+        except (SimboxError, OSError) as exc:
+            self.failed(exc)
+            return None
+        self.run.results.append(result)
+        if error := self.error(result):
+            self.run.errors.append(error)
+            return None
+        return result
 
 
-def _result_error(
-    result: DriverActionResult,
-    *,
-    node_id: str,
-    action: str,
-    device: str,
-    label: str | None = None,
-) -> str | None:
-    """Say what is wrong with a driver's answer, or ``None`` when it succeeded."""
-    mismatch = _node_id_mismatch_error(
-        result, expected_node_id=node_id, action=action, device=device
-    )
-    if mismatch is not None or result.ok:
-        return mismatch
-    return _sanitize_error_message(
-        f"{label or action} failed for {device!r} on {node_id}: "
-        f"{result.detail or 'driver reported failure'}"
-    )
-
-
-def _execute_pair_action(
-    driver: SimboxDriver,
-    act: TopologyAction,
-    watch_id: str,
-    phone_id: str,
-) -> DriverActionResult:
+def _pair_method(driver: SimboxDriver, act: TopologyAction) -> Callable[..., object]:
     pair_fn = getattr(driver, "pair_devices", None)
     if not callable(pair_fn):
         raise FabricError(
@@ -2172,7 +2179,13 @@ def _execute_pair_action(
                 "paired_with from simbox.toml."
             ),
         )
-    res = pair_fn(watch_id, phone_id, dry_run=False)
+    return pair_fn
+
+
+def _execute_pair_action(
+    driver: SimboxDriver, act: TopologyAction, watch_id: str, phone_id: str
+) -> DriverActionResult:
+    res = _pair_method(driver, act)(watch_id, phone_id, dry_run=False)
     if not isinstance(res, DriverActionResult):
         raise FabricError(
             f"Driver pair_devices() returned invalid result type {type(res).__name__}",
@@ -2199,15 +2212,69 @@ def _collect_other_project_owners(
 
 
 @dataclass(slots=True)
-class _ApplyRun:
-    """What one ``simbox up`` has read, started, and may still have to stop."""
+class _Run:
+    """The locked inventory and driver results of one up or down operation."""
 
     spec: SimboxProjectSpec
     paths: SimboxPaths
     bindings: _BoundDrivers = field(default_factory=dict)
+    projects: dict[str, Any] = field(default_factory=dict)
+    results: list[DriverActionResult] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    state_publication_attempted: bool = False
+
+    def result(self, plan: TopologyPlan, dry_run: bool = False) -> TopologyApplyResult:
+        return TopologyApplyResult(
+            not self.errors,
+            dry_run,
+            self.spec.project_name,
+            plan,
+            tuple(self.results),
+            tuple(self.errors),
+        )
+
+    def driver(self, node_id: str, backend: BackendKind, device: str) -> SimboxDriver:
+        driver, _ = self.bindings[node_id, backend]
+        if isinstance(driver, RemoteMeshDriver):
+            return driver.for_topology(self.paths, self.spec.project_name, device)
+        return driver
+
+    def save(
+        self,
+        devices: Collection[dict[str, Any]],
+        status: str | None,
+        source: str | None,
+        *,
+        record_errors: bool = True,
+    ) -> bool:
+        # After a failed publication, an unchanged prior project keeps its original timestamp.
+        name = self.spec.project_name
+        now = utc_now_iso()
+        projects = dict(self.projects)
+        if not devices:
+            projects.pop(name, None)
+        elif status is not None:
+            projects[name] = _project_state(name, source, devices, status, now)
+        self.state_publication_attempted = True
+        try:
+            _write_topology_state_unlocked(self.paths, _state_payload(projects, now))
+        except (FabricError, OSError) as exc:
+            if record_errors:
+                self.errors.append(_sanitize_error_message(str(exc)))
+            return False
+        except Exception:
+            if record_errors:
+                raise
+            return False
+        return True
+
+
+@dataclass(slots=True)
+class _ApplyRun(_Run):
+    """What one up operation has started and may still have to stop."""
+
     rollback_on_error: bool = True
     record_provenance: bool = True
-    projects: dict[str, Any] = field(default_factory=dict)
     other_owners: dict[tuple[str, str, str], str] = field(default_factory=dict)
     prior: dict[_DeviceRecordKey, dict[str, Any]] = field(default_factory=dict)
     active: dict[_DeviceRecordKey, dict[str, Any]] = field(default_factory=dict)
@@ -2216,10 +2283,7 @@ class _ApplyRun:
     audited: set[str] = field(default_factory=set)
     # Device ID to stop, and whether a boot confirmed that this run started it.
     rollback_targets: dict[_DeviceRecordKey, tuple[str, bool]] = field(default_factory=dict)
-    results: list[DriverActionResult] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
     state_loaded: bool = False
-    state_publication_attempted: bool = False
     rollback_entered: bool = False
 
     @property
@@ -2235,10 +2299,9 @@ class _ApplyRun:
         """Name another device of this project that is the same physical device."""
         target = (act.node_id, act.backend.value, _normalize_physical_id(device_id))
         for records in (self.prior, self.active):
-            for rec in records.values():
-                other_name, *placement = _device_record_key(rec)
-                if other_name != dev_name and tuple(placement) == target:
-                    return other_name
+            for key in records:
+                if key[0] != dev_name and key[1:] == target:
+                    return key[0]
         return None
 
     def check_unclaimed(self, act: TopologyAction, dev_name: str, device_id: str) -> None:
@@ -2361,10 +2424,9 @@ def _stop_started_device(
 ) -> bool:
     """Try once to stop a device this run started; return whether the stop is confirmed."""
     dev_name, node_id, backend = key[0], key[1], BackendKind(key[2])
+    step = _Step(run, "rollback-stop", dev_name, node_id, backend)
     try:
-        driver, _ = run.bindings[(node_id, backend)]
-        if isinstance(driver, RemoteMeshDriver):
-            driver = driver.for_topology(run.paths, run.spec.project_name, dev_name)
+        driver = run.driver(node_id, backend, dev_name)
         rec = run.active.get(key) or run.prior.get(key)
         by_uuid = is_uuid_identifier(target_id) and (
             rec["device_id_kind"] == "uuid"
@@ -2378,51 +2440,25 @@ def _stop_started_device(
                     if confirmed
                     else "missing confirmed boot transition evidence"
                 )
-                _record_failure(
-                    run.results,
-                    run.errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="rollback-stop",
-                    device=dev_name,
-                    message=f"Skipped automatic rollback stop for {backend.value} device "
+                step.refuse(
+                    f"Skipped automatic rollback stop for {backend.value} device "
                     f"{dev_name!r} on {node_id}: {reason}",
-                    data={"rollback": True, "dispatched": False, "manual_recovery_required": True},
+                    rollback=True,
+                    dispatched=False,
+                    manual_recovery_required=True,
                 )
             return False
-        result = call_driver_stop_device(
-            driver,
-            target_id,
-            dry_run=False,
-            by_uuid=by_uuid,
-            allow_ambiguous_cli=False,
-            **_stop_options(backend, rec),
-        )
+        result = step.stop(driver, target_id, rec, by_uuid=by_uuid, dry_run=False)
     except (SimboxError, OSError) as exc:
         if record_errors:
-            _record_failure(
-                run.results,
-                run.errors,
-                backend=backend,
-                node_id=node_id,
-                action="rollback-stop",
-                device=dev_name,
-                message=f"Rollback stop-device failed for {dev_name!r} on {node_id}: {exc}",
-                data={"rollback": True, **_failure_data(exc)},
-            )
+            step.failed(exc, rollback=True)
         return False
     except Exception:
         if record_errors:
             raise
         return False
 
-    error = _result_error(
-        result,
-        node_id=node_id,
-        action="rollback-stop",
-        device=dev_name,
-        label="Rollback stop-device",
-    )
+    error = step.error(result)
     if record_errors:
         run.results.append(result)
         if error is not None:
@@ -2477,23 +2513,12 @@ def _rollback_and_persist_apply_state(*, run: _ApplyRun, record_errors: bool) ->
             saved = run.projects.get(name, {}).get("devices", ())
             prior_changed = run.prior != {_device_record_key(rec): rec for rec in saved}
             if run.state_loaded and (remaining or prior_changed or run.state_publication_attempted):
-                devices = {**run.prior, **remaining}
-                projects = dict(run.projects)
-                now_ts = utc_now_iso()
-                if not devices:
-                    projects.pop(name, None)
-                elif remaining or prior_changed:
-                    projects[name] = _project_state(
-                        name, run.spec.source_path, devices.values(), "degraded", now_ts
-                    )
-                try:
-                    _write_topology_state_unlocked(run.paths, _state_payload(projects, now_ts))
-                except (FabricError, OSError) as exc:
-                    if not quiet:
-                        run.errors.append(_sanitize_error_message(str(exc)))
-                except Exception:
-                    if not quiet:
-                        raise
+                run.save(
+                    {**run.prior, **remaining}.values(),
+                    "degraded" if remaining or prior_changed else None,
+                    run.spec.source_path,
+                    record_errors=not quiet,
+                )
 
 
 def _init_driver_last_boot_transition(driver: Any, resolved_id: str) -> None:
@@ -2772,27 +2797,12 @@ def _execute_apply_boot_step(
     route: RouteDecision | None = None,
 ) -> bool:
     """Execute ensure + ownership verification + boot for one device; return True on success."""
-    try:
-        ensure_res = driver.ensure_device(dev, dry_run=False)
-    except (SimboxError, OSError) as exc:
-        _record_failure(
-            run.results,
-            run.errors,
-            backend=act.backend,
-            node_id=act.node_id,
-            action="ensure-device",
-            device=dev.name,
-            message=f"ensure-device failed for {dev.name!r} on {act.node_id}: {exc}",
-            data=_failure_data(exc),
-        )
-        return False
 
-    run.results.append(ensure_res)
-    ensure_error = _result_error(
-        ensure_res, node_id=act.node_id, action="ensure-device", device=dev.name
-    )
-    if ensure_error is not None:
-        run.errors.append(ensure_error)
+    def step(action: str) -> _Step:
+        return _Step(run, action, dev.name, act.node_id, act.backend)
+
+    ensure_res = step("ensure-device").call(lambda: driver.ensure_device(dev, dry_run=False))
+    if ensure_res is None:
         return False
 
     try:
@@ -2864,16 +2874,7 @@ def _execute_apply_boot_step(
             )
             if not reported:
                 raise
-            _record_failure(
-                run.results,
-                run.errors,
-                backend=act.backend,
-                node_id=act.node_id,
-                action="boot-device",
-                device=dev.name,
-                message=f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}",
-                data=_failure_data(exc),
-            )
+            step("boot-device").failed(exc)
             return False
 
         run.results.append(boot_res)
@@ -2967,9 +2968,7 @@ def _execute_apply_boot_step(
                 provisional.keep(device_id, boot_res, verified_uuid=verified_uuid)
             else:
                 provisional.drop()
-            return provisional.fail(
-                _result_error(boot_res, node_id=act.node_id, action="boot-device", device=dev.name)
-            )
+            return provisional.fail(step("boot-device").error(boot_res))
 
         if started_here:
             provisional.set_rollback(device_id)
@@ -3023,35 +3022,13 @@ def _execute_apply_pair_step(
         )
         return False
     watch, phone = (entry.name for entry in pair_entry)
-    label = f"pair failed for {watch!r} <-> {phone!r} on {act.node_id}"
-    try:
-        pair_res = _execute_pair_action(
+    step = _Step(run, "pair", watch, act.node_id, act.backend, phone)
+    result = step.call(
+        lambda: _execute_pair_action(
             driver, act, run.device_ids.get(watch, watch), run.device_ids.get(phone, phone)
         )
-    except (SimboxError, OSError) as exc:
-        _record_failure(
-            run.results,
-            run.errors,
-            backend=act.backend,
-            node_id=act.node_id,
-            action="pair",
-            device=watch,
-            message=f"{label}: {exc}",
-            data=_failure_data(exc),
-        )
-        return False
-
-    run.results.append(pair_res)
-    pair_error = _node_id_mismatch_error(
-        pair_res, expected_node_id=act.node_id, action="pair", device=watch
     )
-    if pair_error is None and not pair_res.ok:
-        pair_error = _sanitize_error_message(
-            f"{label}: {pair_res.detail or 'driver reported failure'}"
-        )
-    if pair_error is not None:
-        run.errors.append(pair_error)
-    return pair_error is None
+    return result is not None
 
 
 def apply_topology(
@@ -3129,12 +3106,7 @@ def apply_topology(
         mesh=mesh,
     )
     if dry_run:
-        return TopologyApplyResult(
-            ok=True,
-            dry_run=True,
-            project_name=clean_spec.project_name,
-            plan=plan,
-        )
+        return TopologyApplyResult(True, True, clean_spec.project_name, plan)
 
     bindings.update(mesh)
     configured_remotes = _configured_remote_node_ids(clean_spec)
@@ -3173,15 +3145,8 @@ def apply_topology(
                 configured_remote_node_ids=configured_remotes,
                 configured_disabled_node_ids=configured_disabled,
             )
-        if act.action == "pair" and not callable(getattr(driver, "pair_devices", None)):
-            raise FabricError(
-                f"Driver {type(driver).__name__} for backend {act.backend.value!r} on node "
-                f"{act.node_id!r} does not support device pairing (pair_devices)",
-                hint=(
-                    "Use a backend driver that implements pair_devices() or remove "
-                    "paired_with from simbox.toml."
-                ),
-            )
+        if act.action == "pair":
+            _pair_method(driver, act)
 
     run = _ApplyRun(
         spec=clean_spec,
@@ -3195,14 +3160,8 @@ def apply_topology(
     try:
         lock_cm.__enter__()
     except (FabricError, OSError) as exc:
-        return TopologyApplyResult(
-            ok=False,
-            dry_run=False,
-            project_name=clean_spec.project_name,
-            plan=plan,
-            results=(),
-            errors=(_sanitize_error_message(str(exc)),),
-        )
+        run.errors.append(_sanitize_error_message(str(exc)))
+        return run.result(plan)
 
     try:
         run.projects = dict(load_topology_state(clean_paths).get("projects", {}))
@@ -3217,9 +3176,7 @@ def apply_topology(
         _validate_apply_upfront_conflicts(run, plan.actions)
 
         try:
-            _check_recovery_capacity(
-                clean_paths, clean_spec, plan.actions, run.projects, run.prior, bindings
-            )
+            _check_recovery_capacity(run, plan.actions, device_map)
         except FabricError as exc:
             run.errors.append(_sanitize_error_message(str(exc)))
 
@@ -3236,14 +3193,13 @@ def apply_topology(
                 )
                 break
 
-            driver, _ = bindings[(act.node_id, act.backend)]
             if act.action == "boot":
-                if isinstance(driver, RemoteMeshDriver):
-                    driver = driver.for_topology(clean_paths, clean_spec.project_name, dev.name)
+                driver = run.driver(act.node_id, act.backend, dev.name)
                 ok = _execute_apply_boot_step(
                     run, dev=dev, act=act, driver=driver, route=route_by_device.get(dev.name)
                 )
             else:
+                driver, _ = bindings[act.node_id, act.backend]
                 ok = _execute_apply_pair_step(
                     run, dev=dev, act=act, driver=driver, pair_by_watch=pair_by_watch
                 )
@@ -3256,29 +3212,13 @@ def apply_topology(
             _append_unwritten_provenance(run, only=None, record_errors=True)
 
         if not run.errors:
-            now_ts = utc_now_iso()
             devices = {**run.prior, **run.active}.values()
-            projects = dict(run.projects)
-            if devices:
-                degraded = any(
-                    rec.get("state") in {"partial_boot", "degraded"}
-                    or rec.get("ownership_unconfirmed") is True
-                    for rec in devices
-                )
-                projects[clean_spec.project_name] = _project_state(
-                    clean_spec.project_name,
-                    clean_spec.source_path,
-                    devices,
-                    "degraded" if degraded else "active",
-                    now_ts,
-                )
-            else:
-                projects.pop(clean_spec.project_name, None)
-            run.state_publication_attempted = True
-            try:
-                _write_topology_state_unlocked(clean_paths, _state_payload(projects, now_ts))
-            except (FabricError, OSError) as exc:
-                run.errors.append(_sanitize_error_message(str(exc)))
+            degraded = any(
+                rec.get("state") in {"partial_boot", "degraded"}
+                or rec.get("ownership_unconfirmed") is True
+                for rec in devices
+            )
+            run.save(devices, "degraded" if degraded else "active", clean_spec.source_path)
 
         if run.errors:
             _rollback_and_persist_apply_state(run=run, record_errors=True)
@@ -3289,14 +3229,7 @@ def apply_topology(
     finally:
         lock_cm.__exit__(None, None, None)
 
-    return TopologyApplyResult(
-        ok=not run.errors,
-        dry_run=False,
-        project_name=clean_spec.project_name,
-        plan=plan,
-        results=tuple(run.results),
-        errors=tuple(run.errors),
-    )
+    return run.result(plan)
 
 
 def _check_saved_binding(rec: Mapping[str, Any], bindings: _BoundDrivers) -> None:
@@ -3502,8 +3435,7 @@ def teardown_topology(
             ),
         )
 
-        results: list[DriverActionResult] = []
-        errors: list[str] = []
+        run = _Run(clean_spec, clean_paths, bindings, projects)
         released: set[_DeviceRecordKey] = set()
         detached: list[int] = []
 
@@ -3511,55 +3443,31 @@ def teardown_topology(
             if dry_run or not targets:
                 return True
             remaining = [rec for rec in saved["devices"] if _device_record_key(rec) not in released]
-            now_ts = utc_now_iso()
-            updated = {k: v for k, v in projects.items() if k != clean_spec.project_name}
-            if remaining:
-                updated[clean_spec.project_name] = {
-                    **saved,
-                    "status": "degraded",
-                    "updated_at": now_ts,
-                    "devices": remaining,
-                }
-            try:
-                _write_topology_state_unlocked(clean_paths, _state_payload(updated, now_ts))
-            except (FabricError, OSError) as exc:
-                if record_errors:
-                    errors.append(_sanitize_error_message(str(exc)))
-                return False
-            except Exception:
-                if record_errors:
-                    raise
-                return False
-            return True
+            return run.save(
+                remaining, "degraded", saved["source_path"], record_errors=record_errors
+            )
 
         def _stop_or_release(rec: Mapping[str, Any]) -> None:
             dev_name, target_id, node_id = rec["device_name"], rec["device_id"], rec["node_id"]
             backend = BackendKind(rec["backend"])
+            step = _Step(run, "stop-device", dev_name, node_id, backend)
             if rec.get("ownership_unconfirmed") is True:
-                _record_failure(
-                    results,
-                    errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="stop-device",
-                    device=dev_name,
-                    message=f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
+                step.refuse(
+                    f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
                     f"{node_id}: boot transition ownership is unconfirmed and requires "
                     "manual verification",
-                    data={
-                        "dispatched": False,
-                        "dry_run": dry_run,
-                        "ownership_unconfirmed": True,
-                        "manual_recovery_required": True,
-                        "device_id": target_id,
-                    },
+                    dispatched=False,
+                    dry_run=dry_run,
+                    ownership_unconfirmed=True,
+                    manual_recovery_required=True,
+                    device_id=target_id,
                 )
                 return
             if backend is BackendKind.PHYSICAL_IOS:
                 # Physical iOS devices are non-destructive and externally managed:
                 # release persisted topology ownership without invoking stop_device().
-                detached.append(len(results))
-                results.append(
+                detached.append(len(run.results))
+                run.results.append(
                     DriverActionResult(
                         ok=True,
                         backend=backend,
@@ -3582,36 +3490,14 @@ def teardown_topology(
                 released.add(_device_record_key(rec))
                 return
 
-            driver, _ = bindings[(node_id, backend)]
-            if isinstance(driver, RemoteMeshDriver):
-                driver = driver.for_topology(clean_paths, clean_spec.project_name, dev_name)
-            try:
-                stop_res = call_driver_stop_device(
-                    driver,
-                    target_id,
-                    dry_run=dry_run,
-                    by_uuid=rec["device_id_kind"] == "uuid",
-                    allow_ambiguous_cli=False,
-                    **_stop_options(backend, rec),
+            driver = run.driver(node_id, backend, dev_name)
+            result = step.call(
+                lambda: step.stop(
+                    driver, target_id, rec, dry_run=dry_run, by_uuid=rec["device_id_kind"] == "uuid"
                 )
-            except (SimboxError, OSError) as exc:
-                _record_failure(
-                    results,
-                    errors,
-                    backend=backend,
-                    node_id=node_id,
-                    action="stop-device",
-                    device=dev_name,
-                    message=f"stop-device failed for {dev_name!r} on {node_id}: {exc}",
-                    data=_failure_data(exc),
-                )
-                return
-            results.append(stop_res)
-            error = _result_error(stop_res, node_id=node_id, action="stop-device", device=dev_name)
-            if error is None:
+            )
+            if result is not None:
                 released.add(_device_record_key(rec))
-            else:
-                errors.append(error)
 
         try:
             for rec in targets:
@@ -3623,8 +3509,8 @@ def teardown_topology(
 
         if not _persist_teardown_state(record_errors=True):
             for idx in detached:
-                res = results[idx]
-                results[idx] = replace(
+                res = run.results[idx]
+                run.results[idx] = replace(
                     res,
                     ok=False,
                     detail=(
@@ -3634,14 +3520,7 @@ def teardown_topology(
                     data={**res.data, "action": "release_failed"},
                 )
 
-        return TopologyApplyResult(
-            ok=not errors,
-            dry_run=dry_run,
-            project_name=clean_spec.project_name,
-            plan=plan,
-            results=tuple(results),
-            errors=tuple(errors),
-        )
+        return run.result(plan, dry_run)
 
     if dry_run:
         return _run_teardown()
