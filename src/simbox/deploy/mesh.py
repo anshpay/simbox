@@ -690,7 +690,8 @@ class MeshBroker:
             # directory sync. Re-establish durability before replaying receipts.
             if os.path.lexists(self.ops_path):
                 self._sync_ops_dir_unlocked()
-            self._reconcile_ops_against_nodes_unlocked(startup=True)
+            with self._cond:
+                self._reconcile_ops_against_nodes_unlocked(startup=True)
             self._reclaim_orphan_frames_unlocked()
         except BaseException:
             self._release_broker_lock()

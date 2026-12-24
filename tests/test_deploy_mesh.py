@@ -1178,3 +1178,25 @@ def test_revoke_node_not_blocked_by_prior_ops_reconciliation_failure(tmp_path: P
         # Worker B's credential must already be fenced even though ops reconciliation failed.
         assert broker.authenticate_worker(node_b["key"]) is None
         assert broker.authenticate_worker(node_a["key"]) == "worker-a"
+
+
+def test_broker_starts_again_after_stopping_with_a_job_still_waiting(tmp_path: Path) -> None:
+    broker = MeshBroker(tmp_path)
+    _pair_node(broker, "mac-a")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(broker.submit_job, {"node_id": "mac-a", "op": "probe", "params": {}})
+        with broker._cond:
+            assert broker._cond.wait_for(lambda: broker._ops, timeout=10)
+        broker.close()
+        with pytest.raises(MeshOperationError, match="Mesh broker closed"):
+            waiting.result(timeout=10)
+
+    restarted = MeshBroker(tmp_path)
+    try:
+        (rec,) = restarted._ops.values()
+        assert (rec.state, rec.detail) == (
+            "failed",
+            "Broker restarted before dispatching operation to worker",
+        )
+    finally:
+        restarted.close()

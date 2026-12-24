@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Engine downloads no longer fail when one of GitHub's servers cannot be reached.** Simbox used its whole time limit trying to connect to the first address it was given. It now tries the next address after 5 seconds, and gives the last one the full limit.
 - **A helper process ending no longer stops a freeze.** A freeze tied to one simulator was refused when one of that simulator's short-lived helper processes ended while Simbox was checking it. Once the system confirms such a helper has ended, Simbox now checks the simulator again, and still refuses if it cannot confirm that everything is paused.
+- **The console starts again when a job was still waiting for a worker.** If the console stopped while a build or other job was waiting for a remote worker, the next `simbox serve start` crashed. It now starts and marks that job as failed.
 - **Stopping an engine install part-way keeps the version you had.** If you press Ctrl-C or the install fails while `simbox engine install` is switching versions, Simbox puts the previous version back.
 
 ## [0.5.0] - 2026-12-24
