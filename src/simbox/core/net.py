@@ -127,7 +127,8 @@ def _connect(address: tuple[str, int], timeout: Any, source: Any = None) -> sock
     import socket
 
     # urllib passes a marker object when the caller gave no timeout.
-    limit = timeout if isinstance(timeout, (int, float)) else socket.getdefaulttimeout()
+    given = timeout is None or isinstance(timeout, (int, float))
+    limit = timeout if given else socket.getdefaulttimeout()
     short = (
         CONNECT_TIMEOUT_PER_ADDRESS if limit is None else min(limit, CONNECT_TIMEOUT_PER_ADDRESS)
     )
