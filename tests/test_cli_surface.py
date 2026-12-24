@@ -1,7 +1,7 @@
 """Every command, option and default, compared with a saved copy.
 
-``docs/commands.md`` already pins the help text. This pins what the help does not show: hidden
-commands and options, defaults, value types, option conflicts and the order of everything.
+``docs/commands.md`` shows most of the help text. This also pins the rest of it, hidden commands and
+options, defaults, value types, option conflicts, parsing rules and the order of everything.
 
 After an intended change, run ``python tests/test_cli_surface.py`` and review the diff.
 """
@@ -9,11 +9,14 @@ After an intended change, run ``python tests/test_cli_surface.py`` and review th
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from simbox.cli import build_parser
 
@@ -30,7 +33,7 @@ def _argument(action: argparse.Action) -> str:
         "type": getattr(action.type, "__name__", None),
         "metavar": action.metavar,
         "required": action.required,
-        "hidden": action.help == argparse.SUPPRESS,
+        "help": action.help,
     }
     if action.choices is not None:
         facts["choices"] = [str(choice) for choice in action.choices]
@@ -40,16 +43,33 @@ def _argument(action: argparse.Action) -> str:
     return f"{'/'.join(action.option_strings) or action.dest} {text}"
 
 
+def _settings(parser: argparse.ArgumentParser) -> dict[str, Any]:
+    return {
+        "prog": parser.prog,
+        "usage": parser.usage,
+        "description": parser.description,
+        "epilog": parser.epilog,
+        "formatter": parser.formatter_class.__name__,
+        "abbreviations": parser.allow_abbrev,
+        "prefix": parser.prefix_chars,
+        "arguments_from_file": parser.fromfile_prefix_chars,
+        "defaults": {name: repr(value) for name, value in sorted(parser._defaults.items())},
+        "after_double_dash": getattr(parser, "double_dash_tail_dest", None),
+    }
+
+
 def _lines(parser: argparse.ArgumentParser, path: str) -> Iterator[str]:
-    yield f"# {path} {json.dumps({k: repr(v) for k, v in sorted(parser._defaults.items())})}"
+    yield f"# {path}"
+    yield from (f"{path}: {k} = {json.dumps(v)}" for k, v in _settings(parser).items() if v)
     children: list[tuple[str, argparse.ArgumentParser]] = []
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
-            shown = {choice.dest for choice in action._choices_actions}
-            hidden = [name for name in action.choices if name not in shown]
-            facts = {"dest": action.dest, "required": action.required, "hidden": hidden}
+            facts = {"dest": action.dest, "required": action.required, "help": action.help}
             yield f"{path}: subcommands {json.dumps(facts)}"
-            children += [(f"{path} {name}", child) for name, child in action.choices.items()]
+            summaries = {choice.dest: choice.help for choice in action._choices_actions}
+            for name, child in action.choices.items():
+                yield f"{path}: subcommand {name} {json.dumps(summaries.get(name, 'HIDDEN'))}"
+                children.append((f"{path} {name}", child))
         else:
             yield f"{path}: {_argument(action)}"
     for group in parser._mutually_exclusive_groups:
@@ -60,15 +80,21 @@ def _lines(parser: argparse.ArgumentParser, path: str) -> Iterator[str]:
 
 
 def render() -> str:
-    return "\n".join(_lines(build_parser(), "simbox")) + "\n"
+    parser = build_parser()
+    return "\n".join([*_lines(parser, "simbox"), "# simbox --help", parser.format_help()])
 
 
 def test_command_surface_matches_the_saved_copy() -> None:
-    now, saved = render().splitlines(), SAVED.read_text(encoding="utf-8").splitlines()
-    gone = [line for line in saved if line not in set(now)]
-    new = [line for line in now if line not in set(saved)]
-    assert (gone, new) == ([], []), "Command surface changed; see the top of this file."
-    assert now == saved, "Commands or options are listed in a different order."
+    saved, now = SAVED.read_text(encoding="utf-8"), render()
+    if now != saved:
+        changes = difflib.unified_diff(
+            saved.splitlines(), now.splitlines(), "saved", "now", lineterm="", n=0
+        )
+        pytest.fail(
+            "The command line changed. If that is intended, run: "
+            "python tests/test_cli_surface.py\n" + "\n".join(changes),
+            pytrace=False,
+        )
 
 
 if __name__ == "__main__":
