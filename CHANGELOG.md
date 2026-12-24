@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Freezing a busy simulator no longer fails by chance.** A freeze tied to one simulator was refused when one of that simulator's short-lived helper processes ended while Simbox was checking it. Such a helper is now skipped, but only once the system confirms it has ended.
+- **A helper process ending no longer stops a freeze.** A freeze tied to one simulator was refused when one of that simulator's short-lived helper processes ended while Simbox was checking it. Once the system confirms such a helper has ended, Simbox now checks the simulator again, and still refuses if it cannot confirm that everything is paused.
 
 ## [0.5.0] - 2026-12-24
 

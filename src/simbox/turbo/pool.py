@@ -1459,7 +1459,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         cgroup_root: Path | None,
         retry_deadline: float | None = None,
     ) -> list[tuple[int, int]]:
-        """Verify the full snapshot and return only verified new running SIGSTOP targets."""
+        """Verify the full snapshot; return processes that need another sweep before success."""
         my_uid = os.geteuid()
         frozen_pid_set = frozenset(record.pids)
 
@@ -1563,37 +1563,42 @@ class TurboPoolMixin(TurboAutomationMixin):
             proc_root=proc_root,
             pid_uuid_binding_fn=pid_uuid_binding,
         )
-        if record.method == "sigstop":
-            late_running = []
-            for cand_pid, cand_st in post_pids:
-                try:
-                    post_info = read_proc_uid_state_and_starttime(
-                        cand_pid, proc_root=proc_root, raise_on_io_error=True
-                    )
-                except OSError as exc:
-                    raise FreezeIdentityMismatchError(
-                        f"Refusing pinned freeze for native device {clean_dev!r}: "
-                        f"could not confirm post-freeze stopped state for PID {cand_pid} ({exc})."
-                    ) from exc
-                if process_has_exited(cand_pid, proc_root):
-                    continue
-                # A pre-stopped newcomer is not ours to resume on rollback or thaw.
-                allowed_states = {"T", "t"} if cand_pid in recorded_pids else {"R", "S", "D", "I"}
-                if (
-                    post_info is None
-                    or post_info[0] != my_uid
-                    or post_info[2] != cand_st
-                    or post_info[1] not in allowed_states
-                ):
-                    raise FreezeIdentityMismatchError(
-                        f"Refusing pinned freeze for native device {clean_dev!r}: "
-                        f"post-freeze PID {cand_pid} has unexpected identity or state "
-                        f"(observed={post_info!r})."
-                    )
-                if cand_pid not in recorded_pids:
-                    late_running.append((cand_pid, cand_st))
-            return late_running
-        return unstopped
+        late = []
+        for cand_pid, cand_st in post_pids:
+            post_info, read_exc = None, None
+            try:
+                post_info = read_proc_uid_state_and_starttime(
+                    cand_pid, proc_root=proc_root, raise_on_io_error=True
+                )
+            except OSError as exc:
+                read_exc = exc
+            if process_has_exited(cand_pid, proc_root):
+                # It may have left a child behind, so it needs another sweep too.
+                late.append((cand_pid, cand_st))
+                continue
+            if record.method != "sigstop":
+                continue
+            if read_exc is not None:
+                raise FreezeIdentityMismatchError(
+                    f"Refusing pinned freeze for native device {clean_dev!r}: "
+                    f"could not confirm post-freeze stopped state for PID {cand_pid} ({read_exc})."
+                ) from read_exc
+            # A pre-stopped newcomer is not ours to resume on rollback or thaw.
+            allowed_states = {"T", "t"} if cand_pid in recorded_pids else {"R", "S", "D", "I"}
+            if (
+                post_info is None
+                or post_info[0] != my_uid
+                or post_info[2] != cand_st
+                or post_info[1] not in allowed_states
+            ):
+                raise FreezeIdentityMismatchError(
+                    f"Refusing pinned freeze for native device {clean_dev!r}: "
+                    f"post-freeze PID {cand_pid} has unexpected identity or state "
+                    f"(observed={post_info!r})."
+                )
+            if cand_pid not in recorded_pids:
+                late.append((cand_pid, cand_st))
+        return late
 
     @staticmethod
     def _rollback_early_sigstop_handles(

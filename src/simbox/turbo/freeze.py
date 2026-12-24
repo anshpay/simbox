@@ -13,6 +13,7 @@ import logging
 import os
 import platform
 import re
+import select
 import shlex
 import signal
 import stat
@@ -1392,11 +1393,24 @@ def _is_dead_process(pid: int, root: Path) -> bool:
 
 
 def process_has_exited(pid: int, proc_root: Path | None) -> bool:
-    """True only when procfs has no running entry for the PID and the kernel confirms the exit."""
+    """True only when the kernel confirms every thread ended and procfs shows nothing running."""
+    try:
+        pidfd = _pidfd_open(pid, 0)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        return False
+    else:
+        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            # A process whose first thread ended looks like a zombie while its others still run.
+            if not poller.poll(0):
+                return False
+        finally:
+            os.close(pidfd)
     info = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root)
-    if info is not None:
-        return info[1] in {"Z", "X"}
-    return _probe_pid_liveness_independent(pid) == "exited"
+    return info is None or info[1] in {"Z", "X"}
 
 
 def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
