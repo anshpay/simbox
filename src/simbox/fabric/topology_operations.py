@@ -68,7 +68,9 @@ class TopologyOperations:
         try:
             result = send(request)
             if result.op_id is not None and result.op_id != request.op_id:
-                raise MeshOperationError("Unexpected remote operation ID", code="invalid_response")
+                raise MeshOperationError(
+                    "Unexpected remote operation ID", code="invalid_response", http_status=400
+                )
         except MeshOperationError as exc:
             # Only definite pre-admission refusals permit a new operation.
             if not request.reattach_only and exc.code in {
@@ -94,6 +96,7 @@ class TopologyOperations:
             raise MeshOperationError(
                 f"Remote {request.op} acknowledgement unavailable: {exc}",
                 code="transport_error",
+                http_status=400,
                 outcome="uncertain",
                 op_id=request.op_id,
             ) from exc

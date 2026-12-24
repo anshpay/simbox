@@ -1275,7 +1275,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                         raise MeshOperationError(
                             f"Mesh broker unavailable: {self.server.mesh_init_error}",
                             code="mesh_unavailable",
-                            http_status=503,
                             hint="Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints.",
                         )
                     raise HostCheckError("Enable console authentication to use the multi-node mesh")
@@ -1286,7 +1285,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                             f"Mesh job request ({declared_len} bytes) exceeds "
                             f"{MAX_MESH_REQUEST_BYTES} byte limit",
                             code="payload_too_large",
-                            http_status=413,
                             hint="Reduce launch argument or parameter sizes before dispatching.",
                         )
                     data = self._read_json_body(MAX_MESH_REQUEST_BYTES)
@@ -1878,7 +1876,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                             raise MeshOperationError(
                                 "CAS artifact upload timed out",
                                 code="upload_timeout",
-                                http_status=408,
                             )
                         with contextlib.suppress(OSError):
                             self.connection.settimeout(
@@ -1891,7 +1888,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                             raise MeshOperationError(
                                 "CAS artifact upload timed out",
                                 code="upload_timeout",
-                                http_status=408,
                             ) from exc
                         if not chunk:
                             self._body_consumed = False

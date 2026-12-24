@@ -277,7 +277,6 @@ class RemoteMeshClient:
                 raise MeshOperationError(
                     f"Failed to serialize mesh request body: {exc}",
                     code="invalid_request",
-                    http_status=400,
                     op_id=op_id,
                 ) from exc
             if len(body_bytes) > MAX_MESH_REQUEST_BYTES:
@@ -285,7 +284,6 @@ class RemoteMeshClient:
                     f"Mesh request body ({len(body_bytes)} bytes) exceeds "
                     f"{MAX_MESH_REQUEST_BYTES} byte limit",
                     code="payload_too_large",
-                    http_status=413,
                     op_id=op_id,
                     hint="Reduce payload size before dispatching to the remote mesh console.",
                 )
@@ -308,7 +306,6 @@ class RemoteMeshClient:
                 raise MeshOperationError(
                     exc.message,
                     code="transport_error",
-                    http_status=503,
                     op_id=op_id,
                     hint=exc.hint,
                 ) from exc
@@ -325,7 +322,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 f"Mesh console request {method} {url} failed: {exc}",
                 code="transport_error",
-                http_status=503,
                 op_id=op_id,
                 hint=(
                     f"Verify connectivity, TLS, and console availability at {self._origin}"
@@ -368,7 +364,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 f"Mesh console {method} {path} returned invalid JSON: {exc}",
                 code="invalid_response",
-                http_status=502,
                 op_id=op_id,
                 hint=f"Verify {self._origin} is running a compatible Simbox console.",
             ) from exc
@@ -376,7 +371,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 f"Mesh console {method} {path} returned unexpected JSON payload type",
                 code="invalid_response",
-                http_status=502,
                 op_id=op_id,
                 hint="Expected a JSON object from the Simbox mesh console.",
             )
@@ -486,7 +480,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 "Mesh console returned malformed non-object job result",
                 code="invalid_response",
-                http_status=502,
                 op_id=effective_op_id,
             )
         raw_result_op_id = raw_result.get("op_id")
@@ -495,7 +488,6 @@ class RemoteMeshClient:
                 f"Mesh result op_id mismatch: expected {effective_op_id!r}, "
                 f"got {raw_result_op_id!r}",
                 code="invalid_response",
-                http_status=502,
                 op_id=effective_op_id,
                 hint=(
                     f"Retry with op_id={effective_op_id!r} to verify the intended operation's "
@@ -506,7 +498,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 "Mesh console returned malformed non-boolean 'ok' field in job result",
                 code="invalid_response",
-                http_status=502,
                 op_id=effective_op_id,
             )
         try:
@@ -515,7 +506,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 exc.message,
                 code="invalid_response",
-                http_status=502,
                 op_id=effective_op_id,
                 hint=exc.hint,
             ) from exc
@@ -524,7 +514,6 @@ class RemoteMeshClient:
                 f"Mesh result op_id mismatch: expected {effective_op_id!r}, "
                 f"got {parsed_res.op_id!r}",
                 code="invalid_response",
-                http_status=502,
                 op_id=effective_op_id,
                 hint=(
                     f"Retry with op_id={effective_op_id!r} to verify the intended operation's "
@@ -589,7 +578,6 @@ class RemoteMeshClient:
                         raise MeshOperationError(
                             f"Timed out uploading CAS artifact {aid} to {self._origin}",
                             code="upload_timeout",
-                            http_status=408,
                         )
                     chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
                     if not chunk:
@@ -604,7 +592,6 @@ class RemoteMeshClient:
                     f"Timed out waiting for CAS upload acknowledgement for {aid} from "
                     f"{self._origin}",
                     code="upload_timeout",
-                    http_status=408,
                 )
             if conn.sock is not None:
                 with contextlib.suppress(OSError):
@@ -628,7 +615,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 f"Mesh CAS upload PUT {url} failed: {exc}",
                 code="transport_error",
-                http_status=503,
             ) from exc
         finally:
             if conn is not None:
@@ -742,7 +728,6 @@ class RemoteMeshClient:
                         raise MeshOperationError(
                             f"Timed out downloading CAS artifact {aid} from {self._origin}",
                             code="download_timeout",
-                            http_status=504,
                         )
                     if conn.sock is not None:
                         with contextlib.suppress(OSError):
@@ -773,12 +758,10 @@ class RemoteMeshClient:
                 raise MeshOperationError(
                     f"Timed out downloading CAS artifact {aid} from {self._origin}: {exc.message}",
                     code="download_timeout",
-                    http_status=504,
                 ) from exc
             raise MeshOperationError(
                 f"Mesh CAS download GET {url} failed: {exc.message}",
                 code="transport_error",
-                http_status=503,
             ) from exc
         except (
             OSError,
@@ -789,7 +772,6 @@ class RemoteMeshClient:
             raise MeshOperationError(
                 f"Mesh CAS download GET {url} failed: {exc}",
                 code="transport_error",
-                http_status=503,
             ) from exc
         finally:
             if conn is not None:
@@ -1101,7 +1083,6 @@ class RemoteMeshDriver:
             raise MeshOperationError(
                 res.error or f"Remote list_devices failed on {self._node_id!r}",
                 code="remote_op_failed",
-                http_status=500,
                 op_id=res.op_id or effective_op_id,
                 outcome=res.outcome,
                 hint="Verify the remote mesh worker is online and healthy.",
@@ -1309,7 +1290,6 @@ class RemoteMeshDriver:
             raise MeshOperationError(
                 f"Failed to write remote screenshot to {clean_out}: {exc}",
                 code="local_write_failed",
-                http_status=500,
                 op_id=effective_op_id,
                 outcome="completed",
                 hint=(
@@ -1511,7 +1491,6 @@ class RemoteMeshDriver:
                     f"Remote {kind_val} step on {self._node_id!r} completed without required "
                     f"output artifact {clean_out!r}",
                     code="missing_output_artifact",
-                    http_status=502,
                     op_id=effective_op_id,
                     outcome="failed",
                 )
@@ -1540,7 +1519,6 @@ class RemoteMeshDriver:
                         f"Remote {kind_val} step completed on {self._node_id!r} "
                         f"(artifact_id={aid}) but output download failed: {dl_exc}",
                         code="artifact_download_failed",
-                        http_status=503,
                         op_id=effective_op_id,
                         outcome="completed",
                         hint=(

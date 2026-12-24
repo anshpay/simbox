@@ -324,7 +324,6 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Another Simbox mesh worker already owns local journal {self.journal_path}",
                 code="worker_locked",
-                http_status=409,
                 hint="Stop the other 'simbox join' process for this node before starting another.",
             ) from exc
         except OSError as exc:
@@ -347,7 +346,6 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Failed to read worker journal {self.journal_path}: {exc}",
                 code="journal_unavailable",
-                http_status=507,
             ) from exc
 
         try:
@@ -356,20 +354,17 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Corrupt worker journal {self.journal_path}: {exc}",
                 code="journal_unavailable",
-                http_status=507,
             ) from exc
 
         if not isinstance(parsed, Mapping):
             raise MeshOperationError(
                 f"Corrupt worker journal {self.journal_path}: expected object",
                 code="journal_unavailable",
-                http_status=507,
             )
         if parsed.get("schema_version") != WORKER_JOURNAL_SCHEMA_VERSION:
             raise MeshOperationError(
                 f"Unsupported worker journal schema_version {parsed.get('schema_version')!r}",
                 code="journal_unavailable",
-                http_status=507,
             )
 
         saved_origin = parsed.get("origin")
@@ -379,7 +374,6 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Worker journal node_id mismatch ({saved_node!r} != {self.node_id!r})",
                 code="journal_unavailable",
-                http_status=507,
             )
         # If worker was re-paired to a different console origin or enrollment_id,
         # isolate cleanly so prior enrollment results can never be replayed.
@@ -409,7 +403,6 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Invalid worker journal entries in {self.journal_path}",
                 code="journal_unavailable",
-                http_status=507,
             )
 
         loaded: dict[str, _WorkerOpEntry] = {}
@@ -420,7 +413,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Corrupt worker journal entry {raw_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             op_id = validate_op_id(raw_id)
             state = item.get("state")
@@ -428,28 +420,24 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Invalid worker journal state {state!r} for {op_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             op = item.get("op")
             if not isinstance(op, str) or op not in VALID_MESH_OPS:
                 raise MeshOperationError(
                     f"Invalid worker journal op {op!r} for {op_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             seq = item.get("seq", 0)
             if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
                 raise MeshOperationError(
                     f"Invalid worker journal seq for {op_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             acked = item.get("acked", False)
             if not isinstance(acked, bool):
                 raise MeshOperationError(
                     f"Invalid worker journal acked flag for {op_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             exec_ms_raw = item.get("exec_ms")
             if exec_ms_raw is not None and (
@@ -458,7 +446,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Invalid worker journal exec_ms for {op_id!r}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             clean_exec_ms = sanitize_optional_timing_ms(exec_ms_raw)
             entry_gen = validate_lease_generation(item.get("lease_generation"))
@@ -564,7 +551,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Worker operation journal is full ({MAX_WORKER_OPS} active/unacked entries)",
                     code="journal_unavailable",
-                    http_status=507,
                 )
 
         while True:
@@ -589,7 +575,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Worker operation journal exceeds {MAX_OPS_JOURNAL_BYTES} byte cap",
                     code="journal_unavailable",
-                    http_status=507,
                 )
 
         try:
@@ -599,7 +584,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Refusing non-regular worker journal path {self.journal_path}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             atomic_write_json(self.journal_path, payload, indent=None, mode=0o600)
         except MeshOperationError:
@@ -608,7 +592,6 @@ class WorkerOpJournal:
             raise MeshOperationError(
                 f"Failed to persist worker journal {self.journal_path}: {exc}",
                 code="journal_unavailable",
-                http_status=507,
             ) from exc
 
         # Journal file replacement already succeeded on disk; keep memory synchronized.
@@ -736,7 +719,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Refusing symlinked worker frames dir {self.frames_dir}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             self.frames_dir.mkdir(mode=0o700, exist_ok=True)
             os.chmod(self.frames_dir, 0o700)
@@ -745,7 +727,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Refusing symlinked worker node frames dir {node_frames_dir}",
                     code="journal_unavailable",
-                    http_status=507,
                 )
             node_frames_dir.mkdir(mode=0o700, exist_ok=True)
             os.chmod(node_frames_dir, 0o700)
@@ -756,7 +737,6 @@ class WorkerOpJournal:
                 raise MeshOperationError(
                     f"Failed to persist worker frame for {op_id!r}: {exc}",
                     code="journal_unavailable",
-                    http_status=507,
                 ) from exc
             frame_stored = True
 

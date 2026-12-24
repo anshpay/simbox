@@ -172,6 +172,44 @@ _BLOCKED_STEP_ENV_PREFIXES: tuple[str, ...] = (
 )
 
 
+# Error codes that do not answer with the default HTTP 400.
+_HTTP_STATUS_BY_CODE = {
+    "worker_rejected": 401,
+    "artifact_forbidden": 403,
+    "policy_violation": 403,
+    "node_not_enrolled": 404,
+    "op_not_found": 404,
+    "upload_timeout": 408,
+    "artifact_upload_in_progress": 409,
+    "artifact_upload_limit": 409,
+    "enrollment_mismatch": 409,
+    "lease_active": 409,
+    "node_already_enrolled": 409,
+    "node_limit_reached": 409,
+    "op_id_conflict": 409,
+    "op_not_active": 409,
+    "pair_attempt_conflict": 409,
+    "stale_lease": 409,
+    "worker_locked": 409,
+    "payload_too_large": 413,
+    "join_code_limit_reached": 429,
+    "node_busy": 429,
+    "local_write_failed": 500,
+    "remote_op_failed": 500,
+    "invalid_response": 502,
+    "missing_output_artifact": 502,
+    "artifact_download_failed": 503,
+    "broker_locked": 503,
+    "broker_restarting": 503,
+    "mesh_unavailable": 503,
+    "node_offline": 503,
+    "transport_error": 503,
+    "download_timeout": 504,
+    "wait_timeout": 504,
+    "journal_unavailable": 507,
+}
+
+
 class MeshOperationError(FabricError):
     """Structured mesh error carrying machine-readable error code, HTTP status, and ``op_id``."""
 
@@ -180,14 +218,16 @@ class MeshOperationError(FabricError):
         message: str,
         *,
         code: str = "mesh_error",
-        http_status: int = 400,
+        http_status: int | None = None,
         op_id: str | None = None,
         outcome: str | None = None,
         hint: str | None = None,
     ) -> None:
         super().__init__(message, hint=hint)
         self.code = code
-        self.http_status = http_status
+        self.http_status = (
+            _HTTP_STATUS_BY_CODE.get(code, 400) if http_status is None else http_status
+        )
         self.op_id = op_id
         self.outcome = outcome
 
@@ -243,7 +283,6 @@ def validate_mesh_protocol_version(version: object) -> int:
         raise MeshOperationError(
             f"Unsupported mesh protocol_version {version!r} (expected {MESH_PROTOCOL_VERSION})",
             code="unsupported_protocol_version",
-            http_status=400,
             hint="Upgrade both the Simbox console and mesh worker to matching versions.",
         )
     return MESH_PROTOCOL_VERSION
@@ -401,7 +440,6 @@ def check_mandatory_step_provenance(step: StepKind | str, provenance: HardwarePr
             f"Policy violation: step {step_enum.value!r} requires genuine Apple hardware "
             f"(apple-hardware-only), but target node provenance is {provenance.value!r}",
             code="policy_violation",
-            http_status=403,
             hint="Route this step to an Apple hardware node that supports it.",
         )
 
@@ -785,7 +823,6 @@ class MeshJobRequest:
                 f"Mesh job request ({len(serialized_envelope)} bytes) exceeds "
                 f"{MAX_MESH_REQUEST_BYTES} byte limit",
                 code="payload_too_large",
-                http_status=413,
                 op_id=clean_op_id,
                 hint="Reduce launch argument or parameter sizes before dispatching.",
             )
@@ -1406,7 +1443,6 @@ def validate_worker_completion_payload(raw: Mapping[str, Any]) -> WorkerCompleti
         raise MeshOperationError(
             "Worker completion payload must be a JSON object",
             code="invalid_completion",
-            http_status=400,
         )
     try:
         op_id = validate_op_id(raw.get("op_id"))
@@ -1473,7 +1509,6 @@ def validate_worker_completion_payload(raw: Mapping[str, Any]) -> WorkerCompleti
         raise MeshOperationError(
             f"Malformed worker completion payload: {exc.message}",
             code="invalid_completion",
-            http_status=400,
         ) from exc
 
     return WorkerCompletionPayload(
