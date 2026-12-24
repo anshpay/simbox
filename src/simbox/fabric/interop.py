@@ -2357,36 +2357,27 @@ def _format_simlock_duration(seconds: int | float) -> str:
 
 
 def _parse_simlock_duration_value(raw: Any, *, default_unit: str = "s") -> float | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        try:
-            num = float(raw)
-        except OverflowError:
-            return None
-        if not math.isfinite(num) or num <= 0.0:
-            return None
-        return num / 1000.0 if default_unit == "ms" else num
+    unit = "ms" if default_unit == "ms" else "s"
     if isinstance(raw, str):
         match = _DURATION_TOKEN_RE.match(raw.strip())
         if match is None:
             return None
-        try:
-            num = float(match.group(1))
-        except (OverflowError, ValueError):
-            return None
-        if not math.isfinite(num) or num <= 0.0:
-            return None
-        unit = (match.group(2) or default_unit).lower()
-        if unit == "ms":
-            return num / 1000.0
-        if unit == "s":
-            return num
-        if unit == "m":
-            return num * 60.0
-        if unit == "h":
-            return num * 3600.0
-    return None
+        raw, unit = match[1], (match[2] or default_unit).lower()
+    elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        num = float(raw)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    if unit == "ms":
+        return num / 1000.0
+    if unit == "m":
+        return num * 60.0
+    if unit == "h":
+        return num * 3600.0
+    return num if unit == "s" else None
 
 
 def _has_cli_flag(help_text: str, flag: str) -> bool:
@@ -2394,41 +2385,26 @@ def _has_cli_flag(help_text: str, flag: str) -> bool:
 
 
 def _parse_simlock_deadline_value(raw: Any, *, epoch_unit: str = "auto") -> datetime | None:
-    if isinstance(raw, bool):
-        return None
     if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
+        raw = raw.strip()
+        if not raw:
             return None
-        parsed_iso = _parse_iso_utc(stripped)
+        parsed_iso = _parse_iso_utc(raw)
         if parsed_iso is not None:
             return parsed_iso
-        if epoch_unit == "ms" and re.match(r"^[0-9]+(?:\.[0-9]+)?\Z", stripped):
-            try:
-                num = float(stripped)
-            except (OverflowError, ValueError):
-                return None
-            if not math.isfinite(num):
-                return None
-            try:
-                return datetime.fromtimestamp(num / 1000.0, tz=UTC)
-            except (OverflowError, OSError, ValueError):
-                return None
-        return None
-    if isinstance(raw, (int, float)):
-        try:
-            num = float(raw)
-        except OverflowError:
+        if epoch_unit != "ms" or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
             return None
+    elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        num = float(raw)
         if not math.isfinite(num):
             return None
         if epoch_unit == "ms" or num >= 1e11:
             num /= 1000.0
-        try:
-            return datetime.fromtimestamp(num, tz=UTC)
-        except (OverflowError, OSError, ValueError):
-            return None
-    return None
+        return datetime.fromtimestamp(num, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _probe_external_simlock_cli(
@@ -2440,45 +2416,26 @@ def _probe_external_simlock_cli(
 ) -> _ExternalSimlockProbe:
     """Probe ``<simlock_bin> --help`` under ``LC_ALL=C`` to verify Callstack simlock CLI."""
     probe_timeout = min(max(timeout, 0.5), 5.0)
+
+    def unsupported(reason: str) -> _ExternalSimlockProbe:
+        warning = sanitize_warning(f"{reason}; using built-in flock lease manager.")
+        return _ExternalSimlockProbe(False, None, simlock_bin, warning=warning)
+
     try:
         proc = run_argv(
-            [simlock_bin, "--help"],
-            timeout=probe_timeout,
-            c_locale=True,
-            error_cls=FabricError,
+            [simlock_bin, "--help"], timeout=probe_timeout, c_locale=True, error_cls=FabricError
         )
     except (SimboxError, OSError) as exc:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"Failed to probe external simlock CLI at {simlock_bin} ({exc}); "
-                "using built-in flock lease manager."
-            ),
-        )
+        return unsupported(f"Failed to probe external simlock CLI at {simlock_bin} ({exc})")
     if proc.returncode != 0:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"External simlock --help exited {proc.returncode} at {simlock_bin}; "
-                "using built-in flock lease manager."
-            ),
-        )
+        return unsupported(f"External simlock --help exited {proc.returncode} at {simlock_bin}")
     help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    has_lease = _SIMLOCK_SUBCMD_LEASE_RE.search(help_text) is not None
-    has_release = _SIMLOCK_SUBCMD_RELEASE_RE.search(help_text) is not None
-    if not (has_lease and has_release):
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter=None,
-            binary_path=simlock_bin,
-            warning=sanitize_warning(
-                f"External simlock CLI at {simlock_bin} does not advertise supported "
-                "Callstack 'lease' and 'release' subcommands; using built-in flock lease manager."
-            ),
+    if not (
+        _SIMLOCK_SUBCMD_LEASE_RE.search(help_text) and _SIMLOCK_SUBCMD_RELEASE_RE.search(help_text)
+    ):
+        return unsupported(
+            f"External simlock CLI at {simlock_bin} does not advertise supported "
+            "Callstack 'lease' and 'release' subcommands"
         )
     flag_text = help_text
     if require_detach and not _has_cli_flag(flag_text, "--detach"):
@@ -2493,26 +2450,9 @@ def _probe_external_simlock_cli(
                 flag_text = f"{flag_text}\n{lease_help.stdout or ''}\n{lease_help.stderr or ''}"
     supports_detach = _has_cli_flag(flag_text, "--detach")
     version = _probe_tool_version(simlock_bin) if include_version else None
-    if require_detach and not supports_detach:
-        return _ExternalSimlockProbe(
-            supported=False,
-            adapter="callstack-simlock",
-            binary_path=simlock_bin,
-            version=version,
-            supports_json=_has_cli_flag(flag_text, "--json"),
-            supports_timeout=_has_cli_flag(flag_text, "--timeout"),
-            supports_ttl=_has_cli_flag(flag_text, "--ttl"),
-            supports_duration=_has_cli_flag(flag_text, "--duration"),
-            supports_detach=False,
-            supports_device=_has_cli_flag(flag_text, "--device"),
-            supports_platform=_has_cli_flag(flag_text, "--platform"),
-            warning=sanitize_warning(
-                f"External simlock CLI at {simlock_bin} does not advertise '--detach' "
-                "required for one-shot lease acquisition; using built-in flock lease manager."
-            ),
-        )
+    missing_detach = require_detach and not supports_detach
     return _ExternalSimlockProbe(
-        supported=True,
+        supported=not missing_detach,
         adapter="callstack-simlock",
         binary_path=simlock_bin,
         version=version,
@@ -2523,57 +2463,57 @@ def _probe_external_simlock_cli(
         supports_detach=supports_detach,
         supports_device=_has_cli_flag(flag_text, "--device"),
         supports_platform=_has_cli_flag(flag_text, "--platform"),
+        warning=(
+            sanitize_warning(
+                f"External simlock CLI at {simlock_bin} does not advertise '--detach' "
+                "required for one-shot lease acquisition; using built-in flock lease manager."
+            )
+            if missing_detach
+            else None
+        ),
     )
 
 
-def _is_explicit_deadline_value(raw: Any) -> bool:
-    """Return True when a deadline field carries an explicit non-null, non-blank value."""
-    if raw is None:
-        return False
-    return not (isinstance(raw, str) and not raw.strip())
+def _lease_deadline(lease_id: str, raw: Any, unit: str) -> _ExternalSimlockLeaseInfo:
+    deadline = _parse_simlock_deadline_value(raw, epoch_unit=unit)
+    return _ExternalSimlockLeaseInfo(
+        lease_id, expires_at=deadline, invalid_deadline=deadline is None
+    )
 
 
-def _extract_lease_metadata_from_mapping(
-    sources: Sequence[Mapping[str, Any]],
-) -> tuple[datetime | None, float | None, bool]:
-    """Return ``(expires_at, ttl_seconds, invalid_deadline)`` from parsed JSON lease mappings."""
+def _lease_duration(lease_id: str, raw: Any, unit: str) -> _ExternalSimlockLeaseInfo:
+    ttl = _parse_simlock_duration_value(raw, default_unit=unit)
+    return _ExternalSimlockLeaseInfo(
+        lease_id, ttl_seconds=ttl, invalid_deadline=ttl is None and raw is not None
+    )
+
+
+def _json_lease(lease_id: str, sources: Sequence[Mapping[str, Any]]) -> _ExternalSimlockLeaseInfo:
+    # Deadline kind takes priority over nesting. Durations prefer the nested lease first.
+    for unit, keys in (
+        ("ms", ("ttlDeadline", "ttl_deadline")),
+        ("auto", ("expiresAt", "expires_at", "deadline", "expiration", "expires")),
+    ):
+        for src in sources:
+            for key in keys:
+                value = src.get(key)
+                if value is not None and not (isinstance(value, str) and not value.strip()):
+                    return _lease_deadline(lease_id, value, unit)
+    milliseconds = ("ttlMs", "ttl_ms", "durationMs", "duration_ms")
+    seconds = (
+        "ttlSeconds",
+        "ttl_seconds",
+        "durationSeconds",
+        "duration_seconds",
+        "ttl",
+        "duration",
+    )
     for src in sources:
-        for dl_key in ("ttlDeadline", "ttl_deadline"):
-            if dl_key in src:
-                raw_dl = src[dl_key]
-                if not _is_explicit_deadline_value(raw_dl):
-                    continue
-                parsed_dl = _parse_simlock_deadline_value(raw_dl, epoch_unit="ms")
-                if parsed_dl is not None:
-                    return parsed_dl, None, False
-                return None, None, True
-    for src in sources:
-        for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
-            if exp_key in src:
-                raw_exp = src[exp_key]
-                if not _is_explicit_deadline_value(raw_exp):
-                    continue
-                parsed_exp = _parse_simlock_deadline_value(raw_exp)
-                if parsed_exp is not None:
-                    return parsed_exp, None, False
-                return None, None, True
-    for src in sources:
-        for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
-            if ms_key in src:
-                parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
-                return None, parsed_ttl, parsed_ttl is None and src[ms_key] is not None
-        for sec_key in (
-            "ttlSeconds",
-            "ttl_seconds",
-            "durationSeconds",
-            "duration_seconds",
-            "ttl",
-            "duration",
-        ):
-            if sec_key in src:
-                parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
-                return None, parsed_ttl, parsed_ttl is None and src[sec_key] is not None
-    return None, None, False
+        for unit, duration_keys in (("ms", milliseconds), ("s", seconds)):
+            for key in duration_keys:
+                if key in src:
+                    return _lease_duration(lease_id, src[key], unit)
+    return _ExternalSimlockLeaseInfo(lease_id)
 
 
 def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseInfo | None:
@@ -2582,92 +2522,47 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
     if not text:
         return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    json_candidates = [text]
+    candidates = [text]
     if len(lines) > 1:
-        json_candidates.extend(reversed(lines))
-    for blob in json_candidates:
+        candidates.extend(reversed(lines))
+    for blob in candidates:
         if not blob.startswith("{"):
             continue
         with contextlib.suppress(ValueError, RecursionError):
             parsed = strict_json_loads(blob)
-            if isinstance(parsed, Mapping):
-                nested_lease = parsed.get("lease")
-                sources: list[Mapping[str, Any]] = []
-                if isinstance(nested_lease, Mapping):
-                    sources.append(nested_lease)
-                sources.append(parsed)
-                raw_id: Any = None
-                for src in sources:
-                    raw_id = src.get("lease_id") or src.get("leaseId") or src.get("id")
-                    if isinstance(raw_id, str) and raw_id.strip():
-                        break
-                    raw_id = None
-                if isinstance(raw_id, str):
-                    candidate = raw_id.strip()
-                    if _LEASE_ID_RE.match(candidate):
-                        expires_at, ttl_seconds, invalid_deadline = (
-                            _extract_lease_metadata_from_mapping(sources)
-                        )
-                        return _ExternalSimlockLeaseInfo(
-                            lease_id=candidate,
-                            expires_at=expires_at,
-                            ttl_seconds=ttl_seconds,
-                            invalid_deadline=invalid_deadline,
-                        )
-    lease_id: str | None = None
+            if not isinstance(parsed, Mapping):
+                continue
+            nested = parsed.get("lease")
+            sources = [nested, parsed] if isinstance(nested, Mapping) else [parsed]
+            for src in sources:
+                raw = src.get("lease_id") or src.get("leaseId") or src.get("id")
+                if not isinstance(raw, str) or not (candidate := raw.strip()):
+                    continue
+                if _LEASE_ID_RE.match(candidate):
+                    return _json_lease(candidate, sources)
+                break
+
     match = _SIMLOCK_TEXT_LEASE_ID_RE.search(text)
-    if match is not None:
-        candidate = match.group(1).strip()
-        if _LEASE_ID_RE.match(candidate):
-            lease_id = candidate
-    elif len(lines) == 1 and _LEASE_ID_RE.match(lines[0]):
-        lease_id = lines[0]
-    if lease_id is None:
+    lease_id = match[1].strip() if match else text
+    if not _LEASE_ID_RE.match(lease_id):
         return None
 
-    expires_at = None
-    invalid_deadline = False
-    ttl_dl_matches = list(_SIMLOCK_TEXT_TTL_DEADLINE_RE.finditer(text))
-    ttl_dl_spans = [(m.start(), m.end()) for m in ttl_dl_matches]
-    for ttl_dl_match in ttl_dl_matches:
-        raw_tok = ttl_dl_match.group(1)
-        if raw_tok.lower() == "null":
+    # A null ttl-deadline still owns its span, including the embedded "deadline".
+    spans: list[tuple[int, int]] = []
+    for match in _SIMLOCK_TEXT_TTL_DEADLINE_RE.finditer(text):
+        if match[1].lower() != "null":
+            return _lease_deadline(lease_id, match[1], "ms")
+        spans.append(match.span())
+    for match in _SIMLOCK_TEXT_EXPIRES_RE.finditer(text):
+        if any(match.start() < end and match.end() > start for start, end in spans):
             continue
-        expires_at = _parse_simlock_deadline_value(raw_tok, epoch_unit="ms")
-        if expires_at is None:
-            invalid_deadline = True
-        break
-    if expires_at is None and not invalid_deadline:
-        for exp_match in _SIMLOCK_TEXT_EXPIRES_RE.finditer(text):
-            if any(
-                exp_match.start() < span_end and exp_match.end() > span_start
-                for span_start, span_end in ttl_dl_spans
-            ):
-                continue
-            raw_tok = exp_match.group(1)
-            if raw_tok.lower() == "null":
-                continue
-            expires_at = _parse_simlock_deadline_value(raw_tok)
-            if expires_at is None:
-                invalid_deadline = True
-            break
-    ttl_seconds = None
-    if expires_at is None and not invalid_deadline:
-        ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
-        if ttl_ms_match is not None:
-            ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
-            invalid_deadline = ttl_seconds is None
-        else:
-            ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
-            if ttl_match is not None:
-                ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
-                invalid_deadline = ttl_seconds is None
-    return _ExternalSimlockLeaseInfo(
-        lease_id=lease_id,
-        expires_at=expires_at,
-        ttl_seconds=ttl_seconds,
-        invalid_deadline=invalid_deadline,
-    )
+        if match[1].lower() != "null":
+            return _lease_deadline(lease_id, match[1], "auto")
+    for pattern, unit in ((_SIMLOCK_TEXT_TTL_MS_RE, "ms"), (_SIMLOCK_TEXT_TTL_RE, "s")):
+        match = pattern.search(text)
+        if match:
+            return _lease_duration(lease_id, match[1], unit)
+    return _ExternalSimlockLeaseInfo(lease_id)
 
 
 def acquire_simlock_lease(
@@ -3902,10 +3797,10 @@ def list_simlock_leases(
 ) -> tuple[SimlockLease, ...]:
     """List current built-in simlock leases stored under ``SIMBOX_HOME/interop/leases``."""
     leases_dir = _simlock_leases_dir(paths)
-    found: list[SimlockLease] = []
     with _simlock_dir_lock(leases_dir):
         now = datetime.now(UTC)
-        parsed_entries: list[tuple[Path, SimlockLease]] = []
+        canonical: set[tuple[str, str, str]] = set()
+        entries: list[tuple[SimlockLease, tuple[str, str, str], bool]] = []
         for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".json"):
                 continue
@@ -3917,29 +3812,19 @@ def list_simlock_leases(
                 )
             if status != "ok" or lease is None:
                 continue
-            parsed_entries.append((entry, lease))
-        # CodeRabbit R34 #2: Canonical records are authoritative over surviving non-canonical
-        # legacy duplicates carrying the exact same `(canonical_key, lease_id, backend_mode)`.
-        canonical_keys: set[tuple[str, str, str]] = {
-            (
-                canonical_simlock_resource_key(lease.resource),
-                lease.lease_id,
-                lease.backend_mode,
-            )
-            for entry, lease in parsed_entries
-            if entry.name == f"{canonical_simlock_resource_key(lease.resource)}.json"
-        }
-        for entry, lease in parsed_entries:
-            canon_key = canonical_simlock_resource_key(lease.resource)
-            if (
-                entry.name != f"{canon_key}.json"
-                and (canon_key, lease.lease_id, lease.backend_mode) in canonical_keys
-            ):
-                continue
-            if lease.expired and not include_expired:
-                continue
-            found.append(lease)
-    return tuple(found)
+            resource = canonical_simlock_resource_key(lease.resource)
+            key = (resource, lease.lease_id, lease.backend_mode)
+            primary = entry.name == f"{resource}.json"
+            if primary:
+                canonical.add(key)
+            entries.append((lease, key, primary))
+
+        # An expired canonical record also supersedes a surviving legacy duplicate.
+        return tuple(
+            lease
+            for lease, key, primary in entries
+            if (primary or key not in canonical) and (not lease.expired or include_expired)
+        )
 
 
 # ---------------------------------------------------------------------------
