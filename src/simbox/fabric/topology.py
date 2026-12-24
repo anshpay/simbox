@@ -88,6 +88,9 @@ _VALID_PLAN_ACTIONS: frozenset[str] = frozenset({"up", "down"})
 _OPERATIONAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
     {NodeStatus.READY, NodeStatus.DEGRADED}
 )
+_DISABLED_NODE_HINT = (
+    "Re-enable the node in simbox.toml or remove 'enabled = false' before executing."
+)
 _UNPROBED_CONFIGURED_NODE_WARNING = (
     "Configured node has not been probed; pair/probe a live worker before routing or executing."
 )
@@ -279,18 +282,20 @@ def _validate_local_driver_binding(
     ``(node_id, backend)`` from executing locally, and rejects ``OFFLINE`` / ``UNSUPPORTED``
     local drivers upfront.
     """
-    if configured_disabled_node_ids and node_id in configured_disabled_node_ids:
-        raise FabricError(
+
+    def refusal(reason: str, hint: str) -> FabricError:
+        return FabricError(
             f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
-            hint="Re-enable the node in simbox.toml or remove 'enabled = false' before executing.",
+            f"{node_id!r} ({backend.value}): {reason}",
+            hint=hint,
         )
 
-    if configured_remote_node_ids and node_id in configured_remote_node_ids:
-        raise FabricError(
-            f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): node is configured as remote in spec and "
-            "cannot bind to a local driver",
+    if node_id in configured_disabled_node_ids:
+        raise refusal("node is disabled (enabled=false) in spec", _DISABLED_NODE_HINT)
+
+    if node_id in configured_remote_node_ids:
+        raise refusal(
+            "node is configured as remote in spec and cannot bind to a local driver",
             hint=(
                 "Remote node execution requires a bound remote executor; a node configured as "
                 "remote in simbox.toml cannot execute against a local driver."
@@ -299,10 +304,8 @@ def _validate_local_driver_binding(
 
     bound_entry = bound_local_drivers.get((node_id, backend))
     if bound_entry is None:
-        raise FabricError(
-            f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): no local driver is bound to "
-            f"({node_id!r}, {backend.value!r})",
+        raise refusal(
+            f"no local driver is bound to ({node_id!r}, {backend.value!r})",
             hint=(
                 "Remote node execution requires a bound remote executor; local drivers only "
                 "execute actions targeting their own probed local node_id."
@@ -312,9 +315,8 @@ def _validate_local_driver_binding(
     driver, local_manifest = bound_entry
     local_labels_lower = {lbl.strip().lower() for lbl in local_manifest.labels}
     if "local" not in local_manifest.labels or "remote" in local_labels_lower:
-        raise FabricError(
-            f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): probed driver manifest is not local",
+        raise refusal(
+            "probed driver manifest is not local",
             hint="Verify the registered local driver reports a local capability manifest.",
         )
 
@@ -328,9 +330,8 @@ def _validate_local_driver_binding(
             or "remote" in selected_labels_lower
             or selected_node.provenance is not local_manifest.provenance
         ):
-            raise FabricError(
-                f"Cannot execute {action!r} for device {device_name!r} on node "
-                f"{node_id!r} ({backend.value}): planned node manifest collides with "
+            raise refusal(
+                "planned node manifest collides with "
                 "local driver identity (non-local manifest or provenance mismatch)",
                 hint=(
                     "Remote node execution requires a bound remote executor; a remote or "
@@ -339,10 +340,8 @@ def _validate_local_driver_binding(
             )
 
     if local_manifest.status not in _OPERATIONAL_NODE_STATUSES:
-        raise FabricError(
-            f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): local driver is not operational "
-            f"(status={local_manifest.status.value})",
+        raise refusal(
+            f"local driver is not operational (status={local_manifest.status.value})",
             hint=(
                 "Ensure the local driver is ready/degraded before applying, or route to a "
                 "bound remote executor instead of colliding with an offline local driver."
@@ -351,17 +350,14 @@ def _validate_local_driver_binding(
 
     if action == "boot":
         if StepKind.BOOT not in local_manifest.supported_steps:
-            raise FabricError(
-                f"Cannot execute {action!r} for device {device_name!r} on node "
-                f"{node_id!r} ({backend.value}): local driver does not support step 'boot'",
+            raise refusal(
+                "local driver does not support step 'boot'",
                 hint="Inspect local driver readiness with 'simbox doctor'.",
             )
         if device is not None:
             if device.platform not in local_manifest.supported_platforms:
-                raise FabricError(
-                    f"Cannot execute {action!r} for device {device_name!r} on node "
-                    f"{node_id!r} ({backend.value}): local driver does not support platform "
-                    f"{device.platform!r}",
+                raise refusal(
+                    f"local driver does not support platform {device.platform!r}",
                     hint=(
                         "Ensure the bound local driver supports the requested platform or "
                         "inspect local driver capabilities with 'simbox doctor'."
@@ -374,10 +370,8 @@ def _validate_local_driver_binding(
                     platform=device.platform,
                 )
                 if not local_rt_ok:
-                    raise FabricError(
-                        f"Cannot execute {action!r} for device {device_name!r} on node "
-                        f"{node_id!r} ({backend.value}): local driver does not support runtime "
-                        f"{device.runtime!r}",
+                    raise refusal(
+                        f"local driver does not support runtime {device.runtime!r}",
                         hint=(
                             "Install the requested runtime on the local host or inspect "
                             "available runtimes with 'simbox doctor'."
@@ -385,9 +379,8 @@ def _validate_local_driver_binding(
                     )
             kvm_profile_err = _kvm_profile_rejection_reason(device, local_manifest)
             if kvm_profile_err is not None:
-                raise FabricError(
-                    f"Cannot execute {action!r} for device {device_name!r} on node "
-                    f"{node_id!r} ({backend.value}): {kvm_profile_err}",
+                raise refusal(
+                    f"{kvm_profile_err}",
                     hint=(
                         "Install the matching QEMU architecture binary or choose a compatible "
                         "macOS VM profile preset."
@@ -3428,180 +3421,119 @@ def _check_saved_binding(rec: Mapping[str, Any], bindings: _BoundDrivers) -> Non
 
 def _plan_teardown_from_state(
     spec: SimboxProjectSpec,
-    existing_state: dict[str, Any],
+    projects: Mapping[str, Any],
     bindings: _BoundDrivers,
     *,
-    supplied_nodes: Sequence[NodeCapabilityManifest] | None = None,
+    supplied_nodes: Sequence[NodeCapabilityManifest] = (),
 ) -> tuple[TopologyPlan, list[dict[str, Any]]]:
     """Validate persisted ownership and build a teardown plan directly from recorded state."""
-    projects: dict[str, Any] = dict(existing_state.get("projects", {})) if existing_state else {}
-    project_entry = projects.get(spec.project_name)
-    owned_devices: list[dict[str, Any]] = (
-        list(project_entry.get("devices", [])) if isinstance(project_entry, dict) else []
-    )
-
-    other_project_owners: dict[str, str] = {}
-    other_project_identities: dict[tuple[str, str, str], str] = {}
-    for other_proj, other_entry in projects.items():
-        if other_proj == spec.project_name or not isinstance(other_entry, dict):
-            continue
-        for other_dev in other_entry.get("devices", []):
-            other_name = other_dev["device_name"]
-            other_id = other_dev["device_id"] or other_name
-            other_project_owners[_normalize_physical_id(other_name)] = other_proj
-            other_project_identities[
-                (
-                    other_dev["node_id"],
-                    other_dev["backend"],
-                    _normalize_physical_id(other_id),
-                )
-            ] = other_proj
-
-    if not owned_devices:
+    refusing = f"Refusing teardown for project {spec.project_name!r}"
+    owned = projects.get(spec.project_name, {}).get("devices", ())
+    others = [
+        (owner, rec)
+        for owner, entry in projects.items()
+        if owner != spec.project_name
+        for rec in entry["devices"]
+    ]
+    if not owned:
+        owner_by_name = {_normalize_physical_id(rec["device_name"]): p for p, rec in others}
         for dev in spec.devices:
-            norm_dev_name = _normalize_physical_id(dev.name)
-            if norm_dev_name in other_project_owners:
-                owner = other_project_owners[norm_dev_name]
+            owner = owner_by_name.get(_normalize_physical_id(dev.name))
+            if owner is not None:
                 raise FabricError(
-                    f"Refusing teardown for project {spec.project_name!r}: device {dev.name!r} "
-                    f"is owned by project {owner!r}",
+                    f"{refusing}: device {dev.name!r} is owned by project {owner!r}",
                     hint=f"Run teardown using the spec for project {owner!r} instead.",
                 )
         if spec.devices:
             raise FabricError(
-                f"Refusing teardown for project {spec.project_name!r}: no persisted active "
-                "devices are recorded as owned by this project",
+                f"{refusing}: no persisted active devices are recorded as owned by this project",
                 hint="Run 'simbox fabric status' to inspect active topology ownership.",
             )
         return TopologyPlan(project_name=spec.project_name, actions=(), routes=()), []
 
-    supplied_by_key: dict[tuple[str, BackendKind], NodeCapabilityManifest] = {}
-    if supplied_nodes is not None:
-        for manifest in supplied_nodes:
-            supplied_by_key[(manifest.node_id, manifest.backend)] = manifest
+    owner_by_identity = {_device_record_key(rec)[1:]: owner for owner, rec in others}
+    supplied_by_key = {(node.node_id, node.backend): node for node in supplied_nodes}
+    disabled_nodes = _configured_disabled_node_ids(spec)
+    remote_nodes = _configured_remote_node_ids(spec)
 
     # Refuse ambiguous shared device identity across projects and unbound/offline/colliding nodes.
     actions: list[TopologyAction] = []
     warnings: list[str] = []
-    ordered_targets = list(reversed(owned_devices))
-    for rec in ordered_targets:
-        dev_name = rec["device_name"]
-        dev_id = rec["device_id"] or dev_name
-        node_id = rec["node_id"]
+    targets = list(reversed(owned))
+    for rec in targets:
+        dev_name, dev_id, node_id = rec["device_name"], rec["device_id"], rec["node_id"]
         backend = BackendKind(rec["backend"])
-
-        shared_owner = other_project_identities.get(
-            (node_id, backend.value, _normalize_physical_id(dev_id))
-        )
+        shared_owner = owner_by_identity.get(_device_record_key(rec)[1:])
         if shared_owner is not None:
             raise FabricError(
-                f"Refusing teardown for project {spec.project_name!r}: device {dev_name!r} "
-                f"({dev_id} on {node_id}/{backend.value}) has ambiguous ownership shared with "
-                f"project {shared_owner!r}",
+                f"{refusing}: device {dev_name!r} ({dev_id} on {node_id}/{backend.value}) has "
+                f"ambiguous ownership shared with project {shared_owner!r}",
                 hint=(
                     "Resolve the duplicate device ownership in topology-state.json before stopping."
                 ),
             )
 
-        selected_supplied = supplied_by_key.get((node_id, backend))
-        if rec.get("ownership_unconfirmed") is True:
-            if node_id in _configured_disabled_node_ids(spec):
+        unconfirmed = rec.get("ownership_unconfirmed") is True
+        if unconfirmed or backend is BackendKind.PHYSICAL_IOS:
+            cannot = (
+                f"Cannot execute 'stop' for device {dev_name!r} on node "
+                f"{node_id!r} ({backend.value}): node is"
+            )
+            if node_id in disabled_nodes:
                 raise FabricError(
-                    f"Cannot execute 'stop' for device {dev_name!r} on node "
-                    f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
-                    hint=(
-                        "Re-enable the node in simbox.toml or remove 'enabled = false' "
-                        "before executing."
-                    ),
+                    f"{cannot} disabled (enabled=false) in spec", hint=_DISABLED_NODE_HINT
                 )
-            if not rec.get("is_remote") and node_id in _configured_remote_node_ids(spec):
+            if not rec.get("is_remote") and node_id in remote_nodes:
                 raise FabricError(
-                    f"Cannot execute 'stop' for device {dev_name!r} on node "
-                    f"{node_id!r} ({backend.value}): node is configured as remote in spec",
+                    f"{cannot} configured as remote in spec",
                     hint=(
                         "Use remote mesh teardown or remove remote configuration "
                         "for local teardown."
                     ),
                 )
-            warnings.append(
-                sanitize_warning(
-                    f"Excluding {dev_name!r} (id={dev_id}) on {node_id} from automatic teardown "
-                    "because boot transition ownership is unconfirmed."
+            action = "noop"
+            if unconfirmed:
+                warnings.append(
+                    sanitize_warning(
+                        f"Excluding {dev_name!r} (id={dev_id}) on {node_id} from automatic "
+                        "teardown because boot transition ownership is unconfirmed."
+                    )
                 )
-            )
-            actions.append(
-                TopologyAction(
-                    device_name=dev_name,
-                    action="noop",
+                reason = (
+                    f"Skip automatic stop for {dev_name} (id={dev_id}) on {node_id}: boot "
+                    "transition ownership is unconfirmed and requires manual verification"
+                )
+            else:
+                # Physical iOS devices are externally managed: release them, never power them off.
+                reason = (
+                    f"Release topology ownership of externally managed physical iOS device "
+                    f"{dev_name} (id={dev_id}) on {node_id} without powering it off"
+                )
+        else:
+            _check_saved_binding(rec, bindings)
+            if not rec.get("is_remote"):
+                _validate_local_driver_binding(
+                    bindings,
                     node_id=node_id,
                     backend=backend,
-                    reason=_sanitize_reason(
-                        f"Skip automatic stop for {dev_name} (id={dev_id}) on {node_id}: "
-                        "boot transition ownership is unconfirmed and requires manual verification"
-                    ),
-                )
-            )
-            continue
-
-        if backend is BackendKind.PHYSICAL_IOS:
-            # Externally managed physical iOS devices are never powered off by teardown;
-            # validate disabled/remote policy only and release persisted topology ownership.
-            if node_id in _configured_disabled_node_ids(spec):
-                raise FabricError(
-                    f"Cannot execute 'stop' for device {dev_name!r} on node "
-                    f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
-                    hint=(
-                        "Re-enable the node in simbox.toml or remove 'enabled = false' "
-                        "before executing."
-                    ),
-                )
-            if not rec.get("is_remote") and node_id in _configured_remote_node_ids(spec):
-                raise FabricError(
-                    f"Cannot execute 'stop' for device {dev_name!r} on node "
-                    f"{node_id!r} ({backend.value}): node is configured as remote in spec",
-                    hint=(
-                        "Use remote mesh teardown or remove remote configuration "
-                        "for local teardown."
-                    ),
-                )
-            actions.append(
-                TopologyAction(
+                    action="stop",
                     device_name=dev_name,
-                    action="noop",
-                    node_id=node_id,
-                    backend=backend,
-                    reason=_sanitize_reason(
-                        f"Release topology ownership of externally managed physical iOS device "
-                        f"{dev_name} (id={dev_id}) on {node_id} without powering it off"
-                    ),
+                    selected_node=supplied_by_key.get((node_id, backend)),
+                    configured_remote_node_ids=remote_nodes,
+                    configured_disabled_node_ids=disabled_nodes,
                 )
-            )
-            continue
-
-        _check_saved_binding(rec, bindings)
-        if rec.get("is_remote") and node_id in _configured_disabled_node_ids(spec):
-            raise FabricError(f"Remote node {node_id!r} is disabled (enabled=false) in spec")
-        if not rec.get("is_remote"):
-            _validate_local_driver_binding(
-                bindings,
-                node_id=node_id,
-                backend=backend,
-                action="stop",
-                device_name=dev_name,
-                selected_node=selected_supplied,
-                configured_remote_node_ids=_configured_remote_node_ids(spec),
-                configured_disabled_node_ids=_configured_disabled_node_ids(spec),
-            )
+            elif node_id in disabled_nodes:
+                raise FabricError(f"Remote node {node_id!r} is disabled (enabled=false) in spec")
+            action = "stop"
+            reason = f"Stop {dev_name} (id={dev_id}) on {node_id} from persisted topology state"
 
         actions.append(
             TopologyAction(
                 device_name=dev_name,
-                action="stop",
+                action=action,
                 node_id=node_id,
                 backend=backend,
-                reason=_sanitize_reason(
-                    f"Stop {dev_name} (id={dev_id}) on {node_id} from persisted topology state"
-                ),
+                reason=_sanitize_reason(reason),
             )
         )
 
@@ -3611,7 +3543,7 @@ def _plan_teardown_from_state(
         routes=(),
         warnings=tuple(warnings),
     )
-    return plan, ordered_targets
+    return plan, targets
 
 
 def teardown_topology(
@@ -3646,13 +3578,13 @@ def teardown_topology(
     bindings = _build_bound_local_drivers(active_registry, local_manifests)
 
     def _run_teardown() -> TopologyApplyResult:
-        existing_state = load_topology_state(clean_paths)
-        project = existing_state.get("projects", {}).get(clean_spec.project_name, {})
+        projects: dict[str, Any] = load_topology_state(clean_paths).get("projects", {})
+        saved = projects.get(clean_spec.project_name, {})
         if any(
             rec.get("is_remote")
             and not rec.get("ownership_unconfirmed")
             and rec["backend"] != BackendKind.PHYSICAL_IOS.value
-            for rec in project.get("devices", ())
+            for rec in saved.get("devices", ())
         ):
             bindings.update(
                 _discover_mesh(
@@ -3664,57 +3596,35 @@ def teardown_topology(
                     paths=clean_paths,
                 )
             )
-        plan, ordered_targets = _plan_teardown_from_state(
+        plan, targets = _plan_teardown_from_state(
             clean_spec,
-            existing_state,
+            projects,
             bindings,
             supplied_nodes=(
-                _apply_spec_node_policies(clean_spec, validated_nodes) if validated_nodes else None
+                _apply_spec_node_policies(clean_spec, validated_nodes) if validated_nodes else ()
             ),
         )
 
         results: list[DriverActionResult] = []
         errors: list[str] = []
-        confirmed_stopped: set[_DeviceRecordKey] = set()
-        pending_detach_indices: list[tuple[int, str, str, str]] = []
+        released: set[_DeviceRecordKey] = set()
+        detached: list[int] = []
 
         def _persist_teardown_state(*, record_errors: bool) -> bool:
-            if dry_run or not ordered_targets:
+            if dry_run or not targets:
                 return True
-            projects: dict[str, Any] = (
-                dict(existing_state.get("projects", {})) if existing_state else {}
-            )
-            project_entry = projects.get(clean_spec.project_name)
-            recorded_devices: list[dict[str, Any]] = (
-                list(project_entry.get("devices", [])) if isinstance(project_entry, dict) else []
-            )
-            remaining_devices = [
-                rec for rec in recorded_devices if _device_record_key(rec) not in confirmed_stopped
-            ]
+            remaining = [rec for rec in saved["devices"] if _device_record_key(rec) not in released]
             now_ts = utc_now_iso()
-            if remaining_devices:
-                projects[clean_spec.project_name] = {
-                    "project_name": clean_spec.project_name,
-                    "source_path": (
-                        project_entry.get("source_path")
-                        if isinstance(project_entry, dict)
-                        else clean_spec.source_path
-                    ),
+            updated = {k: v for k, v in projects.items() if remaining or v is not saved}
+            if remaining:
+                updated[clean_spec.project_name] = {
+                    **saved,
                     "status": "degraded",
                     "updated_at": now_ts,
-                    "devices": remaining_devices,
+                    "devices": remaining,
                 }
-            else:
-                projects.pop(clean_spec.project_name, None)
-
-            updated_payload: dict[str, Any] = {
-                "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
-                "updated_at": now_ts,
-                "projects": projects,
-            }
             try:
-                _write_topology_state_unlocked(clean_paths, updated_payload)
-                return True
+                _write_topology_state_unlocked(clean_paths, _state_payload(updated, now_ts))
             except (FabricError, OSError) as exc:
                 if record_errors:
                     errors.append(_sanitize_error_message(str(exc)))
@@ -3723,55 +3633,46 @@ def teardown_topology(
                 if record_errors:
                     raise
                 return False
+            return True
 
-        try:
-            for rec in ordered_targets:
-                dev_name = rec["device_name"]
-                target_id = rec["device_id"] or dev_name
-                node_id = rec["node_id"]
-                backend = BackendKind(rec["backend"])
-                if rec.get("ownership_unconfirmed") is True:
-                    err_msg = _sanitize_error_message(
-                        f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
-                        f"{node_id}: boot transition ownership is unconfirmed and requires "
-                        "manual verification"
-                    )
-                    results.append(
-                        DriverActionResult(
-                            ok=False,
-                            backend=backend,
-                            node_id=node_id,
-                            action="stop-device",
-                            device=dev_name,
-                            detail=err_msg,
-                            data={
-                                "dispatched": False,
-                                "dry_run": dry_run,
-                                "ownership_unconfirmed": True,
-                                "manual_recovery_required": True,
-                                "device_id": target_id,
-                            },
-                        )
-                    )
-                    errors.append(err_msg)
-                    continue
-                if backend is BackendKind.PHYSICAL_IOS:
-                    # Physical iOS devices are non-destructive and externally managed:
-                    # release persisted topology ownership without invoking stop_device().
-                    release_res = DriverActionResult(
+        def _stop_or_release(rec: Mapping[str, Any]) -> bool:
+            dev_name, target_id, node_id = rec["device_name"], rec["device_id"], rec["node_id"]
+            backend = BackendKind(rec["backend"])
+            if rec.get("ownership_unconfirmed") is True:
+                _record_failure(
+                    results,
+                    errors,
+                    backend=backend,
+                    node_id=node_id,
+                    action="stop-device",
+                    device=dev_name,
+                    message=f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
+                    f"{node_id}: boot transition ownership is unconfirmed and requires "
+                    "manual verification",
+                    data={
+                        "dispatched": False,
+                        "dry_run": dry_run,
+                        "ownership_unconfirmed": True,
+                        "manual_recovery_required": True,
+                        "device_id": target_id,
+                    },
+                )
+                return False
+            if backend is BackendKind.PHYSICAL_IOS:
+                # Physical iOS devices are non-destructive and externally managed:
+                # release persisted topology ownership without invoking stop_device().
+                detached.append(len(results))
+                results.append(
+                    DriverActionResult(
                         ok=True,
                         backend=backend,
                         node_id=node_id,
                         action="detach-device",
                         device=dev_name,
                         detail=(
-                            f"Dry-run: would release topology ownership of externally managed "
-                            f"physical iOS device {dev_name!r} without powering it off"
-                            if dry_run
-                            else (
-                                f"Released topology ownership of externally managed physical iOS "
-                                f"device {dev_name!r} without powering it off"
-                            )
+                            f"{'Dry-run: would release' if dry_run else 'Released'} topology "
+                            f"ownership of externally managed physical iOS device {dev_name!r} "
+                            "without powering it off"
                         ),
                         data={
                             "non_destructive": True,
@@ -3780,90 +3681,59 @@ def teardown_topology(
                             "dry_run": dry_run,
                         },
                     )
-                    results.append(release_res)
-                    if not dry_run:
-                        pending_detach_indices.append(
-                            (len(results) - 1, dev_name, node_id, target_id)
-                        )
-                    confirmed_stopped.add(_device_record_key(rec))
-                    continue
+                )
+                return True
 
-                driver, _ = bindings[(node_id, backend)]
-                if isinstance(driver, RemoteMeshDriver):
-                    driver = driver.for_topology(clean_paths, clean_spec.project_name, dev_name)
-
-                try:
-                    stop_by_uuid = rec.get("device_id_kind") == "uuid" and is_uuid_identifier(
-                        target_id
-                    )
-                    stop_res = call_driver_stop_device(
-                        driver,
-                        target_id,
-                        dry_run=dry_run,
-                        by_uuid=stop_by_uuid,
-                        allow_ambiguous_cli=False,
-                        **_stop_options(backend, rec),
-                    )
-                except (SimboxError, OSError) as exc:
-                    err_msg = _sanitize_error_message(
-                        f"stop-device failed for {dev_name!r} on {node_id}: {exc}"
-                    )
-                    results.append(
-                        DriverActionResult(
-                            ok=False,
-                            backend=backend,
-                            node_id=node_id,
-                            action="stop-device",
-                            device=dev_name,
-                            detail=err_msg,
-                            data=_failure_data(exc),
-                        )
-                    )
-                    errors.append(err_msg)
-                    continue
-
-                results.append(stop_res)
-                stop_mismatch = _node_id_mismatch_error(
-                    stop_res,
-                    expected_node_id=node_id,
+            driver, _ = bindings[(node_id, backend)]
+            if isinstance(driver, RemoteMeshDriver):
+                driver = driver.for_topology(clean_paths, clean_spec.project_name, dev_name)
+            try:
+                stop_res = call_driver_stop_device(
+                    driver,
+                    target_id,
+                    dry_run=dry_run,
+                    by_uuid=rec["device_id_kind"] == "uuid",
+                    allow_ambiguous_cli=False,
+                    **_stop_options(backend, rec),
+                )
+            except (SimboxError, OSError) as exc:
+                _record_failure(
+                    results,
+                    errors,
+                    backend=backend,
+                    node_id=node_id,
                     action="stop-device",
                     device=dev_name,
+                    message=f"stop-device failed for {dev_name!r} on {node_id}: {exc}",
+                    data=_failure_data(exc),
                 )
-                if stop_mismatch is not None:
-                    errors.append(stop_mismatch)
-                elif stop_res.ok:
-                    confirmed_stopped.add(_device_record_key(rec))
-                else:
-                    errors.append(
-                        _sanitize_error_message(
-                            f"stop-device failed for {dev_name!r} on {node_id}: "
-                            f"{stop_res.detail or 'driver reported failure'}"
-                        )
-                    )
+                return False
+            results.append(stop_res)
+            error = _result_error(stop_res, node_id=node_id, action="stop-device", device=dev_name)
+            if error is not None:
+                errors.append(error)
+            return error is None
+
+        try:
+            for rec in targets:
+                if _stop_or_release(rec):
+                    released.add(_device_record_key(rec))
         except BaseException:
-            if confirmed_stopped:
+            if released:
                 _persist_teardown_state(record_errors=False)
             raise
 
-        persisted_ok = _persist_teardown_state(record_errors=True)
-        if not persisted_ok and pending_detach_indices:
-            for idx, dev_name, node_id, target_id in pending_detach_indices:
-                results[idx] = DriverActionResult(
+        if not _persist_teardown_state(record_errors=True):
+            for idx in detached:
+                res = results[idx]
+                results[idx] = replace(
+                    res,
                     ok=False,
-                    backend=BackendKind.PHYSICAL_IOS,
-                    node_id=node_id,
-                    action="detach-device",
-                    device=dev_name,
                     detail=(
                         f"Ownership release for externally managed physical iOS device "
-                        f"{dev_name!r} was not confirmed because saving topology state failed"
+                        f"{res.device!r} was not confirmed because saving topology state failed"
                     ),
-                    data={
-                        "non_destructive": True,
-                        "action": "release_failed",
-                        "device_id": target_id,
-                        "dry_run": dry_run,
-                    },
+                    data={**res.data, "action": "release_failed"},
                 )
 
         return TopologyApplyResult(
