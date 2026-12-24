@@ -134,7 +134,11 @@ def _connect(address: tuple[str, int], timeout: Any, source: Any = None) -> sock
     )
     host, port = address
     found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    *others, last = [(str(info[4][0]), port) for info in found]
+    # getaddrinfo leaves the network interface out of a link-local IPv6 address's text.
+    scopes = [f"%{info[4][3]}" if len(info[4]) == 4 and info[4][3] else "" for info in found]
+    *others, last = [
+        (f"{info[4][0]}{scope}", port) for info, scope in zip(found, scopes, strict=True)
+    ]
     for candidate in others:
         with contextlib.suppress(OSError):
             sock = socket.create_connection(candidate, short, source)
