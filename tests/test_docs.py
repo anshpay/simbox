@@ -85,7 +85,7 @@ def test_local_links_resolve(path: Path) -> None:
 def test_readme_links_work_on_pypi() -> None:
     """PyPI shows the README without the repository, so a relative link leads nowhere there."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    links = re.findall(r"""\]\(\s*<?([^)\s>]+)|(?:href|src)\s*=\s*["']([^"']+)""", readme)
+    links = re.findall(r"""\]\(\s*<?([^)\s>]+)|(?:href|src)\s*=\s*["']?([^"'\s>]+)""", readme)
     links += re.findall(r"^ {0,3}(\[[^\]]+\]):\s*<?([^\s>]+)", readme, flags=re.MULTILINE)
     targets = [last or first for first, last in links]
     assert len(targets) > 20
