@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufReader, Write},
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
 };
@@ -98,10 +97,19 @@ fn rpc_command(mut command: Command, calls: &[(&str, Value)]) -> Vec<Value> {
         .collect()
 }
 
+/// Write a program in another process. A test that forks while this one is writing would hold
+/// the file open, and Linux refuses to run a file that is open for writing.
 fn script(root: &Path, name: &str, body: &str) {
-    let file = root.join(name);
-    fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+            "sh",
+        ])
+        .arg(root.join(name))
+        .arg(body)
+        .status();
+    assert!(written.unwrap().success());
 }
 
 #[test]
@@ -663,7 +671,9 @@ fn exhausted_journal_after_release_exits_two_without_reconciliation() {
         fs::write(root.join(command), format!("set -- {command}\n{body}")).unwrap();
     }
     fs::remove_file(&x86sim).unwrap();
-    fs::copy("/bin/sh", &x86sim).unwrap();
+    // Copied in another process for the reason `script` gives.
+    let copied = Command::new("cp").arg("/bin/sh").arg(&x86sim).status();
+    assert!(copied.unwrap().success());
     let mut phone = Command::new(&x86sim)
         .args(["-c", "read -r _"])
         .env_clear()

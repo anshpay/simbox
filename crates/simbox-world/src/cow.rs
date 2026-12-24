@@ -27,6 +27,8 @@ mod recovery;
 pub(crate) use recovery::{StageName, recover, recover_dir_checked};
 
 pub(crate) const MAX_ENTRIES: usize = 100_000;
+/// How many times a reader waits for a publisher to seal what it has just renamed.
+const SEAL_WAITS: usize = 2_000;
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
@@ -236,6 +238,25 @@ fn create_or_open(
 
 pub(crate) fn subdir(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(fs::openat(dir, name, DIR, Mode::empty())?.into())
+}
+
+/// Open a published directory. On macOS its publisher may have to rename it
+/// write-only and seal it just afterwards, so give that moment time to pass.
+/// A publisher that died in between still ends in the original refusal.
+pub(crate) fn published(parent: &File, name: &OsStr, wait: impl Fn()) -> io::Result<File> {
+    for _ in 0..SEAL_WAITS {
+        match subdir(parent, name) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (),
+            result => return result,
+        }
+        let entry = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if Mode::from_raw_mode(entry.st_mode) != Mode::WUSR {
+            break;
+        }
+        wait();
+    }
+    // The seal may have landed between the last refusal and that look.
+    subdir(parent, name)
 }
 
 // Once a tree root is pinned, check every edge, including components reopened

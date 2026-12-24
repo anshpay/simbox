@@ -255,3 +255,36 @@ fn concurrent_writers_reuse_one_sealed_snapshot() -> io::Result<()> {
     assert_eq!(right.inspect(&snapshot.digest)?, snapshot.manifest);
     Ok(())
 }
+
+#[test]
+fn a_snapshot_is_readable_once_its_publisher_has_sealed_it() -> io::Result<()> {
+    let tmp = common::Fixture::new();
+    let root = tmp.path().join("store");
+    let app = tmp.path().join("source");
+    fs::create_dir(&app)?;
+    fs::write(app.join("file"), b"saved")?;
+    let mut store = WorldStore::open(&root)?;
+    let snapshot = store.snap_dir(&app, 1)?;
+    let sealed = only(&root.join("snapshots"));
+    // Where macOS leaves a published snapshot between the rename and the seal.
+    let write_only = || fs::set_permissions(&sealed, fs::Permissions::from_mode(0o200));
+    write_only()?;
+    store.wait_for_seal = |root| {
+        let sealed = only(&root.join("snapshots"));
+        fs::set_permissions(sealed, fs::Permissions::from_mode(0o500)).unwrap();
+    };
+    // Root is never refused, so it would find the folder unsealed instead of waiting.
+    if rustix::process::geteuid().is_root() {
+        (store.wait_for_seal)(&root);
+    }
+    assert_eq!(store.snap_dir(&app, 1)?, snapshot);
+
+    // A publisher that died there never seals it, so the refusal has to come back.
+    write_only()?;
+    store.wait_for_seal = |_| ();
+    let abandoned = store.inspect(&snapshot.digest);
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500))?;
+    assert!(abandoned.is_err());
+    assert_eq!(store.inspect(&snapshot.digest)?, snapshot.manifest);
+    Ok(())
+}

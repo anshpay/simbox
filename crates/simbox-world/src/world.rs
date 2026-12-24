@@ -13,6 +13,8 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
 
 use rustix::fs::FileType;
@@ -272,6 +274,7 @@ pub struct WorldStore {
     forks: File,
     cache: Mutex<Arc<Cache>>,
     transfer: cow::Transfer,
+    wait_for_seal: fn(&Path),
     #[cfg(test)]
     pub(crate) before_snapshot_sync: fn(&Path, &str) -> io::Result<()>,
 }
@@ -316,6 +319,7 @@ impl WorldStore {
             root,
             cache: Mutex::default(),
             transfer: cow::clone_into,
+            wait_for_seal: |_| thread::sleep(Duration::from_millis(1)),
             #[cfg(test)]
             before_snapshot_sync: |_, _| Ok(()),
         };
@@ -505,7 +509,8 @@ impl WorldStore {
         let id = id
             .parse::<Sha256Digest>()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let dir = cow::subdir(&self.snapshots, format!("{id}.simworld").as_ref())?;
+        let wait = || (self.wait_for_seal)(&self.root);
+        let dir = cow::published(&self.snapshots, format!("{id}.simworld").as_ref(), wait)?;
         let data = cow::subdir(&dir, "data".as_ref())?;
         if dir.metadata()?.mode() & 0o7777 != 0o500
             || data.metadata()?.mode() & 0o7777 != 0o500
