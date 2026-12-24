@@ -1784,136 +1784,107 @@ def _kill_bound_emulator_console(
     Because the kernel binds the open TCP socket to the peer that accepted it, ``kill``
     can NEVER reach a replacement AVD that later reuses the same port.
     """
+
+    def failure(
+        detail: str, *, status: str = "bind_failed", avd: str | None = None
+    ) -> tuple[bool, str, str | None, str]:
+        return False, status, avd, detail
+
     port_match = _EMULATOR_SERIAL_PORT_RE.match(serial)
     if port_match is None:
-        return (
-            False,
-            "bind_failed",
-            None,
-            f"Cannot bind emulator console shutdown for non-emulator serial {serial!r}",
-        )
+        return failure(f"Cannot bind emulator console shutdown for non-emulator serial {serial!r}")
     port = int(port_match.group(1))
     if not (1 <= port <= 65535):
-        return (
-            False,
-            "bind_failed",
-            None,
-            f"Invalid emulator console port in serial {serial!r}",
-        )
+        return failure(f"Invalid emulator console port in serial {serial!r}")
 
     deadline = time.monotonic() + timeout
     rem = deadline - time.monotonic()
     if rem <= 0.0:
-        return False, "bind_failed", None, f"Timed out connecting to emulator console for {serial}"
+        return failure(f"Timed out connecting to emulator console for {serial}")
 
     try:
         sock = socket.create_connection((_EMULATOR_CONSOLE_HOST, port), timeout=rem)
     except OSError as exc:
-        return (
-            False,
-            "bind_failed",
-            None,
-            f"Cannot bind emulator console connection for {serial} on loopback port {port}: {exc}",
+        return failure(
+            f"Cannot bind emulator console connection for {serial} on loopback port {port}: {exc}"
         )
 
     buf = bytearray()
     with sock:
         banner_lines, banner_status = _console_read_response(sock, buf, deadline=deadline)
         if banner_status != "ok":
-            return (
-                False,
-                "bind_failed",
-                None,
-                f"Emulator console handshake for {serial} did not complete ({banner_status})",
+            return failure(
+                f"Emulator console handshake for {serial} did not complete ({banner_status})"
             )
 
         if any("authentication required" in line.lower() for line in banner_lines):
             token = _read_emulator_console_auth_token(env)
             if token is None:
-                return (
-                    False,
-                    "auth_failed",
-                    None,
+                return failure(
                     f"Emulator console for {serial} requires authentication, but "
                     "~/.emulator_console_auth_token was not found or unreadable",
+                    status="auth_failed",
                 )
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                return False, "auth_failed", None, f"Timed out authenticating console for {serial}"
+                return failure(
+                    f"Timed out authenticating console for {serial}", status="auth_failed"
+                )
             sock.settimeout(rem)
             try:
                 sock.sendall(f"auth {token}\r\n".encode("ascii"))
             except OSError as exc:
-                return (
-                    False,
-                    "auth_failed",
-                    None,
+                return failure(
                     f"Failed sending emulator console authentication for {serial}: {exc}",
+                    status="auth_failed",
                 )
             _auth_lines, auth_status = _console_read_response(sock, buf, deadline=deadline)
             if auth_status != "ok":
-                return (
-                    False,
-                    "auth_failed",
-                    None,
+                return failure(
                     f"Emulator console authentication failed for {serial} ({auth_status})",
+                    status="auth_failed",
                 )
 
         rem = deadline - time.monotonic()
         if rem <= 0.0:
-            return False, "bind_failed", None, f"Timed out verifying AVD identity on {serial}"
+            return failure(f"Timed out verifying AVD identity on {serial}")
         sock.settimeout(rem)
         try:
             sock.sendall(b"avd name\r\n")
         except OSError as exc:
-            return (
-                False,
-                "bind_failed",
-                None,
-                f"Failed querying bound emulator console identity on {serial}: {exc}",
-            )
+            return failure(f"Failed querying bound emulator console identity on {serial}: {exc}")
         name_lines, name_status = _console_read_response(sock, buf, deadline=deadline)
         if name_status != "ok":
-            return (
-                False,
-                "bind_failed",
-                None,
-                f"Bound emulator console identity query failed on {serial} ({name_status})",
+            return failure(
+                f"Bound emulator console identity query failed on {serial} ({name_status})"
             )
         console_avd = _parse_avd_name_output("\n".join(name_lines))
         if console_avd != expected_avd:
-            return (
-                False,
-                "rebound",
-                console_avd,
-                (
-                    f"Refusing to stop {serial}: bound emulator console belongs to AVD "
-                    f"{console_avd!r}, not {expected_avd!r}"
-                ),
+            return failure(
+                f"Refusing to stop {serial}: bound emulator console belongs to AVD "
+                f"{console_avd!r}, not {expected_avd!r}",
+                status="rebound",
+                avd=console_avd,
             )
 
         rem = deadline - time.monotonic()
         if rem <= 0.0:
-            return False, "bind_failed", expected_avd, f"Timed out sending kill to {serial}"
+            return failure(f"Timed out sending kill to {serial}", avd=expected_avd)
         sock.settimeout(rem)
         try:
             sock.sendall(b"kill\r\n")
         except OSError as exc:
-            return (
-                False,
-                "bind_failed",
-                expected_avd,
+            return failure(
                 f"Bound emulator console closed before kill delivery on {serial}: {exc}",
+                avd=expected_avd,
             )
         kill_lines, kill_status = _console_read_response(sock, buf, deadline=deadline)
         if kill_status != "ok":
             detail = sanitize_single_line(" ".join(kill_lines), max_len=256)
-            return (
-                False,
-                "bind_failed",
-                expected_avd,
+            return failure(
                 f"Bound emulator console kill failed on {serial} ({kill_status})"
                 + (f": {detail}" if detail else ""),
+                avd=expected_avd,
             )
         return True, "killed", expected_avd, None
 
