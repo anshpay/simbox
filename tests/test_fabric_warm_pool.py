@@ -528,9 +528,7 @@ class TestWarmPoolLockingAndPersistence:
                 with warm_pool_lock(paths):
                     acquired.set()
 
-            with patch(
-                "simbox.fabric.warm_pool_persistence.fcntl.flock", side_effect=_tracked_flock
-            ):
+            with patch("fcntl.flock", side_effect=_tracked_flock):
                 t = threading.Thread(target=_worker, daemon=True)
                 t.start()
                 assert entering_flock.wait(timeout=5.0) is True
