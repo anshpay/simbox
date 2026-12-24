@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -257,6 +257,27 @@ class _AdbDevice:
     serial: str
     adb_state: str
     properties: dict[str, str]
+
+    def refusal(self, name: str) -> tuple[str, str, str]:
+        """State, detail and recovery hint for an attachment outside ADB's device state."""
+        label = f"Android AVD {name!r} ({self.serial})"
+        if self.adb_state == "offline":
+            return (
+                "offline",
+                f"{label} is offline",
+                "Restart the emulator or reconnect ADB before retrying.",
+            )
+        if self.adb_state in {"unauthorized", "authorizing"}:
+            return (
+                "unauthorized",
+                f"{label} is unauthorized",
+                "Authorize the ADB key on the emulator before running commands.",
+            )
+        return (
+            "unknown",
+            f"{label} is in unusable ADB state {self.adb_state!r}",
+            "Wait for the emulator to reach ADB 'device' state and retry.",
+        )
 
 
 @dataclass(frozen=True)
@@ -734,7 +755,7 @@ def _parse_accel_check_output(
     stderr: str,
 ) -> tuple[bool, str | None]:
     """Parse ``emulator -accel-check`` output to determine CPU virtualization readiness."""
-    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part).strip()
+    combined = _combined_output(stdout, stderr)
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     accel_code: int | None = None
     for idx, line in enumerate(lines):
@@ -1739,6 +1760,18 @@ def _read_avd_metadata_from_disk(
     )
 
 
+def _incompatible_image_detail(avd_name: str, meta: _AvdDiskMetadata, host_arch: str) -> str | None:
+    if meta.package_id is None:
+        return None
+    parsed = _parse_system_image_package_id(meta.package_id)
+    if parsed is None or _is_abi_compatible_with_host(parsed[-1], host_arch):
+        return None
+    return (
+        f"Android AVD {avd_name!r} uses system image {meta.package_id!r} "
+        f"(ABI {parsed[-1]!r}), which cannot run on host architecture {host_arch!r}."
+    )
+
+
 def _avd_bootability_failure_reason(
     avd_name: str,
     meta: _AvdDiskMetadata,
@@ -1746,18 +1779,10 @@ def _avd_bootability_failure_reason(
     host_arch: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(conflict_field, detail)`` when disk metadata proves an AVD cannot boot."""
-    if host_arch is not None and meta.package_id is not None:
-        parsed_pkg = _parse_system_image_package_id(meta.package_id)
-        if parsed_pkg is not None:
-            _api_tok, _pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-            if not _is_abi_compatible_with_host(pkg_abi, host_arch):
-                return (
-                    "abi",
-                    (
-                        f"Android AVD {avd_name!r} uses system image {meta.package_id!r} "
-                        f"(ABI {pkg_abi!r}), which cannot run on host architecture {host_arch!r}."
-                    ),
-                )
+    if host_arch is not None:
+        abi_failure = _incompatible_image_detail(avd_name, meta, host_arch)
+        if abi_failure:
+            return "abi", abi_failure
     if meta.runtime_unverified:
         return (
             "runtime",
@@ -2076,6 +2101,10 @@ def _prune_preexisting_unresolved(
             preexisting_unresolved.pop(pre_serial, None)
 
 
+def _combined_output(first: str, second: str) -> str:
+    return f"{first.strip()}\n{second.strip()}".strip()
+
+
 def _detect_launch_failure(stdout: str, stderr: str) -> str | None:
     """Detect command-specific ``am start`` / ``monkey`` failures even when exit code is 0."""
     for raw_line in f"{stdout}\n{stderr}".splitlines():
@@ -2208,6 +2237,38 @@ def _avd_create_lock(simbox_home: Path) -> Iterator[None]:
         yield
     finally:
         unlock_and_close(fd)
+
+
+class _Action:
+    def __init__(self, driver: AndroidDriver, name: str, device: str) -> None:
+        self.driver = driver
+        self.name = name
+        self.device = device
+        self.started = time.monotonic()
+
+    def result(
+        self, detail: str, *, ok: bool, artifacts: tuple[str, ...] = (), **data: Any
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=ok,
+            backend=self.driver.backend,
+            node_id=self.driver._node_id,
+            action=self.name,
+            device=self.device,
+            detail=detail,
+            duration_ms=round(max(0.0, (time.monotonic() - self.started) * 1000.0), 2),
+            artifacts=artifacts,
+            data=data,
+        )
+
+    def error(self, exc: Exception, **data: Any) -> DriverActionResult:
+        return self.result(
+            sanitize_detail(str(exc)),
+            ok=False,
+            device_id=self.device,
+            **data,
+            error_type=type(exc).__name__,
+        )
 
 
 class AndroidDriver:
@@ -2422,9 +2483,6 @@ class AndroidDriver:
         with contextlib.suppress(AttributeError, TypeError):
             object.__setattr__(exc, "boot_op_id", op_id)
             object.__setattr__(exc, "boot_transition", snapshot)
-
-    def _duration_ms(self, started: float) -> float:
-        return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
     def _build_env(
         self,
@@ -3149,22 +3207,9 @@ class AndroidDriver:
             )
 
         entry = matches[0]
-        if entry.adb_state == "offline":
-            raise FabricError(
-                f"Android AVD {avd_name!r} ({entry.serial}) is offline",
-                hint="Restart the emulator or reconnect ADB before retrying.",
-            )
-        if entry.adb_state in {"unauthorized", "authorizing"}:
-            raise FabricError(
-                f"Android AVD {avd_name!r} ({entry.serial}) is unauthorized",
-                hint="Authorize the ADB key on the emulator before running commands.",
-            )
         if entry.adb_state != "device":
-            raise FabricError(
-                f"Android AVD {avd_name!r} ({entry.serial}) is in unusable ADB state "
-                f"{entry.adb_state!r}",
-                hint="Wait for the emulator to reach ADB 'device' state and retry.",
-            )
+            _, detail, hint = entry.refusal(avd_name)
+            raise FabricError(detail, hint=hint)
         if require_boot_completed and not self._is_boot_completed(
             adb_bin, entry.serial, sdk_root=sdk_root
         ):
@@ -3547,47 +3592,39 @@ class AndroidDriver:
 
     def _verify_existing_avd_matches_spec(
         self,
-        *,
+        action: _Action,
         spec: DeviceSpec,
-        clean_name: str,
         clean_preset: str,
         meta: _AvdDiskMetadata,
         host_arch: str,
         serial: str | None,
         prior_state: str,
-        started: float,
     ) -> DriverActionResult | None:
-        """Verify an existing AVD's ABI compatibility, runtime, and preset against ``spec``."""
-        if meta.package_id is not None:
-            parsed_pkg = _parse_system_image_package_id(meta.package_id)
-            if parsed_pkg is not None:
-                _api_tok, _pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-                if not _is_abi_compatible_with_host(pkg_abi, host_arch):
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=clean_name,
-                        detail=(
-                            f"Existing Android AVD {clean_name!r} uses system image "
-                            f"{meta.package_id!r} (ABI {pkg_abi!r}), which cannot run on host "
-                            f"architecture {host_arch!r}."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "device_id": clean_name,
-                            "serial": serial,
-                            "conflict": True,
-                            "conflict_field": "abi",
-                            "actual_runtime": meta.package_id,
-                            "host_arch": host_arch,
-                            "lifecycle_transition": "noop",
-                            "prior_state": prior_state,
-                            "state": prior_state,
-                        },
-                    )
+        clean_name = action.device
+
+        def conflict(field: str, detail: str, **evidence: Any) -> DriverActionResult:
+            return action.result(
+                detail,
+                ok=False,
+                created=False,
+                device_id=clean_name,
+                serial=serial,
+                conflict=True,
+                conflict_field=field,
+                **evidence,
+                lifecycle_transition="noop",
+                prior_state=prior_state,
+                state=prior_state,
+            )
+
+        abi_failure = _incompatible_image_detail(clean_name, meta, host_arch)
+        if abi_failure:
+            return conflict(
+                "abi",
+                f"Existing {abi_failure}",
+                actual_runtime=meta.package_id,
+                host_arch=host_arch,
+            )
         if spec.runtime is not None:
             req_stripped = spec.runtime.strip()
             req_lower = req_stripped.lower()
@@ -3619,96 +3656,40 @@ class AndroidDriver:
                         else "has no verifiable runtime metadata"
                     )
                 )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="ensure-device",
-                    device=clean_name,
-                    detail=(
-                        f"Existing Android AVD {clean_name!r} {detail_actual}, "
-                        f"which conflicts with requested runtime {spec.runtime!r}."
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "created": False,
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "conflict": True,
-                        "conflict_field": "runtime",
-                        "expected_runtime": spec.runtime,
-                        "actual_runtime": actual_rt_desc,
-                        "lifecycle_transition": "noop",
-                        "prior_state": prior_state,
-                        "state": prior_state,
-                    },
+                return conflict(
+                    "runtime",
+                    f"Existing Android AVD {clean_name!r} {detail_actual}, "
+                    f"which conflicts with requested runtime {spec.runtime!r}.",
+                    expected_runtime=spec.runtime,
+                    actual_runtime=actual_rt_desc,
                 )
 
-        if clean_preset.lower() != "default":
-            if meta.device_name is not None:
-                preset_matches = _android_presets_match(clean_preset, meta.device_name)
-            else:
-                # Fail closed when an explicit non-default hardware preset cannot be verified
-                # from the AVD's actual config.ini (whether missing or pointed elsewhere).
-                preset_matches = False
-
-            if not preset_matches:
-                detail_actual = (
-                    f"uses hardware profile {meta.device_name!r}"
-                    if meta.device_name is not None
-                    else "has no verifiable hardware profile metadata"
-                )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="ensure-device",
-                    device=clean_name,
-                    detail=(
-                        f"Existing Android AVD {clean_name!r} {detail_actual}, "
-                        f"which conflicts with requested preset {clean_preset!r}."
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "created": False,
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "conflict": True,
-                        "conflict_field": "preset",
-                        "expected_preset": clean_preset,
-                        "actual_preset": meta.device_name,
-                        "lifecycle_transition": "noop",
-                        "prior_state": prior_state,
-                        "state": prior_state,
-                    },
-                )
-
-        boot_failure = _avd_bootability_failure_reason(clean_name, meta)
-        if boot_failure is not None:
-            failure_field, failure_detail = boot_failure
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=clean_name,
-                detail=failure_detail,
-                duration_ms=self._duration_ms(started),
-                data={
-                    "created": False,
-                    "device_id": clean_name,
-                    "serial": serial,
-                    "conflict": True,
-                    "conflict_field": failure_field,
-                    "missing_config_sysdir": failure_field == "image.sysdir",
-                    "actual_runtime": meta.runtime,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                    "state": prior_state,
-                },
+        if clean_preset.lower() != "default" and (
+            meta.device_name is None or not _android_presets_match(clean_preset, meta.device_name)
+        ):
+            detail_actual = (
+                f"uses hardware profile {meta.device_name!r}"
+                if meta.device_name is not None
+                else "has no verifiable hardware profile metadata"
+            )
+            return conflict(
+                "preset",
+                f"Existing Android AVD {clean_name!r} {detail_actual}, "
+                f"which conflicts with requested preset {clean_preset!r}.",
+                expected_preset=clean_preset,
+                actual_preset=meta.device_name,
             )
 
-        return None
+        boot_failure = _avd_bootability_failure_reason(clean_name, meta)
+        if boot_failure is None:
+            return None
+        field, detail = boot_failure
+        return conflict(
+            field,
+            detail,
+            missing_config_sysdir=field == "image.sysdir",
+            actual_runtime=meta.runtime,
+        )
 
     def _probe_existing_avd_state(
         self,
@@ -3739,6 +3720,79 @@ class AndroidDriver:
             return "unknown", None
         return "stopped", None
 
+    def _existing_avd(
+        self,
+        action: _Action,
+        spec: DeviceSpec,
+        preset: str,
+        host_arch: str,
+        state: str,
+        serial: str | None,
+        env: Mapping[str, str],
+        roots: Sequence[Path],
+        *,
+        concurrent: AndroidSystemImage | None = None,
+        listed: bool = True,
+    ) -> DriverActionResult | None:
+        name = action.device
+        meta, identity, recorded = self._resolve_avd_metadata_and_root(
+            name, env=env, discovered_roots=roots
+        )
+        conflict = self._verify_existing_avd_matches_spec(
+            action, spec, preset, meta, host_arch, serial, state
+        )
+        # A duplicate warning alone can establish a conflict, never a successful create.
+        if conflict is not None or not listed:
+            return conflict
+
+        data: dict[str, Any] = {
+            "device_id": name,
+            "serial": serial,
+            "preset": meta.device_name or preset,
+        }
+        if concurrent is not None:
+            data["runtime"] = meta.runtime or concurrent.runtime
+        root = meta.selected_sdk_root
+        repaired = False
+        if root is not None and (recorded is None or not _paths_same_dir(recorded, root)):
+            try:
+                self._save_avd_sdk_root(
+                    name,
+                    avd_identity=identity,
+                    sdk_root=root,
+                    package_id=meta.package_id,
+                    runtime=meta.runtime,
+                )
+                repaired = True
+            except (SimboxError, OSError) as exc:
+                when = "after concurrent creation" if concurrent is not None else f"(state={state})"
+                return action.result(
+                    f"Android AVD {name!r} exists {when}, but failed to persist SDK root metadata: "
+                    f"{sanitize_detail(str(exc))}",
+                    ok=False,
+                    created=False,
+                    metadata_persisted=False,
+                    **data,
+                    sdk_root=str(root),
+                    error_type=type(exc).__name__,
+                    lifecycle_transition="noop",
+                    prior_state=state,
+                    state=state,
+                )
+
+        data.update(lifecycle_transition="noop", prior_state=state, state=state)
+        if concurrent is not None:
+            reason = "verified matching spec after concurrent creation"
+        else:
+            reason = f"state={state}"
+            if repaired:
+                data.update(metadata_repaired=True, sdk_root=str(root))
+            elif recorded is not None:
+                data["sdk_root"] = str(recorded)
+        return action.result(
+            f"Android AVD {name!r} already exists ({reason})", ok=True, created=False, **data
+        )
+
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure an Android AVD matching ``spec`` exists, creating it non-interactively."""
         if not isinstance(spec, DeviceSpec):
@@ -3753,29 +3807,20 @@ class AndroidDriver:
         clean_name = validate_driver_device_name(spec.name)
         clean_preset = validate_driver_preset(spec.preset)
 
-        started = time.monotonic()
+        action = _Action(self, "ensure-device", clean_name)
         if dry_run:
-            return DriverActionResult(
+            return action.result(
+                f"Dry-run: would ensure Android AVD {clean_name!r} "
+                f"(preset={clean_preset!r}, runtime={spec.runtime!r})",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=clean_name,
-                detail=(
-                    f"Dry-run: would ensure Android AVD {clean_name!r} "
-                    f"(preset={clean_preset!r}, runtime={spec.runtime!r})"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "device_id": clean_name,
-                    "preset": clean_preset,
-                    "platform": "android",
-                    "runtime": spec.runtime,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                    "state": "unknown",
-                },
+                dry_run=True,
+                device_id=clean_name,
+                preset=clean_preset,
+                platform="android",
+                runtime=spec.runtime,
+                lifecycle_transition="noop",
+                prior_state="unknown",
+                state="unknown",
             )
 
         prior_state = "unknown"
@@ -3793,96 +3838,21 @@ class AndroidDriver:
                 existing_avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
                 if clean_name in existing_avds:
                     prior_state, serial = self._probe_existing_avd_state(
-                        tools.adb,
-                        clean_name,
-                        sdk_root=primary_sdk_root,
+                        tools.adb, clean_name, sdk_root=primary_sdk_root
                     )
-                    env_snapshot = self._build_env(sdk_root=primary_sdk_root)
-                    meta, avd_identity, recorded_root = self._resolve_avd_metadata_and_root(
-                        clean_name,
-                        env=env_snapshot,
-                        discovered_roots=tools.sdk_roots,
+                    existing = self._existing_avd(
+                        action,
+                        spec,
+                        clean_preset,
+                        host_arch,
+                        prior_state,
+                        serial,
+                        self._build_env(sdk_root=primary_sdk_root),
+                        tools.sdk_roots,
                     )
-                    conflict = self._verify_existing_avd_matches_spec(
-                        spec=spec,
-                        clean_name=clean_name,
-                        clean_preset=clean_preset,
-                        meta=meta,
-                        host_arch=host_arch,
-                        serial=serial,
-                        prior_state=prior_state,
-                        started=started,
-                    )
-                    if conflict is not None:
-                        return conflict
 
-                    # Repair missing or stale directory-scoped SDK sidecar with the exact
-                    # root selected during runtime verification.
-                    repaired_root: Path | None = None
-                    if meta.selected_sdk_root is not None and (
-                        recorded_root is None
-                        or not _paths_same_dir(recorded_root, meta.selected_sdk_root)
-                    ):
-                        repaired_root = meta.selected_sdk_root
-                        try:
-                            self._save_avd_sdk_root(
-                                clean_name,
-                                avd_identity=avd_identity,
-                                sdk_root=repaired_root,
-                                package_id=meta.package_id,
-                                runtime=meta.runtime,
-                            )
-                        except (SimboxError, OSError) as meta_exc:
-                            return DriverActionResult(
-                                ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="ensure-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Android AVD {clean_name!r} exists (state={prior_state}), "
-                                    "but failed to persist SDK root metadata: "
-                                    f"{sanitize_detail(str(meta_exc))}"
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "created": False,
-                                    "metadata_persisted": False,
-                                    "device_id": clean_name,
-                                    "serial": serial,
-                                    "preset": meta.device_name or clean_preset,
-                                    "sdk_root": str(repaired_root),
-                                    "error_type": type(meta_exc).__name__,
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": prior_state,
-                                    "state": prior_state,
-                                },
-                            )
-
-                    existing_data: dict[str, Any] = {
-                        "created": False,
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "preset": meta.device_name or clean_preset,
-                        "lifecycle_transition": "noop",
-                        "prior_state": prior_state,
-                        "state": prior_state,
-                    }
-                    if repaired_root is not None:
-                        existing_data["metadata_repaired"] = True
-                        existing_data["sdk_root"] = str(repaired_root)
-                    elif recorded_root is not None:
-                        existing_data["sdk_root"] = str(recorded_root)
-                    return DriverActionResult(
-                        ok=True,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=clean_name,
-                        detail=f"Android AVD {clean_name!r} already exists (state={prior_state})",
-                        duration_ms=self._duration_ms(started),
-                        data=existing_data,
-                    )
+                    if existing is not None:
+                        return existing
 
                 prior_state = "absent"
                 inv = self._resolve_creatable_system_images(tools, host_arch=host_arch)
@@ -3930,32 +3900,23 @@ class AndroidDriver:
                             "limit and may be incomplete."
                         )
                     extra_suffix = (" " + " ".join(extra_notes)) if extra_notes else ""
-                    return DriverActionResult(
+                    return action.result(
+                        f"No host-compatible creatable Android SDK system image{req_desc} "
+                        f"found for {host_arch!r} (creatable: {installed_desc}). Install a "
+                        "complete host-compatible system image and cmdline-tools in the same "
+                        f"SDK root via sdkmanager first.{extra_suffix}",
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=clean_name,
-                        detail=(
-                            f"No host-compatible creatable Android SDK system image{req_desc} "
-                            f"found for {host_arch!r} (creatable: {installed_desc}). Install a "
-                            "complete host-compatible system image and cmdline-tools in the same "
-                            f"SDK root via sdkmanager first.{extra_suffix}"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "device_id": clean_name,
-                            "runtime": spec.runtime,
-                            "host_arch": host_arch,
-                            "installed_packages": [img.package_id for img in creatable_images],
-                            "incompatible_packages": [
-                                img.package_id for img in inv.incompatible_abi_images
-                            ],
-                            "lifecycle_transition": "noop",
-                            "prior_state": "absent",
-                            "state": "absent",
-                        },
+                        created=False,
+                        device_id=clean_name,
+                        runtime=spec.runtime,
+                        host_arch=host_arch,
+                        installed_packages=[img.package_id for img in creatable_images],
+                        incompatible_packages=[
+                            img.package_id for img in inv.incompatible_abi_images
+                        ],
+                        lifecycle_transition="noop",
+                        prior_state="absent",
+                        state="absent",
                     )
 
                 avdmanager_bin = self._require_tool(
@@ -3988,130 +3949,45 @@ class AndroidDriver:
                 )
                 env_selected = self._build_env(sdk_root=selected.sdk_root, force_sdk_root=True)
                 if create_proc.returncode != 0:
-                    combined = "\n".join(
-                        part
-                        for part in (create_proc.stderr.strip(), create_proc.stdout.strip())
-                        if part
-                    ).strip()
+                    combined = _combined_output(create_proc.stderr, create_proc.stdout)
                     combined_lower = combined.lower()
                     dup_reported = any(
                         marker in combined_lower for marker in _AVD_DUPLICATE_MARKERS
                     )
                     race_avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
                     if dup_reported or clean_name in race_avds:
-                        race_prior_state, race_serial = self._probe_existing_avd_state(
-                            tools.adb,
-                            clean_name,
-                            sdk_root=primary_sdk_root,
+                        race_state, race_serial = self._probe_existing_avd_state(
+                            tools.adb, clean_name, sdk_root=primary_sdk_root
                         )
-                        race_meta, race_identity, race_recorded = (
-                            self._resolve_avd_metadata_and_root(
-                                clean_name,
-                                env=env_selected,
-                                discovered_roots=_dedupe_sdk_roots(
-                                    (selected.sdk_root, *tools.sdk_roots)
-                                ),
-                            )
+                        race_result = self._existing_avd(
+                            action,
+                            spec,
+                            clean_preset,
+                            host_arch,
+                            race_state,
+                            race_serial,
+                            env_selected,
+                            _dedupe_sdk_roots((selected.sdk_root, *tools.sdk_roots)),
+                            concurrent=selected,
+                            listed=clean_name in race_avds,
                         )
-                        race_conflict = self._verify_existing_avd_matches_spec(
-                            spec=spec,
-                            clean_name=clean_name,
-                            clean_preset=clean_preset,
-                            meta=race_meta,
-                            host_arch=host_arch,
-                            serial=race_serial,
-                            prior_state=race_prior_state,
-                            started=started,
-                        )
-                        if race_conflict is not None:
-                            return race_conflict
-                        if clean_name in race_avds:
-                            race_sdk = race_meta.selected_sdk_root
-                            if race_sdk is not None and (
-                                race_recorded is None
-                                or not _paths_same_dir(race_recorded, race_sdk)
-                            ):
-                                try:
-                                    self._save_avd_sdk_root(
-                                        clean_name,
-                                        avd_identity=race_identity,
-                                        sdk_root=race_sdk,
-                                        package_id=race_meta.package_id,
-                                        runtime=race_meta.runtime,
-                                    )
-                                except (SimboxError, OSError) as meta_exc:
-                                    return DriverActionResult(
-                                        ok=False,
-                                        backend=self.backend,
-                                        node_id=self._node_id,
-                                        action="ensure-device",
-                                        device=clean_name,
-                                        detail=(
-                                            f"Android AVD {clean_name!r} exists after "
-                                            "concurrent creation, but failed to persist SDK "
-                                            f"root metadata: {sanitize_detail(str(meta_exc))}"
-                                        ),
-                                        duration_ms=self._duration_ms(started),
-                                        data={
-                                            "created": False,
-                                            "metadata_persisted": False,
-                                            "device_id": clean_name,
-                                            "serial": race_serial,
-                                            "preset": race_meta.device_name or clean_preset,
-                                            "runtime": race_meta.runtime or selected.runtime,
-                                            "sdk_root": str(race_sdk),
-                                            "error_type": type(meta_exc).__name__,
-                                            "lifecycle_transition": "noop",
-                                            "prior_state": race_prior_state,
-                                            "state": race_prior_state,
-                                        },
-                                    )
-                            return DriverActionResult(
-                                ok=True,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="ensure-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Android AVD {clean_name!r} already exists "
-                                    "(verified matching spec after concurrent creation)"
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data={
-                                    "created": False,
-                                    "device_id": clean_name,
-                                    "serial": race_serial,
-                                    "preset": race_meta.device_name or clean_preset,
-                                    "runtime": race_meta.runtime or selected.runtime,
-                                    "lifecycle_transition": "noop",
-                                    "prior_state": race_prior_state,
-                                    "state": race_prior_state,
-                                },
-                            )
+                        if race_result is not None:
+                            return race_result
 
                     detail = sanitize_detail(combined)
-                    return DriverActionResult(
+                    return action.result(
+                        f"avdmanager create avd failed for {clean_name!r} "
+                        f"(exit {create_proc.returncode})" + (f": {detail}" if detail else ""),
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=clean_name,
-                        detail=(
-                            f"avdmanager create avd failed for {clean_name!r} "
-                            f"(exit {create_proc.returncode})" + (f": {detail}" if detail else "")
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "device_id": clean_name,
-                            "package": selected.package_id,
-                            "runtime": selected.runtime,
-                            "preset": clean_preset,
-                            "exit_code": create_proc.returncode,
-                            "lifecycle_transition": "noop",
-                            "prior_state": "absent",
-                            "state": "absent",
-                        },
+                        created=False,
+                        device_id=clean_name,
+                        package=selected.package_id,
+                        runtime=selected.runtime,
+                        preset=clean_preset,
+                        exit_code=create_proc.returncode,
+                        lifecycle_transition="noop",
+                        prior_state="absent",
+                        state="absent",
                     )
 
                 created_meta = _read_avd_metadata_from_disk(
@@ -4122,6 +3998,10 @@ class AndroidDriver:
                 created_identity = _resolve_avd_identity(
                     clean_name, env=env_selected, meta=created_meta
                 )
+                detail = (
+                    f"Created Android AVD {clean_name!r} with system image {selected.package_id!r}"
+                )
+                error: dict[str, Any] = {}
                 try:
                     self._save_avd_sdk_root(
                         clean_name,
@@ -4131,74 +4011,35 @@ class AndroidDriver:
                         runtime=selected.runtime,
                     )
                 except (SimboxError, OSError) as meta_exc:
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=clean_name,
-                        detail=(
-                            f"Created Android AVD {clean_name!r} with system image "
-                            f"{selected.package_id!r}, but failed to persist SDK root metadata: "
-                            f"{sanitize_detail(str(meta_exc))}"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "created": True,
-                            "metadata_persisted": False,
-                            "device_id": clean_name,
-                            "package": selected.package_id,
-                            "runtime": selected.runtime,
-                            "preset": clean_preset,
-                            "sdk_root": str(selected.sdk_root),
-                            "error_type": type(meta_exc).__name__,
-                            "lifecycle_transition": "noop",
-                            "prior_state": "absent",
-                            "state": "stopped",
-                        },
-                    )
+                    reason = sanitize_detail(str(meta_exc))
+                    detail += f", but failed to persist SDK root metadata: {reason}"
+                    error["error_type"] = type(meta_exc).__name__
 
-                return DriverActionResult(
-                    ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="ensure-device",
-                    device=clean_name,
-                    detail=(
-                        f"Created Android AVD {clean_name!r} with system image "
-                        f"{selected.package_id!r}"
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "created": True,
-                        "metadata_persisted": True,
-                        "device_id": clean_name,
-                        "package": selected.package_id,
-                        "runtime": selected.runtime,
-                        "preset": clean_preset,
-                        "sdk_root": str(selected.sdk_root),
-                        "lifecycle_transition": "noop",
-                        "prior_state": "absent",
-                        "state": "stopped",
-                    },
+                return action.result(
+                    detail,
+                    ok=not error,
+                    created=True,
+                    metadata_persisted=not error,
+                    device_id=clean_name,
+                    package=selected.package_id,
+                    runtime=selected.runtime,
+                    preset=clean_preset,
+                    sdk_root=str(selected.sdk_root),
+                    **error,
+                    lifecycle_transition="noop",
+                    prior_state="absent",
+                    state="stopped",
                 )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
+            return action.result(
+                sanitize_detail(str(exc)),
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "created": False,
-                    "device_id": clean_name,
-                    "error_type": type(exc).__name__,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                    "state": prior_state,
-                },
+                created=False,
+                device_id=clean_name,
+                error_type=type(exc).__name__,
+                lifecycle_transition="noop",
+                prior_state=prior_state,
+                state=prior_state,
             )
 
     def _confirm_preexisting_attachments(
@@ -4358,7 +4199,7 @@ class AndroidDriver:
         clean_name: str,
         matches: list[_AdbDevice],
         wait_deadline: float,
-        started: float,
+        action: _Action,
         primary_sdk_root: Path | None,
         redundant_cleaned: bool | None = None,
     ) -> DriverActionResult:
@@ -4374,41 +4215,21 @@ class AndroidDriver:
                 cleanup_attempted=redundant_cleaned is not None,
                 cleanup_succeeded=redundant_cleaned,
             )
-            return DriverActionResult(
+            return action.result(
+                f"Ambiguous pre-existing Android emulator serials for AVD "
+                f"{clean_name!r}: {serials}",
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=(
-                    f"Ambiguous pre-existing Android emulator serials for AVD "
-                    f"{clean_name!r}: {serials}"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "serials": [m.serial for m in matches],
-                    "prior_state": "running",
-                    "lifecycle_transition": "noop",
-                    "partial_boot": False,
-                    "did_transition": False,
-                },
+                device_id=clean_name,
+                serials=[m.serial for m in matches],
+                prior_state="running",
+                lifecycle_transition="noop",
+                partial_boot=False,
+                did_transition=False,
             )
 
         pre_entry = matches[0]
         if pre_entry.adb_state != "device":
-            if pre_entry.adb_state == "offline":
-                bad_state = "offline"
-                bad_detail = f"Android AVD {clean_name!r} ({pre_entry.serial}) is offline"
-            elif pre_entry.adb_state in {"unauthorized", "authorizing"}:
-                bad_state = "unauthorized"
-                bad_detail = f"Android AVD {clean_name!r} ({pre_entry.serial}) is unauthorized"
-            else:
-                bad_state = "unknown"
-                bad_detail = (
-                    f"Android AVD {clean_name!r} ({pre_entry.serial}) is in unusable "
-                    f"ADB state {pre_entry.adb_state!r}"
-                )
+            bad_state, bad_detail, _ = pre_entry.refusal(clean_name)
             self._update_boot_transition(
                 boot_op_id,
                 prior_state=bad_state,
@@ -4419,22 +4240,15 @@ class AndroidDriver:
                 cleanup_succeeded=redundant_cleaned,
                 serial=pre_entry.serial,
             )
-            return DriverActionResult(
+            return action.result(
+                bad_detail,
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=bad_detail,
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "serial": pre_entry.serial,
-                    "prior_state": bad_state,
-                    "lifecycle_transition": "noop",
-                    "partial_boot": False,
-                    "did_transition": False,
-                },
+                device_id=clean_name,
+                serial=pre_entry.serial,
+                prior_state=bad_state,
+                lifecycle_transition="noop",
+                partial_boot=False,
+                did_transition=False,
             )
 
         expected_tid = pre_entry.properties.get("transport_id")
@@ -4480,15 +4294,10 @@ class AndroidDriver:
                     f"Pre-existing serial {pre_entry.serial} attachment changed for AVD "
                     f"{clean_name!r} (transport_id {expected_tid!r} -> {actual_transport_id!r})"
                 )
-            return DriverActionResult(
+            return action.result(
+                detail_msg,
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=detail_msg,
-                duration_ms=self._duration_ms(started),
-                data=rebound_data,
+                **rebound_data,
             )
 
         while True:
@@ -4576,17 +4385,10 @@ class AndroidDriver:
                     }
                     if redundant_cleaned is not None:
                         data["redundant_spawn_cleaned"] = redundant_cleaned
-                    return DriverActionResult(
+                    return action.result(
+                        f"Android AVD {clean_name!r} ({pre_entry.serial}) is already running",
                         ok=True,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="boot-device",
-                        device=clean_name,
-                        detail=(
-                            f"Android AVD {clean_name!r} ({pre_entry.serial}) is already running"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data=data,
+                        **data,
                     )
             rem_sleep = wait_deadline - time.monotonic()
             if rem_sleep <= 0.0:
@@ -4604,18 +4406,11 @@ class AndroidDriver:
         }
         if redundant_cleaned is not None:
             timeout_data["redundant_spawn_cleaned"] = redundant_cleaned
-        return DriverActionResult(
+        return action.result(
+            f"Pre-existing Android AVD {clean_name!r} ({pre_entry.serial}) did not "
+            f"reach sys.boot_completed=1 within {self._boot_timeout:g}s",
             ok=False,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="boot-device",
-            device=clean_name,
-            detail=(
-                f"Pre-existing Android AVD {clean_name!r} ({pre_entry.serial}) did not "
-                f"reach sys.boot_completed=1 within {self._boot_timeout:g}s"
-            ),
-            duration_ms=self._duration_ms(started),
-            data=timeout_data,
+            **timeout_data,
         )
 
     def boot_device(
@@ -4669,43 +4464,26 @@ class AndroidDriver:
             data = dict(result.data)
             data["boot_op_id"] = boot_op_id
             data["boot_transition"] = snapshot
-            return DriverActionResult(
-                ok=result.ok,
-                backend=result.backend,
-                node_id=result.node_id,
-                action=result.action,
-                device=result.device,
-                detail=result.detail,
-                duration_ms=result.duration_ms,
-                artifacts=result.artifacts,
-                data=data,
-            )
+            return replace(result, data=data)
 
-        started = time.monotonic()
+        action = _Action(self, "boot-device", clean_name)
         if dry_run:
             snapshot = self._finish_boot_transition(
                 boot_op_id,
                 clear_latest_if_isolated_dry_run=True,
             )
-            return DriverActionResult(
+            return action.result(
+                f"Dry-run: would boot Android AVD {clean_name!r}",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=f"Dry-run: would boot Android AVD {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "device_id": clean_name,
-                    "preset": clean_preset,
-                    "gpu_mode": clean_gpu_mode,
-                    "quick_boot": quick_boot,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                    "boot_op_id": boot_op_id,
-                    "boot_transition": snapshot,
-                },
+                dry_run=True,
+                device_id=clean_name,
+                preset=clean_preset,
+                gpu_mode=clean_gpu_mode,
+                quick_boot=quick_boot,
+                lifecycle_transition="noop",
+                prior_state="unknown",
+                boot_op_id=boot_op_id,
+                boot_transition=snapshot,
             )
 
         prior_state = "unknown"
@@ -4763,7 +4541,7 @@ class AndroidDriver:
                         clean_name=clean_name,
                         matches=existing_matches,
                         wait_deadline=time.monotonic() + self._boot_timeout,
-                        started=started,
+                        action=action,
                         primary_sdk_root=primary_sdk_root,
                     )
                 )
@@ -4780,24 +4558,15 @@ class AndroidDriver:
                     partial_boot=False,
                 )
                 return _finalize_boot_result(
-                    DriverActionResult(
+                    action.result(
+                        f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
+                        "Create it first via ensure_device() or avdmanager.",
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="boot-device",
-                        device=clean_name,
-                        detail=(
-                            f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
-                            "Create it first via ensure_device() or avdmanager."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "device_id": clean_name,
-                            "prior_state": "absent",
-                            "lifecycle_transition": "noop",
-                            "partial_boot": False,
-                            "did_transition": False,
-                        },
+                        device_id=clean_name,
+                        prior_state="absent",
+                        lifecycle_transition="noop",
+                        partial_boot=False,
+                        did_transition=False,
                     )
                 )
 
@@ -4819,23 +4588,16 @@ class AndroidDriver:
                     partial_boot=False,
                 )
                 return _finalize_boot_result(
-                    DriverActionResult(
+                    action.result(
+                        failure_detail,
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="boot-device",
-                        device=clean_name,
-                        detail=failure_detail,
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "device_id": clean_name,
-                            "prior_state": "stopped",
-                            "lifecycle_transition": "noop",
-                            "partial_boot": False,
-                            "did_transition": False,
-                            "conflict_field": failure_field,
-                            "missing_config_sysdir": failure_field == "image.sysdir",
-                        },
+                        device_id=clean_name,
+                        prior_state="stopped",
+                        lifecycle_transition="noop",
+                        partial_boot=False,
+                        did_transition=False,
+                        conflict_field=failure_field,
+                        missing_config_sysdir=failure_field == "image.sysdir",
                     )
                 )
 
@@ -4913,7 +4675,7 @@ class AndroidDriver:
                                     clean_name=clean_name,
                                     matches=pre_post_matches,
                                     wait_deadline=boot_deadline,
-                                    started=started,
+                                    action=action,
                                     primary_sdk_root=primary_sdk_root,
                                     redundant_cleaned=True,
                                 )
@@ -5030,19 +4792,12 @@ class AndroidDriver:
                         if len(pre_matches) > 1:
                             fail_data["serials"] = [m.serial for m in pre_matches]
                         return _finalize_boot_result(
-                            DriverActionResult(
+                            action.result(
+                                f"Pre-existing Android AVD {clean_name!r} ({pre_serial}) is "
+                                "already attached, but failed to reap redundant emulator "
+                                f"process{pid_desc}; inspect {log_path}",
                                 ok=False,
-                                backend=self.backend,
-                                node_id=self._node_id,
-                                action="boot-device",
-                                device=clean_name,
-                                detail=(
-                                    f"Pre-existing Android AVD {clean_name!r} ({pre_serial}) is "
-                                    "already attached, but failed to reap redundant emulator "
-                                    f"process{pid_desc}; inspect {log_path}"
-                                ),
-                                duration_ms=self._duration_ms(started),
-                                data=fail_data,
+                                **fail_data,
                             )
                         )
                     self._update_boot_transition(
@@ -5057,7 +4812,7 @@ class AndroidDriver:
                             clean_name=clean_name,
                             matches=pre_matches,
                             wait_deadline=boot_deadline,
-                            started=started,
+                            action=action,
                             primary_sdk_root=primary_sdk_root,
                             redundant_cleaned=True,
                         )
@@ -5162,15 +4917,10 @@ class AndroidDriver:
                                     boot_data["sdk_root"] = str(boot_sdk_root)
                                 detail_msg = f"Booted Android AVD {clean_name!r} ({matched_serial})"
                                 return _finalize_boot_result(
-                                    DriverActionResult(
+                                    action.result(
+                                        detail_msg,
                                         ok=True,
-                                        backend=self.backend,
-                                        node_id=self._node_id,
-                                        action="boot-device",
-                                        device=clean_name,
-                                        detail=detail_msg,
-                                        duration_ms=self._duration_ms(started),
-                                        data=boot_data,
+                                        **boot_data,
                                     )
                                 )
 
@@ -5186,54 +4936,40 @@ class AndroidDriver:
 
             cleanup_ok = _cleanup_spawned()
             return _finalize_boot_result(
-                DriverActionResult(
+                action.result(
+                    sanitize_detail(failure_reason or f"Failed to boot AVD {clean_name!r}"),
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=sanitize_detail(failure_reason or f"Failed to boot AVD {clean_name!r}"),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": matched_serial,
-                        "prior_state": "stopped",
-                        "lifecycle_transition": "partial_boot",
-                        "partial_boot": True,
-                        "did_transition": True,
-                        "cleanup_attempted": True,
-                        "cleanup_succeeded": cleanup_ok,
-                        "timed_out": timed_out,
-                        "gpu_mode": effective_gpu_mode,
-                        "quick_boot": quick_boot,
-                        "log_path": str(log_path),
-                    },
+                    device_id=clean_name,
+                    serial=matched_serial,
+                    prior_state="stopped",
+                    lifecycle_transition="partial_boot",
+                    partial_boot=True,
+                    did_transition=True,
+                    cleanup_attempted=True,
+                    cleanup_succeeded=cleanup_ok,
+                    timed_out=timed_out,
+                    gpu_mode=effective_gpu_mode,
+                    quick_boot=quick_boot,
+                    log_path=str(log_path),
                 )
             )
         except (SimboxError, OSError) as exc:
             if spawned_proc is not None:
                 cleanup_ok = _cleanup_spawned()
                 return _finalize_boot_result(
-                    DriverActionResult(
+                    action.result(
+                        sanitize_detail(str(exc)),
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="boot-device",
-                        device=clean_name,
-                        detail=sanitize_detail(str(exc)),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "device_id": clean_name,
-                            "serial": matched_serial,
-                            "error_type": type(exc).__name__,
-                            "prior_state": prior_state,
-                            "lifecycle_transition": "partial_boot",
-                            "partial_boot": True,
-                            "did_transition": True,
-                            "cleanup_attempted": True,
-                            "cleanup_succeeded": cleanup_ok,
-                            "log_path": str(log_path) if log_path is not None else None,
-                        },
+                        device_id=clean_name,
+                        serial=matched_serial,
+                        error_type=type(exc).__name__,
+                        prior_state=prior_state,
+                        lifecycle_transition="partial_boot",
+                        partial_boot=True,
+                        did_transition=True,
+                        cleanup_attempted=True,
+                        cleanup_succeeded=cleanup_ok,
+                        log_path=str(log_path) if log_path is not None else None,
                     )
                 )
             self._update_boot_transition(
@@ -5244,22 +4980,15 @@ class AndroidDriver:
                 partial_boot=False,
             )
             return _finalize_boot_result(
-                DriverActionResult(
+                action.result(
+                    sanitize_detail(str(exc)),
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=sanitize_detail(str(exc)),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "error_type": type(exc).__name__,
-                        "prior_state": prior_state,
-                        "lifecycle_transition": "noop",
-                        "partial_boot": False,
-                        "did_transition": False,
-                    },
+                    device_id=clean_name,
+                    error_type=type(exc).__name__,
+                    prior_state=prior_state,
+                    lifecycle_transition="noop",
+                    partial_boot=False,
+                    did_transition=False,
                 )
             )
         except BaseException:
@@ -5289,7 +5018,7 @@ class AndroidDriver:
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         allowed_serials = validate_android_serials(expected_serials)
 
-        started = time.monotonic()
+        action = _Action(self, "stop-device", clean_name)
         if dry_run:
             dry_data: dict[str, Any] = {
                 "dry_run": True,
@@ -5299,15 +5028,10 @@ class AndroidDriver:
             }
             if allowed_serials is not None:
                 dry_data["expected_serials"] = sorted(allowed_serials)
-            return DriverActionResult(
+            return action.result(
+                f"Dry-run: would stop Android AVD {clean_name!r}",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=f"Dry-run: would stop Android AVD {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data=dry_data,
+                **dry_data,
             )
 
         prior_state = "unknown"
@@ -5325,43 +5049,27 @@ class AndroidDriver:
             if not matches:
                 if unresolved:
                     details = ", ".join(f"{u.serial} ({u.adb_state})" for u in unresolved)
-                    return DriverActionResult(
+                    return action.result(
+                        f"Cannot verify Android AVD {clean_name!r} is stopped: ADB lists "
+                        f"unresolved emulator serial(s) ({details}) whose AVD name could "
+                        "not be queried",
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=(
-                            f"Cannot verify Android AVD {clean_name!r} is stopped: ADB lists "
-                            f"unresolved emulator serial(s) ({details}) whose AVD name could "
-                            "not be queried"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "device_id": clean_name,
-                            "serial": None,
-                            "unresolved_serials": [u.serial for u in unresolved],
-                            "unverified": True,
-                            "already_stopped": False,
-                            "lifecycle_transition": "noop",
-                            "prior_state": "unknown",
-                        },
+                        device_id=clean_name,
+                        serial=None,
+                        unresolved_serials=[u.serial for u in unresolved],
+                        unverified=True,
+                        already_stopped=False,
+                        lifecycle_transition="noop",
+                        prior_state="unknown",
                     )
-                return DriverActionResult(
+                return action.result(
+                    f"Android AVD {clean_name!r} is already stopped",
                     ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=f"Android AVD {clean_name!r} is already stopped",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": None,
-                        "already_stopped": True,
-                        "lifecycle_transition": "already_stopped",
-                        "prior_state": "stopped",
-                    },
+                    device_id=clean_name,
+                    serial=None,
+                    already_stopped=True,
+                    lifecycle_transition="already_stopped",
+                    prior_state="stopped",
                 )
 
             if allowed_serials is not None:
@@ -5373,99 +5081,40 @@ class AndroidDriver:
                         "running" if any(m.adb_state == "device" for m in matches) else "unknown"
                     )
                     expected_desc = ", ".join(sorted(allowed_serials)) or "(none)"
-                    return DriverActionResult(
+                    return action.result(
+                        f"Refusing to stop Android AVD {clean_name!r}: running serial(s) "
+                        f"{', '.join(unexpected_serials)} do not match expected serial(s) "
+                        f"{expected_desc}",
                         ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=(
-                            f"Refusing to stop Android AVD {clean_name!r}: running serial(s) "
-                            f"{', '.join(unexpected_serials)} do not match expected serial(s) "
-                            f"{expected_desc}"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "action": "serial_mismatch",
-                            "device_id": clean_name,
-                            "expected_serials": sorted(allowed_serials),
-                            "unexpected_serials": unexpected_serials,
-                            "lifecycle_transition": "noop",
-                            "prior_state": mismatch_prior,
-                        },
+                        action="serial_mismatch",
+                        device_id=clean_name,
+                        expected_serials=sorted(allowed_serials),
+                        unexpected_serials=unexpected_serials,
+                        lifecycle_transition="noop",
+                        prior_state=mismatch_prior,
                     )
 
             if len(matches) > 1:
                 serials = ", ".join(m.serial for m in matches)
-                return DriverActionResult(
+                return action.result(
+                    f"Ambiguous Android emulator serials for AVD {clean_name!r}: {serials}",
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=f"Ambiguous Android emulator serials for AVD {clean_name!r}: {serials}",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serials": [m.serial for m in matches],
-                        "lifecycle_transition": "noop",
-                        "prior_state": "unknown",
-                    },
+                    device_id=clean_name,
+                    serials=[m.serial for m in matches],
+                    lifecycle_transition="noop",
+                    prior_state="unknown",
                 )
 
             entry = matches[0]
-            if entry.adb_state == "offline":
-                prior_state = "offline"
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=f"Android AVD {clean_name!r} ({entry.serial}) is offline",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": entry.serial,
-                        "lifecycle_transition": "noop",
-                        "prior_state": "offline",
-                    },
-                )
-            if entry.adb_state in {"unauthorized", "authorizing"}:
-                prior_state = "unauthorized"
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=f"Android AVD {clean_name!r} ({entry.serial}) is unauthorized",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": entry.serial,
-                        "lifecycle_transition": "noop",
-                        "prior_state": "unauthorized",
-                    },
-                )
             if entry.adb_state != "device":
-                return DriverActionResult(
+                prior_state, detail, _ = entry.refusal(clean_name)
+                return action.result(
+                    detail,
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=(
-                        f"Android AVD {clean_name!r} ({entry.serial}) is in unusable ADB state "
-                        f"{entry.adb_state!r}"
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": entry.serial,
-                        "lifecycle_transition": "noop",
-                        "prior_state": "unknown",
-                    },
+                    device_id=clean_name,
+                    serial=entry.serial,
+                    lifecycle_transition="noop",
+                    prior_state=prior_state,
                 )
 
             prior_state = "running"
@@ -5490,17 +5139,12 @@ class AndroidDriver:
                 else:
                     fail_data["binding_failed"] = True
                     fail_data["kill_status"] = kill_status
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="stop-device",
-                    device=clean_name,
-                    detail=sanitize_detail(
+                return action.result(
+                    sanitize_detail(
                         kill_err or f"Failed bound emulator console shutdown for {clean_name!r}"
                     ),
-                    duration_ms=self._duration_ms(started),
-                    data=fail_data,
+                    ok=False,
+                    **fail_data,
                 )
 
             # Confirm disappearance from `adb devices -l` within stop_timeout.
@@ -5526,62 +5170,52 @@ class AndroidDriver:
                     same_instance_present = True
                     break
                 if not same_instance_present:
-                    return DriverActionResult(
+                    return action.result(
+                        f"Stopped Android AVD {clean_name!r} ({serial})",
                         ok=True,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=f"Stopped Android AVD {clean_name!r} ({serial})",
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "device_id": clean_name,
-                            "serial": serial,
-                            "already_stopped": False,
-                            "lifecycle_transition": "stopped",
-                            "prior_state": prior_state,
-                        },
+                        device_id=clean_name,
+                        serial=serial,
+                        already_stopped=False,
+                        lifecycle_transition="stopped",
+                        prior_state=prior_state,
                     )
                 rem_sleep = stop_deadline - time.monotonic()
                 if rem_sleep <= 0.0:
                     break
                 time.sleep(min(self._poll_interval, rem_sleep))
 
-            return DriverActionResult(
+            return action.result(
+                f"Android AVD {clean_name!r} ({serial}) did not disappear from adb devices "
+                f"within {self._stop_timeout:g}s after bound console kill",
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=(
-                    f"Android AVD {clean_name!r} ({serial}) did not disappear from adb devices "
-                    f"within {self._stop_timeout:g}s after bound console kill"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "serial": serial,
-                    "timed_out": True,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                },
+                device_id=clean_name,
+                serial=serial,
+                timed_out=True,
+                lifecycle_transition="noop",
+                prior_state=prior_state,
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
+            return action.result(
+                sanitize_detail(str(exc)),
                 ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="stop-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "error_type": type(exc).__name__,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                },
+                device_id=clean_name,
+                error_type=type(exc).__name__,
+                lifecycle_transition="noop",
+                prior_state=prior_state,
             )
+
+    def _verified_target(self, clean_name: str) -> tuple[Path, str, Path | None]:
+        tools = self._discover_tools()
+        primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
+        adb_bin = self._require_tool(
+            tools.adb,
+            "adb",
+            hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
+        )
+        serial = self._resolve_verified_running_serial(
+            adb_bin, clean_name, sdk_root=primary_sdk_root
+        )
+        return adb_bin, serial, primary_sdk_root
 
     def install_app(
         self,
@@ -5597,18 +5231,9 @@ class AndroidDriver:
         )
         resolved_apk = _validate_apk_path(app_path)
 
-        started = time.monotonic()
+        action = _Action(self, "install-app", clean_name)
         try:
-            tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            adb_bin = self._require_tool(
-                tools.adb,
-                "adb",
-                hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
-            serial = self._resolve_verified_running_serial(
-                adb_bin, clean_name, sdk_root=primary_sdk_root
-            )
+            adb_bin, serial, primary_sdk_root = self._verified_target(clean_name)
             proc = self._run_cmd(
                 # adb forwards -- to pm before its own -S size argument. The validated
                 # absolute path cannot be interpreted as an option.
@@ -5616,65 +5241,32 @@ class AndroidDriver:
                 timeout=clean_timeout,
                 sdk_root=primary_sdk_root,
             )
-            combined = "\n".join(
-                part for part in (proc.stdout.strip(), proc.stderr.strip()) if part
-            ).strip()
+            combined = _combined_output(proc.stdout, proc.stderr)
             clean_out = sanitize_detail(combined)
-            has_success = "Success" in combined
-            has_failure = "Failure [" in combined or "failure [" in combined.lower()
-            if proc.returncode != 0 or not has_success or has_failure:
-                return DriverActionResult(
+            if proc.returncode != 0 or "Success" not in combined or "failure [" in combined.lower():
+                return action.result(
+                    f"Failed to install {resolved_apk.name} on Android AVD {clean_name!r} "
+                    f"({serial}) (exit {proc.returncode})"
+                    + (f": {clean_out}" if clean_out else ""),
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="install-app",
-                    device=clean_name,
-                    detail=(
-                        f"Failed to install {resolved_apk.name} on Android AVD {clean_name!r} "
-                        f"({serial}) (exit {proc.returncode})"
-                        + (f": {clean_out}" if clean_out else "")
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "app_path": str(resolved_apk),
-                        "exit_code": proc.returncode,
-                        "output": clean_out,
-                    },
+                    device_id=clean_name,
+                    serial=serial,
+                    app_path=str(resolved_apk),
+                    exit_code=proc.returncode,
+                    output=clean_out,
                 )
 
-            return DriverActionResult(
+            return action.result(
+                f"Installed {resolved_apk.name} on Android AVD {clean_name!r} ({serial})",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="install-app",
-                device=clean_name,
-                detail=f"Installed {resolved_apk.name} on Android AVD {clean_name!r} ({serial})",
-                duration_ms=self._duration_ms(started),
                 artifacts=(str(resolved_apk),),
-                data={
-                    "device_id": clean_name,
-                    "serial": serial,
-                    "app_path": str(resolved_apk),
-                    "output": clean_out,
-                },
+                device_id=clean_name,
+                serial=serial,
+                app_path=str(resolved_apk),
+                output=clean_out,
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="install-app",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "app_path": str(resolved_apk),
-                    "error_type": type(exc).__name__,
-                },
-            )
+            return action.error(exc, app_path=str(resolved_apk))
 
     def launch_app(
         self,
@@ -5697,39 +5289,16 @@ class AndroidDriver:
                 hint="Omit args or pass an explicit '<package>/<activity>' component in bundle_id.",
             )
 
-        started = time.monotonic()
+        action = _Action(self, "launch-app", clean_name)
         try:
-            tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            adb_bin = self._require_tool(
-                tools.adb,
-                "adb",
-                hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
-            serial = self._resolve_verified_running_serial(
-                adb_bin, clean_name, sdk_root=primary_sdk_root
-            )
+            adb_bin, serial, primary_sdk_root = self._verified_target(clean_name)
             if is_component:
                 # Quote only when '$' is present (inner-class activities) so remote sh cannot
                 # expand variables while preserving clean unquoted argv for ordinary components.
                 shell_component = shlex.quote(clean_target) if "$" in clean_target else clean_target
-                cmd = [
-                    str(adb_bin),
-                    "-s",
-                    serial,
-                    "shell",
-                    "am",
-                    "start",
-                    "-W",
-                    "-n",
-                    shell_component,
-                ]
+                shell_args = ["am", "start", "-W", "-n", shell_component]
             else:
-                cmd = [
-                    str(adb_bin),
-                    "-s",
-                    serial,
-                    "shell",
+                shell_args = [
                     "monkey",
                     "-p",
                     clean_target,
@@ -5738,65 +5307,38 @@ class AndroidDriver:
                     "1",
                 ]
 
-            proc = self._run_cmd(cmd, timeout=clean_timeout, sdk_root=primary_sdk_root)
-            combined = "\n".join(
-                part for part in (proc.stdout.strip(), proc.stderr.strip()) if part
-            ).strip()
+            proc = self._run_cmd(
+                [str(adb_bin), "-s", serial, "shell", *shell_args],
+                timeout=clean_timeout,
+                sdk_root=primary_sdk_root,
+            )
+            combined = _combined_output(proc.stdout, proc.stderr)
             clean_out = sanitize_detail(combined)
             failure_line = _detect_launch_failure(proc.stdout, proc.stderr)
             if proc.returncode != 0 or failure_line is not None:
                 reason = failure_line or clean_out or f"exit {proc.returncode}"
-                return DriverActionResult(
+                return action.result(
+                    f"Failed to launch {clean_target!r} on Android AVD {clean_name!r} "
+                    f"({serial}): {reason}",
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="launch-app",
-                    device=clean_name,
-                    detail=(
-                        f"Failed to launch {clean_target!r} on Android AVD {clean_name!r} "
-                        f"({serial}): {reason}"
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "bundle_id": clean_target,
-                        "exit_code": proc.returncode,
-                        "output": clean_out,
-                    },
+                    device_id=clean_name,
+                    serial=serial,
+                    bundle_id=clean_target,
+                    exit_code=proc.returncode,
+                    output=clean_out,
                 )
 
-            return DriverActionResult(
+            return action.result(
+                f"Launched {clean_target!r} on Android AVD {clean_name!r} ({serial})",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="launch-app",
-                device=clean_name,
-                detail=f"Launched {clean_target!r} on Android AVD {clean_name!r} ({serial})",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "serial": serial,
-                    "bundle_id": clean_target,
-                    "args": [],
-                    "output": clean_out,
-                },
+                device_id=clean_name,
+                serial=serial,
+                bundle_id=clean_target,
+                args=[],
+                output=clean_out,
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="launch-app",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "bundle_id": clean_target,
-                    "error_type": type(exc).__name__,
-                },
-            )
+            return action.error(exc, bundle_id=clean_target)
 
     def screenshot(
         self,
@@ -5817,18 +5359,9 @@ class AndroidDriver:
                 hint="Pass a regular file path for output_path.",
             )
 
-        started = time.monotonic()
+        action = _Action(self, "screenshot", clean_name)
         try:
-            tools = self._discover_tools()
-            primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-            adb_bin = self._require_tool(
-                tools.adb,
-                "adb",
-                hint="Install Android SDK platform-tools and set ANDROID_HOME or ANDROID_SDK_ROOT.",
-            )
-            serial = self._resolve_verified_running_serial(
-                adb_bin, clean_name, sdk_root=primary_sdk_root
-            )
+            adb_bin, serial, primary_sdk_root = self._verified_target(clean_name)
             env = self._build_env(sdk_root=primary_sdk_root)
             try:
                 rc, png_bytes, stderr_text, exceeded = _capture_binary_stdout_bounded(
@@ -5845,106 +5378,57 @@ class AndroidDriver:
                 ) from exc
 
             if exceeded:
-                return DriverActionResult(
+                return action.result(
+                    f"Screenshot output from Android AVD {clean_name!r} ({serial}) exceeded "
+                    f"maximum limit ({MAX_PNG_FILE_BYTES} bytes)",
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="screenshot",
-                    device=clean_name,
-                    detail=(
-                        f"Screenshot output from Android AVD {clean_name!r} ({serial}) exceeded "
-                        f"maximum limit ({MAX_PNG_FILE_BYTES} bytes)"
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "output_path": str(clean_out),
-                        "size_exceeded": True,
-                    },
+                    device_id=clean_name,
+                    serial=serial,
+                    output_path=str(clean_out),
+                    size_exceeded=True,
                 )
 
             if rc != 0:
                 detail = sanitize_detail(stderr_text)
-                return DriverActionResult(
+                return action.result(
+                    f"adb -s {serial} exec-out screencap -p failed (exit {rc})"
+                    + (f": {detail}" if detail else ""),
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="screenshot",
-                    device=clean_name,
-                    detail=(
-                        f"adb -s {serial} exec-out screencap -p failed (exit {rc})"
-                        + (f": {detail}" if detail else "")
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "output_path": str(clean_out),
-                        "exit_code": rc,
-                    },
+                    device_id=clean_name,
+                    serial=serial,
+                    output_path=str(clean_out),
+                    exit_code=rc,
                 )
 
             parsed_png, png_err = parse_and_validate_png_bytes(png_bytes)
             if parsed_png is None:
                 reason = sanitize_single_line(str(png_err.get("reason", "invalid_png")))
-                return DriverActionResult(
+                return action.result(
+                    f"Invalid PNG screenshot captured from Android AVD {clean_name!r} "
+                    f"({serial}): {reason}",
                     ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="screenshot",
-                    device=clean_name,
-                    detail=(
-                        f"Invalid PNG screenshot captured from Android AVD {clean_name!r} "
-                        f"({serial}): {reason}"
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "output_path": str(clean_out),
-                        "png_error": reason,
-                    },
+                    device_id=clean_name,
+                    serial=serial,
+                    output_path=str(clean_out),
+                    png_error=reason,
                 )
 
             atomic_write_bytes(clean_out, png_bytes)
             fsync_dir(clean_out.parent)
             saved_str = str(clean_out)
-            return DriverActionResult(
+            return action.result(
+                f"Captured {parsed_png.width}x{parsed_png.height} PNG screenshot to {saved_str}",
                 ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="screenshot",
-                device=clean_name,
-                detail=(
-                    f"Captured {parsed_png.width}x{parsed_png.height} PNG screenshot to {saved_str}"
-                ),
-                duration_ms=self._duration_ms(started),
                 artifacts=(saved_str,),
-                data={
-                    "device_id": clean_name,
-                    "serial": serial,
-                    "output_path": saved_str,
-                    "width": parsed_png.width,
-                    "height": parsed_png.height,
-                    "file_size": parsed_png.file_size,
-                },
+                device_id=clean_name,
+                serial=serial,
+                output_path=saved_str,
+                width=parsed_png.width,
+                height=parsed_png.height,
+                file_size=parsed_png.file_size,
             )
         except (SimboxError, OSError) as exc:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="screenshot",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "output_path": str(clean_out),
-                    "error_type": type(exc).__name__,
-                },
-            )
+            return action.error(exc, output_path=str(clean_out))
 
 
 __all__ = [
