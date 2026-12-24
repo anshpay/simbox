@@ -32,7 +32,7 @@ These have code but not enough evidence. Record results against the exact commit
 
 ## Release gates
 
-These apply to every release. [RELEASE_PROCESS.md](docs/v2/RELEASE_PROCESS.md) has the steps. Work on one milestone at a time in small reviewed PRs to `main`. A failed gate keeps the team on that milestone.
+These apply to every release from 0.2.0 on. [RELEASE_PROCESS.md](docs/v2/RELEASE_PROCESS.md) has the steps, including the smaller set for 0.1.x maintenance releases. Work on one milestone at a time in small reviewed PRs to `main`. A failed gate keeps the team on that milestone.
 
 **Nightly gate.** On Ubuntu and macOS, with a real SQLite client and HTTP service:
 
@@ -42,7 +42,7 @@ These apply to every release. [RELEASE_PROCESS.md](docs/v2/RELEASE_PROCESS.md) h
 4. Exercise MCP and the CLI against the same world.
 5. Install 0.1.7, upgrade in place, run native and legacy commands, then reinstall 0.1.7 and repeat the legacy checks.
 
-**Production gate.** Require the complete Nightly on the release commit, bounded kernel checks, independent review and a tested rollback. Promote the same binaries and wheels. Verify the public GitHub and PyPI digests and the container images for both architectures.
+**Production gate.** Before the tag, require the complete Nightly on the release commit, bounded kernel checks, independent review and a tested rollback. Promote the same binaries and wheels. After publishing, verify the public GitHub and PyPI digests and the container images for both architectures.
 
 **Changes to these areas also need:**
 
