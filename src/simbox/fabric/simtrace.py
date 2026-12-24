@@ -479,18 +479,13 @@ def _number(value: float, label: str, *, maximum: float | None = None) -> float:
 
 
 def _version(value: int, label: str) -> int:
-    version = validate_int_range(
+    return validate_int_range(
         value,
         label=label,
         minimum=SIMTRACE_SCHEMA_VERSION,
         maximum=SIMTRACE_SCHEMA_VERSION,
         error_cls=FabricError,
     )
-    if version != SIMTRACE_SCHEMA_VERSION:
-        raise FabricError(
-            f"Unsupported simtrace schema_version {version} (expected {SIMTRACE_SCHEMA_VERSION})"
-        )
-    return version
 
 
 type _Rule = Callable[[Any, str], Any] | type[BackendKind | HardwareProvenance | DivergenceKind]
@@ -1776,8 +1771,7 @@ class BundleArchive:
         try:
             if stage_dir is not None:
                 fd = self._open_staged_member_file(stage_dir, path)
-            # Trace closes the input before fsync. State closes it in the finalizer.
-            with extracted if self.kind == "simtrace" else contextlib.nullcontext():
+            with extracted:
                 while chunk := extracted.read(_STREAM_CHUNK_BYTES):
                     size += len(chunk)
                     if size > member.size:
@@ -1792,8 +1786,10 @@ class BundleArchive:
                         view = memoryview(chunk)
                         while view:
                             written = os.write(fd, view)
-                            if written <= 0 and self.kind == "simtrace":
-                                raise FabricError(f"Short write staging simtrace member {path!r}")
+                            if written <= 0:
+                                raise FabricError(
+                                    f"Short write staging {self.kind} member {path!r}"
+                                )
                             view = view[written:]
             if size != member.size:
                 raise FabricError(
@@ -1803,8 +1799,6 @@ class BundleArchive:
             if fd >= 0:
                 os.fsync(fd)
         finally:
-            if self.kind == "simstate" and (stage_dir is None or fd >= 0):
-                extracted.close()
             self._close(fd)
         return hasher.hexdigest(), bytes(buf) if buf is not None else None
 

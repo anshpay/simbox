@@ -199,7 +199,7 @@ class _MemberPaths:
             self.add(path, label)
 
     def add(self, path: str, label: str) -> None:
-        folded = str.casefold(path)
+        folded = path.casefold()
         existing = self.files.get(folded)
         if existing is not None:
             if existing == path:
@@ -233,7 +233,7 @@ class _MemberPaths:
     def check_preferences(self, bundle_id: str, label: str) -> str:
         # Restore can replace an existing preferences file, including a case variant.
         path = f"files/Library/Preferences/{bundle_id}.plist"
-        folded = str.casefold(path)
+        folded = path.casefold()
         if folded not in self.files:
             self.add(path, label)
         return folded
@@ -245,7 +245,7 @@ class _MemberPaths:
             return
         prefs = self.check_preferences(fixture.bundle_id, label)
         generated = len(serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH))
-        restore_bytes = generated + sum(size for path, size in sizes if str.casefold(path) != prefs)
+        restore_bytes = generated + sum(size for path, size in sizes if path.casefold() != prefs)
         if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
             raise FabricError(
                 f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
@@ -968,7 +968,7 @@ def create_simstate(
     prefs_member = f"files/Library/Preferences/{clean_bundle}.plist"
     prefs_member_cf = prefs_member.casefold()
     if redact:
-        matching_prefs = sorted(key for key in embedded if str.casefold(key) == prefs_member_cf)
+        matching_prefs = sorted(key for key in embedded if key.casefold() == prefs_member_cf)
         if len(matching_prefs) > 1:
             raise FabricError(
                 f"Ambiguous preferences plist entries for {clean_bundle!r}: "
