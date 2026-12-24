@@ -40,7 +40,8 @@ def test_every_listed_name_is_public_and_real(facade: str, package: str) -> None
     module = importlib.import_module(facade)
     listed = {alias.name: node.module for node in imports for alias in node.names}
     assert module.__all__ == sorted(listed)
-    assert {*listed, *(home.rpartition(".")[2] for home in listed.values())} <= set(dir(module))
+    parts = {home.rpartition(".")[2] for home in listed.values() if home.startswith(f"{package}.")}
+    assert {*listed, *parts} <= set(dir(module))
     for name, home in listed.items():
         assert getattr(module, name) is getattr(importlib.import_module(str(home)), name)
     with pytest.raises(AttributeError, match="has no attribute 'missing'"):

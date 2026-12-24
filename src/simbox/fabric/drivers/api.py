@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from simbox.errors import FabricError as FabricError
 from simbox.fabric.drivers.android import AndroidDriver as AndroidDriver
 from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver as LinuxKvmVmDriver
 from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver as LinuxX86SimDriver
@@ -16,3 +17,5 @@ from simbox.fabric.drivers.remote_mesh import (
 from simbox.fabric.drivers.remote_mesh import (
     collect_remote_mesh_manifests as collect_remote_mesh_manifests,
 )
+from simbox.fabric.protocol import DriverRegistry as DriverRegistry
+from simbox.paths import SimboxPaths as SimboxPaths
