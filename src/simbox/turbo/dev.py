@@ -14,7 +14,7 @@ from typing import Any
 from simbox.core.fs import ensure_free_disk_space
 from simbox.core.validate import has_control_chars
 from simbox.errors import HostCheckError
-from simbox.native import (
+from simbox.native.models import (
     resolve_swift_binary,
     run_x86sim,
     validate_bundle_id,
@@ -24,8 +24,8 @@ from simbox.native import (
     validate_path,
     validate_timeout,
     validate_url,
-    x86sim_data_dir,
 )
+from simbox.native.xcode import x86sim_data_dir
 from simbox.turbo.freeze import (
     MAX_PASSTHROUGH_ARGS,
     VALID_DEV_MODES,

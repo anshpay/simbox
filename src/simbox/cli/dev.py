@@ -805,7 +805,7 @@ def handle_dev_command(
         return 0
 
     if cmd == "env":
-        from simbox.turbo import parse_dev_env_exports
+        from simbox.turbo.freeze import parse_dev_env_exports
 
         raw = client.dev_env()
         if args.json:

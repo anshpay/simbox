@@ -76,11 +76,8 @@ from simbox.fabric.runner import (
     discover_fabric_executors,
     validate_executor_binding,
 )
-from simbox.native import (
-    NATIVE_DEVICE_PRESETS,
-    resolve_native_device_preset,
-    resolve_swift_binary,
-)
+from simbox.native.models import resolve_swift_binary
+from simbox.native.presets import NATIVE_DEVICE_PRESETS, resolve_native_device_preset
 from simbox.paths import SimboxPaths
 from simbox.turbo.dev import probe_xctest_platform
 

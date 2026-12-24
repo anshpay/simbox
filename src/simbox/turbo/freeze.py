@@ -27,7 +27,7 @@ from typing import Any, Literal
 
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
-from simbox.native import validate_non_neg_int, validate_path
+from simbox.native.models import validate_non_neg_int, validate_path
 
 logger = logging.getLogger("simbox.turbo")
 

@@ -9,7 +9,7 @@ from typing import Any
 
 from simbox.core.validate import strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SubprocessError
-from simbox.native import (
+from simbox.native.models import (
     build_x86sim_argv,
     run_x86sim,
     validate_bundle_id,

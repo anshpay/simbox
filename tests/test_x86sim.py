@@ -1358,7 +1358,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
 
     # get_x86sim_status OSError -> Severity.WARN (does not crash doctor).
     monkeypatch.setattr(
-        "simbox.native.get_x86sim_status",
+        "simbox.native.installer.get_x86sim_status",
         lambda _p: (_ for _ in ()).throw(OSError("permission denied")),
     )
     chk_err = _check_native_ios(paths, (), udmabuf_ok=False)
@@ -1370,7 +1370,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_bin.chmod(0o755)
     monkeypatch.setattr(
-        "simbox.native.get_x86sim_status",
+        "simbox.native.installer.get_x86sim_status",
         lambda _p: X86SimInstallStatus(
             installed=True,
             binary_path=fake_bin,
@@ -1380,7 +1380,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
         ),
     )
     monkeypatch.setattr(
-        "simbox.native.probe_x86sim_readiness",
+        "simbox.native.parsers.probe_x86sim_readiness",
         lambda **_kw: X86SimReadiness(
             binary_path=fake_bin,
             ready=True,
@@ -1408,7 +1408,7 @@ def test_doctor_native_ios_installed_and_cli_full_dispatch(
 
     # Explicit live probe -> Severity.WARN when prerequisites ready=True but can_boot_now=False!
     monkeypatch.setattr(
-        "simbox.native.probe_x86sim_readiness",
+        "simbox.native.parsers.probe_x86sim_readiness",
         lambda **_kw: X86SimReadiness(
             binary_path=fake_bin,
             ready=True,

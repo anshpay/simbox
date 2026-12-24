@@ -38,17 +38,16 @@ from simbox.deploy.probe import (
     refresh_host_resources,
 )
 from simbox.errors import DiskSpaceError, EngineInstallError, HostCheckError, SimboxError
-from simbox.native import (
-    NativeSimulatorClient,
-    get_x86sim_status,
-    install_x86sim,
-    setup_x86sim_xcode_parts,
+from simbox.native.client import NativeSimulatorClient
+from simbox.native.installer import get_x86sim_status, install_x86sim
+from simbox.native.models import (
     validate_build_id,
     validate_device_name,
     validate_gpu_selector,
 )
+from simbox.native.xcode import setup_x86sim_xcode_parts
 from simbox.paths import SimboxPaths
-from simbox.turbo import NativeTurboClient
+from simbox.turbo.client import NativeTurboClient
 
 logger = logging.getLogger("simbox.deploy")
 

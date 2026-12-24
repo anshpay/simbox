@@ -24,28 +24,26 @@ from simbox.compat import (
     normalize_version_tag,
 )
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
-from simbox.native import (
-    DEFAULT_IOS_RUNTIME_BUILD,
-    check_x86sim_host_supported,
+from simbox.native.installer import get_x86sim_status, install_x86sim
+from simbox.native.models import DEFAULT_IOS_RUNTIME_BUILD, check_x86sim_host_supported
+from simbox.native.presets import (
     estimate_runtime_min_free_gb,
-    get_x86sim_status,
-    install_x86sim,
     list_native_device_presets,
     resolve_native_device_preset,
-    setup_x86sim_xcode_parts,
 )
+from simbox.native.xcode import setup_x86sim_xcode_parts
 from simbox.paths import SIMBOX_X86SIM_BIN_ENV
 
 if TYPE_CHECKING:
-    from simbox.native import (
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import (
         NativeDevicePreset,
-        NativeSimulatorClient,
         X86SimDevice,
         X86SimInstallStatus,
         X86SimReadiness,
     )
     from simbox.paths import SimboxPaths
-    from simbox.turbo import NativeTurboClient
+    from simbox.turbo.client import NativeTurboClient
 
 DEFAULT_DEVICE = "iphone"
 XCODE_SOURCE_SUFFIXES: tuple[str, ...] = (".xip", ".app", ".pkg")

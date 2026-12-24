@@ -13,7 +13,7 @@ from typing import Any
 
 from simbox.core.validate import strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
-from simbox.native import (
+from simbox.native.models import (
     DEFAULT_X86SIM_TIMEOUT,
     resolve_x86sim_binary,
     run_x86sim,

@@ -36,9 +36,10 @@ from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
-    from simbox.native import NativeSimulatorClient, X86SimDevice
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import X86SimDevice
     from simbox.quickstart import SetupOptions, SetupPlan, SetupStep
-    from simbox.turbo import NativeTurboClient
+    from simbox.turbo.client import NativeTurboClient
 
 EVERYDAY_COMMANDS: tuple[str, ...] = (
     "setup",
@@ -572,7 +573,7 @@ def handle_everyday_command(
         return _handle_stop(native, args, config=config)
 
     if args.command == "start":
-        from simbox.native import DEFAULT_X86SIM_BOOT_TIMEOUT
+        from simbox.native.models import DEFAULT_X86SIM_BOOT_TIMEOUT
 
         device = _pick_device(native, args.device, config=config)
         if device.hung:

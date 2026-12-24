@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
-from simbox.native import validate_bundle_id, validate_device_name, validate_path
+from simbox.native.models import validate_bundle_id, validate_device_name, validate_path
 from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.turbo.freeze import dir_advisory_lock, read_bounded_json_file
 

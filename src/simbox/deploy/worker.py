@@ -22,7 +22,7 @@ from simbox.deploy.models import DeployConfig
 from simbox.deploy.onboarding import OnboardingManager
 from simbox.deploy.relay import MAX_FRAME, command, targetable
 from simbox.errors import HostCheckError, SimboxError
-from simbox.native import NativeSimulatorClient
+from simbox.native.client import NativeSimulatorClient
 from simbox.paths import SimboxPaths
 
 

@@ -348,7 +348,7 @@ reims_tag = "v0.4.0"
 
         # turbo app-cache clear without --device must NOT inject config.device (clears all).
         monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(cfg))
-        with patch("simbox.turbo.clear_app_bundle_cache", return_value=2) as mock_clear:
+        with patch("simbox.turbo.macho.clear_app_bundle_cache", return_value=2) as mock_clear:
             assert main(["turbo", "app-cache", "clear", "--json"]) == 0
             assert mock_clear.call_args.kwargs["device"] is None
         capsys.readouterr()

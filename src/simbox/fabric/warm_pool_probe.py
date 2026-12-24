@@ -37,7 +37,10 @@ from simbox.fabric.warm_pool_index import (
 )
 from simbox.fabric.warm_pool_models import LiveDeviceProbe, WarmPoolSlot
 from simbox.fabric.warm_pool_transitions import COOLED_STATES, normalize_live_device_state
-from simbox.native import inspect_x86sim_device_udid_from_path, validate_x86sim_device_path
+from simbox.native.models import (
+    inspect_x86sim_device_udid_from_path,
+    validate_x86sim_device_path,
+)
 from simbox.paths import SimboxPaths
 
 

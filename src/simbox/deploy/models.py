@@ -14,14 +14,13 @@ from typing import Any
 from simbox import get_version
 from simbox.core.validate import has_control_chars, validate_bounded_int, validate_port
 from simbox.errors import HostCheckError
-from simbox.native import (
+from simbox.native.models import (
     DEFAULT_IOS_RUNTIME_BUILD,
-    NATIVE_DEVICE_PRESETS,
-    resolve_native_device_preset,
     validate_build_id,
     validate_device_name,
     validate_gpu_selector,
 )
+from simbox.native.presets import NATIVE_DEVICE_PRESETS, resolve_native_device_preset
 
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 PUBLIC_LISTEN_HOST = "0.0.0.0"  # noqa: S104  # explicit PaaS bind when PORT is set

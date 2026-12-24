@@ -15,7 +15,11 @@ from simbox.core.fs import read_bounded_proc_bytes
 from simbox.core.subproc import run_argv
 from simbox.deploy.models import HostCapabilityReport
 from simbox.errors import SubprocessError
-from simbox.native import DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB, has_usable_fuse, has_usable_udmabuf
+from simbox.native.models import (
+    DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB,
+    has_usable_fuse,
+    has_usable_udmabuf,
+)
 from simbox.paths import SimboxPaths
 
 _KVM_GET_API_VERSION = 0xAE00

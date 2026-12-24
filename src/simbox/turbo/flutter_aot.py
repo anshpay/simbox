@@ -15,7 +15,7 @@ from pathlib import Path
 
 from simbox.core.fs import atomic_write_bytes, read_bounded_regular_bytes
 from simbox.errors import HostCheckError, SimboxError
-from simbox.native import run_x86sim, validate_path, validate_timeout
+from simbox.native.models import run_x86sim, validate_path, validate_timeout
 from simbox.turbo.macho import parse_macho_uuids
 
 _ENGINE = Path("Flutter.framework/Flutter")

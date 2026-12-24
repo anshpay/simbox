@@ -22,8 +22,8 @@ from typing import Any, Literal
 from simbox.core.fs import fsync_dir, fsync_dir_strict
 from simbox.core.validate import strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
-from simbox.native import (
-    NativeSimulatorClient,
+from simbox.native.client import NativeSimulatorClient
+from simbox.native.models import (
     extract_x86sim_uuid,
     resolve_x86sim_device_uuid,
     validate_device_name,

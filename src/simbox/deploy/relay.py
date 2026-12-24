@@ -19,7 +19,7 @@ from simbox.deploy.models import (
     validate_worker_offline_seconds,
 )
 from simbox.errors import HostCheckError
-from simbox.native import validate_device_name
+from simbox.native.models import validate_device_name
 
 MAX_FRAME = 6 * 1024 * 1024
 POLL_SECONDS = 4

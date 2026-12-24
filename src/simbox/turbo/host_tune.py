@@ -15,7 +15,7 @@ from typing import Any
 
 from simbox.core.host import is_software_vulkan_gpu
 from simbox.errors import HostCheckError
-from simbox.native import classify_gpu_vendor, has_usable_udmabuf
+from simbox.native.models import classify_gpu_vendor, has_usable_udmabuf
 from simbox.paths import SimboxPaths
 from simbox.turbo.freeze import parse_bounded_ascii_int, read_bounded_sysfs_text
 

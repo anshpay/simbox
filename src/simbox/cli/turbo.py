@@ -578,7 +578,7 @@ def handle_turbo_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    from simbox.turbo import (
+    from simbox.turbo.macho import (
         clear_app_bundle_cache,
         diff_app_bundle_cache,
         inspect_app_bundle,

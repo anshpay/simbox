@@ -1753,13 +1753,13 @@ def _check_native_ios(
     probe_live: bool = False,
 ) -> CheckResult:
     """Inspect Linux-native x86sim iOS 27.2 Simulator backend readiness across Intel/AMD/NVIDIA."""
-    from simbox.native import (
+    from simbox.native.installer import get_x86sim_status
+    from simbox.native.models import (
         check_x86sim_host_supported,
         classify_gpu_vendor,
         describe_gpu_transport,
-        get_x86sim_status,
-        probe_x86sim_readiness,
     )
+    from simbox.native.parsers import probe_x86sim_readiness
 
     supported, host_note, host_hint = check_x86sim_host_supported()
     if not supported:

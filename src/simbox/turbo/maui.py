@@ -14,7 +14,7 @@ from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.core.validate import has_control_chars
 from simbox.errors import HostCheckError, SubprocessError
-from simbox.native import validate_path
+from simbox.native.models import validate_path
 
 _IOS = re.compile(r"net[0-9]+\.[0-9]+-ios(?:[0-9]+(?:\.[0-9]+){0,3})?")
 _HOOK = "CustomBeforeMicrosoftCommonCrossTargetingTargets"

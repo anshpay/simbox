@@ -59,25 +59,26 @@ from simbox.fabric.protocol import (
     validate_ui_posture,
 )
 from simbox.fabric.router import runtime_matches
-from simbox.native import (
-    NativeSimulatorClient,
+from simbox.native.client import NativeSimulatorClient
+from simbox.native.installer import get_x86sim_status
+from simbox.native.models import (
     X86SimReadiness,
     X86SimRuntime,
     extract_x86sim_uuid,
-    get_x86sim_status,
     has_usable_fuse,
-    infer_runtime_platform,
     inspect_x86sim_device_identity,
     inspect_x86sim_device_udid_from_path,
-    probe_x86sim_gpu_report,
-    probe_x86sim_readiness,
-    resolve_model_or_preset,
-    resolve_native_device_preset,
     resolve_x86sim_device_uuid,
     validate_x86sim_device_path,
-    x86sim_data_dir,
     x86sim_device_claims_uuid,
 )
+from simbox.native.parsers import probe_x86sim_gpu_report, probe_x86sim_readiness
+from simbox.native.presets import (
+    infer_runtime_platform,
+    resolve_model_or_preset,
+    resolve_native_device_preset,
+)
+from simbox.native.xcode import x86sim_data_dir
 from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.turbo.client import NativeTurboClient
 from simbox.turbo.freeze import (

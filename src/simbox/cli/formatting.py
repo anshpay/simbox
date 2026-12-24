@@ -21,7 +21,7 @@ if TYPE_CHECKING:
         UnwedgeResult,
     )
     from simbox.macos27 import EacsMonitorResult
-    from simbox.native import (
+    from simbox.native.models import (
         DarlingCliSummary,
         NativeBenchmarkResult,
         NativeBootResult,
@@ -40,12 +40,9 @@ if TYPE_CHECKING:
     from simbox.profiles import MacDisplayPreset, VmProfile
     from simbox.quickstart import SetupPlan
     from simbox.smoke import SmokeTestResult
-    from simbox.turbo import (
-        AppBundleFingerprint,
-        AppCacheDiff,
-        FrozenDeviceRecord,
-        HostTurboReport,
-    )
+    from simbox.turbo.freeze import FrozenDeviceRecord
+    from simbox.turbo.host_tune import HostTurboReport
+    from simbox.turbo.macho import AppBundleFingerprint, AppCacheDiff
     from simbox.vm import VmStandbyBenchmarkResult, VmWakeResult
 
 _resolve_attr = resolve_attr

@@ -85,6 +85,7 @@ flowchart TD
 - `archive.py` — Hardened `tarfile` extraction (`filter="data"`, backslash/symlink/cap enforcement) and SHA-256 checksum parsing/verification.
 - `subproc.py` — Safe argv subprocess execution, `LC_ALL=C` helper, bounded non-blocking `selectors` stream draining.
 - `host.py` — Pure Linux host probes (`/proc/mounts` fstype, btrfs `NOCOMP` ioctl, `/proc/cpuinfo` flags, software Vulkan GPU detection).
+- `lazy.py` — Loads a package's public names from its `api.py` on first use. Inside Simbox, import from the real module (`simbox.native.models`), not from the package, so a command loads only what it needs.
 
 ### Layer 2 — Paths, Configuration & Profiles
 - `simbox/paths.py` — `SimboxPaths` (`SIMBOX_HOME`), XDG directory resolution, `vms.toml` registry lookup, and engine/QEMU/`x86sim` binary discovery.
