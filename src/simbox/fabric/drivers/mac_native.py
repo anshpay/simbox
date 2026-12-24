@@ -10,7 +10,6 @@ is verified, failing closed otherwise).
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import platform
 import re
@@ -32,8 +31,6 @@ from simbox.core.fs import (
 )
 from simbox.core.subproc import c_locale_env, run_bounded
 from simbox.core.validate import (
-    has_control_chars,
-    has_surrogates,
     strict_json_loads,
     validate_positive_timeout,
 )
@@ -123,24 +120,9 @@ _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _LAUNCH_PID_RE = re.compile(r":[ \t]*([0-9]+)[ \t]*\Z")
 
 _APPLE_SILICON_ARCHES: frozenset[str] = frozenset({"arm64", "aarch64"})
-_PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {
-    "ios": ("ios", "ipados"),
-    "ipados": ("ipados",),
-    "watchos": ("watchos",),
-    "tvos": ("tvos",),
-    "xros": ("visionos",),
-    "visionos": ("visionos",),
-    "macos": ("macos",),
-}
-_SPEC_PLATFORM_TO_RUNTIME_PLATFORMS: dict[str, frozenset[str]] = {
-    "ios": frozenset({"ios"}),
-    "ipados": frozenset({"ipados", "ios"}),
-    "watchos": frozenset({"watchos"}),
-    "tvos": frozenset({"tvos"}),
-    "visionos": frozenset({"visionos", "xros"}),
-    "xros": frozenset({"visionos", "xros"}),
-    "macos": frozenset({"macos"}),
-}
+_PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {"ios": ("ios", "ipados"), "xros": ("visionos",)}
+_INVALID_TEXT = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+_INVALID_MULTILINE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 
 
 def _validate_dry_run(dry_run: bool) -> None:
@@ -175,14 +157,7 @@ def _error_message(exc: Exception) -> str:
 
 def _sanitize_multiline_text(text: str, *, max_chars: int = _MAX_SUMMARY_CHARS) -> str:
     """Strip disallowed control/surrogate characters and bound text length."""
-    cleaned_chars: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF:
-            continue
-        if code in (0x09, 0x0A, 0x0D) or (0x20 <= code != 0x7F):
-            cleaned_chars.append(ch)
-    cleaned = "".join(cleaned_chars)
+    cleaned = _INVALID_MULTILINE.sub("", text)
     if len(cleaned) <= max_chars:
         return cleaned
     prefix = "[truncated]\n"
@@ -218,7 +193,7 @@ def _validate_device_identifier(value: object, field_name: str = "device_name") 
         raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
     if not value:
         raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value != value.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
@@ -242,7 +217,7 @@ def _validate_bundle_id(value: object) -> str:
     """Validate an Apple bundle identifier against option injection and control chars."""
     if not isinstance(value, str) or not value:
         raise FabricError("bundle_id must be a non-empty string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError("bundle_id must not contain control or surrogate characters")
     if value.startswith("-") or ".." in value or "/" in value or "\\" in value:
         raise FabricError(f"Invalid bundle_id: {value!r}")
@@ -255,7 +230,7 @@ def _validate_preset_or_runtime(value: object, field_name: str) -> str:
     """Validate a simulator device-type preset or runtime token."""
     if not isinstance(value, str) or not value:
         raise FabricError(f"{field_name} must be a non-empty string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value != value.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
@@ -274,7 +249,7 @@ def _validate_launch_args(args: object) -> tuple[str, ...]:
     for idx, item in enumerate(args):
         if not isinstance(item, str):
             raise FabricError(f"args[{idx}] must be a string, got {type(item).__name__}")
-        if "\x00" in item or has_control_chars(item) or has_surrogates(item):
+        if _INVALID_TEXT.search(item):
             raise FabricError(f"args[{idx}] must not contain control or surrogate characters")
         if len(item) > 4096:
             raise FabricError(f"args[{idx}] exceeds maximum length of 4096 characters")
@@ -292,7 +267,7 @@ def _validate_only_testing(only_testing: object) -> tuple[str, ...]:
     for idx, target in enumerate(only_testing):
         if not isinstance(target, str) or not target:
             raise FabricError(f"only_testing[{idx}] must be a non-empty string")
-        if "\x00" in target or has_control_chars(target) or has_surrogates(target):
+        if _INVALID_TEXT.search(target):
             raise FabricError(
                 f"only_testing[{idx}] must not contain control or surrogate characters"
             )
@@ -315,7 +290,7 @@ def _validate_raw_path(path: object, field_name: str) -> Path:
     raw = os.fspath(path)
     if not raw or not raw.strip():
         raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in raw or "\r" in raw or "\n" in raw or has_control_chars(raw) or has_surrogates(raw):
+    if _INVALID_TEXT.search(raw):
         raise FabricError(f"{field_name} must not contain NUL, newline, or control characters")
     try:
         expanded = Path(raw).expanduser()
@@ -324,7 +299,7 @@ def _validate_raw_path(path: object, field_name: str) -> Path:
     expanded_str = str(expanded)
     if expanded_str.startswith("~"):
         raise FabricError(f"Could not expand user home in {field_name}: {raw!r}")
-    if "\x00" in expanded_str or has_control_chars(expanded_str) or has_surrogates(expanded_str):
+    if _INVALID_TEXT.search(expanded_str):
         raise FabricError(f"Expanded {field_name} contains disallowed control characters")
     return expanded
 
@@ -361,31 +336,11 @@ def _normalize_host_arch(raw_arch: str) -> str:
     return "unknown"
 
 
-def _dedupe_labels(items: list[str]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            ordered.append(item)
-    return tuple(ordered)
-
-
 def _infer_runtime_platform(name: str, identifier: str) -> str:
-    """Infer Apple simulator platform name when omitted from simctl runtime JSON."""
     combined = f"{name} {identifier}".lower()
-    if "watchos" in combined:
-        return "watchOS"
-    if "tvos" in combined:
-        return "tvOS"
-    if "visionos" in combined or "xros" in combined:
-        return "visionOS"
-    if "ipados" in combined:
-        return "iPadOS"
-    if "ios" in combined:
-        return "iOS"
-    if "macos" in combined:
-        return "macOS"
+    for label in ("watchOS", "tvOS", "visionOS", "xrOS", "iPadOS", "iOS", "macOS"):
+        if label.lower() in combined:
+            return "visionOS" if label == "xrOS" else label
     return ""
 
 
@@ -405,7 +360,7 @@ def _is_safe_runtime_token(value: str) -> bool:
         return False
     if value != value.strip():
         return False
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+    if _INVALID_TEXT.search(value):
         return False
     return not (value.startswith("-") or ".." in value or "/" in value or "\\" in value)
 
@@ -423,57 +378,29 @@ def _runtime_matches_platform(runtime_platform: str, spec_platform: str) -> bool
     """Return True only when a CoreSimulator runtime platform satisfies ``spec_platform``."""
     rt_plat = runtime_platform.strip().lower()
     req_plat = spec_platform.strip().lower()
-    if not rt_plat or not req_plat:
-        return False
-    allowed = _SPEC_PLATFORM_TO_RUNTIME_PLATFORMS.get(req_plat)
-    if allowed is not None:
-        return rt_plat in allowed
-    return rt_plat == req_plat
+    if req_plat in {"visionos", "xros"}:
+        return rt_plat in {"visionos", "xros"}
+    if req_plat == "ipados":
+        return rt_plat in {"ipados", "ios"}
+    return bool(req_plat) and rt_plat == req_plat
 
 
 def _canonical_runtime_tokens(rt: dict[str, Any]) -> list[str]:
-    """Build self-describing canonical runtime records for router/driver matching.
-
-    Emits full records (e.g. ``"iOS 27.2 (27B123)"`` and the CoreSimulator
-    identifier) without leaking bare uncontextualized build IDs or redundant
-    bare display names alongside them. Only emits a bare build ID when
-    platform, version, name, and identifier are all genuinely unknown.
-    """
-    identifier = str(rt.get("identifier") or "").strip()
-    name = str(rt.get("name") or "").strip()
-    plat = str(rt.get("platform") or "").strip()
-    version = str(rt.get("version") or "").strip()
-    build = str(rt.get("buildversion") or "").strip()
-
-    candidates: list[str] = []
-    if identifier:
-        candidates.append(identifier)
-
-    has_structured_record = False
-    if plat and version:
-        candidates.append(f"{plat} {version} ({build})" if build else f"{plat} {version}")
-        has_structured_record = True
-    elif plat and build:
-        candidates.append(f"{plat} ({build})")
-        has_structured_record = True
+    """Keep builds attached to a platform or display name when one is known."""
+    identifier, name, platform, version, build = (
+        str(rt.get(field) or "").strip()
+        for field in ("identifier", "name", "platform", "version", "buildversion")
+    )
+    suffix = f" ({build})" if build else ""
+    if platform and (version or build):
+        record = (f"{platform} {version}" if version else platform) + suffix
     elif name and name != identifier:
-        if build and f"({build})" not in name:
-            candidates.append(f"{name} ({build})")
-        else:
-            candidates.append(name)
-        has_structured_record = True
+        record = name if f"({build})" in name else name + suffix
     elif version:
-        candidates.append(f"{version} ({build})" if build else version)
-        has_structured_record = True
-
-    if build and not has_structured_record and not identifier:
-        candidates.append(build)
-
-    tokens: list[str] = []
-    for token in candidates:
-        if _is_safe_runtime_token(token) and token not in tokens:
-            tokens.append(token)
-    return tokens
+        record = version + suffix
+    else:
+        record = "" if identifier else build
+    return [t for t in dict.fromkeys((identifier, record)) if _is_safe_runtime_token(t)]
 
 
 def _normalize_device_type_token(value: str) -> str:
@@ -514,151 +441,87 @@ def parse_xcode_version(stdout: str) -> str | None:
     return None
 
 
-def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
-    """Parse ``xcrun simctl list devices --json`` deterministically.
+def _truncated_inventory(kind: str) -> str:
+    return (
+        f"xcrun simctl list {kind} --json output was truncated "
+        f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)"
+    )
 
-    Returns normalized dicts containing ``name``, ``udid``, ``state``,
-    ``isAvailable``, and ``runtime`` (plus optional ``deviceTypeIdentifier``
-    when present) sorted by ``(runtime, name, udid)``.
-    """
+
+def _inventory[T](raw: str, kind: str, expected: type[T]) -> T:
+    command = f"'xcrun simctl list {kind} --json'"
     if not isinstance(raw, str) or not raw.strip():
-        raise FabricError("Empty JSON output from 'xcrun simctl list devices --json'")
+        raise FabricError(f"Empty JSON output from {command}")
     if raw.startswith(_TRUNCATED_OUTPUT_PREFIX):
         raise FabricError(
-            "Truncated JSON output from 'xcrun simctl list devices --json'",
+            f"Truncated JSON output from {command}",
             hint="Structured simctl JSON exceeded the bounded output limit and cannot be parsed.",
         )
     try:
         payload = strict_json_loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise FabricError(f"Malformed JSON from 'xcrun simctl list devices --json': {exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise FabricError(f"Malformed JSON from {command}: {exc}") from exc
+    rows = payload.get(kind) if isinstance(payload, dict) else None
+    if not isinstance(rows, expected):
+        shape = "object" if expected is dict else "array"
+        raise FabricError(f"Unexpected {command} structure: missing {kind!r} {shape}")
+    return rows
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
-        raise FabricError(
-            "Unexpected 'xcrun simctl list devices --json' structure: missing 'devices' object"
-        )
 
+def _field(item: dict[str, Any], key: str) -> str:
+    raw = item.get(key)
+    text = raw.strip() if isinstance(raw, str) else ""
+    return "" if _INVALID_TEXT.search(text) else text
+
+
+def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
+    """Normalize CoreSimulator devices in runtime, name and UDID order."""
     devices: list[dict[str, Any]] = []
-    raw_devices: dict[Any, Any] = payload["devices"]
-    for runtime_key in sorted(k for k in raw_devices if isinstance(k, str)):
-        if "\x00" in runtime_key or has_control_chars(runtime_key) or has_surrogates(runtime_key):
+    groups = _inventory(raw, "devices", dict)
+    for runtime in sorted(key for key in groups if isinstance(key, str)):
+        rows = groups[runtime]
+        if _INVALID_TEXT.search(runtime) or not isinstance(rows, list):
             continue
-        raw_list = raw_devices[runtime_key]
-        if not isinstance(raw_list, list):
-            continue
-        for item in raw_list:
+        for item in rows:
             if not isinstance(item, dict):
                 continue
-            raw_name = item.get("name")
-            raw_udid = item.get("udid")
-            if not isinstance(raw_name, str) or not isinstance(raw_udid, str):
-                continue
-            name = raw_name.strip()
-            udid = raw_udid.strip()
+            name, udid = _field(item, "name"), _field(item, "udid")
             if not name or not udid:
                 continue
-            if (
-                has_control_chars(name)
-                or has_surrogates(name)
-                or has_control_chars(udid)
-                or has_surrogates(udid)
-            ):
-                continue
-            raw_state = item.get("state")
-            state_str = raw_state.strip() if isinstance(raw_state, str) else ""
-            if not state_str or has_control_chars(state_str) or has_surrogates(state_str):
-                state_str = "Unknown"
-            normalized: dict[str, Any] = {
+            device: dict[str, Any] = {
                 "name": name,
                 "udid": udid,
-                "state": state_str,
+                "state": _field(item, "state") or "Unknown",
                 "isAvailable": _parse_availability_flag(item),
-                "runtime": runtime_key,
+                "runtime": runtime,
             }
-            raw_device_type = item.get("deviceTypeIdentifier")
-            if isinstance(raw_device_type, str):
-                device_type = raw_device_type.strip()
-                if (
-                    device_type
-                    and not has_control_chars(device_type)
-                    and not has_surrogates(device_type)
-                ):
-                    normalized["deviceTypeIdentifier"] = device_type
-            devices.append(normalized)
-
+            if device_type := _field(item, "deviceTypeIdentifier"):
+                device["deviceTypeIdentifier"] = device_type
+            devices.append(device)
     devices.sort(key=lambda d: (d["runtime"], d["name"], d["udid"]))
     return devices
 
 
 def parse_simctl_runtimes_json(raw: str) -> list[dict[str, Any]]:
-    """Parse ``xcrun simctl list runtimes --json`` deterministically.
-
-    Extracts ``identifier``, ``name``, ``version``, ``buildversion``,
-    ``platform``, and ``isAvailable`` sorted by ``(platform, version, identifier)``.
-    """
-    if not isinstance(raw, str) or not raw.strip():
-        raise FabricError("Empty JSON output from 'xcrun simctl list runtimes --json'")
-    if raw.startswith(_TRUNCATED_OUTPUT_PREFIX):
-        raise FabricError(
-            "Truncated JSON output from 'xcrun simctl list runtimes --json'",
-            hint="Structured simctl JSON exceeded the bounded output limit and cannot be parsed.",
-        )
-    try:
-        payload = strict_json_loads(raw)
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise FabricError(
-            f"Malformed JSON from 'xcrun simctl list runtimes --json': {exc}"
-        ) from exc
-
-    if not isinstance(payload, dict) or not isinstance(payload.get("runtimes"), list):
-        raise FabricError(
-            "Unexpected 'xcrun simctl list runtimes --json' structure: missing 'runtimes' array"
-        )
-
+    """Normalize CoreSimulator runtimes in platform, version and identifier order."""
     runtimes: list[dict[str, Any]] = []
-    for item in payload["runtimes"]:
+    for item in _inventory(raw, "runtimes", list):
         if not isinstance(item, dict):
             continue
-        raw_identifier = item.get("identifier")
-        if not isinstance(raw_identifier, str):
+        identifier = _field(item, "identifier")
+        if not identifier:
             continue
-        identifier = raw_identifier.strip()
-        if not identifier or has_control_chars(identifier) or has_surrogates(identifier):
-            continue
-
-        raw_name = item.get("name")
-        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else identifier
-        if has_control_chars(name) or has_surrogates(name):
-            name = identifier
-
-        raw_version = item.get("version")
-        version = raw_version.strip() if isinstance(raw_version, str) else ""
-        if has_control_chars(version) or has_surrogates(version):
-            version = ""
-
-        raw_build = item.get("buildversion")
-        buildversion = raw_build.strip() if isinstance(raw_build, str) else ""
-        if has_control_chars(buildversion) or has_surrogates(buildversion):
-            buildversion = ""
-
-        raw_platform = item.get("platform")
-        plat = (
-            raw_platform.strip() if isinstance(raw_platform, str) and raw_platform.strip() else ""
-        )
-        if not plat or has_control_chars(plat) or has_surrogates(plat):
-            plat = _infer_runtime_platform(name, identifier)
-
+        name = _field(item, "name") or identifier
         runtimes.append(
             {
                 "identifier": identifier,
                 "name": name,
-                "version": version,
-                "buildversion": buildversion,
-                "platform": plat,
+                "version": _field(item, "version"),
+                "buildversion": _field(item, "buildversion"),
+                "platform": _field(item, "platform") or _infer_runtime_platform(name, identifier),
                 "isAvailable": _parse_availability_flag(item),
             }
         )
-
     runtimes.sort(key=lambda rt: (rt["platform"], rt["version"], rt["identifier"]))
     return runtimes
 
@@ -859,30 +722,6 @@ class MacNativeDriver:
                 hint=_COMMAND_HINT,
             ) from exc
 
-    def _read_sysctl(self, sysctl_bin: str, key: str) -> tuple[str | None, str | None]:
-        """Read a single Darwin sysctl value with explicit timeout and LC_ALL=C."""
-        try:
-            proc = self._run_tool(
-                [sysctl_bin, "-n", key],
-                timeout=_SYSCTL_TIMEOUT_SECONDS,
-            )
-        except FabricError as exc:
-            return None, _sanitize_single_line(f"sysctl -n {key} failed: {exc}")
-        if proc.returncode != 0:
-            detail = _detail(proc)
-            msg = f"sysctl -n {key} exited with status {proc.returncode}"
-            if detail:
-                msg = f"{msg}: {detail}"
-            return None, msg
-        if _is_stdout_truncated(proc):
-            return None, f"sysctl -n {key} output was truncated"
-        value = proc.stdout.strip()
-        if not value:
-            return None, f"sysctl -n {key} returned empty output"
-        if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-            return None, f"sysctl -n {key} returned disallowed control characters"
-        return value, None
-
     def _probe_darwin_hardware_provenance(
         self,
         *,
@@ -922,6 +761,31 @@ class MacNativeDriver:
             return 1.0
         return max(1.0, round(mem_bytes / float(1024**3), 2))
 
+    def _probe_tool(
+        self,
+        argv: list[str],
+        warnings: list[str],
+        *,
+        label: str,
+        timeout: float,
+        truncated: str,
+        max_bytes: int = _MAX_TOOL_OUTPUT_BYTES,
+    ) -> subprocess.CompletedProcess[str] | None:
+        try:
+            proc = self._run_tool(argv, timeout=timeout, max_bytes=max_bytes)
+        except FabricError as exc:
+            warnings.append(_sanitize_single_line(f"{label} failed: {exc}"))
+            return None
+        if proc.returncode != 0:
+            detail = _detail(proc)
+            msg = f"{label} exited with status {proc.returncode}"
+            warnings.append(f"{msg}: {detail}" if detail else msg)
+        elif _is_stdout_truncated(proc):
+            warnings.append(truncated)
+        else:
+            return proc
+        return None
+
     def probe_capabilities(
         self,
         *,
@@ -950,15 +814,7 @@ class MacNativeDriver:
                 host_arch=host_arch,
                 cpu_cores=cpu_cores,
                 memory_gb=0.0,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                xcode_version=None,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=_dedupe_labels(["local", *labels]),
+                labels=tuple(dict.fromkeys(["local", *labels])),
                 warnings=("mac-native driver requires a macOS (darwin) host",),
                 probed_at=probed_at,
             )
@@ -983,110 +839,70 @@ class MacNativeDriver:
             detected_labels.append("xtool")
         detected_labels.extend(labels)
 
-        warnings: list[str] = []
-        if provenance_warning is not None:
-            warnings.append(provenance_warning)
+        warnings: list[str] = [provenance_warning] if provenance_warning is not None else []
         xcode_version: str | None = None
-        if xcodebuild_bin is not None:
-            try:
-                xb_proc = self._run_tool(
-                    [xcodebuild_bin, "-version"],
-                    timeout=_PROBE_TIMEOUT_SECONDS,
-                )
-            except FabricError as exc:
-                warnings.append(_sanitize_single_line(f"xcodebuild -version failed: {exc}"))
-            else:
-                if xb_proc.returncode == 0:
-                    if _is_stdout_truncated(xb_proc):
-                        warnings.append(
-                            "xcodebuild -version output was truncated; "
-                            "unable to verify Xcode version"
-                        )
-                    else:
-                        xcode_version = parse_xcode_version(xb_proc.stdout)
-                        if xcode_version is None:
-                            warnings.append(
-                                "Unable to parse Xcode version from 'xcodebuild -version'"
-                            )
-                else:
-                    detail = _detail(xb_proc)
-                    msg = f"xcodebuild -version exited with status {xb_proc.returncode}"
-                    if detail:
-                        msg = f"{msg}: {detail}"
-                    warnings.append(msg)
-        else:
+        if xcodebuild_bin is None:
             warnings.append("xcodebuild not found on PATH; install Xcode for full native builds")
-
-        runtimes: list[dict[str, Any]] = []
-        simctl_ok = False
-        if xcrun_bin is not None:
-            try:
-                rt_proc = self._run_tool(
-                    [xcrun_bin, "simctl", "list", "runtimes", "--json"],
-                    timeout=self._simctl_timeout,
-                    max_bytes=_MAX_SIMCTL_JSON_BYTES,
-                )
-            except FabricError as exc:
-                warnings.append(_sanitize_single_line(f"xcrun simctl list runtimes failed: {exc}"))
-            else:
-                if rt_proc.returncode == 0:
-                    if _is_stdout_truncated(rt_proc):
-                        warnings.append(
-                            "xcrun simctl list runtimes --json output was truncated "
-                            f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)"
-                        )
-                    else:
-                        try:
-                            runtimes = parse_simctl_runtimes_json(rt_proc.stdout)
-                            simctl_ok = True
-                        except FabricError as exc:
-                            warnings.append(_sanitize_single_line(str(exc)))
-                else:
-                    detail = _detail(rt_proc)
-                    msg = f"xcrun simctl list runtimes exited with status {rt_proc.returncode}"
-                    if detail:
-                        msg = f"{msg}: {detail}"
-                    warnings.append(msg)
         else:
+            xcode = self._probe_tool(
+                [xcodebuild_bin, "-version"],
+                warnings,
+                label="xcodebuild -version",
+                timeout=_PROBE_TIMEOUT_SECONDS,
+                truncated=(
+                    "xcodebuild -version output was truncated; unable to verify Xcode version"
+                ),
+            )
+            if xcode is not None:
+                xcode_version = parse_xcode_version(xcode.stdout)
+                if xcode_version is None:
+                    warnings.append("Unable to parse Xcode version from 'xcodebuild -version'")
+
+        available: list[dict[str, Any]] = []
+        if xcrun_bin is None:
             warnings.append("xcrun not found on PATH; install Xcode Command Line Tools")
+        else:
+            inventory = self._probe_tool(
+                [xcrun_bin, "simctl", "list", "runtimes", "--json"],
+                warnings,
+                label="xcrun simctl list runtimes",
+                timeout=self._simctl_timeout,
+                max_bytes=_MAX_SIMCTL_JSON_BYTES,
+                truncated=_truncated_inventory("runtimes"),
+            )
+            if inventory is not None:
+                try:
+                    runtimes = parse_simctl_runtimes_json(inventory.stdout)
+                except FabricError as exc:
+                    warnings.append(_sanitize_single_line(str(exc)))
+                else:
+                    available = [rt for rt in runtimes if rt.get("isAvailable") is True]
+                    if not available:
+                        warnings.append("No available CoreSimulator runtimes installed")
 
-        available_runtimes = [rt for rt in runtimes if rt.get("isAvailable") is True]
-        runtime_tokens: list[str] = []
-        seen_runtime_tokens: set[str] = set()
         platforms: set[str] = set()
-        for rt in available_runtimes:
+        runtime_tokens: dict[str, None] = {}
+        for rt in available:
             for token in _canonical_runtime_tokens(rt):
-                if token not in seen_runtime_tokens:
-                    seen_runtime_tokens.add(token)
-                    runtime_tokens.append(token)
-            plat_key = str(rt.get("platform") or "").strip().lower()
-            if plat_key in _PLATFORM_ALIASES:
-                platforms.update(_PLATFORM_ALIASES[plat_key])
-            elif plat_key and _FABRIC_SLUG_RE.match(plat_key):
-                platforms.add(plat_key)
-
+                runtime_tokens[token] = None
+            key = str(rt.get("platform") or "").strip().lower()
+            if _FABRIC_SLUG_RE.match(key):
+                platforms.update(_PLATFORM_ALIASES.get(key, (key,)))
         if xcode_version is not None:
             platforms.add("macos")
 
         if xcrun_bin is None:
             status = NodeStatus.OFFLINE
             supported_steps: tuple[StepKind, ...] = ()
-        elif xcodebuild_bin is None or xcode_version is None:
+        elif xcode_version is None:
             status = NodeStatus.DEGRADED
-            if simctl_ok and available_runtimes:
-                supported_steps = _SIMCTL_ONLY_STEPS
-            else:
-                supported_steps = ()
-                if simctl_ok and not available_runtimes:
-                    warnings.append("No available CoreSimulator runtimes installed")
-        elif simctl_ok and available_runtimes:
+            supported_steps = _SIMCTL_ONLY_STEPS if available else ()
+        elif available:
             status = NodeStatus.READY
             supported_steps = ALL_MAC_NATIVE_STEPS
         else:
             status = NodeStatus.DEGRADED
             supported_steps = _XCODE_NON_SIMCTL_STEPS
-            if simctl_ok and not available_runtimes:
-                warnings.append("No available CoreSimulator runtimes installed")
 
         return NodeCapabilityManifest(
             node_id=effective_node_id,
@@ -1107,57 +923,41 @@ class MacNativeDriver:
             supported_platforms=tuple(sorted(platforms)),
             supported_runtimes=tuple(runtime_tokens),
             supported_steps=supported_steps,
-            labels=_dedupe_labels(detected_labels),
+            labels=tuple(dict.fromkeys(detected_labels)),
             warnings=tuple(warnings),
             probed_at=probed_at,
         )
 
-    def list_devices(self) -> list[dict[str, Any]]:
-        """List all CoreSimulator devices via ``xcrun simctl list devices --json``."""
-        xcrun_bin = self._xcrun()
+    def _list(self, kind: str, *, hint: str, prune: str) -> str:
         proc = self._run_tool(
-            [xcrun_bin, "simctl", "list", "devices", "--json"],
+            [self._xcrun(), "simctl", "list", kind, "--json"],
             timeout=self._simctl_timeout,
             max_bytes=_MAX_SIMCTL_JSON_BYTES,
         )
         if proc.returncode != 0:
-            detail = _detail(proc)
             raise FabricError(
-                f"xcrun simctl list devices failed (exit {proc.returncode}): {detail}",
-                hint="Verify CoreSimulator is healthy and xcode-select points to a valid Xcode.",
+                f"xcrun simctl list {kind} failed (exit {proc.returncode}): {_detail(proc)}",
+                hint=hint,
             )
         if _is_stdout_truncated(proc):
-            raise FabricError(
-                "xcrun simctl list devices --json output was truncated "
-                f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)",
-                hint="Prune unused simulators with 'xcrun simctl delete unavailable' and retry.",
-            )
-        return parse_simctl_devices_json(proc.stdout)
+            raise FabricError(_truncated_inventory(kind), hint=prune)
+        return proc.stdout
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        raw = self._list(
+            "devices",
+            hint="Verify CoreSimulator is healthy and xcode-select points to a valid Xcode.",
+            prune="Prune unused simulators with 'xcrun simctl delete unavailable' and retry.",
+        )
+        return parse_simctl_devices_json(raw)
 
     def list_runtimes(self) -> list[dict[str, Any]]:
-        """List all CoreSimulator runtimes via ``xcrun simctl list runtimes --json``."""
-        xcrun_bin = self._xcrun()
-        proc = self._run_tool(
-            [xcrun_bin, "simctl", "list", "runtimes", "--json"],
-            timeout=self._simctl_timeout,
-            max_bytes=_MAX_SIMCTL_JSON_BYTES,
+        raw = self._list(
+            "runtimes",
+            hint="Verify CoreSimulator runtimes are installed via 'xcodebuild -downloadPlatform'.",
+            prune="Prune unused CoreSimulator runtimes and retry.",
         )
-        if proc.returncode != 0:
-            detail = _detail(proc)
-            raise FabricError(
-                f"xcrun simctl list runtimes failed (exit {proc.returncode}): {detail}",
-                hint=(
-                    "Verify CoreSimulator runtimes are installed via "
-                    "'xcodebuild -downloadPlatform'."
-                ),
-            )
-        if _is_stdout_truncated(proc):
-            raise FabricError(
-                "xcrun simctl list runtimes --json output was truncated "
-                f"(exceeded {_MAX_SIMCTL_JSON_BYTES} bytes)",
-                hint="Prune unused CoreSimulator runtimes and retry.",
-            )
-        return parse_simctl_runtimes_json(proc.stdout)
+        return parse_simctl_runtimes_json(raw)
 
     def _resolve_device(
         self,
