@@ -44,8 +44,14 @@ final class Recording {
             return true;
         }
 
-        boolean has(boolean accelerometer) {
+        private boolean has(boolean accelerometer) {
             return samples.stream().anyMatch(sample -> sample.accelerometer == accelerometer);
+        }
+
+        /** The sensor that the device has but that sent nothing, or null. */
+        String silentSensor() {
+            return accelerometerUnit != null && !has(true) ? "accelerometer"
+                    : gyroscopeUnit != null && !has(false) ? "gyroscope" : null;
         }
 
         private static boolean finite(float value) {
@@ -85,6 +91,30 @@ final class Recording {
         this.build = build;
         this.id = id;
         this.model = model;
+    }
+
+    /** The steps still to do, as named on the buttons, or "" if none. */
+    String missing() {
+        List<String> steps = new ArrayList<>();
+        if (lifecycle.isEmpty()) {
+            steps.add("1. Leave and come back");
+        }
+        String[][] names = {{"still", "2. Hold still"}, {"tilt", "3. Tilt"}, {"walk", "4. Walk"}};
+        for (String[] name : names) {
+            Motion motion = motions.get(name[0]);
+            if (motion == null || motion.silentSensor() != null) {
+                steps.add(name[1]);
+            }
+        }
+        return String.join(", ", steps);
+    }
+
+    /** What to show before a motion step. Starting one gives up on an unfinished step 1. */
+    static String getReady(String step, boolean leaving) {
+        return (leaving ? "Step 1 is not finished. Do it again later.\n" : "")
+                + (step.equals("still") ? "Put the phone flat on a table and let go."
+                        : "Get ready to " + step + ".")
+                + " Starting in 3 seconds.";
     }
 
     /** Writes beside the destination first, so a half-written file never has the final name. */

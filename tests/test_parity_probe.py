@@ -799,6 +799,17 @@ final class Harness {
             check(full.add(true, count, 0, 0, 0));
         }
         check(!full.add(true, 0, 0, 0, 0));
+        // One of the two sensors sent nothing here, so the walk still has to be done.
+        recording.motions.put("walk", new Recording.Motion("walk", null, "rad/s"));
+        check(recording.missing().equals("3. Tilt, 4. Walk"));
+        recording.lifecycle.clear();
+        recording.motions.put("tilt", new Recording.Motion("tilt", null, null));
+        recording.motions.put("walk", full);
+        check(recording.missing().equals("1. Leave and come back"));
+        recording.lifecycle.add("pause");
+        check(recording.missing().isEmpty());
+        check(Recording.getReady("tilt", true).startsWith("Step 1 is not finished"));
+        check(Recording.getReady("tilt", false).startsWith("Get ready to tilt"));
     }
     private static void check(boolean fine) {
         if (!fine) throw new AssertionError();
