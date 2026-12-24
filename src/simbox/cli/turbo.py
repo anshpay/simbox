@@ -23,6 +23,7 @@ from simbox.cli.formatting import (
     format_frozen_devices,
     format_host_turbo_report,
 )
+from simbox.cli.table import register_table
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.paths import SimboxPaths
 
@@ -38,510 +39,236 @@ _parse_kv_pairs = parse_kv_pairs
 _resolve_attr = resolve_attr
 
 
+_TURBO_TABLE = """
+host >host_cmd | Check and tune Linux performance settings.
+host tune +json | Audit KVM/AVIC/APICv, KSM, zram, THP, io_uring, udmabuf, and GPU shader cache.
+  --apply! | Create persistent user-space GPU shader cache dirs & env.sh (no root required).
+
+turbo >turbo_cmd | Freeze, pool, automate, record, and profile simulators.
+turbo pool >turbo_pool_cmd | Manage warm booted simulator device pools & KSM.
+turbo pool status +json | Show pool members, leases, RAM, and KSM.
+  --pool=pool | Pool name (default: pool).
+turbo pool up +json | Clone and boot N warm simulator devices.
+  count:int | Number of devices in the warm pool (1..32).
+  --pool=pool | Pool name (default: pool).
+  --model | Device model (e.g. 'iPhone 18 Pro').
+  --preset={full|lean|minimal} | Feature preset (default: full).
+  --from-saved | Create pool template from saved state.
+  --watch! | Pair an Apple Watch with each phone.
+  --watch-model | Specific paired Apple Watch model.
+  --reserve-mb:int | Host RAM reserve in MiB.
+  --force! | Override safety limits.
+  --timeout:float | Timeout in seconds (default: 600).
+turbo pool take +json | Lease a warm booted device immediately.
+  --pool=pool | Pool name (default: pool).
+  --ttl:int=1800 | Lease TTL in seconds.
+  --reset={none|apps|restart|erase}=apps | Reset strategy on lease release (default: apps).
+  --wait:int=0 | Seconds to wait for a free device.
+  --paired-watch! | Also return paired Watch.
+  --priority={background|normal|high}=normal | Queue priority (default: normal).
+  --holder | Label identifying lease holder.
+turbo pool release +json | Release a leased device back to the pool.
+  device | Device name.
+  --pool=pool | Pool name (default: pool).
+  --reset={none|apps|restart|erase} | Override reset mode on release.
+turbo pool renew +json | Extend an active pool device lease.
+  device | Device name.
+  --pool=pool | Pool name (default: pool).
+  --ttl:int=1800 | New TTL in seconds.
+turbo pool down +json | Stop (and optionally delete) all pool devices.
+  --pool=pool | Pool name (default: pool).
+  --delete! | Delete devices and template.
+  --force! | Force stop active leases.
+turbo pool ksm +json | Inspect or configure KSM page sharing.
+  mode?={on|off|idle|boot} | Optional KSM mode (omit to inspect status).
+turbo freeze +json | Freeze a running native device at 0%% CPU for instant <300ms wake.
+  device | Running native device name.
+turbo thaw +json | Wake a frozen native device in <300ms.
+  device | Frozen native device name.
+turbo frozen +json | List currently frozen native devices.
+turbo saved >turbo_saved_cmd | Instant reflink saved device states.
+turbo saved list +json | List saved device states.
+  --sizes! | Include disk sizes.
+turbo saved save +json | Save an off device's state under a name.
+  device | Stopped device name.
+  state_name | Saved state name.
+  --replace! | Overwrite existing saved state.
+turbo saved restore +json | Create a device from a saved state.
+  state_name | Saved state name.
+  new_device | Target device name.
+  --replace! | Replace existing stopped device.
+turbo saved delete +json | Delete a saved device state.
+  state_name | Saved state name.
+turbo limits >turbo_limits_cmd | Inspect or tune host & per-device cgroup limits.
+turbo limits status +json | Show host resource limits & swap status.
+turbo limits set +json | Update host-wide limits (KEY=VALUE ...).
+  pairs+ | One or more X86SIM_*=VALUE pairs.
+turbo limits device +json | Set per-device cgroup resource caps.
+  device | Device name.
+  --mem-max | Memory cap (e.g. 6G).
+  --cpu-quota | CPU quota (e.g. 400%%).
+  --cpu-weight:int | CPU weight (1..10000).
+  --io-max | IO bandwidth cap (e.g. 40M).
+  --io-iops:int | IO IOPS cap.
+turbo snapshot +json | Ultra-fast 10-35ms accessibility tree snapshot (zero PNG encoding).
+  device | Booted device name.
+  --diff! | Only changes since previous snapshot.
+  --all! | Include off-screen/hidden elements.
+  --compact! | Compact one-line JSON format.
+  --ocr! | Include OCR text from Metal/canvas views.
+  --text! | Return human text instead of JSON.
+turbo tap +json | Tap an accessibility element (@ref/label) or X Y.
+  device | Booted device name.
+  target | Target (@e3, id:..., label, or integer X).
+  y?:int | Optional integer Y coordinate.
+turbo type +json | Type text into focused or targeted input field.
+  device | Booted device name.
+  text | Text to type.
+  --into | Tap and focus target field first.
+  --clear! | Clear existing field content first.
+  --submit! | Press Return after typing.
+  --keys! | Send as hardware key presses.
+turbo wait-for +json | Wait for an accessibility target to appear/vanish.
+  device | Booted device name.
+  target | Target element selector.
+  --gone! | Wait until element disappears.
+  --value | Expected element value.
+  --timeout:float | Wait timeout in seconds (default: 15).
+turbo expect +json | Assert an accessibility element state on screen.
+  device | Booted device name.
+  target | Target element selector.
+  --gone! | Assert element is absent.
+  --contains | Assert text contains substring.
+  --value | Assert exact element value.
+  --timeout:float | Assertion timeout in seconds (default: 10).
+turbo ax-audit +json | Run WCAG/44pt/VoiceOver accessibility audit.
+  device | Booted device name.
+  --dynamic-type! | Audit Dynamic Type scaling.
+  --all! | Run all audit rules.
+turbo ps +json | List processes inside a native simulator device.
+  device | Booted device name.
+  --filter | Filter by name, bundle ID, or PID.
+  --sort={pid|name|cpu|rss|pss} | Sort processes by column.
+turbo logs +json | Read simulator or app os_log & crash reports.
+  device | Device name.
+  target? | Optional bundle ID or job label.
+  --lines:int | Tail N lines.
+turbo fidelity +json | Show or switch rendering fidelity (high|fast).
+  device | Device name.
+  mode?={high|fast} | high: native scale; fast: lower scale, reduced effects.
+turbo compare +json | Pixel-diff live screen against a baseline PNG.
+  device | Booted device name.
+  --baseline* | Baseline PNG path.
+  --tolerance:int | Per-channel tolerance (0..255).
+  --threshold | Max changed pixels or percent (e.g. 0.1%%).
+  --diff | Output diff PNG path.
+  --record-missing! | Save baseline if missing.
+turbo record >turbo_record_cmd | Record hardware-accelerated MP4 video.
+turbo record start +json | Start background MP4 screen recording.
+  device | Booted device name.
+  --out* | Output MP4 file path.
+  --max:int=300 | Max duration seconds (1..300).
+turbo record stop +json | Stop recording and finalize MP4.
+  device | Booted device name.
+turbo record status +json | Show active recording status.
+  device | Booted device name.
+turbo serve >turbo_serve_cmd | Live H.264/JPEG browser streaming server.
+turbo serve start +json | Start browser viewport streaming server.
+  --listen | Bind address (e.g. 127.0.0.1:8080).
+  --tailscale! | Expose via Tailscale HTTPS.
+  --funnel! | Expose via Tailscale Funnel.
+  --cloudflared! | Expose via Cloudflare Tunnel.
+  --ttl | Link TTL (e.g. 2h).
+turbo serve status +json | Show running server URLs.
+turbo serve stop +json | Stop running streaming server.
+turbo serve link +json | Generate an expiring device view/control link.
+  --device | Specific device name.
+  --control! | Allow interactive touch/key input
+    | (scoped to --device / SIMBOX_DEVICE / config.toml device when set).
+  --ttl | Link TTL (e.g. 1h).
+turbo translator >turbo_translator_cmd | Configure ARM64->x86-64 translator
+    | optimization presets & knobs.
+turbo translator show +json | Show active translator settings for a device.
+  device | Device name.
+turbo translator preset +json | Apply a validated translator performance preset.
+  device | Device name.
+  preset={balanced|performance|aggressive|debug} | Translator optimization preset.
+turbo translator set +json | Set explicit X86SIM_A64_*=VALUE translator knobs.
+  device | Device name.
+  --program | Restrict setting to one binary name.
+  pairs+ | One or more X86SIM_A64_*=VALUE pairs.
+turbo translator clear +json | Reset device translator overrides to default.
+  device | Device name.
+turbo aot-config +json | Show shared AOT translation configuration.
+turbo aot-features >turbo_af_cmd | Inspect or tune per-device iOS subsystems.
+turbo aot-features list +json | List device subsystem toggles and RAM savings.
+  device | Device name.
+turbo aot-features preset +json | Apply full/lean/minimal subsystem preset.
+  device | Device name.
+  preset={full|lean|minimal} | Which iOS subsystems to keep running.
+turbo aot-features set +json | Toggle an individual iOS subsystem on or off.
+  device | Device name.
+  feature | Subsystem name (e.g. widgets, wallpaper, xctest).
+  state={on|off} | Turn it on or off.
+turbo profile +json | Sample app CPU profile (Instruments-style).
+  device | Booted device name.
+  target | App bundle ID or PID.
+  --secs:int=10 | Sampling duration seconds (1..300).
+  --format={text|speedscope|gecko}=text | Output profile format (default: text).
+  --out | Output file path.
+turbo app-cache >turbo_ac_cmd | Mach-O LC_UUID fingerprinting & incremental app install cache.
+turbo app-cache inspect +json | Fingerprint all Mach-O slices in an .app bundle.
+  app_path | Path to unpacked .app bundle.
+turbo app-cache diff +json | Diff rebuilt .app against cached device install.
+  device | Device name.
+  app_path | Path to unpacked .app bundle.
+turbo app-cache install +json | Install app bundle with Mach-O cache tracking
+    | (--if-changed skips no-ops).
+  device | Booted device name.
+  app_path | Path to .app/.ipa/.xcarchive.
+  --if-changed! | Skip reinstall when all Mach-O slices are identical to the cached install.
+  --timeout:float | Install timeout seconds (default: 300).
+turbo app-cache clear +json | Clear cached app bundle fingerprints.
+  --device | Restrict clear to one device.
+turbo net >turbo_net_cmd | Proxy-free app network capture and API mocking.
+turbo net capture +json | Enable/disable URLSession capture for an app.
+  device | Device name.
+  bundle_id | App bundle identifier.
+  state={on|off} | Turn it on or off.
+  --relaunch! | Relaunch app with capture.
+turbo net log +json | Show captured HTTP/network requests.
+  device | Device name.
+  --app | Filter by bundle ID.
+  --filter | Filter substring.
+turbo net mock-add +json | Add a proxy-free HTTP mock response.
+  device | Device name.
+  url | Target URL to mock.
+  --status:int | HTTP status code (100..599; default 200 unless --fail is set).
+  --body | Mock response body string.
+  --latency:int | Artificial latency in ms.
+  --fail={timeout|offline|dns|reset|tls|refused} | Simulate network error instead of HTTP response.
+turbo net mock-list +json | List active network mocks.
+  device | Device name.
+turbo net mock-clear +json | Clear all network mocks.
+  device | Device name.
+turbo env +json | Apply deterministic test environment (appearance, locale, location, privacy).
+  device | Device name.
+  --appearance={light|dark} | System appearance.
+  --language | Language list (e.g. en-US,fr-CA).
+  --locale | Locale identifier (e.g. en_US).
+  --timezone | IANA timezone or 'host'.
+  --location | GPS coordinates LAT,LON (use --location=LAT,LON for negative latitudes).
+  --grant[] | Grant permission SERVICE=BUNDLEID (repeatable).
+  --keychain-reset! | Reset device keychain.
+  --restart! | Restart device after applying.
+"""
+
+
 def register_turbo_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    host_p = subparsers.add_parser(
-        "host",
-        help="Check and tune Linux performance settings.",
-    )
-    host_sub = host_p.add_subparsers(dest="host_cmd", required=True)
-    host_tune = host_sub.add_parser(
-        "tune",
-        parents=[json_parent],
-        help="Audit KVM/AVIC/APICv, KSM, zram, THP, io_uring, udmabuf, and GPU shader cache.",
-    )
-    host_tune.add_argument(
-        "--apply",
-        action="store_true",
-        help="Create persistent user-space GPU shader cache dirs & env.sh (no root required).",
-    )
-
-    # --- simbox turbo ---
-    turbo_p = subparsers.add_parser(
-        "turbo",
-        help="Freeze, pool, automate, record, and profile simulators.",
-    )
-    turbo_sub = turbo_p.add_subparsers(dest="turbo_cmd", required=True)
-
-    # pool
-    pool_p = turbo_sub.add_parser("pool", help="Manage warm booted simulator device pools & KSM.")
-    pool_sub = pool_p.add_subparsers(dest="turbo_pool_cmd", required=True)
-
-    pool_status = pool_sub.add_parser(
-        "status", parents=[json_parent], help="Show pool members, leases, RAM, and KSM."
-    )
-    pool_status.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-
-    pool_up = pool_sub.add_parser(
-        "up", parents=[json_parent], help="Clone and boot N warm simulator devices."
-    )
-    pool_up.add_argument("count", type=int, help="Number of devices in the warm pool (1..32).")
-    pool_up.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-    pool_up.add_argument("--model", default=None, help="Device model (e.g. 'iPhone 18 Pro').")
-    pool_up.add_argument(
-        "--preset",
-        choices=("full", "lean", "minimal"),
-        default=None,
-        help="Feature preset (default: full).",
-    )
-    pool_up.add_argument(
-        "--from-saved", default=None, help="Create pool template from saved state."
-    )
-    pool_up.add_argument(
-        "--watch", action="store_true", help="Pair an Apple Watch with each phone."
-    )
-    pool_up.add_argument("--watch-model", default=None, help="Specific paired Apple Watch model.")
-    pool_up.add_argument("--reserve-mb", type=int, default=None, help="Host RAM reserve in MiB.")
-    pool_up.add_argument("--force", action="store_true", help="Override safety limits.")
-    pool_up.add_argument(
-        "--timeout", type=float, default=None, help="Timeout in seconds (default: 600)."
-    )
-
-    pool_take = pool_sub.add_parser(
-        "take", parents=[json_parent], help="Lease a warm booted device immediately."
-    )
-    pool_take.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-    pool_take.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds.")
-    pool_take.add_argument(
-        "--reset",
-        choices=("none", "apps", "restart", "erase"),
-        default="apps",
-        help="Reset strategy on lease release (default: apps).",
-    )
-    pool_take.add_argument("--wait", type=int, default=0, help="Seconds to wait for a free device.")
-    pool_take.add_argument("--paired-watch", action="store_true", help="Also return paired Watch.")
-    pool_take.add_argument(
-        "--priority",
-        choices=("background", "normal", "high"),
-        default="normal",
-        help="Queue priority (default: normal).",
-    )
-    pool_take.add_argument("--holder", default=None, help="Label identifying lease holder.")
-
-    pool_rel = pool_sub.add_parser(
-        "release", parents=[json_parent], help="Release a leased device back to the pool."
-    )
-    pool_rel.add_argument("device", help="Device name.")
-    pool_rel.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-    pool_rel.add_argument(
-        "--reset",
-        choices=("none", "apps", "restart", "erase"),
-        default=None,
-        help="Override reset mode on release.",
-    )
-
-    pool_renew = pool_sub.add_parser(
-        "renew", parents=[json_parent], help="Extend an active pool device lease."
-    )
-    pool_renew.add_argument("device", help="Device name.")
-    pool_renew.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-    pool_renew.add_argument("--ttl", type=int, default=1800, help="New TTL in seconds.")
-
-    pool_down = pool_sub.add_parser(
-        "down", parents=[json_parent], help="Stop (and optionally delete) all pool devices."
-    )
-    pool_down.add_argument("--pool", default="pool", help="Pool name (default: pool).")
-    pool_down.add_argument("--delete", action="store_true", help="Delete devices and template.")
-    pool_down.add_argument("--force", action="store_true", help="Force stop active leases.")
-
-    pool_ksm = pool_sub.add_parser(
-        "ksm", parents=[json_parent], help="Inspect or configure KSM page sharing."
-    )
-    pool_ksm.add_argument(
-        "mode",
-        nargs="?",
-        choices=("on", "off", "idle", "boot"),
-        default=None,
-        help="Optional KSM mode (omit to inspect status).",
-    )
-
-    # freeze / thaw / frozen
-    freeze_p = turbo_sub.add_parser(
-        "freeze",
-        parents=[json_parent],
-        help="Freeze a running native device at 0%% CPU for instant <300ms wake.",
-    )
-    freeze_p.add_argument("device", help="Running native device name.")
-
-    thaw_p = turbo_sub.add_parser(
-        "thaw", parents=[json_parent], help="Wake a frozen native device in <300ms."
-    )
-    thaw_p.add_argument("device", help="Frozen native device name.")
-
-    turbo_sub.add_parser(
-        "frozen", parents=[json_parent], help="List currently frozen native devices."
-    )
-
-    # saved
-    saved_p = turbo_sub.add_parser("saved", help="Instant reflink saved device states.")
-    saved_sub = saved_p.add_subparsers(dest="turbo_saved_cmd", required=True)
-    saved_ls = saved_sub.add_parser("list", parents=[json_parent], help="List saved device states.")
-    saved_ls.add_argument("--sizes", action="store_true", help="Include disk sizes.")
-    saved_sv = saved_sub.add_parser(
-        "save", parents=[json_parent], help="Save an off device's state under a name."
-    )
-    saved_sv.add_argument("device", help="Stopped device name.")
-    saved_sv.add_argument("state_name", help="Saved state name.")
-    saved_sv.add_argument("--replace", action="store_true", help="Overwrite existing saved state.")
-    saved_rs = saved_sub.add_parser(
-        "restore", parents=[json_parent], help="Create a device from a saved state."
-    )
-    saved_rs.add_argument("state_name", help="Saved state name.")
-    saved_rs.add_argument("new_device", help="Target device name.")
-    saved_rs.add_argument("--replace", action="store_true", help="Replace existing stopped device.")
-    saved_rm = saved_sub.add_parser(
-        "delete", parents=[json_parent], help="Delete a saved device state."
-    )
-    saved_rm.add_argument("state_name", help="Saved state name.")
-
-    # limits
-    limits_p = turbo_sub.add_parser(
-        "limits", help="Inspect or tune host & per-device cgroup limits."
-    )
-    limits_sub = limits_p.add_subparsers(dest="turbo_limits_cmd", required=True)
-    limits_sub.add_parser(
-        "status", parents=[json_parent], help="Show host resource limits & swap status."
-    )
-    limits_set = limits_sub.add_parser(
-        "set", parents=[json_parent], help="Update host-wide limits (KEY=VALUE ...)."
-    )
-    limits_set.add_argument("pairs", nargs="+", help="One or more X86SIM_*=VALUE pairs.")
-    limits_dev = limits_sub.add_parser(
-        "device", parents=[json_parent], help="Set per-device cgroup resource caps."
-    )
-    limits_dev.add_argument("device", help="Device name.")
-    limits_dev.add_argument("--mem-max", default=None, help="Memory cap (e.g. 6G).")
-    limits_dev.add_argument("--cpu-quota", default=None, help="CPU quota (e.g. 400%%).")
-    limits_dev.add_argument("--cpu-weight", type=int, default=None, help="CPU weight (1..10000).")
-    limits_dev.add_argument("--io-max", default=None, help="IO bandwidth cap (e.g. 40M).")
-    limits_dev.add_argument("--io-iops", type=int, default=None, help="IO IOPS cap.")
-
-    # fast UI automation & streaming
-    snap_p = turbo_sub.add_parser(
-        "snapshot",
-        parents=[json_parent],
-        help="Ultra-fast 10-35ms accessibility tree snapshot (zero PNG encoding).",
-    )
-    snap_p.add_argument("device", help="Booted device name.")
-    snap_p.add_argument("--diff", action="store_true", help="Only changes since previous snapshot.")
-    snap_p.add_argument("--all", action="store_true", help="Include off-screen/hidden elements.")
-    snap_p.add_argument("--compact", action="store_true", help="Compact one-line JSON format.")
-    snap_p.add_argument(
-        "--ocr", action="store_true", help="Include OCR text from Metal/canvas views."
-    )
-    snap_p.add_argument("--text", action="store_true", help="Return human text instead of JSON.")
-
-    tap_p = turbo_sub.add_parser(
-        "tap", parents=[json_parent], help="Tap an accessibility element (@ref/label) or X Y."
-    )
-    tap_p.add_argument("device", help="Booted device name.")
-    tap_p.add_argument("target", help="Target (@e3, id:..., label, or integer X).")
-    tap_p.add_argument(
-        "y", nargs="?", type=int, default=None, help="Optional integer Y coordinate."
-    )
-
-    type_p = turbo_sub.add_parser(
-        "type", parents=[json_parent], help="Type text into focused or targeted input field."
-    )
-    type_p.add_argument("device", help="Booted device name.")
-    type_p.add_argument("text", help="Text to type.")
-    type_p.add_argument("--into", default=None, help="Tap and focus target field first.")
-    type_p.add_argument("--clear", action="store_true", help="Clear existing field content first.")
-    type_p.add_argument("--submit", action="store_true", help="Press Return after typing.")
-    type_p.add_argument("--keys", action="store_true", help="Send as hardware key presses.")
-
-    wf_p = turbo_sub.add_parser(
-        "wait-for", parents=[json_parent], help="Wait for an accessibility target to appear/vanish."
-    )
-    wf_p.add_argument("device", help="Booted device name.")
-    wf_p.add_argument("target", help="Target element selector.")
-    wf_p.add_argument("--gone", action="store_true", help="Wait until element disappears.")
-    wf_p.add_argument("--value", default=None, help="Expected element value.")
-    wf_p.add_argument(
-        "--timeout", type=float, default=None, help="Wait timeout in seconds (default: 15)."
-    )
-
-    exp_p = turbo_sub.add_parser(
-        "expect", parents=[json_parent], help="Assert an accessibility element state on screen."
-    )
-    exp_p.add_argument("device", help="Booted device name.")
-    exp_p.add_argument("target", help="Target element selector.")
-    exp_p.add_argument("--gone", action="store_true", help="Assert element is absent.")
-    exp_p.add_argument("--contains", default=None, help="Assert text contains substring.")
-    exp_p.add_argument("--value", default=None, help="Assert exact element value.")
-    exp_p.add_argument(
-        "--timeout", type=float, default=None, help="Assertion timeout in seconds (default: 10)."
-    )
-
-    ax_p = turbo_sub.add_parser(
-        "ax-audit", parents=[json_parent], help="Run WCAG/44pt/VoiceOver accessibility audit."
-    )
-    ax_p.add_argument("device", help="Booted device name.")
-    ax_p.add_argument("--dynamic-type", action="store_true", help="Audit Dynamic Type scaling.")
-    ax_p.add_argument("--all", action="store_true", help="Run all audit rules.")
-
-    ps_p = turbo_sub.add_parser(
-        "ps", parents=[json_parent], help="List processes inside a native simulator device."
-    )
-    ps_p.add_argument("device", help="Booted device name.")
-    ps_p.add_argument("--filter", default=None, help="Filter by name, bundle ID, or PID.")
-    ps_p.add_argument(
-        "--sort",
-        choices=("pid", "name", "cpu", "rss", "pss"),
-        default=None,
-        help="Sort processes by column.",
-    )
-
-    logs_p = turbo_sub.add_parser(
-        "logs", parents=[json_parent], help="Read simulator or app os_log & crash reports."
-    )
-    logs_p.add_argument("device", help="Device name.")
-    logs_p.add_argument("target", nargs="?", default=None, help="Optional bundle ID or job label.")
-    logs_p.add_argument("--lines", type=int, default=None, help="Tail N lines.")
-
-    fid_p = turbo_sub.add_parser(
-        "fidelity", parents=[json_parent], help="Show or switch rendering fidelity (high|fast)."
-    )
-    fid_p.add_argument("device", help="Device name.")
-    fid_p.add_argument(
-        "mode",
-        nargs="?",
-        choices=("high", "fast"),
-        default=None,
-        help="high: native scale; fast: lower scale, reduced effects.",
-    )
-
-    cmp_p = turbo_sub.add_parser(
-        "compare", parents=[json_parent], help="Pixel-diff live screen against a baseline PNG."
-    )
-    cmp_p.add_argument("device", help="Booted device name.")
-    cmp_p.add_argument("--baseline", required=True, help="Baseline PNG path.")
-    cmp_p.add_argument(
-        "--tolerance", type=int, default=None, help="Per-channel tolerance (0..255)."
-    )
-    cmp_p.add_argument(
-        "--threshold", default=None, help="Max changed pixels or percent (e.g. 0.1%%)."
-    )
-    cmp_p.add_argument("--diff", default=None, help="Output diff PNG path.")
-    cmp_p.add_argument("--record-missing", action="store_true", help="Save baseline if missing.")
-
-    rec_p = turbo_sub.add_parser("record", help="Record hardware-accelerated MP4 video.")
-    rec_sub = rec_p.add_subparsers(dest="turbo_record_cmd", required=True)
-    rec_st = rec_sub.add_parser(
-        "start", parents=[json_parent], help="Start background MP4 screen recording."
-    )
-    rec_st.add_argument("device", help="Booted device name.")
-    rec_st.add_argument("--out", required=True, help="Output MP4 file path.")
-    rec_st.add_argument("--max", type=int, default=300, help="Max duration seconds (1..300).")
-    rec_sp = rec_sub.add_parser(
-        "stop", parents=[json_parent], help="Stop recording and finalize MP4."
-    )
-    rec_sp.add_argument("device", help="Booted device name.")
-    rec_ss = rec_sub.add_parser(
-        "status", parents=[json_parent], help="Show active recording status."
-    )
-    rec_ss.add_argument("device", help="Booted device name.")
-
-    srv_p = turbo_sub.add_parser("serve", help="Live H.264/JPEG browser streaming server.")
-    srv_sub = srv_p.add_subparsers(dest="turbo_serve_cmd", required=True)
-    srv_st = srv_sub.add_parser(
-        "start", parents=[json_parent], help="Start browser viewport streaming server."
-    )
-    srv_st.add_argument("--listen", default=None, help="Bind address (e.g. 127.0.0.1:8080).")
-    srv_st.add_argument("--tailscale", action="store_true", help="Expose via Tailscale HTTPS.")
-    srv_st.add_argument("--funnel", action="store_true", help="Expose via Tailscale Funnel.")
-    srv_st.add_argument("--cloudflared", action="store_true", help="Expose via Cloudflare Tunnel.")
-    srv_st.add_argument("--ttl", default=None, help="Link TTL (e.g. 2h).")
-    srv_sub.add_parser("status", parents=[json_parent], help="Show running server URLs.")
-    srv_sub.add_parser("stop", parents=[json_parent], help="Stop running streaming server.")
-    srv_lk = srv_sub.add_parser(
-        "link", parents=[json_parent], help="Generate an expiring device view/control link."
-    )
-    srv_lk.add_argument("--device", default=None, help="Specific device name.")
-    srv_lk.add_argument(
-        "--control",
-        action="store_true",
-        help=(
-            "Allow interactive touch/key input "
-            "(scoped to --device / SIMBOX_DEVICE / config.toml device when set)."
-        ),
-    )
-    srv_lk.add_argument("--ttl", default=None, help="Link TTL (e.g. 1h).")
-
-    # translator & AOT features & CPU profiling
-    tr_p = turbo_sub.add_parser(
-        "translator", help="Configure ARM64->x86-64 translator optimization presets & knobs."
-    )
-    tr_sub = tr_p.add_subparsers(dest="turbo_translator_cmd", required=True)
-    tr_show = tr_sub.add_parser(
-        "show", parents=[json_parent], help="Show active translator settings for a device."
-    )
-    tr_show.add_argument("device", help="Device name.")
-    tr_pre = tr_sub.add_parser(
-        "preset", parents=[json_parent], help="Apply a validated translator performance preset."
-    )
-    tr_pre.add_argument("device", help="Device name.")
-    tr_pre.add_argument(
-        "preset",
-        choices=("balanced", "performance", "aggressive", "debug"),
-        help="Translator optimization preset.",
-    )
-    tr_set = tr_sub.add_parser(
-        "set", parents=[json_parent], help="Set explicit X86SIM_A64_*=VALUE translator knobs."
-    )
-    tr_set.add_argument("device", help="Device name.")
-    tr_set.add_argument("--program", default=None, help="Restrict setting to one binary name.")
-    tr_set.add_argument("pairs", nargs="+", help="One or more X86SIM_A64_*=VALUE pairs.")
-    tr_clr = tr_sub.add_parser(
-        "clear", parents=[json_parent], help="Reset device translator overrides to default."
-    )
-    tr_clr.add_argument("device", help="Device name.")
-
-    turbo_sub.add_parser(
-        "aot-config", parents=[json_parent], help="Show shared AOT translation configuration."
-    )
-
-    af_p = turbo_sub.add_parser("aot-features", help="Inspect or tune per-device iOS subsystems.")
-    af_sub = af_p.add_subparsers(dest="turbo_af_cmd", required=True)
-    af_ls = af_sub.add_parser(
-        "list", parents=[json_parent], help="List device subsystem toggles and RAM savings."
-    )
-    af_ls.add_argument("device", help="Device name.")
-    af_pre = af_sub.add_parser(
-        "preset", parents=[json_parent], help="Apply full/lean/minimal subsystem preset."
-    )
-    af_pre.add_argument("device", help="Device name.")
-    af_pre.add_argument(
-        "preset", choices=("full", "lean", "minimal"), help="Which iOS subsystems to keep running."
-    )
-    af_set = af_sub.add_parser(
-        "set", parents=[json_parent], help="Toggle an individual iOS subsystem on or off."
-    )
-    af_set.add_argument("device", help="Device name.")
-    af_set.add_argument("feature", help="Subsystem name (e.g. widgets, wallpaper, xctest).")
-    af_set.add_argument("state", choices=("on", "off"), help="Turn it on or off.")
-
-    prof_p = turbo_sub.add_parser(
-        "profile", parents=[json_parent], help="Sample app CPU profile (Instruments-style)."
-    )
-    prof_p.add_argument("device", help="Booted device name.")
-    prof_p.add_argument("target", help="App bundle ID or PID.")
-    prof_p.add_argument("--secs", type=int, default=10, help="Sampling duration seconds (1..300).")
-    prof_p.add_argument(
-        "--format",
-        choices=("text", "speedscope", "gecko"),
-        default="text",
-        help="Output profile format (default: text).",
-    )
-    prof_p.add_argument("--out", default=None, help="Output file path.")
-
-    # Mach-O incremental app-cache
-    ac_p = turbo_sub.add_parser(
-        "app-cache", help="Mach-O LC_UUID fingerprinting & incremental app install cache."
-    )
-    ac_sub = ac_p.add_subparsers(dest="turbo_ac_cmd", required=True)
-    ac_ins = ac_sub.add_parser(
-        "inspect", parents=[json_parent], help="Fingerprint all Mach-O slices in an .app bundle."
-    )
-    ac_ins.add_argument("app_path", help="Path to unpacked .app bundle.")
-    ac_diff = ac_sub.add_parser(
-        "diff", parents=[json_parent], help="Diff rebuilt .app against cached device install."
-    )
-    ac_diff.add_argument("device", help="Device name.")
-    ac_diff.add_argument("app_path", help="Path to unpacked .app bundle.")
-    ac_inst = ac_sub.add_parser(
-        "install",
-        parents=[json_parent],
-        help="Install app bundle with Mach-O cache tracking (--if-changed skips no-ops).",
-    )
-    ac_inst.add_argument("device", help="Booted device name.")
-    ac_inst.add_argument("app_path", help="Path to .app/.ipa/.xcarchive.")
-    ac_inst.add_argument(
-        "--if-changed",
-        action="store_true",
-        help="Skip reinstall when all Mach-O slices are identical to the cached install.",
-    )
-    ac_inst.add_argument(
-        "--timeout", type=float, default=None, help="Install timeout seconds (default: 300)."
-    )
-    ac_clr = ac_sub.add_parser(
-        "clear", parents=[json_parent], help="Clear cached app bundle fingerprints."
-    )
-    ac_clr.add_argument("--device", default=None, help="Restrict clear to one device.")
-
-    # net & env
-    net_p = turbo_sub.add_parser("net", help="Proxy-free app network capture and API mocking.")
-    net_sub = net_p.add_subparsers(dest="turbo_net_cmd", required=True)
-    net_cap = net_sub.add_parser(
-        "capture", parents=[json_parent], help="Enable/disable URLSession capture for an app."
-    )
-    net_cap.add_argument("device", help="Device name.")
-    net_cap.add_argument("bundle_id", help="App bundle identifier.")
-    net_cap.add_argument("state", choices=("on", "off"), help="Turn it on or off.")
-    net_cap.add_argument("--relaunch", action="store_true", help="Relaunch app with capture.")
-    net_log = net_sub.add_parser(
-        "log", parents=[json_parent], help="Show captured HTTP/network requests."
-    )
-    net_log.add_argument("device", help="Device name.")
-    net_log.add_argument("--app", default=None, help="Filter by bundle ID.")
-    net_log.add_argument("--filter", default=None, help="Filter substring.")
-    net_ma = net_sub.add_parser(
-        "mock-add", parents=[json_parent], help="Add a proxy-free HTTP mock response."
-    )
-    net_ma.add_argument("device", help="Device name.")
-    net_ma.add_argument("url", help="Target URL to mock.")
-    net_ma.add_argument(
-        "--status",
-        type=int,
-        default=None,
-        help="HTTP status code (100..599; default 200 unless --fail is set).",
-    )
-    net_ma.add_argument("--body", default=None, help="Mock response body string.")
-    net_ma.add_argument("--latency", type=int, default=None, help="Artificial latency in ms.")
-    net_ma.add_argument(
-        "--fail",
-        choices=("timeout", "offline", "dns", "reset", "tls", "refused"),
-        default=None,
-        help="Simulate network error instead of HTTP response.",
-    )
-    net_ml = net_sub.add_parser(
-        "mock-list", parents=[json_parent], help="List active network mocks."
-    )
-    net_ml.add_argument("device", help="Device name.")
-    net_mc = net_sub.add_parser(
-        "mock-clear", parents=[json_parent], help="Clear all network mocks."
-    )
-    net_mc.add_argument("device", help="Device name.")
-
-    env_p = turbo_sub.add_parser(
-        "env",
-        parents=[json_parent],
-        help="Apply deterministic test environment (appearance, locale, location, privacy).",
-    )
-    env_p.add_argument("device", help="Device name.")
-    env_p.add_argument(
-        "--appearance", choices=("light", "dark"), default=None, help="System appearance."
-    )
-    env_p.add_argument("--language", default=None, help="Language list (e.g. en-US,fr-CA).")
-    env_p.add_argument("--locale", default=None, help="Locale identifier (e.g. en_US).")
-    env_p.add_argument("--timezone", default=None, help="IANA timezone or 'host'.")
-    env_p.add_argument(
-        "--location",
-        default=None,
-        help="GPS coordinates LAT,LON (use --location=LAT,LON for negative latitudes).",
-    )
-    env_p.add_argument(
-        "--grant",
-        action="append",
-        default=[],
-        help="Grant permission SERVICE=BUNDLEID (repeatable).",
-    )
-    env_p.add_argument("--keychain-reset", action="store_true", help="Reset device keychain.")
-    env_p.add_argument("--restart", action="store_true", help="Restart device after applying.")
-
-    # --- simbox dev (Complete Mac-free Linux Apple dev toolchain) ---
+    register_table(subparsers, _TURBO_TABLE, parents={"json": json_parent})
 
 
 def handle_host_command(
