@@ -7,8 +7,8 @@ The goal: test an app on a simulator or emulator and know how far to trust the r
 ## Now
 
 - **Real movement on Android.** Record a tilt and a walk on a real phone, play them into an emulator with `simbox play`, and show the comparison.
-- **Real movement on iPhone.** Play a real iPhone recording into an iPhone simulator. With x86Sim 0.18, apps read turning speed about 57 times too small. Find out which readings are affected and what can be done.
-- **The comparison app on a real iPhone.** The app in [examples/parity-probe](examples/parity-probe) builds for iPhone but has not run on one yet.
+- **Real movement on iPhone.** A tilt and a walk have been recorded on a real iPhone. Play them into an iPhone simulator and show the comparison. With x86Sim 0.18, apps that read the raw gyroscope get a turning speed about 57 times too small. Find out which readings are affected and what can be done.
+- **The comparison app on a real iPhone.** The app in [examples/parity-probe](examples/parity-probe) has run on one real iPhone and recorded it lying still, a tilt, a walk, and leaving the app and coming back. Still to do: the side-by-side comparison of that phone and a simulator.
 
 ## Next
 
