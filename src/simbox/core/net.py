@@ -19,6 +19,8 @@ from simbox.core.fs import read_bounded_regular_bytes
 from simbox.errors import EngineInstallError
 
 if TYPE_CHECKING:
+    import http.client
+    import socket
     import urllib.request
 
 USER_AGENT = f"simbox/{__version__}"
@@ -34,6 +36,7 @@ MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_CHECKSUMS_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_REDIRECTS = 5
+CONNECT_TIMEOUT_PER_ADDRESS = 5.0
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _ASCII_UINT_RE = re.compile(r"[0-9]+")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+)$")
@@ -120,12 +123,39 @@ def get_redirect_handler_class() -> type[Any]:
     return _AllowlistedRedirectHandler
 
 
+def _connect(address: tuple[str, int], timeout: float, source: Any = None) -> socket.socket:
+    """Connect to the first address that answers, so one dead server cannot use up the timeout."""
+    import socket
+
+    sock = socket.create_connection(address, min(timeout, CONNECT_TIMEOUT_PER_ADDRESS), source)
+    sock.settimeout(timeout)
+    return sock
+
+
+def _https_handler() -> urllib.request.HTTPSHandler:
+    import http.client
+    import urllib.request
+
+    class Connection(http.client.HTTPSConnection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._create_connection = _connect
+
+    class Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+            return self.do_open(Connection, req)
+
+    return Handler()
+
+
 def build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDirector:
     """Build a urllib OpenerDirector protected by strict HTTPS redirect validation."""
     import urllib.request
 
     handler_cls = get_redirect_handler_class()
-    return urllib.request.build_opener(handler_cls(allowed_hosts, max_redirects=MAX_REDIRECTS))
+    return urllib.request.build_opener(
+        handler_cls(allowed_hosts, max_redirects=MAX_REDIRECTS), _https_handler()
+    )
 
 
 def _get_header_values(headers: Any, name: str) -> list[Any]:
