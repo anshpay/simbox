@@ -4239,6 +4239,11 @@ class MaestroStep:
     args: Any
     raw_line: int
 
+    def _result(
+        self, detail: str, *, ok: bool = False, skipped: bool = False, **data: Any
+    ) -> MaestroRunStepResult:
+        return MaestroRunStepResult(self.index, self.command, ok, skipped, detail, data)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
@@ -5203,116 +5208,50 @@ def _resolve_external_maestro_device_id(
     return clean_id
 
 
-def _normalize_a11y_tree_payload(tree_res: DriverActionResult) -> Any:
-    raw_tree = tree_res.data.get("elements")
-    if raw_tree is None:
-        raw_tree = tree_res.data.get("tree", [])
-    return sanitize_json_data(raw_tree)
+def _a11y_elements(result: DriverActionResult) -> Any:
+    elements = result.data.get("elements")
+    return result.data.get("tree", []) if elements is None else elements
+
+
+def _a11y_unsupported(result: DriverActionResult) -> bool:
+    return result.data.get("supported") is False or result.data.get("unsupported") is True
 
 
 def _run_native_assertion_step(
     step: MaestroStep,
     driver: SimboxDriver,
-    selected: NodeCapabilityManifest,
-    clean_dev: str,
-    clean_timeout: float,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
 ) -> MaestroRunStepResult:
-    selector, selector_err = _validate_native_assertion_selector(step.command, step.args)
-    if selector_err is not None or selector is None:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=selector_err or f"Invalid selector for {step.command!r}.",
-        )
-    field, needle = selector
+    selector, error = _validate_native_assertion_selector(step.command, step.args)
+    if error is not None or selector is None:
+        return step._result(error or f"Invalid selector for {step.command!r}.")
     if not isinstance(driver, SweepCapableDriver):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=(
-                f"Backend {selected.backend.value!r} does not support accessibility "
-                f"assertions for {step.command!r}; install Maestro CLI for full support"
-            ),
+        return step._result(
+            f"Backend {backend.value!r} does not support accessibility "
+            f"assertions for {step.command!r}; install Maestro CLI for full support"
         )
-    tree_res = driver.capture_accessibility_tree(clean_dev, timeout=clean_timeout)
-    if (
-        not tree_res.ok
-        or tree_res.data.get("supported") is False
-        or tree_res.data.get("unsupported") is True
-        or tree_res.data.get("parse_failed") is True
-    ):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=sanitize_detail(tree_res.detail or "Failed to read UI tree"),
-        )
-    raw_tree = tree_res.data.get("elements")
-    if raw_tree is None:
-        raw_tree = tree_res.data.get("tree", [])
-    matched, truncated = _tree_matches_selector(raw_tree, field, needle)
-    sel_desc = f"{needle!r}" if field == "any" else f"{field}={needle!r}"
-    if step.command == "assertNotVisible":
-        if matched:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=f"{step.command}({sel_desc}) failed: element was visible.",
-            )
-        if truncated:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=(
-                    f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
-                    f"budget ({_MAX_A11Y_TREE_NODES} nodes); assertNotVisible is inconclusive."
-                ),
-                data={"truncated": True},
-            )
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=True,
-            skipped=False,
-            detail=f"{step.command}({sel_desc}) passed.",
-        )
+    tree = driver.capture_accessibility_tree(device, timeout=timeout)
+    if not tree.ok or _a11y_unsupported(tree) or tree.data.get("parse_failed") is True:
+        return step._result(sanitize_detail(tree.detail or "Failed to read UI tree"))
 
-    if matched:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=True,
-            skipped=False,
-            detail=f"{step.command}({sel_desc}) passed.",
-        )
+    field, needle = selector
+    matched, truncated = _tree_matches_selector(_a11y_elements(tree), field, needle)
+    description = repr(needle) if field == "any" else f"{field}={needle!r}"
+    assertion = f"{step.command}({description})"
+    negative = step.command == "assertNotVisible"
     if truncated:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=(
-                f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
-                f"budget ({_MAX_A11Y_TREE_NODES} nodes) before a match was found."
-            ),
-            data={"truncated": True},
+        reason = "; assertNotVisible is inconclusive." if negative else " before a match was found."
+        return step._result(
+            f"{assertion} failed: accessibility tree exceeded traversal "
+            f"budget ({_MAX_A11Y_TREE_NODES} nodes){reason}",
+            truncated=True,
         )
-    return MaestroRunStepResult(
-        index=step.index,
-        command=step.command,
-        ok=False,
-        skipped=False,
-        detail=f"{step.command}({sel_desc}) failed: element not visible.",
-    )
+    if matched != negative:
+        return step._result(f"{assertion} passed.", ok=True)
+    reason = "element was visible." if negative else "element not visible."
+    return step._result(f"{assertion} failed: {reason}")
 
 
 def _parse_wait_animation_seconds(
@@ -5348,111 +5287,126 @@ def _parse_wait_animation_seconds(
 def _run_native_wait_for_animation(
     step: MaestroStep,
     driver: SimboxDriver,
-    selected: NodeCapabilityManifest,
-    clean_dev: str,
-    clean_timeout: float,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
 ) -> MaestroRunStepResult:
-    wait_seconds, err = _parse_wait_animation_seconds(step.args, clean_timeout)
-    if err is not None or wait_seconds is None:
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
-            skipped=False,
-            detail=err or "Invalid waitForAnimationToEnd arguments.",
-        )
+    wait_seconds, error = _parse_wait_animation_seconds(step.args, timeout)
+    if error is not None or wait_seconds is None:
+        return step._result(error or "Invalid waitForAnimationToEnd arguments.")
     if not isinstance(driver, SweepCapableDriver):
-        return MaestroRunStepResult(
-            index=step.index,
-            command=step.command,
-            ok=False,
+        return step._result(
+            f"Backend {backend.value!r} does not support accessibility-tree "
+            "stability polling for 'waitForAnimationToEnd'; install Maestro CLI for full support.",
             skipped=True,
-            detail=(
-                f"Backend {selected.backend.value!r} does not support accessibility-tree "
-                "stability polling for 'waitForAnimationToEnd'; "
-                "install Maestro CLI for full support."
-            ),
         )
-    poll_interval = 0.05
+    interval = 0.05
     deadline = time.monotonic() + wait_seconds
-    prev_tree: Any = None
-    has_prev = False
+    previous: Any = None
     polls = 0
     while True:
         remaining = deadline - time.monotonic()
-        if polls > 0 and remaining <= 0:
+        if polls and remaining <= 0:
             break
-        per_call_timeout = max(0.05, min(clean_timeout, remaining if remaining > 0 else 0.05))
-        tree_res = driver.capture_accessibility_tree(clean_dev, timeout=per_call_timeout)
-        if tree_res.data.get("supported") is False or tree_res.data.get("unsupported") is True:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
+        tree = driver.capture_accessibility_tree(
+            device, timeout=max(interval, min(timeout, remaining))
+        )
+        if _a11y_unsupported(tree):
+            return step._result(
+                sanitize_detail(
+                    tree.detail
+                    or f"waitForAnimationToEnd requires accessibility-tree stability polling, "
+                    f"which is unsupported on {backend.value!r}; install Maestro CLI."
+                ),
                 skipped=True,
-                detail=sanitize_detail(
-                    tree_res.detail
-                    or (
-                        f"waitForAnimationToEnd requires accessibility-tree stability polling, "
-                        f"which is unsupported on {selected.backend.value!r}; install Maestro CLI."
+            )
+        if not tree.ok or tree.data.get("parse_failed") is True:
+            if tree.data.get("timed_out") is not True:
+                return step._result(
+                    sanitize_detail(
+                        tree.detail or "Failed to capture accessibility tree during animation wait."
                     )
-                ),
-            )
-        if not tree_res.ok or tree_res.data.get("parse_failed") is True:
-            if tree_res.data.get("timed_out") is True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(poll_interval, remaining))
-                continue
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=False,
-                skipped=False,
-                detail=sanitize_detail(
-                    tree_res.detail or "Failed to capture accessibility tree during animation wait."
-                ),
-            )
-        cur_tree = _normalize_a11y_tree_payload(tree_res)
-        polls += 1
-        now_mono = time.monotonic()
-        if has_prev and cur_tree == prev_tree and now_mono <= deadline:
-            return MaestroRunStepResult(
-                index=step.index,
-                command=step.command,
-                ok=True,
-                skipped=False,
-                detail=f"Accessibility tree stabilized after {polls} poll(s).",
-                data={
-                    "polls": polls,
-                    "stabilized": True,
-                    "timed_out": False,
-                    "status": "stabilized",
-                },
-            )
-        prev_tree = cur_tree
-        has_prev = True
-        remaining = deadline - now_mono
+                )
+            remaining = deadline - time.monotonic()
+        else:
+            current = sanitize_json_data(_a11y_elements(tree))
+            polls += 1
+            now = time.monotonic()
+            if polls > 1 and current == previous and now <= deadline:
+                return step._result(
+                    f"Accessibility tree stabilized after {polls} poll(s).",
+                    ok=True,
+                    polls=polls,
+                    stabilized=True,
+                    timed_out=False,
+                    status="stabilized",
+                )
+            previous = current
+            remaining = deadline - now
         if remaining <= 0:
             break
-        time.sleep(min(poll_interval, remaining))
-    return MaestroRunStepResult(
-        index=step.index,
-        command=step.command,
+        time.sleep(min(interval, remaining))
+    return step._result(
+        f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
+        "before accessibility tree stabilized; continuing flow.",
         ok=True,
-        skipped=False,
-        detail=(
-            f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
-            "before accessibility tree stabilized; continuing flow."
-        ),
-        data={
-            "polls": polls,
-            "timeout_seconds": round(wait_seconds, 3),
-            "stabilized": False,
-            "timed_out": True,
-            "status": "timed_out",
-        },
+        polls=polls,
+        timeout_seconds=round(wait_seconds, 3),
+        stabilized=False,
+        timed_out=True,
+        status="timed_out",
+    )
+
+
+def _run_native_step(
+    step: MaestroStep,
+    driver: SimboxDriver,
+    backend: BackendKind,
+    device: str,
+    timeout: float,
+    bundle_id: str | None,
+    screenshot_dir: Path,
+) -> MaestroRunStepResult:
+    command, args = step.command, step.args
+    if command in ("launchApp", "stopApp"):
+        override = args.get("appId") if isinstance(args, Mapping) else None
+        target = override if isinstance(override, str) else bundle_id
+        if not target:
+            return step._result(f"{command} requires appId in flow frontmatter or --bundle-id.")
+        if command == "launchApp":
+            result = driver.launch_app(device, validate_driver_bundle_id(target), timeout=timeout)
+            fallback = f"Launched {target}"
+        elif isinstance(driver, AppTerminateCapableDriver):
+            result = driver.terminate_app(
+                device, validate_driver_bundle_id(target), timeout=timeout
+            )
+            fallback = f"Terminated {target}"
+        else:
+            return step._result(
+                f"Backend {backend.value!r} does not support scoped app "
+                "termination (stopApp) without shutting down the simulator.",
+                skipped=True,
+            )
+        return step._result(sanitize_detail(result.detail or fallback), ok=result.ok)
+    if command == "takeScreenshot":
+        name = args if isinstance(args, str) and args else f"step-{step.index}"
+        stem = validate_fabric_slug(name.removesuffix(".png"), "screenshot_name")
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        path = screenshot_dir / f"{stem}.png"
+        result = driver.screenshot(device, path, timeout=timeout)
+        return step._result(
+            sanitize_detail(result.detail or f"Saved screenshot to {path}"),
+            ok=result.ok,
+            path=str(path),
+        )
+    if command in ("assertVisible", "assertNotVisible"):
+        return _run_native_assertion_step(step, driver, backend, device, timeout)
+    if command == "waitForAnimationToEnd":
+        return _run_native_wait_for_animation(step, driver, backend, device, timeout)
+    return step._result(
+        f"Native subset runner does not implement {command!r}; "
+        "install Maestro CLI to execute interactive gesture steps.",
+        skipped=True,
     )
 
 
@@ -5544,15 +5498,18 @@ def run_maestro_flow(
                     "other launch options. Use external Maestro for these options."
                 )
 
+    report = partial(
+        MaestroRunResult,
+        mode=mode,
+        flow=flow,
+        node_id=selected.node_id,
+        backend=selected.backend,
+        device=clean_dev,
+        dry_run=bool(dry_run),
+    )
     if dry_run:
-        return MaestroRunResult(
+        return report(
             ok=True,
-            mode=mode,
-            flow=flow,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            device=clean_dev,
-            dry_run=True,
             exit_code=None,
             steps_executed=0,
             step_results=(),
@@ -5569,28 +5526,20 @@ def run_maestro_flow(
                 hint=("Target a local node or pass --native to run portable steps via the driver."),
             )
         resolved_device_id = _resolve_external_maestro_device_id(selected, driver, clean_dev)
-        if not allow_run_script:
-            with _materialize_maestro_snapshot(paths, bundle) as snapshot_flow_path:
-                flow_arg = str(snapshot_flow_path)
-                if flow_arg.startswith("-"):
-                    flow_arg = os.path.abspath(flow_arg)
-                cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
-                proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-        else:
-            flow_arg = flow.path or str(flow_path)
+        source = (
+            contextlib.nullcontext(flow.path or str(flow_path))
+            if allow_run_script
+            else _materialize_maestro_snapshot(paths, bundle)
+        )
+        with source as verified_path:
+            flow_arg = str(verified_path)
             if flow_arg.startswith("-"):
                 flow_arg = os.path.abspath(flow_arg)
             cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         ok = proc.returncode == 0
-        return MaestroRunResult(
+        return report(
             ok=ok,
-            mode="external",
-            flow=flow,
-            node_id=selected.node_id,
-            backend=selected.backend,
-            device=clean_dev,
-            dry_run=False,
             exit_code=proc.returncode,
             steps_executed=len(flow.steps),
             step_results=(),
@@ -5603,150 +5552,24 @@ def run_maestro_flow(
             ),
         )
 
-    # Built-in portable native runner over SimboxDriver + SweepCapableDriver
     step_results: list[MaestroRunStepResult] = []
-    all_ok = True
     for step in flow.steps:
-        if step.command == "launchApp":
-            target_app = (
-                step.args.get("appId")
-                if isinstance(step.args, Mapping) and isinstance(step.args.get("appId"), str)
-                else effective_bundle
-            )
-            if not target_app:
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail="launchApp requires appId in flow frontmatter or --bundle-id.",
-                    )
-                )
-                all_ok = False
-                break
-            res = driver.launch_app(
-                clean_dev, validate_driver_bundle_id(target_app), timeout=clean_timeout
-            )
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Launched {target_app}"),
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command == "stopApp":
-            target_app = (
-                step.args.get("appId")
-                if isinstance(step.args, Mapping) and isinstance(step.args.get("appId"), str)
-                else effective_bundle
-            )
-            if not target_app:
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail="stopApp requires appId in flow frontmatter or --bundle-id.",
-                    )
-                )
-                all_ok = False
-                break
-            if not isinstance(driver, AppTerminateCapableDriver):
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=True,
-                        detail=(
-                            f"Backend {selected.backend.value!r} does not support scoped app "
-                            "termination (stopApp) without shutting down the simulator."
-                        ),
-                    )
-                )
-                all_ok = False
-                break
-            res = driver.terminate_app(
-                clean_dev, validate_driver_bundle_id(target_app), timeout=clean_timeout
-            )
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Terminated {target_app}"),
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command == "takeScreenshot":
-            raw_name = (
-                step.args if isinstance(step.args, str) and step.args else f"step-{step.index}"
-            )
-            safe_stem = validate_fabric_slug(raw_name.removesuffix(".png"), "screenshot_name")
-            clean_shot_dir.mkdir(parents=True, exist_ok=True)
-            out_png = clean_shot_dir / f"{safe_stem}.png"
-            res = driver.screenshot(clean_dev, out_png, timeout=clean_timeout)
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=res.ok,
-                    skipped=False,
-                    detail=sanitize_detail(res.detail or f"Saved screenshot to {out_png}"),
-                    data={"path": str(out_png)},
-                )
-            )
-            if not res.ok:
-                all_ok = False
-                break
-        elif step.command in ("assertVisible", "assertNotVisible"):
-            step_res = _run_native_assertion_step(step, driver, selected, clean_dev, clean_timeout)
-            step_results.append(step_res)
-            if not step_res.ok:
-                all_ok = False
-                break
-        elif step.command == "waitForAnimationToEnd":
-            step_res = _run_native_wait_for_animation(
-                step, driver, selected, clean_dev, clean_timeout
-            )
-            step_results.append(step_res)
-            if not step_res.ok:
-                all_ok = False
-                break
-        else:
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=False,
-                    skipped=True,
-                    detail=(
-                        f"Native subset runner does not implement {step.command!r}; "
-                        "install Maestro CLI to execute interactive gesture steps."
-                    ),
-                )
-            )
-            all_ok = False
+        result = _run_native_step(
+            step,
+            driver,
+            selected.backend,
+            clean_dev,
+            clean_timeout,
+            effective_bundle,
+            clean_shot_dir,
+        )
+        step_results.append(result)
+        if not result.ok:
             break
 
-    return MaestroRunResult(
+    all_ok = not step_results or bool(step_results[-1].ok)
+    return report(
         ok=all_ok,
-        mode="native",
-        flow=flow,
-        node_id=selected.node_id,
-        backend=selected.backend,
-        device=clean_dev,
-        dry_run=False,
         exit_code=0 if all_ok else 1,
         steps_executed=len(step_results),
         step_results=tuple(step_results),
