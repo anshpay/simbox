@@ -43,6 +43,8 @@ jobs:
               exit 0
             fi
           done <<< "$stopped"
+          latest=$(gh api "$REPO/actions/runs/$RUN" --jq '"\(.run_attempt) \(.status)"')
+          if [[ "$latest" != "$ATTEMPT completed" ]]; then echo "Already restarted."; exit 0; fi
           # Checked last: restarting an old commit could displace a newer one's run.
           branch=$(jq -rn --arg name "$HEAD_BRANCH" '$name | @uri')
           if ! tip=$(gh api "repos/$HEAD_REPO/git/ref/heads/$branch" --jq .object.sha) ||
@@ -50,6 +52,4 @@ jobs:
             echo "The branch moved on or was deleted."
             exit 0
           fi
-          latest=$(gh api "$REPO/actions/runs/$RUN" --jq '"\(.run_attempt) \(.status)"')
-          if [[ "$latest" != "$ATTEMPT completed" ]]; then echo "Already restarted."; exit 0; fi
           gh api --method POST "$REPO/actions/runs/$RUN/rerun-failed-jobs"

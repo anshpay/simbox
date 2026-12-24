@@ -4,7 +4,7 @@
 
 ## 1. Merge a small change
 
-Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. v2 CI leaves out the Mac Rust jobs when a PR stays inside the paths listed in the `scope` job of [its workflow](../../.github/workflows/v2-ci.yml). Other PRs run the Mac jobs on Intel only, because GitHub often has no Apple-chip Mac free. The push to `main` runs every Mac job, and [a retry workflow](../../.github/workflows/retry-missing-macs.yml) restarts jobs that never got a Mac. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
+Open a PR to `main`. Require Python CI, `cloud-compatibility`, [v2 CI](../../.github/workflows/v2-ci.yml) and any applicable packaging checks. v2 CI leaves out the Mac Rust jobs when a PR stays inside the paths listed in the `scope` job of [its workflow](../../.github/workflows/v2-ci.yml). Other PRs run the Mac jobs on Intel only, because GitHub often has no Apple-chip Mac free. The push to `main` runs every Mac job, and [a retry workflow](../../.github/workflows/retry-missing-macs.yml) restarts a run up to three times when missing machines are the only reason it stopped. Restart it by hand if anything else failed too. Run adversarial review after CI passes. Check panic paths, input and resource limits, symlink containment, timeouts, failure recovery and real end-to-end evidence. Recheck the head, base, threads and checks before merging. A changed head needs new evidence.
 
 ## 2. Inspect Nightly
 
