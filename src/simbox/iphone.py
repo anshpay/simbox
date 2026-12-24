@@ -252,37 +252,27 @@ _XCODE_VER_SHELL_SNIPPET = (
     "fi; "
 )
 
-_ENV_PROBE_CMD = (
-    "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
-    "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
-    "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
-    + _XCODE_VER_SHELL_SNIPPET
-    + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    + f"if RUNTIMES_OUT=$({_simctl_cmd('list runtimes --json')} 2>/dev/null); then "
-    "printf 'SIMCTL_AVAILABLE=1\\n'; "
-    "printf 'RUNTIMES_JSON_BEGIN\\n'; "
-    "printf '%s\\n' \"$RUNTIMES_OUT\"; "
-    "printf 'RUNTIMES_JSON_END\\n'; "
-    "else "
-    "printf 'SIMCTL_AVAILABLE=0\\n'; "
-    "fi"
-)
 
-_ENV_AND_DEVICES_PROBE_CMD = (
-    "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
-    "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
-    "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
-    + _XCODE_VER_SHELL_SNIPPET
-    + "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
-    + f"if SIMCTL_OUT=$({_simctl_cmd('list --json')} 2>/dev/null); then "
-    "printf 'SIMCTL_AVAILABLE=1\\n'; "
-    "printf 'SIMCTL_JSON_BEGIN\\n'; "
-    "printf '%s\\n' \"$SIMCTL_OUT\"; "
-    "printf 'SIMCTL_JSON_END\\n'; "
-    "else "
-    "printf 'SIMCTL_AVAILABLE=0\\n'; "
-    "fi"
-)
+def _env_probe_cmd(label: str, query: str) -> str:
+    return (
+        "printf 'MACOS_VERSION=%s\\n' \"$(sw_vers -productVersion 2>/dev/null || true)\"; "
+        "printf 'MACOS_BUILD=%s\\n' \"$(sw_vers -buildVersion 2>/dev/null || true)\"; "
+        "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || true)\"; "
+        f"{_XCODE_VER_SHELL_SNIPPET}"
+        "printf 'XCODE_VERSION=%s\\n' \"$XCODE_VER\"; "
+        f"if {label}_OUT=$({_simctl_cmd(query)} 2>/dev/null); then "
+        "printf 'SIMCTL_AVAILABLE=1\\n'; "
+        f"printf '{label}_JSON_BEGIN\\n'; "
+        f"printf '%s\\n' \"${label}_OUT\"; "
+        f"printf '{label}_JSON_END\\n'; "
+        "else "
+        "printf 'SIMCTL_AVAILABLE=0\\n'; "
+        "fi"
+    )
+
+
+_ENV_PROBE_CMD = _env_probe_cmd("RUNTIMES", "list runtimes --json")
+_ENV_AND_DEVICES_PROBE_CMD = _env_probe_cmd("SIMCTL", "list --json")
 
 
 def validate_udid(udid: str) -> str:
@@ -393,117 +383,53 @@ def parse_simctl_io_displays(output: str) -> list[SimulatorDisplay]:
         return []
 
     lines = output.splitlines()
-    has_connected_screens_header = any(line.strip() == "Connected Screens:" for line in lines)
+    start = next((i for i, line in enumerate(lines) if line.strip() == "Connected Screens:"), None)
+    section_indent = 0
+    if start is not None:
+        header = lines[start]
+        section_indent = len(header) - len(header.lstrip(" \t"))
+        del lines[: start + 1]
 
-    raw_blocks: list[tuple[str, str, dict[str, str]]] = []
-    in_screens = not has_connected_screens_header
-    section_indent: int | None = None
-    cur_header_indent: int | None = None
-    cur_id: str | None = None
-    cur_name: str | None = None
-    cur_fields: dict[str, str] = {}
-
-    def _flush() -> None:
-        nonlocal cur_id, cur_name, cur_fields
-        if cur_id is not None and cur_name is not None:
-            raw_blocks.append((cur_id, cur_name, cur_fields))
-        cur_id = None
-        cur_name = None
-        cur_fields = {}
-
-    for raw_line in lines:
-        line = raw_line.rstrip("\r\n")
+    blocks: list[tuple[str, str, dict[str, str]]] = []
+    header_indent: int | None = None
+    for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
         indent = len(line) - len(line.lstrip(" \t"))
-
-        if not in_screens:
-            if stripped == "Connected Screens:":
-                in_screens = True
-                section_indent = indent
-            continue
-
-        if section_indent is not None and indent < section_indent:
-            _flush()
+        if indent < section_indent:
             break
-
         if ":" not in line:
             continue
-
-        if cur_header_indent is None or indent <= cur_header_indent:
-            hdr = _SCREEN_HEADER_RE.match(stripped)
-            if hdr:
-                _flush()
-                cur_id = hdr.group(1)
-                cur_name = hdr.group(2).strip()
-                cur_header_indent = indent
-                continue
-            if stripped.endswith(":") and (
-                (section_indent is None and indent == 0)
-                or (section_indent is not None and indent <= section_indent)
-            ):
-                _flush()
+        if header_indent is None or indent <= header_indent:
+            if hdr := _SCREEN_HEADER_RE.match(stripped):
+                blocks.append((hdr[1], hdr[2].strip(), {}))
+                header_indent = indent
+            elif stripped.endswith(":") and indent <= section_indent:
                 break
-            continue
+        elif kv := _SCREEN_KV_RE.match(line):
+            blocks[-1][2][kv[1].strip()] = kv[2].strip()
 
-        if cur_id is None:
-            continue
-
-        kv = _SCREEN_KV_RE.match(line)
-        if kv:
-            key = kv.group(1).strip()
-            val = kv.group(2).strip()
-            cur_fields[key] = val
-
-    _flush()
-
-    displays: list[SimulatorDisplay] = []
-    integrated_idx = 0
-    for hdr_id, hdr_name, fields in raw_blocks:
-        screen_id = fields.get("Screen ID", "").strip() or hdr_id
-        name = fields.get("Name", "").strip() or hdr_name
-        device_name = fields.get("Device Name", "").strip()
-        screen_type = fields.get("Screen Type", "").strip() or "Unknown"
-
-        width = 0
-        height = 0
-        pixel_raw = fields.get("Pixel Size", "").strip()
-        pixel_match = _PIXEL_SIZE_RE.match(pixel_raw)
-        if pixel_match:
-            width = int(pixel_match.group(1))
-            height = int(pixel_match.group(2))
-
-        scale: int | None = None
-        scale_raw = fields.get("Preferred UI Scale", "").strip()
-        if scale_raw.isascii() and scale_raw.isdigit():
-            parsed_scale = int(scale_raw)
-            if parsed_scale > 0:
-                scale = parsed_scale
-
-        colorspace = fields.get("Colorspace", "").strip() or None
-        unique_id = fields.get("Unique ID", "").strip() or None
-
-        role: str | None = None
-        if screen_type.lower() == "integrated":
-            if integrated_idx == 0:
-                role = "cover"
-            elif integrated_idx == 1:
-                role = "inner"
-            integrated_idx += 1
-
+    displays = []
+    roles = iter(("cover", "inner"))
+    for screen_id, name, fields in blocks:
+        screen_type = fields.get("Screen Type") or "Unknown"
+        pixels = _PIXEL_SIZE_RE.match(fields.get("Pixel Size", ""))
+        width, height = (int(pixels[1]), int(pixels[2])) if pixels else (0, 0)
+        scale = fields.get("Preferred UI Scale", "")
+        parsed_scale = int(scale) if scale.isascii() and scale.isdigit() else 0
         displays.append(
             SimulatorDisplay(
-                screen_id=screen_id,
-                name=name,
-                device_name=device_name,
+                screen_id=fields.get("Screen ID") or screen_id,
+                name=fields.get("Name") or name,
+                device_name=fields.get("Device Name", ""),
                 screen_type=screen_type,
                 width=width,
                 height=height,
-                scale=scale,
-                colorspace=colorspace,
-                unique_id=unique_id,
-                role=role,
+                scale=parsed_scale or None,
+                colorspace=fields.get("Colorspace") or None,
+                unique_id=fields.get("Unique ID") or None,
+                role=next(roles, None) if screen_type.lower() == "integrated" else None,
             )
         )
     return displays
@@ -557,14 +483,25 @@ class GuestEnvironmentInfo:
 
 def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
     """Parse `xcrun simctl list devices --json` output into SimulatorDevice objects."""
+    return _devices(_simctl_json(json_text))
+
+
+def _simctl_json(json_text: str) -> object:
     try:
-        payload = json.loads(json_text)
+        return json.loads(json_text)
     except (ValueError, RecursionError) as exc:
         raise IphoneBridgeError(
             f"Malformed JSON from 'xcrun simctl list devices': {exc}",
             hint="Check the guest command output and retry the simulator probe.",
         ) from exc
 
+
+def _field(item: dict[str, Any], key: str) -> str:
+    value = item.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _devices(payload: object) -> list[SimulatorDevice]:
     if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
         raise IphoneBridgeError(
             "Unexpected 'xcrun simctl list devices --json' structure: missing 'devices' object"
@@ -577,37 +514,15 @@ def parse_simctl_devices(json_text: str) -> list[SimulatorDevice]:
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
-            raw_udid = item.get("udid")
-            raw_name = item.get("name")
-            if not isinstance(raw_udid, str) or not isinstance(raw_name, str):
-                continue
-            udid = raw_udid.strip()
-            name = raw_name.strip()
+            udid = _field(item, "udid")
+            name = _field(item, "name")
             if not udid or not name:
                 continue
-            raw_state = item.get("state")
-            stripped_state = raw_state.strip() if isinstance(raw_state, str) else ""
-            state = stripped_state or "Unknown"
-            raw_available = item.get("isAvailable")
-            if isinstance(raw_available, bool):
-                is_available = raw_available
-            elif raw_available is None:
-                raw_availability = item.get("availability")
-                avail_str = (
-                    raw_availability.strip().lower() if isinstance(raw_availability, str) else ""
-                )
-                is_available = avail_str in {"(available)", "available"}
-            else:
-                is_available = False
-            devices.append(
-                SimulatorDevice(
-                    udid=udid,
-                    name=name,
-                    state=state,
-                    runtime=str(runtime),
-                    is_available=is_available,
-                )
-            )
+            state = _field(item, "state") or "Unknown"
+            available = item.get("isAvailable")
+            if available is None:
+                available = _field(item, "availability").lower() in {"(available)", "available"}
+            devices.append(SimulatorDevice(udid, name, state, str(runtime), available is True))
     return devices
 
 
@@ -618,6 +533,10 @@ def _extract_runtime_names(runtimes_json: str) -> list[str]:
         parsed = json.loads(runtimes_json)
     except (ValueError, RecursionError):
         return []
+    return _runtime_names(parsed)
+
+
+def _runtime_names(parsed: object) -> list[str]:
     raw_runtimes = parsed.get("runtimes", []) if isinstance(parsed, dict) else []
     if not isinstance(raw_runtimes, list):
         return []
@@ -661,84 +580,54 @@ def parse_guest_environment(output: str) -> GuestEnvironmentInfo:
             runtimes=runtimes,
         )
 
-    kv: dict[str, str] = {}
-    in_runtimes = False
-    runtime_lines: list[str] = []
-    for line in output.splitlines():
-        if line == "RUNTIMES_JSON_BEGIN":
-            in_runtimes = True
-            continue
-        if line == "RUNTIMES_JSON_END":
-            in_runtimes = False
-            continue
-        if in_runtimes:
-            runtime_lines.append(line)
-            continue
-        if "=" in line:
-            key, value = line.split("=", 1)
-            kv[key.strip()] = value.strip()
-
-    if "MACOS_VERSION" not in kv and "ARCH" not in kv:
-        raise IphoneBridgeError("Unrecognized guest environment probe output")
-
-    xcode_ver = kv.get("XCODE_VERSION") or None
-    simctl_available = kv.get("SIMCTL_AVAILABLE") == "1"
-    runtimes = _extract_runtime_names("\n".join(runtime_lines)) if simctl_available else []
-
-    return GuestEnvironmentInfo(
-        macos_version=kv.get("MACOS_VERSION", ""),
-        macos_build=kv.get("MACOS_BUILD", ""),
-        arch=kv.get("ARCH", ""),
-        xcode_version=xcode_ver,
-        simctl_available=simctl_available,
-        runtimes=runtimes,
-    )
+    return _parse_probe(output, "RUNTIMES")[0]
 
 
 def parse_guest_environment_and_devices(
     output: str,
 ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
     """Parse compound guest probe output (metadata + `xcrun simctl list --json`)."""
-    stripped = output.strip()
-    if not stripped:
+    if not output.strip():
         raise IphoneBridgeError("Guest environment probe returned empty output")
+    return _parse_probe(output, "SIMCTL")
 
+
+def _parse_probe(output: str, label: str) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
+    begin, end = f"{label}_JSON_BEGIN", f"{label}_JSON_END"
     kv: dict[str, str] = {}
-    in_simctl = False
-    simctl_lines: list[str] = []
+    lines = []
+    in_json = False
     for line in output.splitlines():
-        if line == "SIMCTL_JSON_BEGIN":
-            in_simctl = True
-            continue
-        if line == "SIMCTL_JSON_END":
-            in_simctl = False
-            continue
-        if in_simctl:
-            simctl_lines.append(line)
-            continue
-        if "=" in line:
+        if line == begin:
+            in_json = True
+        elif line == end:
+            in_json = False
+        elif in_json:
+            lines.append(line)
+        elif "=" in line:
             key, value = line.split("=", 1)
             kv[key.strip()] = value.strip()
 
     if "MACOS_VERSION" not in kv and "ARCH" not in kv:
         raise IphoneBridgeError("Unrecognized guest environment probe output")
 
-    xcode_ver = kv.get("XCODE_VERSION") or None
-    simctl_available = kv.get("SIMCTL_AVAILABLE") == "1"
-    if simctl_available:
-        simctl_json = "\n".join(simctl_lines)
-        runtimes = _extract_runtime_names(simctl_json)
-        devices = parse_simctl_devices(simctl_json)
-    else:
-        runtimes = []
-        devices = []
-
+    available = kv.get("SIMCTL_AVAILABLE") == "1"
+    runtimes: list[str] = []
+    devices: list[SimulatorDevice] = []
+    if available:
+        raw = "\n".join(lines)
+        if label == "SIMCTL":
+            payload = _simctl_json(raw)
+            runtimes = _runtime_names(payload)
+            devices = _devices(payload)
+        else:
+            runtimes = _extract_runtime_names(raw)
     env = GuestEnvironmentInfo(
         macos_version=kv.get("MACOS_VERSION", ""),
         macos_build=kv.get("MACOS_BUILD", ""),
         arch=kv.get("ARCH", ""),
-        xcode_version=xcode_ver,
-        simctl_available=simctl_available,
+        xcode_version=kv.get("XCODE_VERSION") or None,
+        simctl_available=available,
         runtimes=runtimes,
     )
     return env, devices
