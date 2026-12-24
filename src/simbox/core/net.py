@@ -19,7 +19,6 @@ from simbox.core.fs import read_bounded_regular_bytes
 from simbox.errors import EngineInstallError
 
 if TYPE_CHECKING:
-    import http.client
     import socket
     import urllib.request
 
@@ -123,13 +122,24 @@ def get_redirect_handler_class() -> type[Any]:
     return _AllowlistedRedirectHandler
 
 
-def _connect(address: tuple[str, int], timeout: float, source: Any = None) -> socket.socket:
+def _connect(address: tuple[str, int], timeout: Any, source: Any = None) -> socket.socket:
     """Connect to the first address that answers, so one dead server cannot use up the timeout."""
     import socket
 
-    sock = socket.create_connection(address, min(timeout, CONNECT_TIMEOUT_PER_ADDRESS), source)
-    sock.settimeout(timeout)
-    return sock
+    # urllib passes a marker object when the caller gave no timeout.
+    limit = timeout if isinstance(timeout, (int, float)) else socket.getdefaulttimeout()
+    short = (
+        CONNECT_TIMEOUT_PER_ADDRESS if limit is None else min(limit, CONNECT_TIMEOUT_PER_ADDRESS)
+    )
+    host, port = address
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    *others, last = [(str(info[4][0]), port) for info in found]
+    for candidate in others:
+        with contextlib.suppress(OSError):
+            sock = socket.create_connection(candidate, short, source)
+            sock.settimeout(limit)
+            return sock
+    return socket.create_connection(last, limit, source)
 
 
 def _https_handler() -> urllib.request.HTTPSHandler:
@@ -142,8 +152,8 @@ def _https_handler() -> urllib.request.HTTPSHandler:
             self._create_connection = _connect
 
     class Handler(urllib.request.HTTPSHandler):
-        def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-            return self.do_open(Connection, req)
+        def do_open(self, http_class: Any, req: urllib.request.Request, **kwargs: Any) -> Any:
+            return super().do_open(Connection, req, **kwargs)
 
     return Handler()
 
