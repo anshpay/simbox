@@ -274,6 +274,7 @@ def _explicit_device_uuids(dev: Any) -> set[str]:
 def collect_x86sim_device_path_uuid_claims(
     raw_path: object, *, expected_id: str | None = None
 ) -> frozenset[str]:
+    """Every UUID ``sim.env`` declares, conflicting ones included, to spot duplicate claims."""
     status, raw_bytes = _read_sim_env(
         raw_path, expected_id=expected_id, require_all_markers_valid=False
     )
@@ -285,6 +286,10 @@ def collect_x86sim_device_path_uuid_claims(
 
 
 def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
+    """Whether ``dev`` claims the UUID in a field or ``sim.env``.
+
+    ``expected_id`` is not passed on, so siblings with a mismatched folder still count as rivals.
+    """
     clean_target = extract_x86sim_uuid(target_uuid)
     if dev is None or clean_target is None:
         return False
@@ -302,6 +307,7 @@ def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
 def inspect_x86sim_device_udid_from_path(
     raw_path: object, *, expected_id: str | None = None
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """``absent`` only when nothing is there; anything unreadable or conflicting is ``invalid``."""
     status, raw_bytes = _read_sim_env(raw_path, expected_id=expected_id)
     if status != "ok" or raw_bytes is None:
         return status, None
@@ -319,6 +325,7 @@ def read_x86sim_device_udid_from_path(
 def inspect_x86sim_device_identity(
     dev: Any,
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """``ok`` only when explicit fields and ``sim.env`` agree on exactly one UUID."""
     if dev is None:
         return "absent", None
     explicit = _explicit_device_uuids(dev)
@@ -1121,6 +1128,7 @@ def _run_x86sim_impl(
     interactive: bool,
     on_stderr_chunk: Callable[[bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
+    # The tunnel command adds a minute of setup/teardown to the maximum 24h hold.
     limit = MAX_TIMEOUT_SECONDS + (
         60 if not interactive and list(args[:3]) == ["dev", "device", "tailnet"] else 0
     )
@@ -1133,6 +1141,7 @@ def _run_x86sim_impl(
 
     if interactive:
         env = build_x86sim_env(binary_path, env_overrides)
+        # Inherited stdio hides stderr, so the FUSE retry below cannot help here.
         if is_appimage and not explicit_extract:
             env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     else:
@@ -1251,8 +1260,3 @@ def run_x86sim_interactive(
     return _run_x86sim_impl(
         binary_path, args, timeout, env_overrides, allowed_returncodes, cwd, True
     )
-
-
-_validate_non_neg_int = validate_non_neg_int
-_validate_int_range = validate_int_range_native
-_run_x86sim = run_x86sim

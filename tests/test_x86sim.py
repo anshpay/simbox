@@ -923,7 +923,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         _fetch_x86sim_releases,
         _verify_elf64_x86_64,
     )
-    from simbox.native.models import _run_x86sim
+    from simbox.native.models import run_x86sim
     from simbox.x86sim import X86SimReadiness, has_usable_fuse
 
     # 1. Darling failure with "user namespace" substring must classify as "unavailable".
@@ -993,7 +993,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
 
     # 6. _run_x86sim rejects '=' in env_overrides keys and auto-retries AppImage on libfuse.so.2.
     with pytest.raises(HostCheckError, match="Invalid environment override"):
-        _run_x86sim(exe, ["check"], env_overrides={"BAD=KEY": "1"})
+        run_x86sim(exe, ["check"], env_overrides={"BAD=KEY": "1"})
 
     appimage = tmp_path / "x86sim-0.12.6-x86_64.AppImage"
     appimage.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -1016,7 +1016,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
     with monkeypatch.context() as mp:
         mp.setattr("simbox.native.models.has_usable_fuse", lambda **_kw: True)
         mp.setattr("simbox.native.models.run_bounded", fake_run_fuse)
-        retried = _run_x86sim(appimage, ["check"])
+        retried = run_x86sim(appimage, ["check"])
     assert retried.returncode == 0
     assert len(fuse_attempts) == 2
     assert "APPIMAGE_EXTRACT_AND_RUN" not in fuse_attempts[0]
@@ -2232,7 +2232,7 @@ def test_cli_native_extended_commands_and_setup_from_vm_bugfix(
 def test_native_preset_strict_validation_aliases_half_posture_and_huge_ints(
     tmp_path: Path,
 ) -> None:
-    from simbox.native.models import _validate_int_range, _validate_non_neg_int
+    from simbox.native.models import validate_int_range_native, validate_non_neg_int
     from simbox.x86sim import resolve_native_device_preset
 
     # Friendly aliases resolve cleanly
@@ -2254,13 +2254,13 @@ def test_native_preset_strict_validation_aliases_half_posture_and_huge_ints(
     # Huge-int safety (must not hit CPython's 4300-digit int-to-str limit)
     huge = 10**5000
     with pytest.raises(HostCheckError, match="bits"):
-        _validate_non_neg_int(-huge, label="ms")
+        validate_non_neg_int(-huge, label="ms")
     with pytest.raises(HostCheckError, match="bits"):
-        _validate_non_neg_int(huge, label="ms", max_value=100)
+        validate_non_neg_int(huge, label="ms", max_value=100)
     with pytest.raises(IphoneBridgeError, match="bits"):
-        _validate_int_range(-huge, label="steps", minimum=1, maximum=1000)
+        validate_int_range_native(-huge, label="steps", minimum=1, maximum=1000)
     with pytest.raises(IphoneBridgeError, match="bits"):
-        _validate_int_range(huge, label="steps", minimum=1, maximum=1000)
+        validate_int_range_native(huge, label="steps", minimum=1, maximum=1000)
 
     # Half posture maps to 90 degrees
     fold_res = client.fold("duo", posture="half")

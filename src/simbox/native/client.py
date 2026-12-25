@@ -354,6 +354,8 @@ class NativeSimulatorClient:
         return {"pair_id": clean, **fields, "output": out}
 
     def engine_version(self, *, timeout: float = m.DEFAULT_X86SIM_TIMEOUT) -> str | None:
+        """Return the release x86sim says it is: None if too old to say, "" if unreadable."""
+        # Exit 2 is "unknown command": 0.12.x has no --version.
         proc = self._run(["--version"], timeout=timeout, allowed_returncodes=frozenset({0, 2}))
         if proc.returncode == 2:
             return None
@@ -580,6 +582,7 @@ class NativeSimulatorClient:
             return p.parse_x86sim_runtime_delete_json(
                 proc.stdout, build_fallback=clean_build, dry_run=dry_run
             )
+        # Exit code 1 is structured only when x86sim emits valid schema-1 JSON with a blocker.
         if proc.stdout.strip():
             with contextlib.suppress(HostCheckError):
                 parsed = p.parse_x86sim_runtime_delete_json(
@@ -791,6 +794,7 @@ class NativeSimulatorClient:
                 devices, clean_name, expected_uuid, validated_path
             )
             if found is None:
+                # Keep any prior observation; never fabricate "running" on absence/ambiguity.
                 break
             dev_info, accepted_uuid = found, found_uuid
             state = dev_info.state.strip().lower()
@@ -828,6 +832,8 @@ class NativeSimulatorClient:
         )
         clean_home_timeout = m.validate_timeout(home_timeout, label="home_timeout")
         validated_path = self._resolve_start_path(clean_name, clean_expected_uuid, device_path)
+        # x86sim accepts an absolute device directory for `--phone` and `start`, so a display-name
+        # swap cannot redirect us. Paths survive delete/recreate, so UUIDs are still verified.
         target = str(validated_path) if validated_path is not None else clean_name
         if gpu is not None:
             if validated_path is not None:
@@ -853,6 +859,7 @@ class NativeSimulatorClient:
                 device_path=str(validated_path) if validated_path is not None else None,
             )
 
+        # x86sim may report success before the home screen is actually ready.
         wait_started = time.monotonic()
         try:
             self._run(

@@ -437,6 +437,13 @@ def install_x86sim(
     progress: Callable[[int, int | None], None] | None = None,
     before_activate: Callable[[], None] | None = None,
 ) -> X86SimInstallStatus:
+    """Download, SHA-256 verify, and atomically activate one x86sim AppImage release.
+
+    Without ``tag`` this installs the release simbox is built for, not the newest one, so an
+    upstream release cannot change what a fresh install gets. ``include_prerelease`` without
+    ``tag`` picks the newest release of any kind. ``before_activate`` runs after the download,
+    while no other install can run, and stops the switch by raising.
+    """
     if tag is None and not include_prerelease:
         tag = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
     clean_timeout = m.validate_timeout(timeout)
@@ -469,6 +476,8 @@ def install_x86sim(
         release_dir = _validate_release_dir(releases_root, selected.version)
 
         installed_app = release_dir / "x86sim.AppImage"
+        # Reuse is checked against the managed `current` target only, never against
+        # SIMBOX_X86SIM_BIN or PATH discovery overrides.
         if not force and installed_app.is_file() and os.access(installed_app, os.X_OK):
             rel_mf = _read_manifest(release_dir / "install-manifest.json")
             if (
