@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tomllib
 import xml.parsers.expat
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,29 +31,16 @@ from simbox.core.validate import has_control_chars
 from simbox.errors import DriverError
 from simbox.paths import SimboxPaths, atomic_write_json
 
-_has_control_chars = has_control_chars
-_fsync_dir = fsync_dir
-
 HYBRID_PROFILE_NAME = "macos27-x64-hybrid"
 HYBRID_OPENCORE_BOOT_ARGS = "-v keepsyms=1 amfi_get_out_of_my_way=0x1"
 OPENCORE_APPLE_BOOT_ARGS_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 
 _DISCOVERY_SUFFIXES: frozenset[str] = frozenset({".kext", ".rom", ".bundle"})
 _X64_PREFERRED_NAMES: frozenset[str] = frozenset(
-    {
-        "graft.kext",
-        "reimsgraphics.kext",
-        "rgfxgate.kext",
-        "reimsgraphics.rom",
-        "reimsmetal.bundle",
-    }
+    {"graft.kext", "reimsgraphics.kext", "rgfxgate.kext", "reimsgraphics.rom", "reimsmetal.bundle"}
 )
 _OVERLAY_GENERATED_FILES: frozenset[str] = frozenset(
-    {
-        "driver-manifest.json",
-        "opencore-reims-overlay.plist",
-        "install-reims-overlay.sh",
-    }
+    {"driver-manifest.json", "opencore-reims-overlay.plist", "install-reims-overlay.sh"}
 )
 _HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _MAX_METADATA_BYTES = 1024 * 1024  # 1 MiB cap for Info.plist / set.toml
@@ -70,19 +58,29 @@ def _is_safe_artifact_name(name: str) -> bool:
     return Path(name).name == name
 
 
-def _validate_raw_path(path: Path | str, label: str) -> Path:
+def _expand_raw_path(path: Path | str, label: str) -> Path:
     raw = str(path)
     if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or has_control_chars(raw):
         raise DriverError(f"Invalid {label} path: {raw!r}")
-    return Path(raw)
-
-
-def _expand_raw_path(path: Path | str, label: str) -> Path:
-    raw = _validate_raw_path(path, label)
+    value = Path(raw)
     try:
-        return raw.expanduser()
+        return value.expanduser()
     except (RuntimeError, OSError) as exc:
-        raise DriverError(f"Failed to expand {label} path {raw}: {exc}") from exc
+        raise DriverError(f"Failed to expand {label} path {value}: {exc}") from exc
+
+
+def _resolve(path: Path, label: str = "") -> Path:
+    try:
+        return path.resolve()
+    except OSError as exc:
+        raise DriverError(f"Failed to resolve {label}{path}: {exc}") from exc
+
+
+def _inspect(path: Path, label: str = "") -> int:
+    try:
+        return os.lstat(path).st_mode
+    except OSError as exc:
+        raise DriverError(f"Failed to inspect {label}{path}: {exc}") from exc
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
@@ -148,11 +146,11 @@ def _validate_symlink_within_root(entry_path: Path, raw_target: str, resolved_ro
         raise DriverError(f"Symlink {entry_path} is outside allowed root {resolved_root}") from exc
 
     current_parts: list[str] = list(rel_parent.parts)
-    pending: list[str] = raw_target.split("/")
+    pending = deque(raw_target.split("/"))
     hops = 0
 
     while pending:
-        part = pending.pop(0)
+        part = pending.popleft()
         if not part or part == ".":
             continue
         if part == "..":
@@ -188,12 +186,19 @@ def _validate_symlink_within_root(entry_path: Path, raw_target: str, resolved_ro
                     f"({next_target!r})"
                 )
             current_parts.pop()
-            pending = next_target.split("/") + pending
+            pending.extendleft(reversed(next_target.split("/")))
 
     final_path = resolved_root.joinpath(*current_parts)
     if not final_path.is_relative_to(resolved_root):
         raise DriverError(f"Symlink {entry_path} resolves outside allowed root ({raw_target!r})")
     return final_path
+
+
+def _read_symlink(path: Path) -> str:
+    try:
+        return os.readlink(path)
+    except OSError as exc:
+        raise DriverError(f"Failed to read symlink {path}: {exc}") from exc
 
 
 def _validate_path_ancestors_within_root(target: Path, resolved_root: Path) -> Path:
@@ -217,10 +222,7 @@ def _validate_path_ancestors_within_root(target: Path, resolved_root: Path) -> P
         except OSError as exc:
             raise DriverError(f"Failed to inspect {current}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
-            try:
-                raw_target = os.readlink(current)
-            except OSError as exc:
-                raise DriverError(f"Failed to read symlink {current}: {exc}") from exc
+            raw_target = _read_symlink(current)
             current = _validate_symlink_within_root(current, raw_target, resolved_root)
     return current
 
@@ -243,10 +245,7 @@ def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
 
 def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[str, int]:
     """Deterministically SHA-256 hash a driver file or directory bundle while blocking escapes."""
-    try:
-        resolved_root = allowed_root.resolve()
-    except OSError as exc:
-        raise DriverError(f"Failed to resolve allowed root {allowed_root}: {exc}") from exc
+    resolved_root = _resolve(allowed_root, "allowed root ")
     artifact_path = _validate_path_ancestors_within_root(artifact_path, resolved_root)
 
     try:
@@ -255,10 +254,7 @@ def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[st
         raise DriverError(f"Failed to stat driver artifact {artifact_path}: {exc}") from exc
 
     if stat.S_ISLNK(st.st_mode):
-        try:
-            raw_target = os.readlink(artifact_path)
-        except OSError as exc:
-            raise DriverError(f"Failed to read symlink {artifact_path}: {exc}") from exc
+        raw_target = _read_symlink(artifact_path)
         _validate_symlink_within_root(artifact_path, raw_target, resolved_root)
         try:
             target_resolved = artifact_path.resolve()
@@ -268,8 +264,6 @@ def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[st
                 )
             artifact_path = target_resolved
             st = os.lstat(artifact_path)
-        except DriverError:
-            raise
         except OSError as exc:
             raise DriverError(
                 f"Failed to resolve driver artifact symlink {artifact_path}: {exc}"
@@ -277,27 +271,34 @@ def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[st
 
     hasher = hashlib.sha256()
 
-    if stat.S_ISREG(st.st_mode):
-        fd, fstat = _open_regular_nofollow(artifact_path)
+    def hash_file(path: Path, relative: str | None = None) -> int:
+        fd, info = _open_regular_nofollow(path)
         try:
+            size = int(info.st_size)
+            if relative is not None:
+                hasher.update(
+                    b"F\0" + relative.encode() + b"\0" + str(size).encode("ascii") + b"\0"
+                )
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
                 while chunk := fh.read(_HASH_CHUNK_SIZE):
                     hasher.update(chunk)
+            return size
         except OSError as exc:
-            raise DriverError(f"Failed to read driver artifact {artifact_path}: {exc}") from exc
+            kind = "artifact" if relative is None else "file"
+            raise DriverError(f"Failed to read driver {kind} {path}: {exc}") from exc
         finally:
             if fd >= 0:
                 os.close(fd)
-        return hasher.hexdigest().lower(), int(fstat.st_size)
+
+    if stat.S_ISREG(st.st_mode):
+        size = hash_file(artifact_path)
+        return hasher.hexdigest().lower(), size
 
     if not stat.S_ISDIR(st.st_mode):
         raise DriverError(f"Unsupported special file at driver artifact {artifact_path}")
 
-    try:
-        bundle_root = artifact_path.resolve()
-    except OSError as exc:
-        raise DriverError(f"Failed to resolve driver bundle {artifact_path}: {exc}") from exc
+    bundle_root = _resolve(artifact_path, "driver bundle ")
     if not bundle_root.is_relative_to(resolved_root):
         raise DriverError(f"Driver bundle {artifact_path} resolves outside {resolved_root}")
 
@@ -310,67 +311,38 @@ def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[st
         bundle_root, topdown=True, followlinks=False, onerror=_on_walk_error
     ):
         dirnames.sort()
-        filenames.sort()
         cur_dir = Path(dirpath)
         for name in sorted((*dirnames, *filenames)):
             entry = cur_dir / name
             rel_posix = entry.relative_to(bundle_root).as_posix()
-            try:
-                est = os.lstat(entry)
-            except OSError as exc:
-                raise DriverError(f"Failed to inspect {entry}: {exc}") from exc
-            mode = est.st_mode
+            mode = _inspect(entry)
             if stat.S_ISLNK(mode):
-                try:
-                    raw_target = os.readlink(entry)
-                except OSError as exc:
-                    raise DriverError(f"Failed to read symlink {entry}: {exc}") from exc
+                raw_target = _read_symlink(entry)
                 _validate_symlink_within_root(entry, raw_target, bundle_root)
                 hasher.update(b"L\0" + rel_posix.encode("utf-8") + b"\0")
                 hasher.update(raw_target.encode("utf-8") + b"\0")
             elif stat.S_ISDIR(mode):
                 hasher.update(b"D\0" + rel_posix.encode("utf-8") + b"\0")
             elif stat.S_ISREG(mode):
-                fd, fstat = _open_regular_nofollow(entry)
-                try:
-                    size = int(fstat.st_size)
-                    total_bytes += size
-                    hasher.update(
-                        b"F\0"
-                        + rel_posix.encode("utf-8")
-                        + b"\0"
-                        + str(size).encode("ascii")
-                        + b"\0"
-                    )
-                    with os.fdopen(fd, "rb") as fh:
-                        fd = -1
-                        while chunk := fh.read(_HASH_CHUNK_SIZE):
-                            hasher.update(chunk)
-                except OSError as exc:
-                    raise DriverError(f"Failed to read driver file {entry}: {exc}") from exc
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
+                total_bytes += hash_file(entry, rel_posix)
             else:
                 raise DriverError(f"Unsupported special file inside driver bundle: {entry}")
 
     return hasher.hexdigest().lower(), total_bytes
 
 
+def _source_dir(path: Path, hint: str) -> Path:
+    raw = _expand_raw_path(path, "reims_src_dir")
+    resolved = _resolve(raw, "reims_src_dir ")
+    if not resolved.is_dir():
+        raise DriverError(f"reims-vgpu source directory not found: {resolved}", hint=hint)
+    return resolved
+
+
 def resolve_reims_source_dir(paths: SimboxPaths, reims_src_dir: Path | None = None) -> Path:
     """Resolve and validate the local reims-vgpu source checkout directory."""
     if reims_src_dir is not None:
-        raw = _expand_raw_path(reims_src_dir, "reims_src_dir")
-        try:
-            resolved = raw.resolve()
-        except OSError as exc:
-            raise DriverError(f"Failed to resolve reims_src_dir {raw}: {exc}") from exc
-        if not resolved.is_dir():
-            raise DriverError(
-                f"reims-vgpu source directory not found: {resolved}",
-                hint="Clone reims-vgpu or pass --reims-src <PATH>.",
-            )
-        return resolved
+        return _source_dir(reims_src_dir, "Clone reims-vgpu or pass --reims-src <PATH>.")
 
     candidates = [paths.engine_source_dir, paths.engine_dir / "src"]
     for candidate in candidates:
@@ -410,18 +382,12 @@ def _artifact_sort_key(name: str) -> tuple[int, str]:
 
 
 def _scan_driver_directory(
-    directory: Path,
-    *,
-    arch: str,
-    resolved_src_root: Path,
+    directory: Path, *, arch: str, resolved_src_root: Path
 ) -> list[DriverArtifact]:
     _validate_path_ancestors_within_root(directory, resolved_src_root)
     if not os.path.lexists(directory):
         return []
-    try:
-        dir_resolved = directory.resolve()
-    except OSError as exc:
-        raise DriverError(f"Failed to resolve {directory}: {exc}") from exc
+    dir_resolved = _resolve(directory)
     if not dir_resolved.is_relative_to(resolved_src_root):
         raise DriverError(f"Driver directory {directory} escapes {resolved_src_root}")
     if not dir_resolved.is_dir():
@@ -437,61 +403,30 @@ def _scan_driver_directory(
         if entry.suffix.lower() not in _DISCOVERY_SUFFIXES:
             continue
         digest, size_bytes = hash_driver_artifact(entry, allowed_root=resolved_src_root)
-        artifacts.append(
-            DriverArtifact(
-                name=entry.name,
-                arch=arch,
-                path=entry,
-                sha256=digest,
-                size_bytes=size_bytes,
-            )
-        )
+        artifacts.append(DriverArtifact(entry.name, arch, entry, digest, size_bytes))
     return artifacts
 
 
 def inspect_reims_guest_drivers(reims_src_dir: Path) -> list[DriverArtifact]:
     """Safely inspect reims-vgpu prebuilt x86_64, arm64e, and firmware ROM guest drivers."""
-    raw = _expand_raw_path(reims_src_dir, "reims_src_dir")
-    try:
-        resolved_root = raw.resolve()
-    except OSError as exc:
-        raise DriverError(f"Failed to resolve reims_src_dir {raw}: {exc}") from exc
-    if not resolved_root.is_dir():
-        raise DriverError(
-            f"reims-vgpu source directory not found: {resolved_root}",
-            hint="Verify the path points to a valid reims-vgpu repository.",
-        )
-
+    resolved_root = _source_dir(
+        reims_src_dir, "Verify the path points to a valid reims-vgpu repository."
+    )
     artifacts: list[DriverArtifact] = []
-    artifacts.extend(
-        _scan_driver_directory(
-            resolved_root / "guest" / "prebuilt",
-            arch="x86_64",
-            resolved_src_root=resolved_root,
+    for directory, arch in (("prebuilt", "x86_64"), ("prebuilt-arm64e", "arm64e")):
+        artifacts.extend(
+            _scan_driver_directory(
+                resolved_root / "guest" / directory, arch=arch, resolved_src_root=resolved_root
+            )
         )
-    )
-    artifacts.extend(
-        _scan_driver_directory(
-            resolved_root / "guest" / "prebuilt-arm64e",
-            arch="arm64e",
-            resolved_src_root=resolved_root,
-        )
-    )
 
     rom_path = resolved_root / "firmware" / "prebuilt" / "ReimsGraphics.rom"
     _validate_path_ancestors_within_root(rom_path, resolved_root)
     if os.path.lexists(rom_path):
         digest, size_bytes = hash_driver_artifact(rom_path, allowed_root=resolved_root)
         artifacts.append(
-            DriverArtifact(
-                name=rom_path.name,
-                arch="x86_64",
-                path=rom_path.resolve(),
-                sha256=digest,
-                size_bytes=size_bytes,
-            )
+            DriverArtifact(rom_path.name, "x86_64", rom_path.resolve(), digest, size_bytes)
         )
-
     return artifacts
 
 
@@ -531,87 +466,44 @@ def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:
         raise DriverError(f"Failed to parse kext Info.plist {info_plist}: {exc}") from exc
     if not isinstance(parsed, dict):
         raise DriverError(f"Invalid non-dict kext Info.plist: {info_plist}")
-    if "CFBundleExecutable" in parsed:
-        exe = parsed.get("CFBundleExecutable")
-        if exe is None:
-            return default_exec
-        if not isinstance(exe, str):
-            raise DriverError(f"Invalid non-string CFBundleExecutable in {info_plist}: {exe!r}")
-        cleaned = exe.strip()
-        if (
-            not cleaned
-            or cleaned in (".", "..")
-            or ".." in cleaned
-            or "/" in cleaned
-            or "\\" in cleaned
-            or "\x00" in exe
-            or _has_control_chars(exe)
-        ):
-            raise DriverError(f"Unsafe CFBundleExecutable {exe!r} in {info_plist}")
-        return cleaned
-    return default_exec
+    exe = parsed.get("CFBundleExecutable")
+    if exe is None:
+        return default_exec
+    if not isinstance(exe, str):
+        raise DriverError(f"Invalid non-string CFBundleExecutable in {info_plist}: {exe!r}")
+    cleaned = exe.strip()
+    if not _is_safe_artifact_name(cleaned) or "\x00" in exe or has_control_chars(exe):
+        raise DriverError(f"Unsafe CFBundleExecutable {exe!r} in {info_plist}")
+    return cleaned
 
 
 def _validate_staged_kext_bundle(kext_path: Path, bundle_name: str) -> str:
     """Verify staged .kext is a real directory with Info.plist and resolved MacOS executable."""
-    try:
-        kst = os.lstat(kext_path)
-    except OSError as exc:
-        raise DriverError(f"Failed to inspect staged kext {kext_path}: {exc}") from exc
-    if stat.S_ISLNK(kst.st_mode) or not stat.S_ISDIR(kst.st_mode):
-        raise DriverError(f"Staged kext {bundle_name!r} must be a real directory: {kext_path}")
+    prefix = f"Staged kext {bundle_name!r}"
 
-    contents_dir = kext_path / "Contents"
-    try:
-        cst = os.lstat(contents_dir)
-    except OSError as exc:
-        raise DriverError(
-            f"Staged kext {bundle_name!r} is missing Contents directory: {contents_dir}"
-        ) from exc
-    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
-        raise DriverError(
-            f"Staged kext {bundle_name!r} Contents must be a real directory: {contents_dir}"
-        )
+    def require(relative: str, *, directory: bool = False, executable: bool = False) -> Path:
+        path = kext_path / relative
+        label = f"executable {relative}" if executable else relative
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError as exc:
+            if not relative:
+                raise DriverError(f"Failed to inspect staged kext {path}: {exc}") from exc
+            suffix = " directory" if directory else ""
+            raise DriverError(f"{prefix} is missing {label}{suffix}: {path}") from exc
+        valid = stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)
+        if stat.S_ISLNK(mode) or not valid:
+            subject = f"{prefix} {label}" if label else prefix
+            kind = "real directory" if directory else "regular file"
+            raise DriverError(f"{subject} must be a {kind}: {path}")
+        return path
 
-    info_plist = contents_dir / "Info.plist"
-    try:
-        ist = os.lstat(info_plist)
-    except OSError as exc:
-        raise DriverError(
-            f"Staged kext {bundle_name!r} is missing Contents/Info.plist: {info_plist}"
-        ) from exc
-    if stat.S_ISLNK(ist.st_mode) or not stat.S_ISREG(ist.st_mode):
-        raise DriverError(
-            f"Staged kext {bundle_name!r} Contents/Info.plist must be a regular file: {info_plist}"
-        )
-
+    require("", directory=True)
+    require("Contents", directory=True)
+    require("Contents/Info.plist")
     exec_name = _read_kext_executable_name(kext_path, bundle_name)
-
-    macos_dir = contents_dir / "MacOS"
-    try:
-        mst = os.lstat(macos_dir)
-    except OSError as exc:
-        raise DriverError(
-            f"Staged kext {bundle_name!r} is missing Contents/MacOS directory: {macos_dir}"
-        ) from exc
-    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
-        raise DriverError(
-            f"Staged kext {bundle_name!r} Contents/MacOS must be a real directory: {macos_dir}"
-        )
-
-    exec_path = macos_dir / exec_name
-    try:
-        est = os.lstat(exec_path)
-    except OSError as exc:
-        raise DriverError(
-            f"Staged kext {bundle_name!r} is missing executable Contents/MacOS/{exec_name}: "
-            f"{exec_path}"
-        ) from exc
-    if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
-        raise DriverError(
-            f"Staged kext {bundle_name!r} executable Contents/MacOS/{exec_name} must be a "
-            f"regular file: {exec_path}"
-        )
+    require("Contents/MacOS", directory=True)
+    exec_path = require(f"Contents/MacOS/{exec_name}", executable=True)
     try:
         if not exec_path.resolve().is_relative_to(kext_path.resolve()):
             raise DriverError(
@@ -623,12 +515,10 @@ def _validate_staged_kext_bundle(kext_path: Path, bundle_name: str) -> str:
 
 
 def _validate_min_kernel(value: object, *, label: str, set_toml_path: Path) -> str:
-    if not isinstance(value, str) or _has_control_chars(value):
+    if not isinstance(value, str) or has_control_chars(value):
         raise DriverError(f"Invalid {label} in {set_toml_path}: {value!r}")
     cleaned = value.strip()
-    if cleaned == "":
-        return ""
-    if not _MIN_KERNEL_RE.fullmatch(cleaned):
+    if cleaned and not _MIN_KERNEL_RE.fullmatch(cleaned):
         raise DriverError(
             f"Invalid {label} {value!r} in {set_toml_path}; "
             "expected '' or a Darwin kernel version like '20.0.0'"
@@ -637,9 +527,7 @@ def _validate_min_kernel(value: object, *, label: str, set_toml_path: Path) -> s
 
 
 def _read_set_toml_min_kernels(
-    set_toml_path: Path | None,
-    *,
-    arch: str = "x86_64",
+    set_toml_path: Path | None, *, arch: str = "x86_64"
 ) -> tuple[str, dict[str, str]]:
     default_min = "23.0.0" if arch.strip().lower() in ("arm64", "arm64e", "aarch64") else "20.0.0"
     if set_toml_path is None or not os.path.lexists(set_toml_path):
@@ -648,7 +536,7 @@ def _read_set_toml_min_kernels(
     raw_bytes = _read_bounded_regular_file(set_toml_path)
     try:
         parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError, ValueError) as exc:
+    except (RecursionError, ValueError) as exc:
         raise DriverError(f"Failed to parse {set_toml_path}: {exc}") from exc
 
     if not isinstance(parsed, dict):
@@ -656,26 +544,21 @@ def _read_set_toml_min_kernels(
 
     if "MinKernel" in parsed:
         default_min = _validate_min_kernel(
-            parsed["MinKernel"],
-            label="MinKernel",
-            set_toml_path=set_toml_path,
+            parsed["MinKernel"], label="MinKernel", set_toml_path=set_toml_path
         )
 
     per_kext: dict[str, str] = {}
     kext_items = parsed.get("kext")
     if isinstance(kext_items, list):
         for item in kext_items:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or "MinKernel" not in item:
                 continue
             bp = item.get("BundlePath")
-            if "MinKernel" in item:
-                mk = _validate_min_kernel(
-                    item["MinKernel"],
-                    label=f"kext MinKernel ({bp!r})",
-                    set_toml_path=set_toml_path,
-                )
-                if isinstance(bp, str) and bp.strip():
-                    per_kext[bp.strip().lower()] = mk
+            mk = _validate_min_kernel(
+                item["MinKernel"], label=f"kext MinKernel ({bp!r})", set_toml_path=set_toml_path
+            )
+            if isinstance(bp, str) and bp.strip():
+                per_kext[bp.strip().lower()] = mk
     return default_min, per_kext
 
 
@@ -687,8 +570,7 @@ def build_opencore_kext_patch_plist(
     set_toml_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Build deterministic OpenCore Kernel -> Add entries in strict reims-vgpu load order."""
-    seen: set[str] = set()
-    clean_kexts: list[str] = []
+    clean_kexts: dict[str, str] = {}
     for raw_name in bundle_names:
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise DriverError(f"Invalid kext bundle name: {raw_name!r}")
@@ -696,15 +578,11 @@ def build_opencore_kext_patch_plist(
             raise DriverError(
                 f"Unsafe kext bundle name with leading or trailing whitespace: {raw_name!r}"
             )
-        name = raw_name
-        if not _is_safe_artifact_name(name):
+        if not _is_safe_artifact_name(raw_name):
             raise DriverError(f"Unsafe kext bundle name: {raw_name!r}")
-        if not name.lower().endswith(".kext"):
-            continue
-        key = name.lower()
-        if key not in seen:
-            seen.add(key)
-            clean_kexts.append(name)
+        key = raw_name.lower()
+        if key.endswith(".kext"):
+            clean_kexts.setdefault(key, raw_name)
 
     effective_set_toml = set_toml_path
     if effective_set_toml is None and kext_paths:
@@ -715,11 +593,10 @@ def build_opencore_kext_patch_plist(
                 break
 
     default_min_kernel, per_kext_min_kernels = _read_set_toml_min_kernels(
-        effective_set_toml,
-        arch=arch,
+        effective_set_toml, arch=arch
     )
 
-    ordered = sorted(clean_kexts, key=_artifact_sort_key)
+    ordered = sorted(clean_kexts.values(), key=_artifact_sort_key)
     entries: list[dict[str, Any]] = []
     for bundle_name in ordered:
         lowered = bundle_name.lower()
@@ -749,25 +626,13 @@ def build_opencore_kext_patch_plist(
     return entries
 
 
-def build_opencore_overlay_plist(
-    kext_entries: Sequence[dict[str, Any]],
-) -> dict[str, Any]:
+def build_opencore_overlay_plist(kext_entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Build a complete OpenCore overlay plist with Kernel->Add and recommended NVRAM boot-args."""
     return {
-        "Kernel": {
-            "Add": [dict(entry) for entry in kext_entries],
-        },
+        "Kernel": {"Add": [dict(entry) for entry in kext_entries]},
         "NVRAM": {
-            "Add": {
-                OPENCORE_APPLE_BOOT_ARGS_GUID: {
-                    "boot-args": HYBRID_OPENCORE_BOOT_ARGS,
-                }
-            },
-            "Delete": {
-                OPENCORE_APPLE_BOOT_ARGS_GUID: [
-                    "boot-args",
-                ]
-            },
+            "Add": {OPENCORE_APPLE_BOOT_ARGS_GUID: {"boot-args": HYBRID_OPENCORE_BOOT_ARGS}},
+            "Delete": {OPENCORE_APPLE_BOOT_ARGS_GUID: ["boot-args"]},
         },
     }
 
@@ -837,34 +702,23 @@ def _copy_artifact_safely(src: Path, dst: Path, *, allowed_src_root: Path) -> No
             rel_dir = cur_src.relative_to(src_root)
             cur_dst = dst / rel_dir
 
-            for dname in dirnames:
-                src_entry = cur_src / dname
-                dst_entry = cur_dst / dname
-                est = os.lstat(src_entry)
-                if stat.S_ISLNK(est.st_mode):
-                    raw_target = os.readlink(src_entry)
-                    _validate_symlink_within_root(src_entry, raw_target, src_root)
-                    os.symlink(raw_target, dst_entry)
-                elif stat.S_ISDIR(est.st_mode):
-                    dst_entry.mkdir(parents=True, exist_ok=True)
-                    os.chmod(dst_entry, (stat.S_IMODE(est.st_mode) & 0o777) | 0o700)
-                else:
-                    raise DriverError(f"Unsupported entry in driver bundle: {src_entry}")
-
-            for fname in filenames:
-                src_entry = cur_src / fname
-                dst_entry = cur_dst / fname
-                est = os.lstat(src_entry)
-                if stat.S_ISLNK(est.st_mode):
-                    raw_target = os.readlink(src_entry)
-                    _validate_symlink_within_root(src_entry, raw_target, src_root)
-                    os.symlink(raw_target, dst_entry)
-                elif stat.S_ISREG(est.st_mode):
-                    _copy_regular_file_safely(src_entry, dst_entry)
-                else:
-                    raise DriverError(f"Unsupported special file in driver bundle: {src_entry}")
-    except DriverError:
-        raise
+            for is_dir, names in ((True, dirnames), (False, filenames)):
+                for name in names:
+                    entry = cur_src / name
+                    target = cur_dst / name
+                    mode = os.lstat(entry).st_mode
+                    if stat.S_ISLNK(mode):
+                        link = os.readlink(entry)
+                        _validate_symlink_within_root(entry, link, src_root)
+                        os.symlink(link, target)
+                    elif is_dir and stat.S_ISDIR(mode):
+                        target.mkdir(parents=True, exist_ok=True)
+                        os.chmod(target, (stat.S_IMODE(mode) & 0o777) | 0o700)
+                    elif not is_dir and stat.S_ISREG(mode):
+                        _copy_regular_file_safely(entry, target)
+                    else:
+                        kind = "entry" if is_dir else "special file"
+                        raise DriverError(f"Unsupported {kind} in driver bundle: {entry}")
     except OSError as exc:
         raise DriverError(f"Failed to stage driver artifact {src} -> {dst}: {exc}") from exc
 
@@ -886,10 +740,7 @@ def _read_git_commit(src_dir: Path) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if proc.returncode != 0:
-        return None
-    commit = proc.stdout.strip()
-    return commit or None
+    return (proc.stdout.strip() or None) if proc.returncode == 0 else None
 
 
 def render_install_overlay_script() -> str:
@@ -902,32 +753,35 @@ def render_install_overlay_script() -> str:
             .joinpath("install-driver-overlay.sh")
             .read_text(encoding="utf-8")
         )
-    except (OSError, FileNotFoundError) as exc:
+    except OSError as exc:
         raise DriverError(
             f"Failed to load packaged OpenCore overlay installer script: {exc}"
         ) from exc
     return template.replace("__APPLE_BOOT_ARGS_GUID__", OPENCORE_APPLE_BOOT_ARGS_GUID)
 
 
-def _validate_existing_output_dir(out_dir: Path) -> None:
-    """Allow only non-existent paths, empty directories, or verified prior simbox overlays."""
+def _output_directory_exists(out_dir: Path) -> bool:
     if not os.path.lexists(out_dir):
-        return
-    try:
-        st = os.lstat(out_dir)
-    except OSError as exc:
-        raise DriverError(f"Failed to inspect output_dir {out_dir}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
+        return False
+    mode = _inspect(out_dir, "output_dir ")
+    if stat.S_ISLNK(mode):
         raise DriverError(
             f"Refusing to replace symlink output_dir: {out_dir}",
             hint="Pass a dedicated directory path (not a symlink).",
         )
-    if not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(mode):
         raise DriverError(
             f"Refusing to replace non-directory output_dir: {out_dir}",
             hint="Pass a new directory path or an existing simbox overlay directory.",
         )
 
+    return True
+
+
+def _validate_existing_output_dir(out_dir: Path) -> None:
+    """Allow only non-existent paths, empty directories, or verified prior simbox overlays."""
+    if not _output_directory_exists(out_dir):
+        return
     try:
         entries = list(out_dir.iterdir())
     except OSError as exc:
@@ -935,29 +789,25 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
     if not entries:
         return
 
+    def not_overlay() -> DriverError:
+        return DriverError(
+            f"Refusing to overwrite non-empty directory that is not a simbox overlay: {out_dir}",
+            hint="Pass an empty directory, a new path, or a directory previously created "
+            "by 'simbox drivers stage'.",
+        )
+
+    valid_hint = "Pass a new directory path or a valid prior simbox overlay directory."
     manifest_path = out_dir / "driver-manifest.json"
     overlay_plist = out_dir / "opencore-reims-overlay.plist"
     for required_file in (manifest_path, overlay_plist):
         if not os.path.lexists(required_file):
-            raise DriverError(
-                f"Refusing to overwrite non-empty directory that is not a simbox overlay: "
-                f"{out_dir}",
-                hint=(
-                    "Pass an empty directory, a new path, or a directory previously created "
-                    "by 'simbox drivers stage'."
-                ),
-            )
-        try:
-            fst = os.lstat(required_file)
-        except OSError as exc:
-            raise DriverError(
-                f"Failed to inspect existing overlay file {required_file}: {exc}"
-            ) from exc
-        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            raise not_overlay()
+        mode = _inspect(required_file, "existing overlay file ")
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
             raise DriverError(
                 f"Refusing to overwrite non-empty directory with invalid overlay file "
                 f"{required_file}: {out_dir}",
-                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+                hint=valid_hint,
             )
 
     raw_manifest = _read_bounded_regular_file(manifest_path)
@@ -966,59 +816,41 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise DriverError(
             f"Refusing to overwrite directory with invalid driver-manifest.json: {out_dir} ({exc})",
-            hint="Pass a new directory path or a valid prior simbox overlay directory.",
+            hint=valid_hint,
         ) from exc
 
-    has_profile = isinstance(parsed_manifest, dict) and (
-        (
-            isinstance(parsed_manifest.get("profile"), str)
-            and bool(parsed_manifest["profile"].strip())
-        )
-        or (
-            isinstance(parsed_manifest.get("reims_src_dir"), str)
-            and bool(parsed_manifest["reims_src_dir"].strip())
-        )
-    )
     if (
         not isinstance(parsed_manifest, dict)
-        or not isinstance(parsed_manifest.get("artifacts"), list)
-        or not has_profile
-    ):
-        raise DriverError(
-            f"Refusing to overwrite non-empty directory that is not a simbox overlay: {out_dir}",
-            hint=(
-                "Pass an empty directory, a new path, or a directory previously created "
-                "by 'simbox drivers stage'."
-            ),
+        or not any(
+            isinstance(value, str) and value.strip()
+            for value in (parsed_manifest.get("profile"), parsed_manifest.get("reims_src_dir"))
         )
+        or not isinstance(parsed_manifest.get("artifacts"), list)
+    ):
+        raise not_overlay()
 
     tracked_names: set[str] = set(_OVERLAY_GENERATED_FILES)
     for gen_name in _OVERLAY_GENERATED_FILES:
         gen_path = out_dir / gen_name
-        if os.path.lexists(gen_path):
-            try:
-                gst = os.lstat(gen_path)
-            except OSError as exc:
-                raise DriverError(f"Failed to inspect {gen_path}: {exc}") from exc
-            if not stat.S_ISREG(gst.st_mode):
-                raise DriverError(
-                    f"Refusing to overwrite directory where generated overlay file {gen_name!r} "
-                    f"is not a regular file: {gen_path}",
-                    hint="Remove the non-regular entry or choose a different output directory.",
-                )
+        if os.path.lexists(gen_path) and not stat.S_ISREG(_inspect(gen_path)):
+            raise DriverError(
+                f"Refusing to overwrite directory where generated overlay file {gen_name!r} "
+                f"is not a regular file: {gen_path}",
+                hint="Remove the non-regular entry or choose a different output directory.",
+            )
     for item in parsed_manifest["artifacts"]:
         if not isinstance(item, dict):
             raise DriverError(
                 f"Refusing to overwrite directory with invalid artifact entry in "
                 f"driver-manifest.json: {out_dir}",
-                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+                hint=valid_hint,
             )
         art_name = item.get("name")
         if not isinstance(art_name, str) or not _is_safe_artifact_name(art_name):
             raise DriverError(
                 f"Refusing to overwrite directory with unsafe artifact name in "
                 f"driver-manifest.json: {art_name!r}",
-                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+                hint=valid_hint,
             )
         tracked_names.add(art_name)
 
@@ -1038,33 +870,13 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
 
 
 def stage_hybrid_driver_overlay(
-    paths: SimboxPaths,
-    output_dir: Path,
-    *,
-    reims_src_dir: Path | None = None,
+    paths: SimboxPaths, output_dir: Path, *, reims_src_dir: Path | None = None
 ) -> DriverBundleManifest:
     """Stage validated x86_64 reims-vgpu drivers, OpenCore plist, manifest, and installer."""
     src_dir = resolve_reims_source_dir(paths, reims_src_dir)
     raw_out = _expand_raw_path(output_dir, "output_dir")
-    if os.path.lexists(raw_out):
-        try:
-            raw_st = os.lstat(raw_out)
-        except OSError as exc:
-            raise DriverError(f"Failed to inspect output_dir {raw_out}: {exc}") from exc
-        if stat.S_ISLNK(raw_st.st_mode):
-            raise DriverError(
-                f"Refusing to replace symlink output_dir: {raw_out}",
-                hint="Pass a dedicated directory path (not a symlink).",
-            )
-        if not stat.S_ISDIR(raw_st.st_mode):
-            raise DriverError(
-                f"Refusing to replace non-directory output_dir: {raw_out}",
-                hint="Pass a new directory path or an existing simbox overlay directory.",
-            )
-    try:
-        out_dir = raw_out.resolve()
-    except OSError as exc:
-        raise DriverError(f"Failed to resolve output_dir {raw_out}: {exc}") from exc
+    _output_directory_exists(raw_out)
+    out_dir = _resolve(raw_out, "output_dir ")
 
     if out_dir == out_dir.parent:
         raise DriverError(
@@ -1084,23 +896,16 @@ def stage_hybrid_driver_overlay(
 
     _validate_existing_output_dir(out_dir)
 
-    discovered = inspect_reims_guest_drivers(src_dir)
-    x64_candidates = [art for art in discovered if art.arch == "x86_64"]
-
-    # Prefer known x86_64 driver artifacts (and keep any additional x86_64 kexts/bundles).
-    # Deduplicate by lowercased basename in discovery priority order (guest/prebuilt > firmware).
-    deduped: list[DriverArtifact] = []
-    seen_names: set[str] = set()
-    for art in x64_candidates:
+    # Preserve discovery priority (guest/prebuilt before firmware) across case variants.
+    deduped: dict[str, DriverArtifact] = {}
+    for art in inspect_reims_guest_drivers(src_dir):
+        if art.arch != "x86_64":
+            continue
         lowered = art.name.lower()
-        if not (lowered in _X64_PREFERRED_NAMES or lowered.endswith((".kext", ".bundle"))):
-            continue
-        if lowered in seen_names:
-            continue
-        seen_names.add(lowered)
-        deduped.append(art)
+        if lowered in _X64_PREFERRED_NAMES or lowered.endswith((".kext", ".bundle")):
+            deduped.setdefault(lowered, art)
 
-    selected = sorted(deduped, key=lambda item: _artifact_sort_key(item.name))
+    selected = sorted(deduped.values(), key=lambda item: _artifact_sort_key(item.name))
     if not any(art.name.lower().endswith(".kext") for art in selected):
         raise DriverError(
             f"No x86_64 guest .kext drivers found under {src_dir / 'guest' / 'prebuilt'}",
@@ -1140,19 +945,13 @@ def stage_hybrid_driver_overlay(
                 _validate_staged_kext_bundle(staged_path, src_art.name)
                 staged_kext_paths[src_art.name] = staged_path
             staged_artifacts.append(
-                DriverArtifact(
-                    name=src_art.name,
-                    arch=src_art.arch,
-                    path=final_path,
-                    sha256=staged_sha,
-                    size_bytes=staged_size,
-                )
+                DriverArtifact(src_art.name, src_art.arch, final_path, staged_sha, staged_size)
             )
 
         set_toml_candidate = src_dir / "guest" / "prebuilt" / "set.toml"
         _validate_path_ancestors_within_root(set_toml_candidate, src_dir)
         kext_entries = build_opencore_kext_patch_plist(
-            [art.name for art in staged_artifacts if art.name.lower().endswith(".kext")],
+            list(staged_kext_paths),
             kext_paths=staged_kext_paths,
             arch="x86_64",
             set_toml_path=set_toml_candidate if os.path.lexists(set_toml_candidate) else None,
@@ -1181,7 +980,7 @@ def stage_hybrid_driver_overlay(
 
         installer_script = render_install_overlay_script().encode("utf-8")
         _atomic_write_bytes(staging_dir / "install-reims-overlay.sh", installer_script, mode=0o755)
-        _fsync_dir(staging_dir)
+        fsync_dir(staging_dir)
 
         _validate_existing_output_dir(out_dir)
         swap.activate(staging_dir, out_dir)
