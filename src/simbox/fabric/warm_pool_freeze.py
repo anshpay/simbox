@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from simbox.core.validate import (
     has_control_chars,
@@ -90,6 +91,16 @@ class FreezeRecordRefs:
                     f"Duplicate tracked_freeze_record_owners entry for {owner_base!r}"
                 )
             seen_owner_bases.add(owner_base)
+
+    def slot_fields(self) -> dict[str, Any]:
+        """Return these references under the names a schema-v1 slot stores them as."""
+        return {
+            "freeze_record_name": self.name,
+            "freeze_record_basename": self.basename,
+            "tracked_freeze_record_basenames": self.tracked_basenames,
+            "tracked_freeze_record_owners": self.tracked_owners,
+            "tracked_freeze_records_overflow": self.overflow,
+        }
 
     def scoped(self, expected: frozenset[str]) -> FreezeRecordRefs:
         """Keep unknown owners. Without an identity all evidence remains relevant."""

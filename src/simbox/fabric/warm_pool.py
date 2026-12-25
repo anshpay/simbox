@@ -1734,11 +1734,7 @@ def _store_observed_freeze(
     updated = replace(
         slot,
         state=state,
-        freeze_record_name=refs.name,
-        freeze_record_basename=refs.basename,
-        tracked_freeze_record_basenames=refs.tracked_basenames,
-        tracked_freeze_record_owners=refs.tracked_owners,
-        tracked_freeze_records_overflow=refs.overflow,
+        **refs.slot_fields(),
         revision=slot.revision + 1,
         updated_at=utc_now_iso(),
     )
@@ -3744,11 +3740,7 @@ class _WarmCommit:
             identity_unresolved=(
                 slot.identity_unresolved if keep_identity else identity.unresolved
             ),
-            freeze_record_name=refs.name,
-            freeze_record_basename=refs.basename,
-            tracked_freeze_record_basenames=refs.tracked_basenames,
-            tracked_freeze_record_owners=refs.tracked_owners,
-            tracked_freeze_records_overflow=refs.overflow,
+            **refs.slot_fields(),
             updated_at=decision.updated_at,
             last_error=last_error,
         )

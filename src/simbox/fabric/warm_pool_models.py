@@ -31,9 +31,7 @@ from simbox.fabric.protocol import (
     validate_driver_preset,
 )
 from simbox.fabric.warm_pool_freeze import (
-    MAX_TRACKED_FREEZE_BASENAMES,
     FreezeRecordRefs,
-    validate_freeze_record_basename,
 )
 from simbox.fabric.warm_pool_identity import (
     MAX_ALIASES_PER_SLOT,
@@ -71,6 +69,91 @@ BACKEND_VALUES: frozenset[str] = frozenset(b.value for b in BackendKind)
 
 
 SAFE_TRANSITION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
+
+
+# Stored slot fields in file order. The optional ones are written only when set.
+_REQUIRED_SLOT_KEYS = (
+    "slot_id",
+    "device_name",
+    "backend",
+    "preset",
+    "state",
+    "lease_owner",
+    "lease_id",
+    "lease_expires_at",
+    "pending_op",
+    "pending_op_id",
+    "pending_op_pid",
+    "pending_op_host",
+    "revision",
+    "lease_generation",
+    "inventory_generation",
+    "aliases",
+    "identity_unresolved",
+    "updated_at",
+    "last_error",
+)
+_OPTIONAL_SLOT_KEYS = (
+    "cooling_pending",
+    "late_cool_eligible",
+    "last_released_lease_id",
+    "last_released_owner",
+    "last_released_uuid",
+    "last_released_selector",
+    "freeze_record_name",
+    "freeze_record_basename",
+    "tracked_freeze_record_basenames",
+    "tracked_freeze_record_owners",
+    "tracked_freeze_records_overflow",
+)
+
+
+def _require_mapping(data: object, owner: str) -> None:
+    if not isinstance(data, Mapping):
+        raise FabricError(f"{owner} payload must be a mapping, got {type(data).__name__}")
+
+
+def _text(data: Mapping[str, Any], owner: str, key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise FabricError(f"{owner}.{key} must be a string")
+    return value
+
+
+def _optional_text(data: Mapping[str, Any], owner: str, key: str) -> str | None:
+    value = data.get(key)
+    if value is not None and not isinstance(value, str):
+        raise FabricError(f"{owner}.{key} must be a string or None")
+    return value
+
+
+def _text_list(
+    data: Mapping[str, Any], owner: str, key: str, kinds: tuple[type[Any], ...] = (list,)
+) -> tuple[str, ...]:
+    values = data.get(key, [])
+    if not isinstance(values, kinds) or not all(isinstance(value, str) for value in values):
+        raise FabricError(f"{owner}.{key} must be a list of strings")
+    return tuple(values)
+
+
+def _validate_member(
+    value: object, allowed: frozenset[str], label: str, *, expected: str = "expected one of"
+) -> None:
+    if not isinstance(value, str) or value not in allowed:
+        raise FabricError(f"Invalid {label} {value!r}; {expected}: {', '.join(sorted(allowed))}")
+
+
+def _validate_plain_text(value: str, field_name: str) -> None:
+    if has_control_chars(value) or has_surrogates(value):
+        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+
+
+def _validate_warnings(warnings: tuple[str, ...]) -> None:
+    for idx, warn in enumerate(warnings):
+        if not isinstance(warn, str) or not warn or has_control_chars(warn):
+            raise FabricError(f"warnings[{idx}] must be a non-empty single-line string")
+        if has_surrogates(warn):
+            raise FabricError(f"warnings[{idx}] must not contain surrogate characters")
 
 
 def validate_backend(backend: object, *, field_name: str = "backend") -> BackendKind:
@@ -120,8 +203,7 @@ def validate_optional_host(value: object, field_name: str = "pending_op_host") -
         return None
     if not isinstance(value, str) or not value or value != value.strip():
         raise FabricError(f"{field_name} must be a non-empty string or None")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+    _validate_plain_text(value, field_name)
     if len(value) > 255:
         raise FabricError(f"{field_name} exceeds maximum length of 255 characters")
     return value
@@ -130,8 +212,7 @@ def validate_optional_host(value: object, field_name: str = "pending_op_host") -
 def validate_iso_timestamp(value: object, field_name: str) -> str:
     if not isinstance(value, str) or not value:
         raise FabricError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+    _validate_plain_text(value, field_name)
     if len(value) > 128:
         raise FabricError(f"{field_name} exceeds maximum timestamp length")
     parsed = parse_iso_utc(value)
@@ -207,8 +288,7 @@ def validate_slot_id(
     """Validate a canonical ``<backend>:<device_name>`` slot ID or fabric slug."""
     if not isinstance(value, str) or not value:
         raise FabricError(f"{field_name} must be a non-empty string")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+    _validate_plain_text(value, field_name)
     if value != value.strip() or value.startswith("-"):
         raise FabricError(f"Invalid {field_name} {value!r}")
     if ".." in value or "/" in value or "\\" in value:
@@ -280,22 +360,15 @@ class WarmPoolSlot:
         validate_slot_id(self.slot_id, backend=self.backend)
         if self.preset is not None:
             validate_driver_preset(self.preset)
-        if not isinstance(self.state, str) or self.state not in VALID_SLOT_STATES:
-            valid = ", ".join(sorted(VALID_SLOT_STATES))
-            raise FabricError(f"Invalid warm pool slot state {self.state!r}; expected: {valid}")
+        _validate_member(self.state, VALID_SLOT_STATES, "warm pool slot state", expected="expected")
         if self.lease_owner is not None:
             validate_fabric_slug(self.lease_owner, "lease_owner")
         if self.lease_id is not None:
             validate_fabric_slug(self.lease_id, "lease_id")
         if self.lease_expires_at is not None:
             validate_iso_timestamp(self.lease_expires_at, "lease_expires_at")
-        if self.pending_op is not None and (
-            not isinstance(self.pending_op, str) or self.pending_op not in VALID_PENDING_OPS
-        ):
-            valid_ops = ", ".join(sorted(VALID_PENDING_OPS))
-            raise FabricError(
-                f"Invalid warm pool pending_op {self.pending_op!r}; expected one of: {valid_ops}"
-            )
+        if self.pending_op is not None:
+            _validate_member(self.pending_op, VALID_PENDING_OPS, "warm pool pending_op")
         if self.pending_op_id is not None:
             validate_fabric_slug(self.pending_op_id, "pending_op_id")
         validate_optional_pid(self.pending_op_pid, "pending_op_pid")
@@ -337,63 +410,10 @@ class WarmPoolSlot:
             validate_driver_device_name(self.last_released_selector)
             if self.last_released_lease_id is None:
                 raise FabricError("A release selector requires a released lease ID")
-        if self.freeze_record_name is not None:
-            validate_driver_device_name(self.freeze_record_name)
-        if self.freeze_record_basename is not None:
-            validate_freeze_record_basename(self.freeze_record_basename)
-        if not isinstance(self.tracked_freeze_record_basenames, tuple):
-            raise FabricError(
-                "tracked_freeze_record_basenames must be a tuple of str, "
-                f"got {type(self.tracked_freeze_record_basenames).__name__}"
-            )
-        if len(self.tracked_freeze_record_basenames) > MAX_TRACKED_FREEZE_BASENAMES:
-            raise FabricError(
-                "tracked_freeze_record_basenames exceeds maximum of "
-                f"{MAX_TRACKED_FREEZE_BASENAMES} entries"
-            )
-        for tracked_name in self.tracked_freeze_record_basenames:
-            validate_freeze_record_basename(tracked_name)
-        if not isinstance(self.tracked_freeze_record_owners, tuple):
-            raise FabricError(
-                "tracked_freeze_record_owners must be a tuple of (basename, uuid) pairs, "
-                f"got {type(self.tracked_freeze_record_owners).__name__}"
-            )
-        if len(self.tracked_freeze_record_owners) > MAX_TRACKED_FREEZE_BASENAMES:
-            raise FabricError(
-                "tracked_freeze_record_owners exceeds maximum of "
-                f"{MAX_TRACKED_FREEZE_BASENAMES} entries"
-            )
-        tracked_set = set(self.tracked_freeze_record_basenames)
-        seen_owner_bases: set[str] = set()
-        for pair in self.tracked_freeze_record_owners:
-            if (
-                not isinstance(pair, tuple)
-                or len(pair) != 2
-                or not isinstance(pair[0], str)
-                or not isinstance(pair[1], str)
-            ):
-                raise FabricError(
-                    "Each tracked_freeze_record_owners entry must be a (basename, uuid) pair"
-                )
-            owner_base, owner_uuid = pair
-            validate_freeze_record_basename(owner_base)
-            if not is_uuid_identifier(owner_uuid):
-                raise FabricError(
-                    f"tracked_freeze_record_owners UUID must be canonical, got {owner_uuid!r}"
-                )
-            if owner_base not in tracked_set:
-                raise FabricError(
-                    f"tracked_freeze_record_owners entry {owner_base!r} is not in "
-                    "tracked_freeze_record_basenames"
-                )
-            if owner_base in seen_owner_bases:
-                raise FabricError(
-                    f"Duplicate tracked_freeze_record_owners entry for {owner_base!r}"
-                )
-            seen_owner_bases.add(owner_base)
+        # Check the freeze fields together, including owner membership.
+        self.freeze_refs()
 
     def freeze_refs(self) -> FreezeRecordRefs:
-        """Validate the schema-v1 fields together, including owner membership."""
         return FreezeRecordRefs(
             self.freeze_record_name,
             self.freeze_record_basename,
@@ -449,153 +469,67 @@ class WarmPoolSlot:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "slot_id": self.slot_id,
-            "device_name": self.device_name,
-            "backend": self.backend.value,
-            "preset": self.preset,
-            "state": self.state,
-            "lease_owner": self.lease_owner,
-            "lease_id": self.lease_id,
-            "lease_expires_at": self.lease_expires_at,
-            "pending_op": self.pending_op,
-            "pending_op_id": self.pending_op_id,
-            "pending_op_pid": self.pending_op_pid,
-            "pending_op_host": self.pending_op_host,
-            "revision": self.revision,
-            "lease_generation": self.lease_generation,
-            "inventory_generation": self.inventory_generation,
-            "aliases": list(self.aliases),
-            "identity_unresolved": self.identity_unresolved,
-            "updated_at": self.updated_at,
-            "last_error": self.last_error,
-        }
-        if self.cooling_pending:
-            payload["cooling_pending"] = True
-        if self.late_cool_eligible:
-            payload["late_cool_eligible"] = True
-        if self.last_released_lease_id is not None:
-            payload["last_released_lease_id"] = self.last_released_lease_id
-        if self.last_released_owner is not None:
-            payload["last_released_owner"] = self.last_released_owner
-        if self.last_released_uuid is not None:
-            payload["last_released_uuid"] = self.last_released_uuid
-        if self.last_released_selector is not None:
-            payload["last_released_selector"] = self.last_released_selector
-        if self.freeze_record_name is not None:
-            payload["freeze_record_name"] = self.freeze_record_name
-        if self.freeze_record_basename is not None:
-            payload["freeze_record_basename"] = self.freeze_record_basename
+        payload = {key: getattr(self, key) for key in _REQUIRED_SLOT_KEYS}
+        payload["backend"] = self.backend.value
+        payload["aliases"] = list(self.aliases)
+        payload |= {key: value for key in _OPTIONAL_SLOT_KEYS if (value := getattr(self, key))}
         if self.tracked_freeze_record_basenames:
             payload["tracked_freeze_record_basenames"] = list(self.tracked_freeze_record_basenames)
         if self.tracked_freeze_record_owners:
-            payload["tracked_freeze_record_owners"] = {
-                base: uid for base, uid in self.tracked_freeze_record_owners
-            }
-        if self.tracked_freeze_records_overflow:
-            payload["tracked_freeze_records_overflow"] = True
+            payload["tracked_freeze_record_owners"] = dict(self.tracked_freeze_record_owners)
         return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WarmPoolSlot:
-        if not isinstance(data, Mapping):
-            raise FabricError(f"WarmPoolSlot payload must be a mapping, got {type(data).__name__}")
-        backend = parse_backend(data.get("backend"))
-        raw_device = data.get("device_name")
-        if not isinstance(raw_device, str):
-            raise FabricError("WarmPoolSlot.device_name must be a string")
-        raw_slot_id = data.get("slot_id")
-        if not isinstance(raw_slot_id, str):
-            raise FabricError("WarmPoolSlot.slot_id must be a string")
-        raw_state = data.get("state")
-        if not isinstance(raw_state, str):
-            raise FabricError("WarmPoolSlot.state must be a string")
-        raw_updated = data.get("updated_at")
-        if not isinstance(raw_updated, str):
-            raise FabricError("WarmPoolSlot.updated_at must be a string")
-        raw_aliases = data.get("aliases", [])
-        if not isinstance(raw_aliases, (list, tuple)) or not all(
-            isinstance(a, str) for a in raw_aliases
-        ):
-            raise FabricError("WarmPoolSlot.aliases must be a list of strings")
-        raw_last_released = data.get("last_released_lease_id")
-        if raw_last_released is not None and not isinstance(raw_last_released, str):
-            raise FabricError("WarmPoolSlot.last_released_lease_id must be a string or None")
-        raw_last_released_owner = data.get("last_released_owner")
-        if raw_last_released_owner is not None and not isinstance(raw_last_released_owner, str):
-            raise FabricError("WarmPoolSlot.last_released_owner must be a string or None")
-        raw_last_released_uuid = data.get("last_released_uuid")
-        if raw_last_released_uuid is not None and not isinstance(raw_last_released_uuid, str):
-            raise FabricError("WarmPoolSlot.last_released_uuid must be a string or None")
-        raw_tracked_freeze = data.get("tracked_freeze_record_basenames", ())
-        if not isinstance(raw_tracked_freeze, (list, tuple)) or not all(
-            isinstance(item, str) for item in raw_tracked_freeze
-        ):
-            raise FabricError(
-                "WarmPoolSlot.tracked_freeze_record_basenames must be a list of strings"
+        owner = "WarmPoolSlot"
+        _require_mapping(data, owner)
+        fields: dict[str, Any] = {
+            key: data.get(key)
+            for key in (
+                "preset",
+                "lease_owner",
+                "lease_id",
+                "lease_expires_at",
+                "pending_op",
+                "last_error",
+                "pending_op_id",
+                "pending_op_pid",
+                "pending_op_host",
+                "last_released_selector",
+                "freeze_record_name",
+                "freeze_record_basename",
             )
-        dedup_tracked_freeze = tuple(dict.fromkeys(raw_tracked_freeze))
-        raw_tracked_owners = data.get("tracked_freeze_record_owners", {})
-        if not isinstance(raw_tracked_owners, Mapping):
+        }
+        fields["backend"] = parse_backend(data.get("backend"))
+        for key in ("device_name", "slot_id", "state", "updated_at"):
+            fields[key] = _text(data, owner, key)
+        fields["aliases"] = _text_list(data, owner, "aliases", (list, tuple))
+        for key in ("last_released_lease_id", "last_released_owner", "last_released_uuid"):
+            fields[key] = _optional_text(data, owner, key)
+        tracked = _text_list(data, owner, "tracked_freeze_record_basenames", (list, tuple))
+        fields["tracked_freeze_record_basenames"] = tuple(dict.fromkeys(tracked))
+        owners = data.get("tracked_freeze_record_owners", {})
+        if not isinstance(owners, Mapping):
             raise FabricError(
                 "WarmPoolSlot.tracked_freeze_record_owners must be a mapping of basename -> uuid"
             )
-        parsed_tracked_owners: list[tuple[str, str]] = []
-        for raw_base, raw_uid in raw_tracked_owners.items():
-            if not isinstance(raw_base, str) or not isinstance(raw_uid, str):
-                raise FabricError(
-                    "WarmPoolSlot.tracked_freeze_record_owners must map strings to strings"
-                )
-            parsed_tracked_owners.append((raw_base, raw_uid.strip().lower()))
-        parsed_tracked_owners.sort(key=lambda pair: pair[0])
-        return cls(
-            slot_id=raw_slot_id,
-            device_name=raw_device,
-            backend=backend,
-            preset=data.get("preset"),
-            state=raw_state,
-            lease_owner=data.get("lease_owner"),
-            lease_id=data.get("lease_id"),
-            lease_expires_at=data.get("lease_expires_at"),
-            pending_op=data.get("pending_op"),
-            updated_at=raw_updated,
-            last_error=data.get("last_error"),
-            pending_op_id=data.get("pending_op_id"),
-            pending_op_pid=data.get("pending_op_pid"),
-            pending_op_host=data.get("pending_op_host"),
-            revision=validate_non_negative_int(data.get("revision", 0), "revision"),
-            lease_generation=validate_non_negative_int(
-                data.get("lease_generation", 0), "lease_generation"
-            ),
-            inventory_generation=validate_non_negative_int(
-                data.get("inventory_generation", 0), "inventory_generation"
-            ),
-            aliases=tuple(raw_aliases),
-            identity_unresolved=validate_bool(
-                data.get("identity_unresolved", False),
-                "identity_unresolved",
-            ),
-            cooling_pending=validate_bool(
-                data.get("cooling_pending", False),
-                "cooling_pending",
-            ),
-            late_cool_eligible=validate_bool(
-                data.get("late_cool_eligible", False),
-                "late_cool_eligible",
-            ),
-            last_released_lease_id=raw_last_released,
-            last_released_owner=raw_last_released_owner,
-            last_released_uuid=raw_last_released_uuid,
-            last_released_selector=data.get("last_released_selector"),
-            freeze_record_name=data.get("freeze_record_name"),
-            freeze_record_basename=data.get("freeze_record_basename"),
-            tracked_freeze_record_basenames=dedup_tracked_freeze,
-            tracked_freeze_record_owners=tuple(parsed_tracked_owners),
-            tracked_freeze_records_overflow=validate_bool(
-                data.get("tracked_freeze_records_overflow", False),
-                "tracked_freeze_records_overflow",
-            ),
+        if not all(isinstance(text, str) for pair in owners.items() for text in pair):
+            raise FabricError(
+                "WarmPoolSlot.tracked_freeze_record_owners must map strings to strings"
+            )
+        fields["tracked_freeze_record_owners"] = tuple(
+            sorted((base, uid.strip().lower()) for base, uid in owners.items())
         )
+        for key in ("revision", "lease_generation", "inventory_generation"):
+            fields[key] = validate_non_negative_int(data.get(key, 0), key)
+        for key in (
+            "identity_unresolved",
+            "cooling_pending",
+            "late_cool_eligible",
+            "tracked_freeze_records_overflow",
+        ):
+            fields[key] = validate_bool(data.get(key, False), key)
+        return cls(**fields)
 
 
 @dataclass(frozen=True)
@@ -634,26 +568,15 @@ class WarmPoolSnapshot:
             seen_keys.add(key)
         if not isinstance(self.warnings, tuple):
             raise FabricError(f"warnings must be a tuple of str, got {type(self.warnings)}")
-        for idx, warn in enumerate(self.warnings):
-            if not isinstance(warn, str) or not warn or has_control_chars(warn):
-                raise FabricError(f"warnings[{idx}] must be a non-empty single-line string")
-            if has_surrogates(warn):
-                raise FabricError(f"warnings[{idx}] must not contain surrogate characters")
+        _validate_warnings(self.warnings)
 
     def get_slot(self, backend: BackendKind, device_name: str) -> WarmPoolSlot | None:
-        clean_backend = validate_backend(backend)
-        clean_name = validate_driver_device_name(device_name)
-        for slot in self.slots:
-            if slot.backend is clean_backend and slot.device_name == clean_name:
-                return slot
-        return None
+        key = (validate_backend(backend), validate_driver_device_name(device_name))
+        return next((slot for slot in self.slots if (slot.backend, slot.device_name) == key), None)
 
     def get_slot_by_id(self, slot_id: str) -> WarmPoolSlot | None:
         clean_id = validate_slot_id(slot_id)
-        for slot in self.slots:
-            if slot.slot_id == clean_id:
-                return slot
-        return None
+        return next((slot for slot in self.slots if slot.slot_id == clean_id), None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -665,28 +588,20 @@ class WarmPoolSnapshot:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WarmPoolSnapshot:
-        if not isinstance(data, Mapping):
-            raise FabricError(
-                f"WarmPoolSnapshot payload must be a mapping, got {type(data).__name__}"
-            )
-        raw_version = data.get("schema_version")
-        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        owner = "WarmPoolSnapshot"
+        _require_mapping(data, owner)
+        version = data.get("schema_version")
+        if isinstance(version, bool) or not isinstance(version, int):
             raise FabricError("WarmPoolSnapshot.schema_version must be an integer")
-        raw_updated = data.get("updated_at")
-        if not isinstance(raw_updated, str):
-            raise FabricError("WarmPoolSnapshot.updated_at must be a string")
-        raw_slots = data.get("slots")
-        if not isinstance(raw_slots, list):
+        updated_at = _text(data, owner, "updated_at")
+        slots = data.get("slots")
+        if not isinstance(slots, list):
             raise FabricError("WarmPoolSnapshot.slots must be a list")
-        slots = tuple(WarmPoolSlot.from_dict(item) for item in raw_slots)
-        raw_warnings = data.get("warnings", [])
-        if not isinstance(raw_warnings, list) or not all(isinstance(w, str) for w in raw_warnings):
-            raise FabricError("WarmPoolSnapshot.warnings must be a list of strings")
         return cls(
-            schema_version=raw_version,
-            updated_at=raw_updated,
-            slots=slots,
-            warnings=tuple(raw_warnings),
+            schema_version=version,
+            updated_at=updated_at,
+            slots=tuple(WarmPoolSlot.from_dict(item) for item in slots),
+            warnings=_text_list(data, owner, "warnings"),
         )
 
 
@@ -710,15 +625,11 @@ class WarmPoolActionResult:
 
     def __post_init__(self) -> None:
         validate_bool(self.ok, "ok")
-        if not isinstance(self.action, str) or self.action not in VALID_POOL_ACTIONS:
-            valid = ", ".join(sorted(VALID_POOL_ACTIONS))
-            raise FabricError(f"Invalid action {self.action!r}; expected one of: {valid}")
+        _validate_member(self.action, VALID_POOL_ACTIONS, "action")
         validate_backend(self.backend)
         validate_driver_device_name(self.device_name)
         validate_slot_id(self.slot_id, backend=self.backend)
-        if not isinstance(self.state, str) or self.state not in VALID_RESULT_STATES:
-            valid_states = ", ".join(sorted(VALID_RESULT_STATES))
-            raise FabricError(f"Invalid state {self.state!r}; expected one of: {valid_states}")
+        _validate_member(self.state, VALID_RESULT_STATES, "state")
         if self.previous_state is not None and (
             not isinstance(self.previous_state, str)
             or self.previous_state not in VALID_RESULT_STATES
@@ -732,11 +643,7 @@ class WarmPoolActionResult:
         validate_non_negative_ms(self.duration_ms, "duration_ms")
         if not isinstance(self.warnings, tuple):
             raise FabricError("warnings must be a tuple of strings")
-        for idx, warn in enumerate(self.warnings):
-            if not isinstance(warn, str) or not warn or has_control_chars(warn):
-                raise FabricError(f"warnings[{idx}] must be a non-empty single-line string")
-            if has_surrogates(warn):
-                raise FabricError(f"warnings[{idx}] must not contain surrogate characters")
+        _validate_warnings(self.warnings)
         if not isinstance(self.data, dict):
             raise FabricError(f"data must be a dict, got {type(self.data).__name__}")
 
@@ -759,48 +666,36 @@ class WarmPoolActionResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WarmPoolActionResult:
-        if not isinstance(data, Mapping):
-            raise FabricError(
-                f"WarmPoolActionResult payload must be a mapping, got {type(data).__name__}"
-            )
-        raw_ok = data.get("ok")
-        if not isinstance(raw_ok, bool):
+        owner = "WarmPoolActionResult"
+        _require_mapping(data, owner)
+        ok = data.get("ok")
+        if not isinstance(ok, bool):
             raise FabricError("WarmPoolActionResult.ok must be a bool")
-        raw_action = data.get("action")
-        if not isinstance(raw_action, str):
-            raise FabricError("WarmPoolActionResult.action must be a string")
+        action = _text(data, owner, "action")
         backend = parse_backend(data.get("backend"))
-        raw_slot_id = data.get("slot_id")
-        if not isinstance(raw_slot_id, str):
-            raise FabricError("WarmPoolActionResult.slot_id must be a string")
-        raw_device = data.get("device_name")
-        if not isinstance(raw_device, str):
-            raise FabricError("WarmPoolActionResult.device_name must be a string")
-        raw_state = data.get("state")
-        if not isinstance(raw_state, str):
-            raise FabricError("WarmPoolActionResult.state must be a string")
+        slot_id = _text(data, owner, "slot_id")
+        device_name = _text(data, owner, "device_name")
+        state = _text(data, owner, "state")
         raw_slot = data.get("slot")
         slot = WarmPoolSlot.from_dict(raw_slot) if raw_slot is not None else None
-        raw_warnings = data.get("warnings", [])
-        if not isinstance(raw_warnings, list) or not all(isinstance(w, str) for w in raw_warnings):
-            raise FabricError("WarmPoolActionResult.warnings must be a list of strings")
-        raw_extra = data.get("data", {})
-        if not isinstance(raw_extra, Mapping):
+        warnings = _text_list(data, owner, "warnings")
+        extra = data.get("data", {})
+        if not isinstance(extra, Mapping):
             raise FabricError("WarmPoolActionResult.data must be a mapping")
         return cls(
-            ok=raw_ok,
-            action=raw_action,
-            slot_id=raw_slot_id,
-            device_name=raw_device,
+            ok=ok,
+            action=action,
+            slot_id=slot_id,
+            device_name=device_name,
             backend=backend,
-            state=raw_state,
+            state=state,
             previous_state=data.get("previous_state"),
             transition=str(data.get("transition", "noop")),
             detail=str(data.get("detail", "")),
             slot=slot,
             duration_ms=validate_non_negative_ms(data.get("duration_ms", 0.0)),
-            warnings=tuple(raw_warnings),
-            data=dict(raw_extra),
+            warnings=warnings,
+            data=dict(extra),
         )
 
 

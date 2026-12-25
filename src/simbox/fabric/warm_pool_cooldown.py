@@ -490,11 +490,7 @@ def plan_cool_commit(
         or slot_aliases_have_multiple_uuids(slot.backend, (slot.device_name, *slot.aliases)),
         cooling_pending=slot.cooling_pending and not completed,
         late_cool_eligible=slot.late_cool_eligible and not completed,
-        freeze_record_name=refs.name,
-        freeze_record_basename=refs.basename,
-        tracked_freeze_record_basenames=refs.tracked_basenames,
-        tracked_freeze_record_owners=refs.tracked_owners,
-        tracked_freeze_records_overflow=refs.overflow,
+        **refs.slot_fields(),
         updated_at=observed_at,
         last_error=error,
     )

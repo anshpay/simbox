@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
 from typing import Any
 
 from simbox.core.validate import (
@@ -49,6 +50,11 @@ def extract_uuid(value: str) -> str | None:
     return value.lower() if is_uuid_identifier(value) else None
 
 
+def uuids_in(values: Iterable[str]) -> set[str]:
+    """Return the distinct lowercase UUIDs among ``values``."""
+    return {value.lower() for value in values if is_uuid_identifier(value)}
+
+
 def normalize_alias_key(alias: str, *, backend: BackendKind | None = None) -> str:
     if is_uuid_identifier(alias):
         return alias.lower()
@@ -67,109 +73,59 @@ def merge_aliases(
     strict_priority_limit: bool = True,
     prune_other_uuids: bool = False,
 ) -> tuple[str, ...]:
-    merged: list[str] = []
-    seen: set[str] = set()
-    primary_key = (
-        normalize_alias_key(preserve_primary, backend=backend) if preserve_primary else None
-    )
-    for group in groups:
-        for item in group:
-            if not isinstance(item, str):
-                continue
-            cleaned = item.strip()
-            if (
-                not cleaned
-                or "\x00" in cleaned
-                or has_control_chars(cleaned)
-                or has_surrogates(cleaned)
-                or len(cleaned) > MAX_ALIAS_LENGTH
-            ):
-                continue
-            key = normalize_alias_key(cleaned, backend=backend)
-            if (
-                backend is BackendKind.ANDROID
-                and is_android_transient_serial(cleaned)
-                and key != primary_key
-            ):
-                continue
-            if exclude_keys and key in exclude_keys and key != primary_key:
-                continue
-            if key not in seen:
-                seen.add(key)
-                merged.append(cleaned)
-    norm_pref = extract_uuid(preferred_uuid) if preferred_uuid else None
-    if (
-        prune_other_uuids
-        and norm_pref is not None
-        and backend is not BackendKind.ANDROID
-        and any(extract_uuid(val) == norm_pref for val in merged)
-    ):
-        merged = [
-            val
-            for val in merged
-            if (
-                primary_key is not None and normalize_alias_key(val, backend=backend) == primary_key
-            )
-            or not is_uuid_identifier(val)
-            or extract_uuid(val) == norm_pref
-        ]
-    if max_items is None or len(merged) <= max_items:
-        return tuple(merged)
-
-    # CodeRabbit R5 #2 & R6 #2: Reserve space for preserve_primary and canonical UUID(s) BEFORE
-    # trimming secondary aliases to the 32-entry storage limit. If the required priority set
-    # itself exceeds max_items, narrow to the verified preferred_uuid when known, or refuse the
-    # mutation with FabricError instead of silently discarding a UUID alias!
-    priority_indices: set[int] = set()
-    for idx, val in enumerate(merged):
-        key = normalize_alias_key(val, backend=backend)
-        if (primary_key is not None and key == primary_key) or (
-            backend is not BackendKind.ANDROID and is_uuid_identifier(val)
+    merged: dict[str, str] = {}
+    android = backend is BackendKind.ANDROID
+    primary = normalize_alias_key(preserve_primary, backend=backend) if preserve_primary else None
+    for item in chain.from_iterable(groups):
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if (
+            not cleaned
+            or has_control_chars(cleaned)
+            or has_surrogates(cleaned)
+            or len(cleaned) > MAX_ALIAS_LENGTH
         ):
-            priority_indices.add(idx)
+            continue
+        key = normalize_alias_key(cleaned, backend=backend)
+        if key == primary or not (
+            key in exclude_keys or (android and is_android_transient_serial(cleaned))
+        ):
+            merged.setdefault(key, cleaned)
 
-    discarded_indices: set[int] = set()
-    if len(priority_indices) > max_items:
-        norm_pref = extract_uuid(preferred_uuid) if preferred_uuid else None
-        has_pref_in_merged = (
-            norm_pref is not None
-            and backend is not BackendKind.ANDROID
-            and any(extract_uuid(val) == norm_pref for val in merged)
-        )
-        if has_pref_in_merged:
-            narrowed: set[int] = set()
-            for idx, val in enumerate(merged):
-                key = normalize_alias_key(val, backend=backend)
-                if (primary_key is not None and key == primary_key) or (
-                    extract_uuid(val) == norm_pref
-                ):
-                    narrowed.add(idx)
-                elif is_uuid_identifier(val):
-                    # CodeRabbit R7 #1: Exclude discarded UUIDs from secondary fill so the saved
-                    # slot retains a single canonical UUID while unbounded guards keep all UUIDs.
-                    discarded_indices.add(idx)
-            priority_indices = narrowed
+    def is_uuid(key: str) -> bool:
+        return not android and is_uuid_identifier(key)
+
+    preferred = extract_uuid(preferred_uuid) if preferred_uuid else None
+    if android or preferred not in merged:
+        preferred = None
+
+    def keep_preferred() -> dict[str, str]:
+        return {k: v for k, v in merged.items() if k in (primary, preferred) or not is_uuid(k)}
+
+    if prune_other_uuids and preferred is not None:
+        merged = keep_preferred()
+    if max_items is None or len(merged) <= max_items:
+        return tuple(merged.values())
+
+    # The primary name and every UUID are identities. Never trim one silently: keep only the
+    # verified UUID when it is known, else refuse.
+    required = {key for key in merged if key == primary or is_uuid(key)}
+    if len(required) > max_items:
+        if preferred is not None:
+            merged = keep_preferred()
+            required &= merged.keys()
         elif strict_priority_limit:
             raise FabricError(
                 f"Cannot persist warm pool aliases for {preserve_primary or 'slot'!r}: "
-                f"{len(priority_indices)} required identifiers exceed maximum of {max_items} "
+                f"{len(required)} required identifiers exceed maximum of {max_items} "
                 "stored aliases without a resolved canonical UUID.",
                 hint="Resolve live device inventory or prune stale UUID aliases before retrying.",
             )
-
-    selected: list[str] = []
-    remaining_secondary = max(0, max_items - len(priority_indices))
-    for idx, val in enumerate(merged):
-        if idx in discarded_indices:
-            continue
-        if idx in priority_indices:
-            selected.append(val)
-        elif remaining_secondary > 0:
-            selected.append(val)
-            remaining_secondary -= 1
-        if len(selected) >= max_items:
-            break
-    return tuple(selected)
+    spare = max(0, max_items - len(required))
+    extras = [key for key in merged if key not in required][:spare]
+    required.update(extras)
+    return tuple(value for key, value in merged.items() if key in required)[:max_items]
 
 
 def extract_entry_identity(
@@ -222,40 +178,23 @@ def extract_entry_identity(
 
 def extract_live_android_serials(mapping: Mapping[str, Any]) -> tuple[str, ...]:
     """Extract live transient Android serials (e.g. ``emulator-5554``) for current-op guarding."""
-    serials: list[str] = []
-    seen: set[str] = set()
-
-    def _add(val: object) -> None:
-        if not isinstance(val, str):
-            return
-        cleaned = val.strip()
-        if not cleaned or not is_android_transient_serial(cleaned):
-            return
-        key = cleaned.lower()
-        if key not in seen:
-            seen.add(key)
-            serials.append(cleaned)
-
-    for key in ("serial", "id", "device_id", "adb_serial"):
-        if key not in ("device_id", "id") or mapping.get(key) != mapping.get("name"):
-            _add(mapping.get(key))
-    raw_serials = mapping.get("serials")
-    if isinstance(raw_serials, Sequence) and not isinstance(raw_serials, (str, bytes)):
-        for item in raw_serials:
-            _add(item)
-    for nested_key in ("device", "vm", "simulator"):
-        nested = mapping.get(nested_key)
-        if isinstance(nested, Mapping):
-            for key in ("serial", "id", "device_id", "adb_serial"):
-                if key not in ("device_id", "id") or nested.get(key) != nested.get("name"):
-                    _add(nested.get(key))
-            nested_serials = nested.get("serials")
-            if isinstance(nested_serials, Sequence) and not isinstance(
-                nested_serials, (str, bytes)
-            ):
-                for item in nested_serials:
-                    _add(item)
-    return tuple(serials)
+    serials: dict[str, str] = {}
+    for source in (mapping, *(mapping.get(key) for key in ("device", "vm", "simulator"))):
+        if not isinstance(source, Mapping):
+            continue
+        found: list[object] = [
+            source.get(key)
+            for key in ("serial", "id", "device_id", "adb_serial")
+            # An id that repeats the name is a stored AVD name, not a serial.
+            if key not in ("device_id", "id") or source.get(key) != source.get("name")
+        ]
+        listed = source.get("serials")
+        if isinstance(listed, Sequence) and not isinstance(listed, (str, bytes)):
+            found.extend(listed)
+        for value in found:
+            if isinstance(value, str) and is_android_transient_serial(value.strip()):
+                serials.setdefault(value.strip().lower(), value.strip())
+    return tuple(serials.values())
 
 
 def simlock_resource_is_android_serial(resource: str) -> bool:
@@ -268,9 +207,7 @@ def slot_aliases_have_multiple_uuids(
     aliases: Iterable[str],
 ) -> bool:
     """Return True when a non-Android alias set contains more than one distinct UUID."""
-    if backend is BackendKind.ANDROID:
-        return False
-    return len({extract_uuid(a) for a in aliases if is_uuid_identifier(a)}) > 1
+    return backend is not BackendKind.ANDROID and len(uuids_in(aliases)) > 1
 
 
 def slot_aliases_uniquely_identify_uuid(
@@ -283,11 +220,7 @@ def slot_aliases_uniquely_identify_uuid(
     """Return True iff ``aliases`` uniquely identify ``confirmed_uuid`` (never >1 UUID)."""
     if ambiguous_display_name or confirmed_uuid is None or backend is BackendKind.ANDROID:
         return False
-    norm_confirmed = extract_uuid(confirmed_uuid)
-    if norm_confirmed is None:
-        return False
-    stored_uuids = {extract_uuid(a) for a in aliases if is_uuid_identifier(a)}
-    return stored_uuids == {norm_confirmed}
+    return uuids_in(aliases) == {extract_uuid(confirmed_uuid)}
 
 
 def probe_uniquely_confirms_android_running(
@@ -299,9 +232,12 @@ def probe_uniquely_confirms_android_running(
     live_ephemeral_aliases: Iterable[str] = (),
 ) -> bool:
     """Return True iff live inventory confirmed one running Android AVD with one serial (R14 #4)."""
-    if backend is not BackendKind.ANDROID:
-        return False
-    if probe_error is not None or ambiguous_display_name or live_state != "running":
+    if (
+        backend is not BackendKind.ANDROID
+        or probe_error is not None
+        or ambiguous_display_name
+        or live_state != "running"
+    ):
         return False
     serials = {s.lower() for s in live_ephemeral_aliases if is_android_transient_serial(s)}
     return len(serials) == 1
