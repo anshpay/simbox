@@ -24,16 +24,18 @@ from _iphone_helpers import (
 
 from simbox.errors import SshError
 from simbox.iphone import (
-    _CONTROL_SOCKET_PATH_LIMIT,
     _SIMCTL_LIST_TIMEOUT,
     GuestSshClient,
     IphoneBridge,
     SshConfig,
-    _close_or_unlink_control_socket,
-    _ensure_control_dir,
-    _ssh_host_tag,
     close_ssh_masters_for_port,
     render_ssh_config_entry,
+)
+from simbox.ssh.mux import (
+    CONTROL_SOCKET_PATH_LIMIT,
+    close_or_unlink_control_socket,
+    ensure_control_dir,
+    ssh_host_tag,
 )
 
 
@@ -56,7 +58,7 @@ class TestSshConfigAndArgvSafety:
         ssh_argv = client.build_ssh_argv("uname -a")
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        assert len(os.fsencode(ctrl_path)) < _CONTROL_SOCKET_PATH_LIMIT
+        assert len(os.fsencode(ctrl_path)) < CONTROL_SOCKET_PATH_LIMIT
         assert ssh_argv == [
             "ssh",
             "-F",
@@ -418,11 +420,11 @@ class TestControlMasterMultiplexing:
         assert p1 != p_remote
         assert p1.name.startswith("m-l-2222-") and p1.name.endswith(".sock")
         assert len(p1.name) == len("m-l-2222-") + 12 + len(".sock")
-        assert len(os.fsencode(p1)) < _CONTROL_SOCKET_PATH_LIMIT
-        remote_tag = _ssh_host_tag("10.0.0.5")
+        assert len(os.fsencode(p1)) < CONTROL_SOCKET_PATH_LIMIT
+        remote_tag = ssh_host_tag("10.0.0.5")
         assert remote_tag.startswith("h") and len(remote_tag) == 7
         assert p_remote.name.startswith(f"m-{remote_tag}-2222-")
-        assert len(os.fsencode(p_remote)) < _CONTROL_SOCKET_PATH_LIMIT
+        assert len(os.fsencode(p_remote)) < CONTROL_SOCKET_PATH_LIMIT
 
         # A 90-95 byte XDG_RUNTIME_DIR ControlPath candidate must fall back cleanly (< 86 bytes
         # to leave headroom for OpenSSH muxserver_listen's +17-byte temp suffix).
@@ -434,14 +436,14 @@ class TestControlMasterMultiplexing:
         monkeypatch.setenv("XDG_RUNTIME_DIR", xdg_92)
         p_92_fallback = c1.control_path
         assert p_92_fallback is not None
-        assert len(os.fsencode(p_92_fallback)) < _CONTROL_SOCKET_PATH_LIMIT
+        assert len(os.fsencode(p_92_fallback)) < CONTROL_SOCKET_PATH_LIMIT
         assert str(p_92_fallback).startswith(os.environ["TMPDIR"])
 
         # Long XDG_RUNTIME_DIR (>80 chars) falls back to short TMPDIR candidate.
         monkeypatch.setenv("XDG_RUNTIME_DIR", "/" + "a" * 90)
         p_fallback = c1.control_path
         assert p_fallback is not None
-        assert len(os.fsencode(p_fallback)) < _CONTROL_SOCKET_PATH_LIMIT
+        assert len(os.fsencode(p_fallback)) < CONTROL_SOCKET_PATH_LIMIT
         assert str(p_fallback).startswith(os.environ["TMPDIR"])
 
         # Unsafe XDG_RUNTIME_DIR containing '%' or '"' falls back safely.
@@ -449,7 +451,7 @@ class TestControlMasterMultiplexing:
         p_safe = c1.control_path
         assert p_safe is not None
         assert '"' not in str(p_safe)
-        assert len(os.fsencode(p_safe)) < _CONTROL_SOCKET_PATH_LIMIT
+        assert len(os.fsencode(p_safe)) < CONTROL_SOCKET_PATH_LIMIT
 
     def test_resolve_control_path_skips_symlinked_and_foreign_uid_squatted_dirs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -501,25 +503,25 @@ class TestControlMasterMultiplexing:
         self, tmp_path: Path
     ) -> None:
         mux_dir = tmp_path / "simbox-ssh"
-        _ensure_control_dir(mux_dir)
+        ensure_control_dir(mux_dir)
         assert stat.S_IMODE(mux_dir.stat().st_mode) == 0o700
 
         # Tightens loose permissions back to 0o700.
         mux_dir.chmod(0o755)
-        _ensure_control_dir(mux_dir)
+        ensure_control_dir(mux_dir)
         assert stat.S_IMODE(mux_dir.stat().st_mode) == 0o700
 
         # Rejects symlink.
         sym_dir = tmp_path / "sym-ssh"
         sym_dir.symlink_to(mux_dir)
         with pytest.raises(SshError, match="must not be a symlink"):
-            _ensure_control_dir(sym_dir)
+            ensure_control_dir(sym_dir)
 
         # Rejects regular file.
         reg_file = tmp_path / "not-a-dir"
         reg_file.write_text("x", encoding="utf-8")
         with pytest.raises(SshError, match="not a directory"):
-            _ensure_control_dir(reg_file)
+            ensure_control_dir(reg_file)
 
         # Rejects foreign UID.
         real_fstat = os.fstat
@@ -545,7 +547,7 @@ class TestControlMasterMultiplexing:
             patch("simbox.iphone.os.fstat", side_effect=fake_fstat),
             pytest.raises(SshError, match="owned by uid"),
         ):
-            _ensure_control_dir(mux_dir)
+            ensure_control_dir(mux_dir)
 
     def test_close_master_and_close_ssh_masters_for_port(self, tmp_path: Path) -> None:
         client = GuestSshClient(SshConfig(port=2244, known_hosts_file=tmp_path / "kh"))
@@ -554,7 +556,7 @@ class TestControlMasterMultiplexing:
 
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
 
         # Bind a real Unix socket so S_ISSOCK is True.
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -587,7 +589,7 @@ class TestControlMasterMultiplexing:
 
         # 3. close_ssh_masters_for_port scopes strictly by host tag AND port, ignoring
         # remote hosts on the same port and non-socket regular files.
-        remote_tag = _ssh_host_tag("10.0.0.5")
+        remote_tag = ssh_host_tag("10.0.0.5")
         s1 = ctrl_path.parent / "m-l-2244-111111111111.sock"
         s_other_port = ctrl_path.parent / "m-l-2299-222222222222.sock"
         s_remote_same_port = ctrl_path.parent / f"m-{remote_tag}-2244-444444444444.sock"
@@ -660,14 +662,14 @@ class TestControlMasterMultiplexing:
         client = GuestSshClient(SshConfig(port=2248, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(ctrl_path))
             srv.listen(1)
 
-            # _close_or_unlink_control_socket shares one deadline across -O exit and -O check.
+            # close_or_unlink_control_socket shares one deadline across -O exit and -O check.
             seen_timeouts: list[float] = []
             clock = {"t": 100.0}
 
@@ -683,7 +685,7 @@ class TestControlMasterMultiplexing:
                 patch("subprocess.run", side_effect=fake_run),
             ):
                 assert (
-                    _close_or_unlink_control_socket(
+                    close_or_unlink_control_socket(
                         ctrl_path, target="simbox@127.0.0.1", port=2248, timeout=1.0
                     )
                     is True
@@ -730,8 +732,8 @@ class TestControlMasterMultiplexing:
             tmp_root = root / "tmp"
             xdg_root.mkdir(mode=0o700)
             tmp_root.mkdir(mode=0o700)
-            dir1 = _ensure_control_dir(xdg_root / "simbox-ssh")
-            dir2 = _ensure_control_dir(tmp_root / f"simbox-ssh-{uid}")
+            dir1 = ensure_control_dir(xdg_root / "simbox-ssh")
+            dir2 = ensure_control_dir(tmp_root / f"simbox-ssh-{uid}")
 
             s1 = dir1 / "m-l-2287-aaaaaaaaaaaa.sock"
             s2 = dir1 / "m-l-2287-bbbbbbbbbbbb.sock"
@@ -764,7 +766,7 @@ class TestControlMasterMultiplexing:
                         {"XDG_RUNTIME_DIR": str(xdg_root), "TMPDIR": str(tmp_root)},
                     ),
                     patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
-                    patch("simbox.ssh.mux._close_or_unlink_control_socket", side_effect=fake_close),
+                    patch("simbox.ssh.mux.close_or_unlink_control_socket", side_effect=fake_close),
                 ):
                     closed = close_ssh_masters_for_port(2287, timeout=1.0)
 
@@ -785,7 +787,7 @@ class TestControlMasterMultiplexing:
         client = GuestSshClient(SshConfig(port=2288, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
         lock_file = ctrl_path.parent / ".simbox-mux.lock"
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -800,7 +802,7 @@ class TestControlMasterMultiplexing:
             t0 = time.monotonic()
             with patch("subprocess.run") as mock_run:
                 assert (
-                    _close_or_unlink_control_socket(
+                    close_or_unlink_control_socket(
                         ctrl_path, target="simbox@127.0.0.1", port=2288, timeout=0.12
                     )
                     is False
@@ -862,7 +864,7 @@ class TestControlMasterMultiplexing:
         client = GuestSshClient(SshConfig(port=2245, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
 
         # 1. Default run() and run_bytes() (retry_on_stale_mux=False) MUST NEVER replay or touch
         # the control socket even on pre-session mux connect diagnostics!
@@ -1086,7 +1088,7 @@ class TestControlMasterMultiplexing:
         client = GuestSshClient(SshConfig(port=2253, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
 
         # (a) Simulate replacement between -O check and post-check lstat in
         # _recover_stale_control_socket.
@@ -1124,7 +1126,7 @@ class TestControlMasterMultiplexing:
                 srv_new.close()
             ctrl_path.unlink(missing_ok=True)
 
-        # (b) Same replacement race in _close_or_unlink_control_socket must keep the live socket.
+        # (b) Same replacement race in close_or_unlink_control_socket must keep the live socket.
         srv_old2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv_new2: socket.socket | None = None
         try:
@@ -1151,7 +1153,7 @@ class TestControlMasterMultiplexing:
 
             with patch("subprocess.run", side_effect=replace_during_close_check):
                 assert (
-                    _close_or_unlink_control_socket(
+                    close_or_unlink_control_socket(
                         ctrl_path, target="simbox@127.0.0.1", port=2253, timeout=2.0
                     )
                     is False
@@ -1175,7 +1177,7 @@ class TestControlMasterMultiplexing:
         client = GuestSshClient(SshConfig(port=2250, known_hosts_file=tmp_path / "kh"))
         ctrl_path = client.control_path
         assert ctrl_path is not None
-        _ensure_control_dir(ctrl_path.parent)
+        ensure_control_dir(ctrl_path.parent)
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -1255,7 +1257,7 @@ class TestControlMasterMultiplexing:
         xdg_mux.symlink_to(decoy)
 
         expected_fallback = tmp_mux / client._control_socket_filename()
-        _ensure_control_dir(tmp_mux)
+        ensure_control_dir(tmp_mux)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         seen_argvs: list[list[str]] = []
         try:
@@ -1299,7 +1301,7 @@ class TestControlMasterMultiplexing:
             if os.path.lexists(xdg_mux):
                 xdg_mux.unlink()
 
-        # Also verify fallback when the first candidate fails _ensure_control_dir (e.g., regular
+        # Also verify fallback when the first candidate fails ensure_control_dir (e.g., regular
         # file placed at XDG_RUNTIME_DIR/simbox-ssh) across copy_to_guest and run_bytes.
         xdg_mux.write_text("not-a-dir", encoding="utf-8")
         try:
@@ -1410,7 +1412,7 @@ class TestControlMasterMultiplexing:
                     # Now XDG_RUNTIME_DIR becomes writable (and even gets its own simbox-ssh dir),
                     # so client.control_path resolves to XDG_RUNTIME_DIR/simbox-ssh instead!
                     xdg_root.chmod(0o700)
-                    _ensure_control_dir(xdg_root / "simbox-ssh")
+                    ensure_control_dir(xdg_root / "simbox-ssh")
                     assert client.control_path is not None
                     assert client.control_path.parent == xdg_root / "simbox-ssh"
 
@@ -1907,7 +1909,7 @@ def test_inconclusive_control_check_retains_socket(tmp_path: Path, code: int) ->
     client = GuestSshClient(SshConfig(known_hosts_file=tmp_path / "kh"))
     path = client.control_path
     assert path is not None
-    _ensure_control_dir(path.parent)
+    ensure_control_dir(path.parent)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(str(path))
         srv.listen(1)
@@ -1917,7 +1919,7 @@ def test_inconclusive_control_check_retains_socket(tmp_path: Path, code: int) ->
                 return_value=_completed(returncode=code, stderr="permission denied"),
             ):
                 assert not client._recover_stale_control_socket()
-                assert not _close_or_unlink_control_socket(path, target="user@localhost")
+                assert not close_or_unlink_control_socket(path, target="user@localhost")
             assert path.is_socket()
         finally:
             path.unlink(missing_ok=True)

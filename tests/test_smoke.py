@@ -1453,10 +1453,10 @@ class TestRunIphoneSmokeTest:
             "verify_png",
         ]
         # Probe used ONE compound SSH command wrapped in guest watchdog.
-        from simbox.iphone import _SIMCTL_LIST_TIMEOUT, _wrap_guest_timeout
+        from simbox.iphone import _SIMCTL_LIST_TIMEOUT, wrap_guest_timeout
 
         probe_cmd = ssh.run.call_args_list[0].args[0]
-        assert probe_cmd == _wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, _SIMCTL_LIST_TIMEOUT)
+        assert probe_cmd == wrap_guest_timeout(_ENV_AND_DEVICES_PROBE_CMD, _SIMCTL_LIST_TIMEOUT)
         assert ssh.run.call_args_list[0].kwargs.get("retry_on_stale_mux") is True
         assert ssh.run.call_count == 3
         ssh.run_stdout_to_file.assert_called_once()
@@ -1903,7 +1903,7 @@ class TestWave4SmokeDisplaySelection:
         bridge.wait_booted.assert_called_once_with(ipad_udid, timeout=360.0)
         bridge.open_url.assert_called_once_with(ipad_udid, "https://example.com", timeout=120.0)
 
-        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS
+        from simbox.iphone import MAX_GUEST_TIMEOUT_SECS
 
         for bad in (
             True,
@@ -1911,7 +1911,7 @@ class TestWave4SmokeDisplaySelection:
             -1.0,
             float("nan"),
             float("inf"),
-            _MAX_GUEST_TIMEOUT_SECS + 1,
+            MAX_GUEST_TIMEOUT_SECS + 1,
             10**400,
             10**5000,
         ):

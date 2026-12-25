@@ -22,58 +22,29 @@ from typing import IO, Any, Literal
 from simbox._png import MAX_PNG_FILE_BYTES, validate_png_file_with_identity
 from simbox.core.fs import (
     backup_regular_file_in_dir,
-    format_preserved_backup_location,
     open_dir_anchored,
     private_staging_dir,
-    resolve_verified_backup_dir,
     rollback_screenshot_commits,
     screenshot_dir_lock,
     verify_published_paths,
     verify_staged_identity,
 )
-from simbox.core.subproc import drain_stream_bounded, wait_proc_locked
 from simbox.core.validate import has_control_chars
 from simbox.errors import IphoneBridgeError, SshError
 from simbox.ssh import (
-    CONTROL_SOCKET_ERROR_MARKERS,
-    CONTROL_SOCKET_PATH_LIMIT,
     GUEST_TIMEOUT_GRACE_SECONDS,
     GUEST_WATCHDOG_ALLOWANCE_SECONDS,
     MAX_GUEST_SCRIPT_BYTES,
     MAX_GUEST_TIMEOUT_SECS,
     MAX_HOST_SSH_TIMEOUT_SECS,
     PRE_UNWEDGE_BUDGET_SECONDS,
-    UNSET,
-    WAIT_READY_AUTH_FAIL_THRESHOLD,
     GuestSshClient,
     SshConfig,
-    UnsetType,
-    candidate_control_dir_is_safe,
-    close_or_unlink_control_socket,
     close_ssh_masters_for_port,
-    control_dir_lock,
-    ensure_control_dir,
-    format_ssh_config_path,
-    is_control_socket_error,
-    iter_eligible_control_dirs,
-    open_verified_existing_control_dir,
     parse_tunnel_port_spec,
     render_ssh_config_entry,
-    resolve_control_path,
-    ssh_control_dir_candidates,
-    ssh_host_tag,
-    unlink_if_same_socket,
-    validate_control_persist,
     validate_local_path_raw,
-    validate_non_negative_float,
-    validate_optional_ssh_path,
-    validate_port,
-    validate_remote_path,
-    validate_ssh_config_path,
-    validate_ssh_host,
-    validate_ssh_user,
     validate_timeout_float,
-    validate_timeout_int,
     wrap_guest_timeout,
 )
 
@@ -117,16 +88,7 @@ _AMBIGUITY_DISPLAY_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CONTROL_SOCKET_PATH_LIMIT = CONTROL_SOCKET_PATH_LIMIT
-_CONTROL_SOCKET_ERROR_MARKERS = CONTROL_SOCKET_ERROR_MARKERS
-_MAX_GUEST_SCRIPT_BYTES = MAX_GUEST_SCRIPT_BYTES
 _SIMCTL_LIST_TIMEOUT = 90.0  # Cold-boot simdiskimaged runtime mount can take ~35-45s
-_GUEST_TIMEOUT_GRACE_SECONDS = GUEST_TIMEOUT_GRACE_SECONDS
-_GUEST_WATCHDOG_ALLOWANCE_SECONDS = GUEST_WATCHDOG_ALLOWANCE_SECONDS
-_PRE_UNWEDGE_BUDGET_SECONDS = PRE_UNWEDGE_BUDGET_SECONDS
-_MAX_GUEST_TIMEOUT_SECS = MAX_GUEST_TIMEOUT_SECS
-_MAX_HOST_SSH_TIMEOUT_SECS = MAX_HOST_SSH_TIMEOUT_SECS
-_WAIT_READY_AUTH_FAIL_THRESHOLD = WAIT_READY_AUTH_FAIL_THRESHOLD
 _VALID_POSTURES: frozenset[str] = frozenset({"folded", "unfolded", "both"})
 _MAX_POSTURE_SETTLE_SECONDS = 30.0
 _DEFAULT_POSTURE_SETTLE_SECONDS = 1.0
@@ -139,43 +101,6 @@ _SIMCTL_DIRECT_BIN = (
 )
 _DEVICE_HUB_APP_PATH = "/Applications/Xcode.app/Contents/Applications/DeviceHub.app"
 _SIMULATOR_APP_PATH = "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app"
-
-# Backward-compatible aliases for tests & legacy callers.
-_has_control_chars = has_control_chars
-_validate_local_path_raw = validate_local_path_raw
-_validate_ssh_config_path = validate_ssh_config_path
-_format_ssh_config_path = format_ssh_config_path
-_validate_ssh_host = validate_ssh_host
-_validate_ssh_user = validate_ssh_user
-_validate_port = validate_port
-_validate_timeout_int = validate_timeout_int
-_validate_timeout_float = validate_timeout_float
-_validate_non_negative_float = validate_non_negative_float
-_validate_control_persist = validate_control_persist
-_validate_optional_ssh_path = validate_optional_ssh_path
-_validate_remote_path = validate_remote_path
-_ssh_control_dir_candidates = ssh_control_dir_candidates
-_ssh_host_tag = ssh_host_tag
-_candidate_control_dir_is_safe = candidate_control_dir_is_safe
-_iter_eligible_control_dirs = iter_eligible_control_dirs
-_open_verified_existing_control_dir = open_verified_existing_control_dir
-_resolve_control_path = resolve_control_path
-_ensure_control_dir = ensure_control_dir
-_is_control_socket_error = is_control_socket_error
-_control_dir_lock = control_dir_lock
-_unlink_if_same_socket = unlink_if_same_socket
-_close_or_unlink_control_socket = close_or_unlink_control_socket
-_wrap_guest_timeout = wrap_guest_timeout
-_drain_stream_bounded = drain_stream_bounded
-_wait_proc_locked = wait_proc_locked
-_open_dir_anchored = open_dir_anchored
-_screenshot_dir_lock = screenshot_dir_lock
-_verify_staged_identity = verify_staged_identity
-_resolve_verified_backup_dir = resolve_verified_backup_dir
-_format_preserved_backup_location = format_preserved_backup_location
-_verify_published_paths = verify_published_paths
-_UnsetType = UnsetType
-_UNSET = UNSET
 
 
 def _backup_regular_file_in_dir(
@@ -314,7 +239,7 @@ def validate_display_selector(display: str) -> str:
         or not display
         or display.startswith("-")
         or ".." in display
-        or _has_control_chars(display)
+        or has_control_chars(display)
         or not _DISPLAY_SELECTOR_RE.match(display)
     ):
         raise IphoneBridgeError(
@@ -1228,7 +1153,7 @@ def _screenshot_path(raw: Path, *, multiple: bool) -> Path:
 
 def _open_screenshot_dir(dest: Path, raw: Path) -> int:
     try:
-        return _open_dir_anchored(dest.parent, create=True, resolve=False)
+        return open_dir_anchored(dest.parent, create=True, resolve=False)
     except (OSError, RuntimeError) as exc:
         raise IphoneBridgeError(
             f"Failed to prepare screenshot output directory for {raw}: {exc}"
@@ -1269,7 +1194,7 @@ class _ScreenshotBatch:
         captured: list[tuple[T, Path]] = []
         commits: list[list[Any]] = []
         fd = self.dir_fd
-        with _screenshot_dir_lock(fd):
+        with screenshot_dir_lock(fd):
             try:
                 for display, path, tmp, signature in staged:
                     try:
@@ -1277,7 +1202,7 @@ class _ScreenshotBatch:
                         candidate = f".simbox-bak-{os.getpid()}-{secrets.token_hex(6)}.tmp"
                         original = _backup_regular_file_in_dir(fd, name, candidate, self.backups)
                         backup = candidate if original is not None else None
-                        identity = _verify_staged_identity(stage_fd, tmp, signature)
+                        identity = verify_staged_identity(stage_fd, tmp, signature)
                         # Record intent before rename. An interrupted rename may have succeeded.
                         entry: list[Any] = [name, path, backup, original, identity, False]
                         if backup is not None:
@@ -1291,7 +1216,7 @@ class _ScreenshotBatch:
                         ) from exc
                     captured.append((display, path))
                 outputs = [(row[0], row[1], row[4]) for row in commits]
-                _verify_published_paths(fd, self.parent, outputs)
+                verify_published_paths(fd, self.parent, outputs)
                 self.preserved.clear()
             except BaseException as exc:
                 _rollback_screenshot_commits(fd, self.parent, commits, self.preserved, exc)
@@ -1318,19 +1243,19 @@ class IphoneBridge:
 
     def _probe(self, command: str, timeout: float) -> str:
         return self.ssh.run(
-            _wrap_guest_timeout(command, timeout),
-            timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+            wrap_guest_timeout(command, timeout),
+            timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
             retry_on_stale_mux=True,
         ).stdout
 
     def _run_guest(self, command: str, timeout: float) -> str:
         return self.ssh.run(
-            _wrap_guest_timeout(command, timeout), timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS
+            wrap_guest_timeout(command, timeout), timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS
         ).stdout
 
     def check_environment(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> GuestEnvironmentInfo:
         """Inspect macOS version, architecture, Xcode, and iOS Simulator runtimes."""
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         return parse_guest_environment(self._probe(_ENV_PROBE_CMD, timeout))
 
     def probe_environment_and_devices(
@@ -1339,12 +1264,12 @@ class IphoneBridge:
         timeout: float = _SIMCTL_LIST_TIMEOUT,
     ) -> tuple[GuestEnvironmentInfo, list[SimulatorDevice]]:
         """Collect guest macOS/Xcode environment and simulator device list in a single SSH call."""
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         return parse_guest_environment_and_devices(self._probe(_ENV_AND_DEVICES_PROBE_CMD, timeout))
 
     def list_devices(self, *, timeout: float = _SIMCTL_LIST_TIMEOUT) -> list[SimulatorDevice]:
         """List iOS Simulator devices on the macOS guest."""
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         return parse_simctl_devices(self._probe(_simctl_cmd("list devices --json"), timeout))
 
     def _lookup_udid(self, target: str, timeout: float) -> str:
@@ -1367,7 +1292,7 @@ class IphoneBridge:
         if _UUID_RE.match(target) or (target == "booted" and not resolve_booted):
             return validate_udid(target)
 
-        lookup = _validate_timeout_float(max(_SIMCTL_LIST_TIMEOUT, timeout), "timeout")
+        lookup = validate_timeout_float(max(_SIMCTL_LIST_TIMEOUT, timeout), "timeout")
         return self._lookup_udid(target, lookup)
 
     def boot(self, target: str, *, timeout: float = 180.0) -> str:
@@ -1379,7 +1304,7 @@ class IphoneBridge:
         return self._change_state(target, timeout, boot=False)
 
     def _change_state(self, target: str, timeout: float, *, boot: bool) -> str:
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=timeout)
         action, state = ("boot", "booted") if boot else ("shutdown", "shutdown")
         cmd = _simctl_cmd(f"{action} {shlex.quote(udid)}")
@@ -1393,7 +1318,7 @@ class IphoneBridge:
 
     def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
         """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=timeout)
         cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
         return self._run_guest(cmd, timeout).strip() or f"Simulator {udid} boot completed"
@@ -1408,7 +1333,7 @@ class IphoneBridge:
         timeout: float = 30.0,
     ) -> UnwedgeResult:
         """Detect and reap wedged pre-exec `xpcproxy_sim` launchers blocking `runningboardd`."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         clean_age = _validate_unwedge_int(
             min_age_seconds, "min_age_seconds", minimum=1, maximum=_MAX_UNWEDGE_AGE_SECONDS
         )
@@ -1438,8 +1363,8 @@ class IphoneBridge:
         timeout: float = 300.0,
     ) -> str:
         """Upload a local simulator-built .app bundle directory, install via simctl, clean up."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_path = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_path = validate_local_path_raw(
             local_app_bundle, "app bundle path", err_cls=IphoneBridgeError
         )
         try:
@@ -1475,8 +1400,8 @@ class IphoneBridge:
         q_udid = shlex.quote(udid)
         q_bundle = shlex.quote(remote_bundle)
         cleanup_cmd = f"chmod -R -- u+w {q_tmp} 2>/dev/null || true; rm -rf -- {q_tmp}"
-        secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
-        wrapped_install = _wrap_guest_timeout(
+        secs = min(MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
+        wrapped_install = wrap_guest_timeout(
             _simctl_cmd(f"install {q_udid} {q_bundle}"),
             clean_timeout,
             secs_arg='"$_sbx_rem"',
@@ -1501,7 +1426,7 @@ class IphoneBridge:
             proc = self.ssh.run_stream_stdin(
                 cmd,
                 lambda stream: _write_app_bundle_tar_stream(app_path, stream, snapshot=snapshot),
-                timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                timeout=clean_timeout + GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip() or f"Installed {input_path.name} on {udid}"
         except (SshError, IphoneBridgeError):
@@ -1564,7 +1489,7 @@ class IphoneBridge:
         timeout: float,
         auto_unwedge: bool,
     ) -> str:
-        timeout = _validate_timeout_float(timeout, "timeout")
+        timeout = validate_timeout_float(timeout, "timeout")
         if not isinstance(auto_unwedge, bool):
             raise IphoneBridgeError(f"auto_unwedge must be a boolean, got {auto_unwedge!r}")
         if verb == "launch":
@@ -1576,19 +1501,19 @@ class IphoneBridge:
             value = validate_open_url(value)
         udid, unwedge = self._resolve_action_target(target, timeout, auto_unwedge)
         command = _simctl_cmd(shlex.join([verb, udid, value, *args]))
-        wrapped = _wrap_guest_timeout(command, timeout)
-        action_timeout = timeout + _GUEST_TIMEOUT_GRACE_SECONDS
+        wrapped = wrap_guest_timeout(command, timeout)
+        action_timeout = timeout + GUEST_TIMEOUT_GRACE_SECONDS
         remote_cmd, host_timeout = wrapped, action_timeout
         if unwedge:
-            pre_budget = min(_PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, timeout))
-            pre = _wrap_guest_timeout(_build_unwedge_shell_script(udid=udid), pre_budget)
+            pre_budget = min(PRE_UNWEDGE_BUDGET_SECONDS, max(1.0, timeout))
+            pre = wrap_guest_timeout(_build_unwedge_shell_script(udid=udid), pre_budget)
             remote_cmd = f"( {pre} ) >/dev/null 2>&1 || true; {wrapped}"
             host_timeout = min(
-                _MAX_HOST_SSH_TIMEOUT_SECS,
+                MAX_HOST_SSH_TIMEOUT_SECS,
                 timeout
                 + pre_budget
-                + _GUEST_TIMEOUT_GRACE_SECONDS
-                + (2.0 * _GUEST_WATCHDOG_ALLOWANCE_SECONDS),
+                + GUEST_TIMEOUT_GRACE_SECONDS
+                + (2.0 * GUEST_WATCHDOG_ALLOWANCE_SECONDS),
             )
 
         try:
@@ -1618,7 +1543,7 @@ class IphoneBridge:
 
     def list_displays(self, target: str, *, timeout: float = 60.0) -> list[SimulatorDisplay]:
         """Enumerate connected screens for a simulator via `simctl io <udid> enumerate`."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=clean_timeout)
         raw_cmd = _simctl_cmd(f"io {shlex.quote(udid)} enumerate")
         return parse_simctl_io_displays(self._probe(raw_cmd, clean_timeout))
@@ -1643,7 +1568,7 @@ class IphoneBridge:
                 hint="Pass a single display ID, 'cover', 'inner', 'internal', or 'external'.",
             )
         if lowered in {"cover", "inner"}:
-            clean_timeout = _validate_timeout_float(timeout, "timeout")
+            clean_timeout = validate_timeout_float(timeout, "timeout")
             screen_list = self._screens(udid, clean_timeout)
             matched = next((d for d in screen_list if d.role == lowered), None)
             if matched is None:
@@ -1667,7 +1592,7 @@ class IphoneBridge:
         """Toggle a simulator display's power state (`timeout` applies per guest command)."""
         if not isinstance(power, bool):
             raise IphoneBridgeError(f"power must be a boolean, got {power!r}")
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=clean_timeout)
         resolved_display = self._resolve_display_selector(udid, display, timeout=clean_timeout)
         power_arg = "on" if power else "off"
@@ -1703,7 +1628,7 @@ class IphoneBridge:
         if not isinstance(wait_booted, bool):
             raise IphoneBridgeError(f"wait_booted must be a boolean, got {wait_booted!r}")
         clean_settle = _validate_posture_settle(settle_seconds)
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         clean_posture = posture.lower()
         udid = self._resolve_target(target, timeout=clean_timeout)
         if wait_booted:
@@ -1763,7 +1688,7 @@ class IphoneBridge:
         cmd = (
             f"trap {shlex.quote(f'rm -f -- {q_tmp}')} EXIT; "
             "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
-            f"{_wrap_guest_timeout(inner_capture, timeout)}"
+            f"{wrap_guest_timeout(inner_capture, timeout)}"
         )
 
         run_dir_fd = getattr(self.ssh, "run_stdout_to_dir_fd", None)
@@ -1797,14 +1722,14 @@ class IphoneBridge:
                         staging_name,
                         display_path=local_tmp,
                         max_bytes=MAX_PNG_FILE_BYTES,
-                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                        timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
                     )
                 else:
                     self.ssh.run_stdout_to_file(
                         cmd,
                         local_tmp,
                         max_bytes=MAX_PNG_FILE_BYTES,
-                        timeout=timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
+                        timeout=timeout + GUEST_TIMEOUT_GRACE_SECONDS,
                     )
             except SshError:
                 try:
@@ -1862,8 +1787,8 @@ class IphoneBridge:
         timeout: float = 60.0,
     ) -> Path:
         """Capture a simulator screenshot atomically (`timeout` applies per guest command)."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_out = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_out = validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         if display is not None:
@@ -1933,8 +1858,8 @@ class IphoneBridge:
         via per-file ``os.replace()``, so concurrent readers inspecting the directory mid-commit
         may briefly observe an intermediate mixed set.
         """
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
-        raw_out = _validate_local_path_raw(
+        clean_timeout = validate_timeout_float(timeout, "timeout")
+        raw_out = validate_local_path_raw(
             local_out_path, "screenshot output path", err_cls=IphoneBridgeError
         )
         base_dest = _screenshot_path(raw_out, multiple=True)
@@ -1996,7 +1921,7 @@ class IphoneBridge:
 
     def open_ui(self, target: str | None = None, *, timeout: float = 30.0) -> str:
         """Open Xcode 27.2+ DeviceHub.app (falling back to Simulator.app) inside the macOS guest."""
-        clean_timeout = _validate_timeout_float(timeout, "timeout")
+        clean_timeout = validate_timeout_float(timeout, "timeout")
         udid: str | None = None
         if target is not None:
             udid = self._resolve_target(target, timeout=clean_timeout)
@@ -2049,7 +1974,7 @@ class IphoneBridge:
         timeout: float = 300.0,
     ) -> str:
         """Stream a local bash script to `bash -s --` inside the guest over a single SSH call."""
-        raw_script = _validate_local_path_raw(
+        raw_script = validate_local_path_raw(
             local_script, "guest script path", err_cls=IphoneBridgeError
         )
         script_path = raw_script.expanduser()
@@ -2069,13 +1994,13 @@ class IphoneBridge:
             fstat = os.fstat(fd)
             if not stat.S_ISREG(fstat.st_mode):
                 raise IphoneBridgeError(f"Guest script is not a regular file: {script_path}")
-            if int(fstat.st_size) > _MAX_GUEST_SCRIPT_BYTES:
+            if int(fstat.st_size) > MAX_GUEST_SCRIPT_BYTES:
                 raise IphoneBridgeError(
-                    f"Guest script exceeds {_MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
+                    f"Guest script exceeds {MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
                 )
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
-                script_bytes = fh.read(_MAX_GUEST_SCRIPT_BYTES + 1)
+                script_bytes = fh.read(MAX_GUEST_SCRIPT_BYTES + 1)
         except IphoneBridgeError:
             raise
         except OSError as exc:
@@ -2084,9 +2009,9 @@ class IphoneBridge:
             if fd >= 0:
                 os.close(fd)
 
-        if len(script_bytes) > _MAX_GUEST_SCRIPT_BYTES:
+        if len(script_bytes) > MAX_GUEST_SCRIPT_BYTES:
             raise IphoneBridgeError(
-                f"Guest script exceeds {_MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
+                f"Guest script exceeds {MAX_GUEST_SCRIPT_BYTES} bytes: {script_path}"
             )
 
         if args:

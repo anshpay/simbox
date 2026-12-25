@@ -45,12 +45,12 @@ from simbox.iphone import (
     SshConfig,
     _extract_runtime_names,
     _validate_app_bundle_tree,
-    _wrap_guest_timeout,
     parse_guest_environment,
     parse_simctl_devices,
     validate_bundle_id,
     validate_open_url,
     validate_udid,
+    wrap_guest_timeout,
 )
 
 
@@ -895,25 +895,25 @@ Connected Ports:
     def test_wrap_guest_timeout_compat32_success(self, tmp_path: Path) -> None:
         # Validation rejects invalid inputs.
         with pytest.raises(IphoneBridgeError):
-            _wrap_guest_timeout("", 5.0)
+            wrap_guest_timeout("", 5.0)
         with pytest.raises(IphoneBridgeError):
-            _wrap_guest_timeout("echo hi\x00", 5.0)
+            wrap_guest_timeout("echo hi\x00", 5.0)
         for bad_to in (0, -1, True, float("nan"), float("inf"), 10**400):
             with pytest.raises(SshError):
-                _wrap_guest_timeout("echo hi", bad_to)  # type: ignore[arg-type]
+                wrap_guest_timeout("echo hi", bad_to)  # type: ignore[arg-type]
 
         base_env = self._watchdog_env(tmp_path)
         # Fast command preserves stdout and exit code cleanly under bash -O compat32.
         if "BASH_COMPAT" in base_env:
-            probe = self._run_watchdog(_wrap_guest_timeout("shopt -q compat32", 5.0), base_env)
+            probe = self._run_watchdog(wrap_guest_timeout("shopt -q compat32", 5.0), base_env)
             assert probe.returncode == 0, probe.stderr
-        wrapped_ok = _wrap_guest_timeout("printf 'hello-duo\\n'", 5.0)
+        wrapped_ok = wrap_guest_timeout("printf 'hello-duo\\n'", 5.0)
         proc_ok = self._run_watchdog(wrapped_ok, base_env)
         assert proc_ok.returncode == 0, proc_ok.stderr
         assert proc_ok.stdout == "hello-duo\n"
 
         # Non-zero exit code preserved.
-        wrapped_rc = _wrap_guest_timeout("exit 7", 5.0)
+        wrapped_rc = wrap_guest_timeout("exit 7", 5.0)
         proc_rc = self._run_watchdog(wrapped_rc, base_env)
         assert proc_rc.returncode == 7
 
@@ -927,7 +927,7 @@ Connected Ports:
             'printf "leaf %s\\n" "$$"; exec sleep 30'
         )
         stall_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_stall)}; true')}"
-        wrapped_stall = _wrap_guest_timeout(stall_cmd, 1.0)
+        wrapped_stall = wrap_guest_timeout(stall_cmd, 1.0)
         proc_stall = self._run_watchdog(wrapped_stall, self._watchdog_env(tmp_path))
         assert proc_stall.returncode == 124
         assert "timed out after 1s" in proc_stall.stderr
@@ -962,7 +962,7 @@ Connected Ports:
             env["BASH_ENV"] = self._term_yield_hook(tmp_path)
         # Keep the sleep longer than the outer deadline so leaked pipes cannot pass silently.
         nested_cmd = "sh -c \"sh -c 'sleep 30; echo leaked'\""
-        wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
+        wrapped_nested = wrap_guest_timeout(nested_cmd, 1.0)
         proc_nested = self._run_watchdog(wrapped_nested, env)
         if yield_after_term:
             assert (tmp_path / "term_observed").exists()
@@ -976,7 +976,7 @@ Connected Ports:
         ready_marker = tmp_path / "cancel_ready"
         inner_cancel = 'printf ready > "$TMPDIR/cancel_ready"; sleep 30; echo leaked'
         cancel_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_cancel)}')}"
-        wrapped_cancel = _wrap_guest_timeout(cancel_cmd, 10.0)
+        wrapped_cancel = wrap_guest_timeout(cancel_cmd, 10.0)
         with self._watchdog_process(wrapped_cancel, env_yield) as cancel_proc:
             wait_dl = time.monotonic() + 5.0
             while not ready_marker.exists() and time.monotonic() < wait_dl:
@@ -1029,7 +1029,7 @@ kill() {
             "trap '' TERM; " if ignore_term else ""
         ) + 'printf "%s\\n" "$$" > "$TMPDIR/leaf"; printf "leaf %s\\n" "$$"; exec sleep 15'
         wd_cmd = f"sh -c {shlex.quote(leaf_script)}; echo leaked"
-        with self._watchdog_process(_wrap_guest_timeout(wd_cmd, 1.0), case_env) as wd_proc:
+        with self._watchdog_process(wrap_guest_timeout(wd_cmd, 1.0), case_env) as wd_proc:
             ready = tmp_path / "ready"
             deadline = time.monotonic() + 5.0
             while not ready.exists() and wd_proc.poll() is None and time.monotonic() < deadline:
@@ -1092,7 +1092,7 @@ kill() {
             + '"; printf "leaf %s\\n" "$$"; exec sleep 15'
         )
         fb_cmd = f"sh -c {shlex.quote(child_script)}; echo leaked"
-        with self._watchdog_process(_wrap_guest_timeout(fb_cmd, 1.0), fb_env) as fb_proc:
+        with self._watchdog_process(wrap_guest_timeout(fb_cmd, 1.0), fb_env) as fb_proc:
             fb_out, fb_err = fb_proc.communicate(timeout=8)
             assert fb_proc.returncode == 124
             assert "leaked" not in fb_out
@@ -1107,7 +1107,7 @@ kill() {
             **self._watchdog_env(tmp_path),
             "TMPDIR": str(tmp_path / "nonexistent_tmpdir_does_not_exist"),
         }
-        wrapped_bad_tmp = _wrap_guest_timeout("sleep 30", 1.0)
+        wrapped_bad_tmp = wrap_guest_timeout("sleep 30", 1.0)
         proc_bad_tmp = self._run_watchdog(wrapped_bad_tmp, env_bad_tmp)
         assert proc_bad_tmp.returncode == 124
         assert "timed out after 1s" in proc_bad_tmp.stderr
@@ -2023,8 +2023,8 @@ cat -- "$TIMEOUT_OUT_FILE"
             _AMBIGUITY_DISPLAY_LIST_RE,
             _SCREEN_HEADER_RE,
             _SCREEN_KV_RE,
-            _wrap_guest_timeout,
             parse_simctl_io_displays,
+            wrap_guest_timeout,
         )
 
         # 1. Exact real-world Xcode 27.2 indented `simctl io <duo> enumerate` output
@@ -2174,7 +2174,7 @@ Port:
         assert not prior_inner.exists()
         assert list(rb_dir.glob(".simbox-*")) == []
 
-        # 6. _wrap_guest_timeout refuses to start the guest command when both TMPDIR and /tmp
+        # 6. wrap_guest_timeout refuses to start the guest command when both TMPDIR and /tmp
         #    mktemp calls fail (exits 125 without running inner command).
         no_mktemp_bin = tmp_path / "no_mktemp_bin"
         no_mktemp_bin.mkdir()
@@ -2182,7 +2182,7 @@ Port:
         fake_mktemp.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         fake_mktemp.chmod(0o755)
         marker_should_not_exist = tmp_path / "should_not_run.txt"
-        wrapped_fail = _wrap_guest_timeout(
+        wrapped_fail = wrap_guest_timeout(
             f"printf ran > {shlex.quote(str(marker_should_not_exist))}",
             5.0,
         )
@@ -2427,9 +2427,9 @@ Port:
         with pytest.raises(IphoneBridgeError, match="must be a regular file"):
             bridge_rb.screenshot(SAMPLE_UDID, single_fifo)
 
-        # 13. _open_dir_anchored traverses execute-only (0o111) ancestors on Linux and
+        # 13. open_dir_anchored traverses execute-only (0o111) ancestors on Linux and
         #     screenshot_all rejects a symlink swapped onto resolved_parent during list_displays().
-        from simbox.iphone import _open_dir_anchored
+        from simbox.iphone import open_dir_anchored
 
         if hasattr(os, "O_PATH"):
             exec_only = tmp_path / "exec_only_r2"
@@ -2437,7 +2437,7 @@ Port:
             exec_leaf.mkdir(parents=True)
             exec_only.chmod(0o111)
             try:
-                anchored_fd = _open_dir_anchored(exec_leaf, create=False, resolve=False)
+                anchored_fd = open_dir_anchored(exec_leaf, create=False, resolve=False)
                 os.close(anchored_fd)
             finally:
                 exec_only.chmod(0o755)
@@ -2910,14 +2910,14 @@ Port:
         assert len(moved_baks) == 1
         assert moved_baks[0].read_bytes() == b"MOVED-ORIG-INNER"
 
-        # 20. _screenshot_dir_lock locks the directory inode itself (zero lock files created
+        # 20. screenshot_dir_lock locks the directory inode itself (zero lock files created
         #     anywhere on disk, environment-independent across threads & processes) and fails
         #     closed when the shared flock cannot be acquired.
-        from simbox.iphone import _screenshot_dir_lock
+        from simbox.iphone import screenshot_dir_lock
 
         lock_target = tmp_path / "lock_target_r4"
         lock_target.mkdir()
-        lock_target_fd = _open_dir_anchored(lock_target, create=False, resolve=False)
+        lock_target_fd = open_dir_anchored(lock_target, create=False, resolve=False)
         try:
             active_in_lock = 0
             overlap_seen = False
@@ -2926,7 +2926,7 @@ Port:
 
             def _lock_worker(label: str, hold_s: float) -> None:
                 nonlocal active_in_lock, overlap_seen
-                with _screenshot_dir_lock(lock_target_fd):
+                with screenshot_dir_lock(lock_target_fd):
                     active_in_lock += 1
                     if active_in_lock > 1:
                         overlap_seen = True
@@ -2948,7 +2948,7 @@ Port:
             assert lock_events == ["enter:w1", "exit:w1", "enter:w2", "exit:w2"]
 
             # Cross-process contention holds on the same directory inode even with empty env.
-            with _screenshot_dir_lock(lock_target_fd):
+            with screenshot_dir_lock(lock_target_fd):
                 child_probe = subprocess.run(
                     [
                         sys.executable,
@@ -2975,22 +2975,22 @@ Port:
                     side_effect=OSError(errno.ENOLCK, "no locks available"),
                 ),
                 pytest.raises(IphoneBridgeError, match="Failed to acquire shared screenshot"),
-                _screenshot_dir_lock(lock_target_fd),
+                screenshot_dir_lock(lock_target_fd),
             ):
                 pass
         finally:
             os.close(lock_target_fd)
 
-        # _screenshot_dir_lock also works on an O_PATH dir_fd opened via a 0o111 ancestor.
+        # screenshot_dir_lock also works on an O_PATH dir_fd opened via a 0o111 ancestor.
         if hasattr(os, "O_PATH"):
             lock_anc = tmp_path / "lock_exec_anc_r4"
             lock_leaf = lock_anc / "shots"
             lock_leaf.mkdir(parents=True)
             lock_anc.chmod(0o111)
             try:
-                leaf_fd = _open_dir_anchored(lock_leaf, create=False, resolve=False)
+                leaf_fd = open_dir_anchored(lock_leaf, create=False, resolve=False)
                 try:
-                    with _screenshot_dir_lock(leaf_fd):
+                    with screenshot_dir_lock(leaf_fd):
                         pass
                 finally:
                     os.close(leaf_fd)
@@ -3145,18 +3145,15 @@ Port:
 
         # When /proc/self/fd lookup is unavailable for a moved directory, report basename +
         # moved-directory note rather than a stale path.
-        from simbox.iphone import (
-            _format_preserved_backup_location,
-            _resolve_verified_backup_dir,
-            _rollback_screenshot_commits,
-        )
+        from simbox.core.fs import format_preserved_backup_location, resolve_verified_backup_dir
+        from simbox.iphone import _rollback_screenshot_commits
 
-        moved_fd = _open_dir_anchored(combo_moved, create=False, resolve=False)
+        moved_fd = open_dir_anchored(combo_moved, create=False, resolve=False)
         try:
             with patch("simbox.iphone.os.readlink", side_effect=OSError(errno.ENOENT, "no proc")):
-                resolved_v = _resolve_verified_backup_dir(moved_fd, combo_orig)
+                resolved_v = resolve_verified_backup_dir(moved_fd, combo_orig)
             assert resolved_v is None
-            msg_fallback = _format_preserved_backup_location(resolved_v, combo_orig, ".bak-x.tmp")
+            msg_fallback = format_preserved_backup_location(resolved_v, combo_orig, ".bak-x.tmp")
             assert ".bak-x.tmp" in msg_fallback
             assert "moved directory formerly at" in msg_fallback
             assert str(combo_orig / ".bak-x.tmp") not in msg_fallback
@@ -3173,7 +3170,7 @@ Port:
         mid_moved = mid_root / "shots_relocated"
         (mid_orig / ".bak-1.tmp").write_bytes(b"BAK-1")
         (mid_orig / ".bak-2.tmp").write_bytes(b"BAK-2")
-        mid_fd = _open_dir_anchored(mid_orig, create=False, resolve=False)
+        mid_fd = open_dir_anchored(mid_orig, create=False, resolve=False)
         try:
             real_lstat = os.lstat
             mid_calls = 0
@@ -3221,24 +3218,24 @@ Port:
             os.close(mid_fd)
 
         # 23. read_regular_png_bytes_with_identity detects size/mtime/ctime drift during read,
-        #     and _verify_staged_identity detects same-size in-place tamper even when os.utime
+        #     and verify_staged_identity detects same-size in-place tamper even when os.utime
         #     restores mtime_ns (via st_ctime_ns).
         from simbox._png import (
             read_regular_png_bytes_with_identity,
             validate_png_file_with_identity,
         )
-        from simbox.iphone import _private_staging_dir, _verify_staged_identity
+        from simbox.iphone import _private_staging_dir, verify_staged_identity
 
         id_dir = tmp_path / "identity_r4"
         id_dir.mkdir()
         id_png = id_dir / "valid.png"
         id_png.write_bytes(valid_png)
-        id_fd = _open_dir_anchored(id_dir, create=False, resolve=False)
+        id_fd = open_dir_anchored(id_dir, create=False, resolve=False)
         try:
             ok_id, _meta_id, sig_id = validate_png_file_with_identity("valid.png", dir_fd=id_fd)
             assert ok_id is True
             assert sig_id is not None and len(sig_id) == 5
-            assert _verify_staged_identity(id_fd, "valid.png", sig_id) == (sig_id[0], sig_id[1])
+            assert verify_staged_identity(id_fd, "valid.png", sig_id) == (sig_id[0], sig_id[1])
 
             # Inject a stat result differing ONLY in st_ctime_ns (independent of FS tick timing).
             orig_st = os.lstat("valid.png", dir_fd=id_fd)
@@ -3254,7 +3251,7 @@ Port:
                 patch("simbox.iphone.os.lstat", return_value=ctime_only_st),
                 pytest.raises(IphoneBridgeError, match="changed after PNG validation"),
             ):
-                _verify_staged_identity(id_fd, "valid.png", sig_id)
+                verify_staged_identity(id_fd, "valid.png", sig_id)
 
             # Simulate file size / ctime drift between fstat_before and fstat_after during read.
             id_png.write_bytes(valid_png)
@@ -3314,7 +3311,7 @@ Port:
         #     failed mkdir (EACCES).
         ro_parent = tmp_path / "ro_stage_parent_r4"
         ro_parent.mkdir()
-        ro_fd = _open_dir_anchored(ro_parent, create=False, resolve=False)
+        ro_fd = open_dir_anchored(ro_parent, create=False, resolve=False)
         try:
             with (
                 patch(
@@ -3334,7 +3331,7 @@ Port:
 
         umask_parent = tmp_path / "umask_stage_r4"
         umask_parent.mkdir()
-        umask_fd = _open_dir_anchored(umask_parent, create=False, resolve=False)
+        umask_fd = open_dir_anchored(umask_parent, create=False, resolve=False)
         old_umask = os.umask(0o177)
         try:
             with (
@@ -3351,7 +3348,7 @@ Port:
         # Foreign-owned staging dir must be rejected WITHOUT calling os.rmdir() on it.
         foreign_parent = tmp_path / "foreign_stage_r4"
         foreign_parent.mkdir()
-        foreign_fd = _open_dir_anchored(foreign_parent, create=False, resolve=False)
+        foreign_fd = open_dir_anchored(foreign_parent, create=False, resolve=False)
         real_fstat_ip = os.fstat
 
         def fake_foreign_fstat(fd: int) -> os.stat_result:
@@ -3575,23 +3572,23 @@ Port:
 
         # Max host SSH timeout must stay below Linux epoll/poll INT32_MAX ms cap
         # across _exec, run_bytes, run_stdout_to_file, and run_stream_stdin.
-        from simbox.iphone import _MAX_HOST_SSH_TIMEOUT_SECS
+        from simbox.iphone import MAX_HOST_SSH_TIMEOUT_SECS
 
-        assert _MAX_HOST_SSH_TIMEOUT_SECS < 2_147_483.0
+        assert MAX_HOST_SSH_TIMEOUT_SECS < 2_147_483.0
         real_ssh = GuestSshClient(SshConfig(port=2222, multiplex=False))
         noop_argv = [sys.executable, "-c", "pass"]
         with patch.object(real_ssh, "build_ssh_argv", return_value=noop_argv):
             assert (
                 real_ssh._exec(
-                    noop_argv, timeout=_MAX_HOST_SSH_TIMEOUT_SECS, action="max"
+                    noop_argv, timeout=MAX_HOST_SSH_TIMEOUT_SECS, action="max"
                 ).returncode
                 == 0
             )
-            assert real_ssh.run_bytes("true", timeout=_MAX_HOST_SSH_TIMEOUT_SECS).returncode == 0
+            assert real_ssh.run_bytes("true", timeout=MAX_HOST_SSH_TIMEOUT_SECS).returncode == 0
             out_file = tmp_path / "max_to_out.bin"
             assert (
                 real_ssh.run_stdout_to_file(
-                    "true", out_file, max_bytes=1024, timeout=_MAX_HOST_SSH_TIMEOUT_SECS
+                    "true", out_file, max_bytes=1024, timeout=MAX_HOST_SSH_TIMEOUT_SECS
                 )
                 == 0
             )
@@ -3599,7 +3596,7 @@ Port:
                 real_ssh.run_stream_stdin(
                     "true",
                     lambda fh: fh.write(b""),
-                    timeout=_MAX_HOST_SSH_TIMEOUT_SECS,
+                    timeout=MAX_HOST_SSH_TIMEOUT_SECS,
                 ).returncode
                 == 0
             )
@@ -3609,7 +3606,7 @@ Port:
         bridge = IphoneBridge(ssh)
 
         # 6. install_app accounts for tar elapsed time via SECONDS=0 / _sbx_rem, wraps
-        #    xcrun simctl install in _wrap_guest_timeout, and cleans up remote_tmp under compat32.
+        #    xcrun simctl install in wrap_guest_timeout, and cleans up remote_tmp under compat32.
         app_dir = tmp_path / "Demo.app"
         app_dir.mkdir()
         (app_dir / "Info.plist").write_text("<plist/>", encoding="utf-8")
@@ -3719,7 +3716,7 @@ Port:
         # Watchdog loop uses wall-clock SECONDS (not sleep-iteration count), so heavy CPU
         # load stretching `sleep 1` to 3s still triggers a 3s timeout after 1 loop tick
         # (+ at most 1 post-TERM grace `sleep 1`, i.e. 1..2 calls vs 3..4 under counting).
-        from simbox.iphone import _wrap_guest_timeout
+        from simbox.iphone import wrap_guest_timeout
 
         drift_bin = tmp_path / "drift_bin"
         drift_bin.mkdir()
@@ -3737,7 +3734,7 @@ Port:
             encoding="utf-8",
         )
         (drift_bin / "sleep").chmod(0o755)
-        drift_cmd = _wrap_guest_timeout(f"{shlex.quote(real_sleep)} 30", 3.0)
+        drift_cmd = wrap_guest_timeout(f"{shlex.quote(real_sleep)} 30", 3.0)
         drift_proc = subprocess.run(
             _bash_compat32_argv("-c", drift_cmd),
             capture_output=True,
@@ -3752,7 +3749,7 @@ Port:
         assert 1 <= sleep_calls <= 2
 
     def test_wave5_invalid_and_overflowing_timeouts_rejected(self, tmp_path: Path) -> None:
-        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS
+        from simbox.iphone import MAX_GUEST_TIMEOUT_SECS
 
         ssh = MagicMock(spec=GuestSshClient)
         bridge = IphoneBridge(ssh)
@@ -3766,7 +3763,7 @@ Port:
             True,
             float("nan"),
             float("inf"),
-            _MAX_GUEST_TIMEOUT_SECS + 1,
+            MAX_GUEST_TIMEOUT_SECS + 1,
             2_592_000,
             1e10,
             1e308,

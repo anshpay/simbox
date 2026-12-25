@@ -30,72 +30,53 @@ MAX_HOST_SSH_TIMEOUT_SECS = (
 )
 WAIT_READY_AUTH_FAIL_THRESHOLD = 3
 
-_has_control_chars = has_control_chars
-_MAX_GUEST_TIMEOUT_SECS = MAX_GUEST_TIMEOUT_SECS
 
-
-def _validate_local_path_raw(
-    path: Path | str, field_name: str, *, err_cls: type[Exception]
-) -> Path:
+def validate_local_path_raw(path: Path | str, field_name: str, *, err_cls: type[Exception]) -> Path:
     raw = str(path)
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or _has_control_chars(raw):
+    if not raw or has_control_chars(raw):
         raise err_cls(f"Invalid {field_name}: {raw!r}")
     return Path(raw)
 
 
-def _validate_ssh_config_path(path: Path, field_name: str) -> Path:
+def _safe_in_ssh_config(path: Path, field_name: str) -> Path:
     raw = str(path)
-    if not raw or raw.startswith("-") or _has_control_chars(raw):
+    if (
+        raw.startswith("-")
+        or has_control_chars(raw)
+        or any(token in raw for token in ('"', "%", "${"))
+    ):
+        raise SshError(
+            f"Invalid {field_name}: {raw!r}",
+            hint=(
+                "SSH config paths must not start with '-' or contain control characters, "
+                "double quotes, '%', or '${...}' tokens."
+            ),
+        )
+    return path
+
+
+def validate_ssh_config_path(path: Path, field_name: str) -> Path:
+    raw = str(path)
+    if not raw or raw.startswith("-") or has_control_chars(raw):
         raise SshError(f"Invalid {field_name}: {raw!r}")
     try:
         expanded = Path(raw).expanduser()
     except (RuntimeError, OSError) as exc:
         raise SshError(f"Failed to expand {field_name}: {raw!r}: {exc}") from exc
-    expanded_str = str(expanded)
-    if (
-        not expanded_str
-        or expanded_str.startswith("-")
-        or _has_control_chars(expanded_str)
-        or '"' in expanded_str
-        or "%" in expanded_str
-        or "${" in expanded_str
-    ):
-        raise SshError(
-            f"Invalid {field_name}: {expanded_str!r}",
-            hint=(
-                "SSH config paths must not start with '-' or contain control characters, "
-                "double quotes, '%', or '${...}' tokens."
-            ),
-        )
+    _safe_in_ssh_config(expanded, field_name)
     try:
         normalized = expanded.absolute()
     except OSError as exc:
-        raise SshError(f"Failed to normalize {field_name}: {expanded_str!r}: {exc}") from exc
-    normalized_str = str(normalized)
-    if (
-        not normalized_str
-        or normalized_str.startswith("-")
-        or _has_control_chars(normalized_str)
-        or '"' in normalized_str
-        or "%" in normalized_str
-        or "${" in normalized_str
-    ):
-        raise SshError(
-            f"Invalid {field_name}: {normalized_str!r}",
-            hint=(
-                "SSH config paths must not start with '-' or contain control characters, "
-                "double quotes, '%', or '${...}' tokens."
-            ),
-        )
-    return normalized
+        raise SshError(f"Failed to normalize {field_name}: {str(expanded)!r}: {exc}") from exc
+    return _safe_in_ssh_config(normalized, field_name)
 
 
-def _format_ssh_config_path(path: Path) -> str:
+def format_ssh_config_path(path: Path) -> str:
     escaped = str(path).replace("\\", "\\\\")
     return f'"{escaped}"'
 
 
-def _validate_ssh_host(host: str) -> str:
+def validate_ssh_host(host: str) -> str:
     if (
         not isinstance(host, str)
         or not host
@@ -125,7 +106,7 @@ def _validate_ssh_host(host: str) -> str:
     return host
 
 
-def _validate_ssh_user(user: str) -> str:
+def validate_ssh_user(user: str) -> str:
     if not isinstance(user, str) or not _SSH_USER_RE.match(user):
         raise SshError(
             f"Invalid SSH username {user!r}",
@@ -134,71 +115,57 @@ def _validate_ssh_user(user: str) -> str:
     return user
 
 
-def _validate_port(port: int) -> int:
+def validate_port(port: int) -> int:
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise SshError(f"SSH port must be an integer between 1 and 65535, got {port!r}")
     return port
 
 
-def _validate_timeout_int(timeout: int) -> int:
+def validate_timeout_int(timeout: int) -> int:
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not (1 <= timeout <= 600):
         raise SshError(f"connect_timeout must be an integer between 1 and 600, got {timeout!r}")
     return timeout
 
 
-def _validate_timeout_float(
+def _finite_float(value: float, rule: str, minimum: float, *, inclusive: bool) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SshError(f"{rule}, got {value!r}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise SshError(f"{rule} (value is too large to represent as a float)") from exc
+    if not math.isfinite(val) or val < minimum or (val == minimum and not inclusive):
+        raise SshError(f"{rule}, got {value!r}")
+    return val
+
+
+def validate_timeout_float(
     timeout: float,
     label: str = "timeout",
     *,
-    max_value: float = _MAX_GUEST_TIMEOUT_SECS,
+    max_value: float = MAX_GUEST_TIMEOUT_SECS,
 ) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
-    try:
-        val = float(timeout)
-    except OverflowError as exc:
-        raise SshError(
-            f"{label} must be a finite number > 0 (value is too large to represent as a float)"
-        ) from exc
-    if not math.isfinite(val) or val <= 0:
-        raise SshError(f"{label} must be a finite number > 0, got {timeout!r}")
+    val = _finite_float(timeout, f"{label} must be a finite number > 0", 0.0, inclusive=False)
     if val > max_value:
         raise SshError(f"{label} must be <= {max_value:g} seconds, got {val:g}")
     return val
 
 
-def _validate_non_negative_float(value: float, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise SshError(f"{label} must be a finite number >= 0, got {value!r}")
-    try:
-        val = float(value)
-    except OverflowError as exc:
-        raise SshError(
-            f"{label} must be a finite number >= 0 (value is too large to represent as a float)"
-        ) from exc
-    if not math.isfinite(val) or val < 0:
-        raise SshError(f"{label} must be a finite number >= 0, got {value!r}")
-    return val
+def validate_non_negative_float(value: float, label: str) -> float:
+    return _finite_float(value, f"{label} must be a finite number >= 0", 0.0, inclusive=True)
 
 
-def _validate_control_persist(value: int) -> int:
+def validate_control_persist(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 86400):
         raise SshError(f"control_persist must be an integer between 0 and 86400, got {value!r}")
     return value
 
 
-def _validate_optional_ssh_path(value: Path | None, field_name: str) -> Path | None:
-    if value is None:
-        return None
-    return _validate_ssh_config_path(value, field_name)
-
-
-def _validate_remote_path(remote_path: str) -> str:
+def validate_remote_path(remote_path: str) -> str:
     if (
         not isinstance(remote_path, str)
         or not remote_path
         or remote_path.startswith("-")
-        or "\x00" in remote_path
         or ".." in remote_path.split("/")
         or not _REMOTE_PATH_RE.match(remote_path)
     ):
@@ -221,43 +188,38 @@ class SshConfig:
     require_known_host: bool = False
 
     def __post_init__(self) -> None:
-        _validate_ssh_host(self.host)
-        _validate_port(self.port)
-        _validate_ssh_user(self.user)
-        _validate_timeout_int(self.connect_timeout)
+        validate_ssh_host(self.host)
+        validate_port(self.port)
+        validate_ssh_user(self.user)
+        validate_timeout_int(self.connect_timeout)
         if not isinstance(self.require_known_host, bool):
             raise SshError("require_known_host must be a boolean")
         if not isinstance(self.multiplex, bool):
             raise SshError(f"multiplex must be a boolean, got {self.multiplex!r}")
-        _validate_control_persist(self.control_persist)
-        norm_identity = _validate_optional_ssh_path(self.identity_file, "identity_file")
-        norm_known_hosts = _validate_optional_ssh_path(self.known_hosts_file, "known_hosts_file")
-        object.__setattr__(self, "identity_file", norm_identity)
-        object.__setattr__(self, "known_hosts_file", norm_known_hosts)
+        validate_control_persist(self.control_persist)
+        for name in ("identity_file", "known_hosts_file"):
+            path = getattr(self, name)
+            if path is not None:
+                object.__setattr__(self, name, validate_ssh_config_path(path, name))
 
 
-class _UnsetType:
+class UnsetType:
     """Sentinel type distinguishing omitted optional internal arguments from None."""
 
 
-_UNSET = _UnsetType()
+UNSET = UnsetType()
 
 
 def parse_tunnel_port_spec(spec: str) -> tuple[int, int]:
     """Parse a reverse-tunnel port spec ('PORT' or 'HOST_PORT:GUEST_PORT') into (host, guest)."""
-    if not isinstance(spec, str) or not spec or spec.startswith("-") or _has_control_chars(spec):
+    match = _TUNNEL_PORT_SPEC_RE.match(spec) if isinstance(spec, str) else None
+    if match is None:
         raise SshError(
             f"Invalid tunnel port specification {spec!r}",
             hint="Use 'PORT' (e.g. '8081') or 'HOST_PORT:GUEST_PORT' (e.g. '8000:8000').",
         )
-    match = _TUNNEL_PORT_SPEC_RE.match(spec)
-    if not match:
-        raise SshError(
-            f"Invalid tunnel port specification {spec!r}",
-            hint="Use 'PORT' (e.g. '8081') or 'HOST_PORT:GUEST_PORT' (e.g. '8000:8000').",
-        )
-    host_port = _validate_port(int(match.group(1)))
-    guest_port = _validate_port(int(match.group(2))) if match.group(2) is not None else host_port
+    host_port = validate_port(int(match.group(1)))
+    guest_port = validate_port(int(match.group(2))) if match.group(2) is not None else host_port
     return host_port, guest_port
 
 
@@ -269,7 +231,7 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
         if ssh.known_hosts_file is not None
         else SimboxPaths().home / "known_hosts"
     )
-    known_hosts = _validate_ssh_config_path(raw_known_hosts, "known_hosts_file")
+    known_hosts = validate_ssh_config_path(raw_known_hosts, "known_hosts_file")
     lines = [
         f"# simbox managed macOS VM '{clean_name}' (compatible with T3 Code SSH device host)",
         f"Host simbox-{clean_name}",
@@ -277,14 +239,13 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
         f"    Port {ssh.port}",
         f"    User {ssh.user}",
         "    StrictHostKeyChecking accept-new",
-        f"    UserKnownHostsFile {_format_ssh_config_path(known_hosts)}",
+        f"    UserKnownHostsFile {format_ssh_config_path(known_hosts)}",
         "    ServerAliveInterval 30",
         "    ServerAliveCountMax 3",
     ]
     if ssh.identity_file is not None:
-        identity = _validate_ssh_config_path(ssh.identity_file, "identity_file")
-        lines.append("    IdentitiesOnly yes")
-        lines.append(f"    IdentityFile {_format_ssh_config_path(identity)}")
+        identity = validate_ssh_config_path(ssh.identity_file, "identity_file")
+        lines += ["    IdentitiesOnly yes", f"    IdentityFile {format_ssh_config_path(identity)}"]
     lines.extend(
         [
             "    # Expose host Metro (8081) & API (8000) inside macOS guest "
@@ -298,19 +259,3 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
         ]
     )
     return "\n".join(lines) + "\n"
-
-
-validate_local_path_raw = _validate_local_path_raw
-validate_ssh_config_path = _validate_ssh_config_path
-format_ssh_config_path = _format_ssh_config_path
-validate_ssh_host = _validate_ssh_host
-validate_ssh_user = _validate_ssh_user
-validate_port = _validate_port
-validate_timeout_int = _validate_timeout_int
-validate_timeout_float = _validate_timeout_float
-validate_non_negative_float = _validate_non_negative_float
-validate_control_persist = _validate_control_persist
-validate_optional_ssh_path = _validate_optional_ssh_path
-validate_remote_path = _validate_remote_path
-UnsetType = _UnsetType
-UNSET = _UNSET
