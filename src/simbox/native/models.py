@@ -129,6 +129,11 @@ DEVICE_ID_RE = re.compile(r"^[A-Za-z]+[0-9]+,[0-9]+\Z")
 RESOLUTION_RE = re.compile(r"^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}\Z")
 SCALE_RE = re.compile(r"^@([1-9][0-9]?)x\Z")
 BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}\Z")
+_PAIR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z")
+_DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
+_URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
+_GPU_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,\-/ ()]{0,127}\Z")
 FPS_NUMBER_RE = re.compile(r"\b([0-9]+(?:\.[0-9]+)?)\s*fps\b", re.IGNORECASE)
 _CANONICAL_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
@@ -404,65 +409,74 @@ def _check_stripped(
     return value.strip()
 
 
-def _str_validator(
-    label: str,
-    hint: str,
-    *,
-    pattern: re.Pattern[str] | None = None,
-    strip: bool = False,
-    max_len: int | None = None,
-    error_cls: type[SimboxError] = IphoneBridgeError,
-) -> Callable[[str], str]:
-    def _validate(value: str) -> str:
-        if strip:
-            return _check_stripped(
-                value, label, hint, max_len=max_len, pattern=pattern, error_cls=error_cls
-            )
-        if not isinstance(value, str) or (pattern is not None and not pattern.match(value)):
-            raise error_cls(f"Invalid {label}: {value!r}", hint=hint)
-        return value
-
-    return _validate
+def _check_pattern(value: str, pattern: re.Pattern[str], label: str, hint: str) -> str:
+    if not isinstance(value, str) or not pattern.match(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}", hint=hint)
+    return value
 
 
-validate_pair_id = _str_validator(
-    "watch-phone pair identifier",
-    "Run 'simbox native pairs' to list active pair UUIDs.",
-    pattern=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z"),
-)
-validate_device_name = _str_validator(
-    "native simulator device name",
-    "Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
-    pattern=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"),
-)
-validate_build_id = _str_validator(
-    "Apple runtime build identifier",
-    "Run 'simbox native runtime list ios' to list valid builds (e.g. 24B8117).",
-    pattern=BUILD_ID_RE,
-)
-validate_bundle_id = _str_validator(
-    "bundle identifier",
-    "Pass a valid bundle ID such as com.apple.mobilesafari.",
-    pattern=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z"),
-)
-validate_url = _str_validator(
-    "URL or deep link",
-    "Pass a valid URL with scheme (e.g. https://example.com or exp://...).",
-    pattern=re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z"),
-)
-validate_model_name = _str_validator(
-    "simulator device model",
-    "Run 'simbox native models' to see supported models (e.g. 'iPhone 18 Pro').",
-    strip=True,
-    max_len=128,
-)
-validate_gpu_selector = _str_validator(
-    "GPU selector",
-    "Use 'auto', 'cpu', a vendor/name ('amd', 'nvidia', 'intel'), or a GPU id.",
-    strip=True,
-    pattern=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,\-/ ()]{0,127}\Z"),
-    error_cls=HostCheckError,
-)
+def validate_pair_id(pair_id: str) -> str:
+    return _check_pattern(
+        pair_id,
+        _PAIR_ID_RE,
+        "watch-phone pair identifier",
+        "Run 'simbox native pairs' to list active pair UUIDs.",
+    )
+
+
+def validate_device_name(name: str) -> str:
+    return _check_pattern(
+        name,
+        _DEVICE_NAME_RE,
+        "native simulator device name",
+        "Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
+    )
+
+
+def validate_build_id(build: str) -> str:
+    return _check_pattern(
+        build,
+        BUILD_ID_RE,
+        "Apple runtime build identifier",
+        "Run 'simbox native runtime list ios' to list valid builds (e.g. 24B8117).",
+    )
+
+
+def validate_bundle_id(bundle_id: str) -> str:
+    return _check_pattern(
+        bundle_id,
+        _BUNDLE_ID_RE,
+        "bundle identifier",
+        "Pass a valid bundle ID such as com.apple.mobilesafari.",
+    )
+
+
+def validate_url(url: str) -> str:
+    return _check_pattern(
+        url,
+        _URL_SCHEME_RE,
+        "URL or deep link",
+        "Pass a valid URL with scheme (e.g. https://example.com or exp://...).",
+    )
+
+
+def validate_model_name(model: str) -> str:
+    return _check_stripped(
+        model,
+        "simulator device model",
+        "Run 'simbox native models' to see supported models (e.g. 'iPhone 18 Pro').",
+        max_len=128,
+    )
+
+
+def validate_gpu_selector(selector: str) -> str:
+    return _check_stripped(
+        selector,
+        "GPU selector",
+        "Use 'auto', 'cpu', a vendor/name ('amd', 'nvidia', 'intel'), or a GPU id.",
+        pattern=_GPU_SELECTOR_RE,
+        error_cls=HostCheckError,
+    )
 
 
 def validate_target_selector(target: str, *, label: str = "target") -> str:
