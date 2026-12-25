@@ -1435,10 +1435,11 @@ def _boot_cleanup_from_record(
 ) -> tuple[bool, bool, bool, bool]:
     """Classify the captured transition without another mutable driver read."""
     data = boot_res.data if boot_res is not None else {}
-    for claims in (getattr(boot_exc, "boot_transition", None), data):
+    exc_claims = getattr(boot_exc, "boot_transition", None)
+    for claims in (exc_claims, data):
         if isinstance(claims, Mapping) and is_rollback_unauthorized(claims):
             return _NOT_OURS
-    for claims in (getattr(boot_exc, "boot_transition", None), data.get("boot_transition")):
+    for claims in (exc_claims, data.get("boot_transition")):
         if (
             isinstance(claims, Mapping)
             and claims != transition_rec
@@ -1478,10 +1479,9 @@ def _boot_cleanup_from_record(
 
     if boot_exc is not None:
         outcome, code = getattr(boot_exc, "outcome", None), getattr(boot_exc, "code", None)
-        if outcome in (None, "uncertain") and code is None:
+        if (outcome, code) == (None, None) or outcome == "uncertain":
             return _BOOT_UNCERTAIN
-        uncertain = outcome == "uncertain" or code in ("wait_timeout", "transport_error")
-        return _BOOT_UNCERTAIN if uncertain else _NOT_OURS
+        return _BOOT_UNCERTAIN if code in ("wait_timeout", "transport_error") else _NOT_OURS
     if boot_res is None or data.get("outcome") == "uncertain":
         return _BOOT_UNCERTAIN
 
