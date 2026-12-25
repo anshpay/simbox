@@ -19,11 +19,12 @@ import tempfile
 import tomllib
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, date, datetime, time
+from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal, Self
 from urllib.parse import urlsplit
 
 from simbox import get_version
@@ -85,6 +86,7 @@ _SAFE_TOKEN_FORBIDDEN = frozenset({";", "|", "&", "$", "`", "<", ">"})
 _CLI_FLAG_ONLY_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _REPLAY_TARGET_SCOPES: frozenset[str] = frozenset({"auto", "explicit"})
+_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class _ArchiveLimitError(FabricError):
@@ -96,10 +98,7 @@ def _utc_now_iso() -> str:
 
 
 def _redact_bounded_text(text: str, *, max_len: int) -> str:
-    redacted = redact_sensitive_text(text)
-    if len(redacted) > max_len:
-        return redacted[:max_len]
-    return redacted
+    return redact_sensitive_text(text)[:max_len]
 
 
 def redact_sensitive_data(value: Any, *, _depth: int = 0) -> Any:
@@ -142,9 +141,7 @@ def _format_toml_string(value: str) -> str:
 
 
 def _format_toml_key(key: str) -> str:
-    if _TOML_BARE_KEY_RE.match(key):
-        return key
-    return _format_toml_string(key)
+    return key if _TOML_BARE_KEY_RE.match(key) else _format_toml_string(key)
 
 
 def _sanitize_toml_keys(mapping: Mapping[str, Any]) -> list[tuple[str, Any]]:
@@ -180,9 +177,7 @@ def _format_toml_value(value: Any, *, _depth: int = 0) -> str:
         return _format_toml_string(value)
     if isinstance(value, datetime):
         return value.isoformat().replace("+00:00", "Z")
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, time):
+    if isinstance(value, (date, time)):
         return value.isoformat()
     if isinstance(value, list):
         inner = ", ".join(_format_toml_value(item, _depth=_depth + 1) for item in value)
@@ -207,13 +202,8 @@ def _dump_redacted_toml(mapping: Mapping[str, Any]) -> str:
         if depth > _MAX_REDACT_DEPTH:
             raise FabricError(f"TOML table exceeds maximum nesting depth of {_MAX_REDACT_DEPTH}")
         entries = _sanitize_toml_keys(table)
-        scalars: list[tuple[str, Any]] = []
-        subtables: list[tuple[str, Mapping[str, Any]]] = []
-        for k, v in entries:
-            if isinstance(v, Mapping):
-                subtables.append((k, v))
-            else:
-                scalars.append((k, v))
+        scalars = [(k, v) for k, v in entries if not isinstance(v, Mapping)]
+        subtables = [(k, v) for k, v in entries if isinstance(v, Mapping)]
         if prefix and (scalars or not subtables):
             if lines:
                 lines.append("")
@@ -245,16 +235,6 @@ def _redact_spec_toml_text(spec_toml_text: str) -> str:
     return emitted
 
 
-def _has_disallowed_multiline_control_chars(value: str) -> bool:
-    for ch in value:
-        code = ord(ch)
-        if code in (0x09, 0x0A, 0x0D):
-            continue
-        if code < 0x20 or code == 0x7F:
-            return True
-    return False
-
-
 def _validate_str(
     value: object,
     field_name: str,
@@ -270,7 +250,7 @@ def _validate_str(
     if "\x00" in value or has_surrogates(value):
         raise FabricError(f"{field_name} must not contain NUL or surrogate characters")
     if allow_newlines:
-        if _has_disallowed_multiline_control_chars(value):
+        if _MULTILINE_CONTROL_RE.search(value):
             raise FabricError(f"{field_name} contains disallowed control characters")
     elif has_control_chars(value):
         raise FabricError(f"{field_name} must not contain control characters")
@@ -357,41 +337,34 @@ def _normalize_archive_member_name(name: str) -> str:
     """Validate and normalize a tar member path, rejecting traversal, absolutes, and backslashes."""
     if not isinstance(name, str) or not name:
         raise FabricError(f"Simtrace archive member path is empty: {name!r}")
-    if "\x00" in name or has_control_chars(name) or has_surrogates(name):
-        raise FabricError(f"Simtrace archive member path contains control characters: {name!r}")
-    if "\\" in name:
-        raise FabricError(f"Simtrace archive member path contains disallowed backslash: {name!r}")
-    if name.startswith("/"):
-        raise FabricError(f"Simtrace archive member path must not be absolute: {name!r}")
-    if name.endswith("/"):
-        raise FabricError(f"Simtrace archive member path must not end with '/': {name!r}")
+    for bad, problem in (
+        (has_control_chars(name) or has_surrogates(name), "contains control characters"),
+        ("\\" in name, "contains disallowed backslash"),
+        (name.startswith("/"), "must not be absolute"),
+        (name.endswith("/"), "must not end with '/'"),
+    ):
+        if bad:
+            raise FabricError(f"Simtrace archive member path {problem}: {name!r}")
     if len(name) > _MAX_PATH_LEN:
         raise FabricError(f"Simtrace archive member path exceeds {_MAX_PATH_LEN} characters")
-
-    raw_parts = name.split("/")
-    norm_parts: list[str] = []
-    for part in raw_parts:
+    parts = name.split("/")
+    for part in parts:
         if part == "":
             raise FabricError(f"Simtrace archive member path contains empty path segment: {name!r}")
         if part == "..":
             raise FabricError(f"Simtrace archive member path contains '..' traversal: {name!r}")
-        if part == ".":
-            continue
         if len(part) > 255:
             raise FabricError(f"Simtrace archive member component exceeds 255 bytes: {part!r}")
-        norm_parts.append(part)
-
-    if not norm_parts:
+    normalized = "/".join(part for part in parts if part != ".")
+    if not normalized:
         raise FabricError(f"Simtrace archive member path resolves to archive root: {name!r}")
-    return "/".join(norm_parts)
+    return normalized
 
 
 def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any:
     if _depth > _MAX_JSON_DEPTH:
         raise FabricError(f"{field_name} exceeds maximum nesting depth of {_MAX_JSON_DEPTH}")
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
+    if value is None or isinstance(value, int):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -418,9 +391,9 @@ def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any
     raise FabricError(f"{field_name} contains unsupported JSON value type {type(value).__name__}")
 
 
-def _require_mapping(data: object, model_name: str) -> Mapping[str, Any]:
+def _require_mapping(data: object, label: str, *, noun: str = " data") -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
-        raise FabricError(f"{model_name} data must be a mapping, got {type(data).__name__}")
+        raise FabricError(f"{label}{noun} must be a mapping, got {type(data).__name__}")
     return data
 
 
@@ -457,14 +430,7 @@ def _validate_local_path(path: Path | str, label: str) -> Path:
     if not isinstance(path, (Path, str)):
         raise FabricError(f"{label} must be a Path or str, got {type(path).__name__}")
     raw = str(path)
-    if (
-        not raw
-        or "\x00" in raw
-        or "\n" in raw
-        or "\r" in raw
-        or has_control_chars(raw)
-        or has_surrogates(raw)
-    ):
+    if not raw or has_control_chars(raw) or has_surrogates(raw):
         raise FabricError(f"Invalid {label}: {raw!r}")
     try:
         return Path(raw).expanduser()
@@ -478,27 +444,64 @@ def _number(value: float, label: str, *, maximum: float | None = None) -> float:
     )
 
 
-def _version(value: int, label: str) -> int:
+def _int(value: int, label: str, *, minimum: int = 0, maximum: int) -> int:
     return validate_int_range(
-        value,
-        label=label,
-        minimum=SIMTRACE_SCHEMA_VERSION,
-        maximum=SIMTRACE_SCHEMA_VERSION,
-        error_cls=FabricError,
+        value, label=label, minimum=minimum, maximum=maximum, error_cls=FabricError
     )
 
 
-type _Rule = Callable[[Any, str], Any] | type[BackendKind | HardwareProvenance | DivergenceKind]
+_byte_count = partial(_int, maximum=2**63 - 1)
+
+type _FieldRule = Callable[[Any, str], Any]
+type _Rule = _FieldRule | type[BackendKind | HardwareProvenance | DivergenceKind]
 
 
-def _manifest_fields(
-    data: Mapping[str, Any], model: str, rules: Mapping[str, _Rule], *other: str
-) -> Mapping[str, Any]:
-    mapping = _require_mapping(data, model)
-    unknown = sorted(str(k) for k in mapping if k not in rules and k not in other)
-    if unknown:
-        raise FabricError(f"{model} contains unknown/disallowed field(s): {', '.join(unknown)}")
-    return mapping
+@dataclass(frozen=True)
+class _Manifest:
+    """JSON form of a manifest dataclass. ``_payload`` names fields stored outside trace.json."""
+
+    _payload: ClassVar[frozenset[str]] = frozenset()
+
+    def to_dict(self) -> dict[str, Any]:
+        model = type(self).__name__
+        return {
+            key: _to_json(getattr(self, key), f"{model}.{key}") for key in self._manifest_keys()
+        }
+
+    @classmethod
+    def _manifest_keys(cls) -> list[str]:
+        return [f.name for f in fields(cls) if f.name not in cls._payload]
+
+    @classmethod
+    def _known_fields(cls, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        model = cls.__name__
+        mapping = _require_mapping(data, model)
+        known = cls._manifest_keys()
+        unknown = sorted(str(k) for k in mapping if k not in known)
+        if unknown:
+            raise FabricError(f"{model} contains unknown/disallowed field(s): {', '.join(unknown)}")
+        return mapping
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raise NotImplementedError
+
+    @classmethod
+    def _coerce(cls, item: object, label: str) -> Self:
+        return item if isinstance(item, cls) else cls.from_dict(_require_mapping(item, label))
+
+    def _set(self, key: str, value: object) -> None:
+        object.__setattr__(self, key, value)
+
+
+def _to_json(value: Any, label: str) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, _Manifest):
+        return value.to_dict()
+    if isinstance(value, tuple):
+        return [_to_json(item, label) for item in value]
+    return _clone_json_value(value, label) if isinstance(value, dict) else value
 
 
 def _required(data: Mapping[str, Any], model: str, key: str) -> Any:
@@ -546,7 +549,9 @@ _DIFF_FIELDS: dict[str, _Rule] = {
     "reason": _validate_str,
 }
 _BUNDLE_FIELDS: dict[str, _Rule] = {
-    "schema_version": _version,
+    "schema_version": partial(
+        _int, minimum=SIMTRACE_SCHEMA_VERSION, maximum=SIMTRACE_SCHEMA_VERSION
+    ),
     "trace_id": validate_fabric_slug,
     "created_at": _validate_iso_timestamp,
     "simbox_version": partial(_validate_str, max_len=64),
@@ -554,34 +559,47 @@ _BUNDLE_FIELDS: dict[str, _Rule] = {
     "summary": partial(_validate_str, allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
     "redacted": _validate_bool,
 }
-_SPEC_FIELDS: dict[str, Callable[[object, str], str]] = {
+_SPEC_FIELDS: dict[str, _FieldRule] = {
     "spec_sha256": _validate_sha256,
     "spec_member": _validate_member_relpath,
 }
-_DEVICE_FIELDS: dict[str, Callable[[object, str], str]] = {
+_DEVICE_FIELDS: dict[str, _FieldRule] = {
     "device_name": _validate_safe_token,
     "platform": validate_fabric_slug,
     "preset": _validate_safe_token,
     "runtime": _validate_safe_token,
 }
-_REPLAY_FIELDS = {
+_REPLAY_FIELDS: dict[str, _FieldRule] = {
     **_DEVICE_FIELDS,
     "bundle_id": _validate_bundle_id,
     "artifact_id": _validate_sha256,
 }
+_png_member = partial(_validate_member_relpath, require_png_suffix=True)
 
 
 def _optional_fields(
-    data: Mapping[str, Any], model: str, rules: Mapping[str, Callable[[object, str], str]]
-) -> dict[str, str | None]:
+    data: Mapping[str, Any], model: str, rules: Mapping[str, _FieldRule]
+) -> dict[str, Any]:
     return {
         key: None if data.get(key) is None else rule(data.get(key), f"{model}.{key}")
         for key, rule in rules.items()
     }
 
 
+def _unique[M](items: Iterable[Any], model: type[M], key: str, label: str) -> Iterator[M]:
+    """Yield each item once its type and identity are checked."""
+    seen: set[str] = set()
+    for idx, item in enumerate(items):
+        _require_type(item, model, f"{label}[{idx}]")
+        ident = getattr(item, key)
+        if ident in seen:
+            raise FabricError(f"Duplicate {key} {ident!r} in {label}")
+        seen.add(ident)
+        yield item
+
+
 @dataclass(frozen=True)
-class SimtraceRun:
+class SimtraceRun(_Manifest):
     """Recorded execution outcome for a single node/backend run inside a ``.simtrace``."""
 
     run_id: str
@@ -605,111 +623,45 @@ class SimtraceRun:
     screenshot_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        _scalars(vars(self), "SimtraceRun", _RUN_FIELDS, from_json=False)
-        if self.exit_code is not None:
-            validate_int_range(
-                self.exit_code,
-                label="SimtraceRun.exit_code",
-                minimum=-(1 << 31),
-                maximum=(1 << 31) - 1,
-                error_cls=FabricError,
-            )
-        duration = _number(self.duration_ms, "SimtraceRun.duration_ms")
-        object.__setattr__(self, "duration_ms", duration)
-        _optional_fields(vars(self), "SimtraceRun", _DEVICE_FIELDS)
-        if self.locale is not None:
-            validate_fabric_slug(self.locale, "SimtraceRun.locale")
-        if self.appearance is not None:
-            validate_fabric_slug(self.appearance, "SimtraceRun.appearance")
+        model, values = "SimtraceRun", vars(self)
+        _scalars(values, model, _RUN_FIELDS, from_json=False)
+        exit_code = partial(_int, minimum=-(1 << 31), maximum=(1 << 31) - 1)
+        _optional_fields(values, model, {"exit_code": exit_code})
+        self._set("duration_ms", _number(self.duration_ms, "SimtraceRun.duration_ms"))
+        slugs: dict[str, _FieldRule] = dict.fromkeys(("locale", "appearance"), validate_fabric_slug)
+        _optional_fields(values, model, {**_DEVICE_FIELDS, **slugs})
         _require_type(self.warnings, tuple, "SimtraceRun.warnings")
         for idx, warning in enumerate(self.warnings):
             _validate_str(
                 warning,
                 f"SimtraceRun.warnings[{idx}]",
-                allow_empty=False,
                 allow_newlines=True,
                 max_len=_MAX_SUMMARY_LEN,
             )
-        if not isinstance(self.data, dict):
-            raise FabricError(f"SimtraceRun.data must be a dict, got {type(self.data).__name__}")
-        object.__setattr__(self, "data", _clone_json_value(self.data, "SimtraceRun.data"))
-        if self.log_member is not None:
-            _validate_member_relpath(self.log_member, "SimtraceRun.log_member")
-        if self.screenshot_member is not None:
-            _validate_member_relpath(
-                self.screenshot_member,
-                "SimtraceRun.screenshot_member",
-                require_png_suffix=True,
-            )
-        if self.screenshot_sha256 is not None:
-            _validate_sha256(self.screenshot_sha256, "SimtraceRun.screenshot_sha256")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "node_id": self.node_id,
-            "backend": self.backend.value,
-            "provenance": self.provenance.value,
-            "ok": self.ok,
-            "status": self.status,
-            "exit_code": self.exit_code,
-            "duration_ms": float(self.duration_ms),
-            "device_name": self.device_name,
-            "platform": self.platform,
-            "preset": self.preset,
-            "runtime": self.runtime,
-            "locale": self.locale,
-            "appearance": self.appearance,
-            "warnings": list(self.warnings),
-            "data": _clone_json_value(self.data, "SimtraceRun.data"),
-            "log_member": self.log_member,
-            "screenshot_member": self.screenshot_member,
-            "screenshot_sha256": self.screenshot_sha256,
+        _require_type(self.data, dict, "SimtraceRun.data")
+        self._set("data", _clone_json_value(self.data, "SimtraceRun.data"))
+        members: dict[str, _FieldRule] = {
+            "log_member": _validate_member_relpath,
+            "screenshot_member": _png_member,
+            "screenshot_sha256": _validate_sha256,
         }
+        _optional_fields(values, model, members)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimtraceRun:
-        model = "SimtraceRun"
-        mapping = _manifest_fields(
-            data,
-            model,
-            _RUN_FIELDS,
-            *_DEVICE_FIELDS,
-            "exit_code",
-            "duration_ms",
-            "locale",
-            "appearance",
-            "warnings",
-            "data",
-            "log_member",
-            "screenshot_member",
-            "screenshot_sha256",
-        )
-        warnings = _require_sequence_items(mapping.get("warnings", ()), "SimtraceRun.warnings")
-        raw_data = mapping.get("data", {})
-        if not isinstance(raw_data, Mapping):
-            raise FabricError(f"SimtraceRun.data must be a mapping, got {type(raw_data).__name__}")
-        cloned_data = _clone_json_value(raw_data, "SimtraceRun.data")
-        return cls(
-            **_scalars(mapping, model, _RUN_FIELDS, from_json=True),
-            exit_code=mapping.get("exit_code"),
-            duration_ms=mapping.get("duration_ms", 0.0),
-            device_name=mapping.get("device_name"),
-            platform=mapping.get("platform"),
-            preset=mapping.get("preset"),
-            runtime=mapping.get("runtime"),
-            locale=mapping.get("locale"),
-            appearance=mapping.get("appearance"),
-            warnings=warnings,
-            data=cloned_data,
-            log_member=mapping.get("log_member"),
-            screenshot_member=mapping.get("screenshot_member"),
-            screenshot_sha256=mapping.get("screenshot_sha256"),
-        )
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        mapping = cls._known_fields(data)
+        rest = {key: value for key, value in mapping.items() if key not in _RUN_FIELDS}
+        if "warnings" in rest:
+            rest["warnings"] = _require_sequence_items(rest["warnings"], "SimtraceRun.warnings")
+        if "data" in rest:
+            rest["data"] = _clone_json_value(
+                _require_mapping(rest["data"], "SimtraceRun.data", noun=""), "SimtraceRun.data"
+            )
+        return cls(**_scalars(mapping, "SimtraceRun", _RUN_FIELDS, from_json=True), **rest)
 
 
 @dataclass(frozen=True)
-class SimtraceDiff:
+class SimtraceDiff(_Manifest):
     """Pairwise visual comparison summary between two recorded runs in a ``.simtrace``."""
 
     pair_id: str
@@ -726,40 +678,20 @@ class SimtraceDiff:
     def __post_init__(self) -> None:
         values = _scalars(vars(self), "SimtraceDiff", _DIFF_FIELDS, from_json=False)
         for key in ("diff_ratio", "max_channel_delta_8bit", "mean_abs_error_8bit"):
-            object.__setattr__(self, key, values[key])
-        if self.diff_png_member is not None:
-            _validate_member_relpath(
-                self.diff_png_member,
-                "SimtraceDiff.diff_png_member",
-                require_png_suffix=True,
-            )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "pair_id": self.pair_id,
-            "baseline_run_id": self.baseline_run_id,
-            "candidate_run_id": self.candidate_run_id,
-            "comparable": self.comparable,
-            "diff_ratio": float(self.diff_ratio),
-            "max_channel_delta_8bit": float(self.max_channel_delta_8bit),
-            "mean_abs_error_8bit": float(self.mean_abs_error_8bit),
-            "passed": self.passed,
-            "reason": self.reason,
-            "diff_png_member": self.diff_png_member,
-        }
+            self._set(key, values[key])
+        _optional_fields(vars(self), "SimtraceDiff", {"diff_png_member": _png_member})
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimtraceDiff:
-        model = "SimtraceDiff"
-        mapping = _manifest_fields(data, model, _DIFF_FIELDS, "diff_png_member")
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        mapping = cls._known_fields(data)
         return cls(
-            **_scalars(mapping, model, _DIFF_FIELDS, from_json=True),
+            **_scalars(mapping, "SimtraceDiff", _DIFF_FIELDS, from_json=True),
             diff_png_member=mapping.get("diff_png_member"),
         )
 
 
 @dataclass(frozen=True)
-class SimtraceReplayMetadata:
+class SimtraceReplayMetadata(_Manifest):
     """Safe declarative replay descriptor (never stores shell commands, env, or raw paths)."""
 
     device_name: str | None = None
@@ -778,95 +710,40 @@ class SimtraceReplayMetadata:
     target_scope: str | None = None
 
     def __post_init__(self) -> None:
-        _optional_fields(vars(self), "SimtraceReplayMetadata", _REPLAY_FIELDS)
-        ratio = _number(self.max_diff_ratio, "SimtraceReplayMetadata.max_diff_ratio", maximum=1.0)
-        object.__setattr__(self, "max_diff_ratio", ratio)
-        _require_type(self.target_backends, tuple, "SimtraceReplayMetadata.target_backends")
+        model, values = "SimtraceReplayMetadata", vars(self)
+        _optional_fields(values, model, _REPLAY_FIELDS)
+        ratio = _number(self.max_diff_ratio, f"{model}.max_diff_ratio", maximum=1.0)
+        self._set("max_diff_ratio", ratio)
+        _require_type(self.target_backends, tuple, f"{model}.target_backends")
         for idx, backend in enumerate(self.target_backends):
-            _require_type(backend, BackendKind, f"SimtraceReplayMetadata.target_backends[{idx}]")
-        _require_type(self.target_nodes, tuple, "SimtraceReplayMetadata.target_nodes")
+            _require_type(backend, BackendKind, f"{model}.target_backends[{idx}]")
+        _require_type(self.target_nodes, tuple, f"{model}.target_nodes")
         for idx, node in enumerate(self.target_nodes):
-            validate_fabric_slug(node, f"SimtraceReplayMetadata.target_nodes[{idx}]")
-        if self.baseline_node_id is not None:
-            validate_fabric_slug(self.baseline_node_id, "SimtraceReplayMetadata.baseline_node_id")
-        if self.channel_tolerance is not None:
-            tol = validate_int_range(
-                self.channel_tolerance,
-                label="SimtraceReplayMetadata.channel_tolerance",
-                minimum=0,
-                maximum=255,
-                error_cls=FabricError,
-            )
-            object.__setattr__(self, "channel_tolerance", tol)
-        if self.settle_seconds is not None:
-            settle = validate_finite_float(
-                self.settle_seconds,
-                label="SimtraceReplayMetadata.settle_seconds",
-                minimum=0.0,
-                maximum=30.0,
-                error_cls=FabricError,
-            )
-            object.__setattr__(self, "settle_seconds", settle)
-        _validate_bool(self.launch_args_omitted, "SimtraceReplayMetadata.launch_args_omitted")
-        if self.target_scope is not None:
-            _validate_target_scope(self.target_scope, "SimtraceReplayMetadata.target_scope")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "device_name": self.device_name,
-            "platform": self.platform,
-            "preset": self.preset,
-            "runtime": self.runtime,
-            "bundle_id": self.bundle_id,
-            "artifact_id": self.artifact_id,
-            "max_diff_ratio": float(self.max_diff_ratio),
-            "target_backends": [b.value for b in self.target_backends],
-            "target_nodes": list(self.target_nodes),
-            "baseline_node_id": self.baseline_node_id,
-            "channel_tolerance": self.channel_tolerance,
-            "settle_seconds": None if self.settle_seconds is None else float(self.settle_seconds),
-            "launch_args_omitted": self.launch_args_omitted,
-            "target_scope": self.target_scope,
+            validate_fabric_slug(node, f"{model}.target_nodes[{idx}]")
+        limits: dict[str, _FieldRule] = {
+            "baseline_node_id": validate_fabric_slug,
+            "channel_tolerance": partial(_int, maximum=255),
+            "settle_seconds": partial(_number, maximum=30.0),
         }
+        self._set("settle_seconds", _optional_fields(values, model, limits)["settle_seconds"])
+        _validate_bool(self.launch_args_omitted, f"{model}.launch_args_omitted")
+        _optional_fields(values, model, {"target_scope": _validate_target_scope})
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimtraceReplayMetadata:
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
         model = "SimtraceReplayMetadata"
-        mapping = _manifest_fields(
-            data,
-            model,
-            _REPLAY_FIELDS,
-            "max_diff_ratio",
-            "target_backends",
-            "target_nodes",
-            "baseline_node_id",
-            "channel_tolerance",
-            "settle_seconds",
-            "launch_args_omitted",
-            "target_scope",
+        mapping = cls._known_fields(data)
+        rest = {key: value for key, value in mapping.items() if key not in _REPLAY_FIELDS}
+        for key in ("target_backends", "target_nodes"):
+            rest[key] = _require_sequence_items(mapping.get(key, ()), f"{model}.{key}")
+        checked = _optional_fields(mapping, model, _REPLAY_FIELDS)
+        if "max_diff_ratio" in rest:
+            _number(rest["max_diff_ratio"], f"{model}.max_diff_ratio", maximum=1.0)
+        rest["target_backends"] = tuple(
+            _parse_enum(BackendKind, item, f"{model}.target_backends[{idx}]")
+            for idx, item in enumerate(rest["target_backends"])
         )
-        backends = _require_sequence_items(
-            mapping.get("target_backends", ()), f"{model}.target_backends"
-        )
-        nodes = _require_sequence_items(mapping.get("target_nodes", ()), f"{model}.target_nodes")
-        return cls(
-            **_optional_fields(mapping, model, _REPLAY_FIELDS),
-            max_diff_ratio=_number(
-                mapping.get("max_diff_ratio", DEFAULT_MAX_DIFF_RATIO),
-                f"{model}.max_diff_ratio",
-                maximum=1.0,
-            ),
-            target_backends=tuple(
-                _parse_enum(BackendKind, item, f"{model}.target_backends[{idx}]")
-                for idx, item in enumerate(backends)
-            ),
-            target_nodes=nodes,
-            baseline_node_id=mapping.get("baseline_node_id"),
-            channel_tolerance=mapping.get("channel_tolerance"),
-            settle_seconds=mapping.get("settle_seconds"),
-            launch_args_omitted=mapping.get("launch_args_omitted", False),
-            target_scope=mapping.get("target_scope"),
-        )
+        return cls(**checked, **rest)
 
 
 # Free-form diagnostics can embed whole headers, URLs or identifiers inside
@@ -916,7 +793,7 @@ class SimtraceCrashLog:
         validate_fabric_slug(self.name, "SimtraceCrashLog.name")
         _validate_bool(self.truncated, "SimtraceCrashLog.truncated")
         if self.original_bytes is not None:
-            _validate_byte_count(self.original_bytes, "original_bytes")
+            _byte_count(self.original_bytes, "original_bytes")
         if not isinstance(self.content, str) or has_surrogates(self.content):
             raise FabricError("Crash content must be UTF-8 text")
         limit = MAX_SIMTRACE_CRASH_LOG_BYTES
@@ -936,10 +813,6 @@ class SimtraceCrashLog:
     @property
     def member(self) -> str:
         return f"crashes/{self.run_id}/{self.name}.log"
-
-
-def _validate_byte_count(value: int, label: str) -> None:
-    validate_int_range(value, label=label, minimum=0, maximum=2**63 - 1, error_cls=FabricError)
 
 
 def _http_origin(url: str) -> str:
@@ -982,19 +855,10 @@ class SimtraceNetworkEntry:
             raise FabricError("Invalid uppercase HTTP method")
         object.__setattr__(self, "url", _http_origin(self.url))
         if self.status_code is not None:
-            validate_int_range(
-                self.status_code,
-                label="status_code",
-                minimum=100,
-                maximum=599,
-                error_cls=FabricError,
-            )
-        duration = validate_finite_float(
-            self.duration_ms, label="duration_ms", minimum=0, error_cls=FabricError
-        )
-        object.__setattr__(self, "duration_ms", duration)
-        _validate_byte_count(self.request_bytes, "request_bytes")
-        _validate_byte_count(self.response_bytes, "response_bytes")
+            _int(self.status_code, "status_code", minimum=100, maximum=599)
+        object.__setattr__(self, "duration_ms", _number(self.duration_ms, "duration_ms"))
+        _byte_count(self.request_bytes, "request_bytes")
+        _byte_count(self.response_bytes, "response_bytes")
         if self.error is not None:
             _validate_str(self.error, "network error", allow_newlines=True, max_len=2048)
             clean = redact_sensitive_text(self.error)
@@ -1052,18 +916,12 @@ def _diagnostic_members(
 def _validate_diagnostics(
     logs: Sequence[SimtraceCrashLog], entries: Sequence[SimtraceNetworkEntry], run_ids: set[str]
 ) -> None:
-    if (
-        not isinstance(logs, Sequence)
-        or isinstance(logs, (str, bytes))
-        or len(logs) > MAX_SIMTRACE_CRASH_LOGS
+    for items, limit, expected in (
+        (logs, MAX_SIMTRACE_CRASH_LOGS, "MAX_SIMTRACE_CRASH_LOGS crash logs"),
+        (entries, MAX_SIMTRACE_NETWORK_ENTRIES, "MAX_SIMTRACE_NETWORK_ENTRIES network entries"),
     ):
-        raise FabricError("Expected at most MAX_SIMTRACE_CRASH_LOGS crash logs")
-    if (
-        not isinstance(entries, Sequence)
-        or isinstance(entries, (str, bytes))
-        or len(entries) > MAX_SIMTRACE_NETWORK_ENTRIES
-    ):
-        raise FabricError("Expected at most MAX_SIMTRACE_NETWORK_ENTRIES network entries")
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or len(items) > limit:
+            raise FabricError(f"Expected at most {expected}")
     seen = set()
     for log in logs:
         if type(log) is not SimtraceCrashLog or log.run_id not in run_ids:
@@ -1085,7 +943,7 @@ def _member_hashes(items: Iterable[tuple[str, str]]) -> dict[str, str]:
 
 
 @dataclass(frozen=True)
-class SimtraceBundle:
+class SimtraceBundle(_Manifest):
     """Top-level manifest stored as ``trace.json`` inside a tamper-evident ``.simtrace`` bundle."""
 
     schema_version: int
@@ -1104,21 +962,27 @@ class SimtraceBundle:
     crash_logs: tuple[SimtraceCrashLog, ...] = ()
     network_entries: tuple[SimtraceNetworkEntry, ...] = ()
 
+    _payload = frozenset({"crash_logs", "network_entries"})
+
     def __post_init__(self) -> None:
         _scalars(vars(self), "SimtraceBundle", _BUNDLE_FIELDS, from_json=False)
         _optional_fields(vars(self), "SimtraceBundle", _SPEC_FIELDS)
-        _require_type(self.replay, SimtraceReplayMetadata, "SimtraceBundle.replay")
-        _require_type(self.runs, tuple, "SimtraceBundle.runs")
-        _require_type(self.diffs, tuple, "SimtraceBundle.diffs")
-        _require_type(self.member_hashes, dict, "SimtraceBundle.member_hashes")
+        for key, kind in (
+            ("replay", SimtraceReplayMetadata),
+            ("runs", tuple),
+            ("diffs", tuple),
+            ("member_hashes", dict),
+        ):
+            _require_type(getattr(self, key), kind, f"SimtraceBundle.{key}")
         cloned_hashes = _member_hashes(sorted(self.member_hashes.items()))
-        object.__setattr__(self, "member_hashes", cloned_hashes)
+        self._set("member_hashes", cloned_hashes)
 
+        def require_member(owner: str, name: str, member: str | None) -> None:
+            if member is not None and member not in cloned_hashes:
+                raise FabricError(f"{owner}{name} {member!r} missing from member_hashes")
+
+        require_member("SimtraceBundle.", "spec_member", self.spec_member)
         if self.spec_member is not None:
-            if self.spec_member not in cloned_hashes:
-                raise FabricError(
-                    f"SimtraceBundle.spec_member {self.spec_member!r} missing from member_hashes"
-                )
             if self.spec_sha256 is None:
                 raise FabricError("SimtraceBundle.spec_sha256 is required when spec_member is set")
             if not hmac.compare_digest(cloned_hashes[self.spec_member], self.spec_sha256):
@@ -1127,92 +991,38 @@ class SimtraceBundle:
                 )
 
         run_ids: set[str] = set()
-        for idx, run in enumerate(self.runs):
-            if not isinstance(run, SimtraceRun):
-                raise FabricError(
-                    f"SimtraceBundle.runs[{idx}] must be a SimtraceRun, got {type(run).__name__}"
-                )
-            if run.run_id in run_ids:
-                raise FabricError(f"Duplicate run_id {run.run_id!r} in SimtraceBundle.runs")
+        for run in _unique(self.runs, SimtraceRun, "run_id", "SimtraceBundle.runs"):
             run_ids.add(run.run_id)
-            if run.log_member is not None and run.log_member not in cloned_hashes:
-                raise FabricError(
-                    f"Run {run.run_id!r} log_member {run.log_member!r} missing from member_hashes"
-                )
-            if run.screenshot_member is not None:
-                if run.screenshot_member not in cloned_hashes:
-                    raise FabricError(
-                        f"Run {run.run_id!r} screenshot_member {run.screenshot_member!r} "
-                        "missing from member_hashes"
-                    )
-                if run.screenshot_sha256 is not None and not hmac.compare_digest(
+            owner = f"Run {run.run_id!r} "
+            require_member(owner, "log_member", run.log_member)
+            require_member(owner, "screenshot_member", run.screenshot_member)
+            if (
+                run.screenshot_member is not None
+                and run.screenshot_sha256 is not None
+                and not hmac.compare_digest(
                     cloned_hashes[run.screenshot_member], run.screenshot_sha256
-                ):
-                    raise FabricError(
-                        f"Run {run.run_id!r} screenshot_sha256 does not match "
-                        f"member_hashes[{run.screenshot_member!r}]"
-                    )
+                )
+            ):
+                raise FabricError(
+                    f"{owner}screenshot_sha256 does not match "
+                    f"member_hashes[{run.screenshot_member!r}]"
+                )
 
         if not isinstance(self.crash_logs, tuple) or not isinstance(self.network_entries, tuple):
             raise FabricError("Bundle diagnostics must be tuples")
         _validate_diagnostics(self.crash_logs, self.network_entries, run_ids)
 
-        pair_ids: set[str] = set()
-        for idx, diff in enumerate(self.diffs):
-            if not isinstance(diff, SimtraceDiff):
-                raise FabricError(
-                    f"SimtraceBundle.diffs[{idx}] must be a SimtraceDiff, got {type(diff).__name__}"
-                )
-            if diff.pair_id in pair_ids:
-                raise FabricError(f"Duplicate pair_id {diff.pair_id!r} in SimtraceBundle.diffs")
-            pair_ids.add(diff.pair_id)
-            if diff.baseline_run_id not in run_ids:
-                raise FabricError(
-                    f"Diff {diff.pair_id!r} baseline_run_id {diff.baseline_run_id!r} "
-                    "not found in runs"
-                )
-            if diff.candidate_run_id not in run_ids:
-                raise FabricError(
-                    f"Diff {diff.pair_id!r} candidate_run_id {diff.candidate_run_id!r} "
-                    "not found in runs"
-                )
-            if diff.diff_png_member is not None and diff.diff_png_member not in cloned_hashes:
-                raise FabricError(
-                    f"Diff {diff.pair_id!r} diff_png_member {diff.diff_png_member!r} "
-                    "missing from member_hashes"
-                )
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize trace.json only. Diagnostic payloads live in hashed archive members."""
-        return {
-            "schema_version": self.schema_version,
-            "trace_id": self.trace_id,
-            "created_at": self.created_at,
-            "simbox_version": self.simbox_version,
-            "classification": self.classification.value,
-            "summary": self.summary,
-            "redacted": self.redacted,
-            "spec_sha256": self.spec_sha256,
-            "spec_member": self.spec_member,
-            "replay": self.replay.to_dict(),
-            "runs": [run.to_dict() for run in self.runs],
-            "diffs": [diff.to_dict() for diff in self.diffs],
-            "member_hashes": dict(sorted(self.member_hashes.items())),
-        }
+        for diff in _unique(self.diffs, SimtraceDiff, "pair_id", "SimtraceBundle.diffs"):
+            owner = f"Diff {diff.pair_id!r} "
+            for key in ("baseline_run_id", "candidate_run_id"):
+                if getattr(diff, key) not in run_ids:
+                    raise FabricError(f"{owner}{key} {getattr(diff, key)!r} not found in runs")
+            require_member(owner, "diff_png_member", diff.diff_png_member)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimtraceBundle:
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
         model = "SimtraceBundle"
-        mapping = _manifest_fields(
-            data,
-            model,
-            _BUNDLE_FIELDS,
-            *_SPEC_FIELDS,
-            "replay",
-            "runs",
-            "diffs",
-            "member_hashes",
-        )
+        mapping = cls._known_fields(data)
         raw_replay = _required(mapping, model, "replay")
         raw_runs = _require_sequence_items(_required(mapping, model, "runs"), f"{model}.runs")
         raw_diffs = _require_sequence_items(_required(mapping, model, "diffs"), f"{model}.diffs")
@@ -1220,27 +1030,16 @@ class SimtraceBundle:
             _required(mapping, model, "member_hashes"), f"{model}.member_hashes"
         )
         member_hashes = _member_hashes(raw_hashes.items())
-        fields = _scalars(mapping, model, _BUNDLE_FIELDS, from_json=True)
-        fields.update(_optional_fields(mapping, model, _SPEC_FIELDS))
         return cls(
-            **fields,
-            replay=(
-                raw_replay
-                if isinstance(raw_replay, SimtraceReplayMetadata)
-                else SimtraceReplayMetadata.from_dict(
-                    _require_mapping(raw_replay, "SimtraceBundle.replay")
-                )
-            ),
+            **_scalars(mapping, model, _BUNDLE_FIELDS, from_json=True),
+            **_optional_fields(mapping, model, _SPEC_FIELDS),
+            replay=SimtraceReplayMetadata._coerce(raw_replay, f"{model}.replay"),
             runs=tuple(
-                item
-                if isinstance(item, SimtraceRun)
-                else SimtraceRun.from_dict(_require_mapping(item, f"SimtraceBundle.runs[{idx}]"))
+                SimtraceRun._coerce(item, f"{model}.runs[{idx}]")
                 for idx, item in enumerate(raw_runs)
             ),
             diffs=tuple(
-                item
-                if isinstance(item, SimtraceDiff)
-                else SimtraceDiff.from_dict(_require_mapping(item, f"SimtraceBundle.diffs[{idx}]"))
+                SimtraceDiff._coerce(item, f"{model}.diffs[{idx}]")
                 for idx, item in enumerate(raw_diffs)
             ),
             member_hashes=member_hashes,
@@ -1255,6 +1054,28 @@ def _validate_png_payload(payload: object, label: str) -> bytes:
         reason = err.get("reason", "invalid_png")
         raise FabricError(f"Invalid PNG payload for {label}: {reason}")
     return payload
+
+
+def _claim_member(
+    item: SimtraceRun | SimtraceDiff,
+    field_name: str,
+    expected: str,
+    source: str,
+    payloads: Mapping[str, object],
+) -> str | None:
+    """Return the archive path for a supplied payload; a declared path must agree with it."""
+    ident = item.run_id if isinstance(item, SimtraceRun) else item.pair_id
+    owner = f"{'Run' if isinstance(item, SimtraceRun) else 'Diff'} {ident!r}"
+    declared = getattr(item, field_name)
+    if ident not in payloads:
+        if declared is not None:
+            raise FabricError(
+                f"{owner} declares {field_name} {declared!r} without corresponding {source} entry"
+            )
+        return None
+    if declared is not None and declared != expected:
+        raise FabricError(f"{owner} {field_name} {declared!r} must match {expected!r}")
+    return expected
 
 
 def create_simtrace(
@@ -1278,35 +1099,22 @@ def create_simtrace(
     dest = _validate_local_path(dest_path, "dest_path")
     BundleArchive.check_destination(dest)
 
-    if not isinstance(classification, DivergenceKind):
-        raise FabricError(
-            f"classification must be a DivergenceKind, got {type(classification).__name__}"
-        )
+    _require_type(classification, DivergenceKind, "classification")
     clean_summary = _redact_bounded_text(
-        _validate_str(
-            summary,
-            "summary",
-            allow_empty=False,
-            allow_newlines=True,
-            max_len=_MAX_SUMMARY_LEN,
-        ),
+        _validate_str(summary, "summary", allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
         max_len=_MAX_SUMMARY_LEN,
     )
 
-    if isinstance(runs, (str, bytes)) or not isinstance(runs, Sequence):
-        raise FabricError(f"runs must be a sequence of SimtraceRun, got {type(runs).__name__}")
-    if isinstance(diffs, (str, bytes)) or not isinstance(diffs, Sequence):
-        raise FabricError(f"diffs must be a sequence of SimtraceDiff, got {type(diffs).__name__}")
+    for label, items, model in (("runs", runs, "SimtraceRun"), ("diffs", diffs, "SimtraceDiff")):
+        if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+            raise FabricError(f"{label} must be a sequence of {model}, got {type(items).__name__}")
 
     logs_map: Mapping[str, str] = {} if run_logs is None else run_logs
     shots_map: Mapping[str, bytes] = {} if run_screenshots is None else run_screenshots
     diff_png_map: Mapping[str, bytes] = {} if diff_pngs is None else diff_pngs
-    if not isinstance(logs_map, Mapping):
-        raise FabricError(f"run_logs must be a mapping, got {type(logs_map).__name__}")
-    if not isinstance(shots_map, Mapping):
-        raise FabricError(f"run_screenshots must be a mapping, got {type(shots_map).__name__}")
-    if not isinstance(diff_png_map, Mapping):
-        raise FabricError(f"diff_pngs must be a mapping, got {type(diff_png_map).__name__}")
+    _require_mapping(logs_map, "run_logs", noun="")
+    _require_mapping(shots_map, "run_screenshots", noun="")
+    _require_mapping(diff_png_map, "diff_pngs", noun="")
 
     effective_trace_id = (
         f"trace-{secrets.token_hex(12)}"
@@ -1317,36 +1125,18 @@ def create_simtrace(
         _utc_now_iso() if created_at is None else _validate_iso_timestamp(created_at, "created_at")
     )
     effective_replay = SimtraceReplayMetadata() if replay is None else replay
-    if not isinstance(effective_replay, SimtraceReplayMetadata):
-        raise FabricError(
-            f"replay must be a SimtraceReplayMetadata, got {type(effective_replay).__name__}"
-        )
+    _require_type(effective_replay, SimtraceReplayMetadata, "replay")
 
-    run_id_set: set[str] = set()
-    for idx, run in enumerate(runs):
-        if not isinstance(run, SimtraceRun):
-            raise FabricError(f"runs[{idx}] must be a SimtraceRun, got {type(run).__name__}")
-        if run.run_id in run_id_set:
-            raise FabricError(f"Duplicate run_id {run.run_id!r} in runs")
-        run_id_set.add(run.run_id)
-
-    pair_id_set: set[str] = set()
-    for idx, diff in enumerate(diffs):
-        if not isinstance(diff, SimtraceDiff):
-            raise FabricError(f"diffs[{idx}] must be a SimtraceDiff, got {type(diff).__name__}")
-        if diff.pair_id in pair_id_set:
-            raise FabricError(f"Duplicate pair_id {diff.pair_id!r} in diffs")
-        pair_id_set.add(diff.pair_id)
-
-    for key in logs_map:
-        if key not in run_id_set:
-            raise FabricError(f"run_logs contains unknown run_id {key!r}")
-    for key in shots_map:
-        if key not in run_id_set:
-            raise FabricError(f"run_screenshots contains unknown run_id {key!r}")
-    for key in diff_png_map:
-        if key not in pair_id_set:
-            raise FabricError(f"diff_pngs contains unknown pair_id {key!r}")
+    run_id_set = {run.run_id for run in _unique(runs, SimtraceRun, "run_id", "runs")}
+    pair_id_set = {diff.pair_id for diff in _unique(diffs, SimtraceDiff, "pair_id", "diffs")}
+    for source, payloads, known, id_name in (
+        ("run_logs", logs_map, run_id_set, "run_id"),
+        ("run_screenshots", shots_map, run_id_set, "run_id"),
+        ("diff_pngs", diff_png_map, pair_id_set, "pair_id"),
+    ):
+        for key in payloads:
+            if key not in known:
+                raise FabricError(f"{source} contains unknown {id_name} {key!r}")
 
     _validate_diagnostics(crash_logs, network_entries, run_id_set)
     embedded = _diagnostic_members(crash_logs, network_entries)
@@ -1359,22 +1149,14 @@ def create_simtrace(
             )
         if "\x00" in spec_toml_text or has_surrogates(spec_toml_text):
             raise FabricError("spec_toml_text must not contain NUL or surrogate characters")
-        redacted_spec = _redact_spec_toml_text(spec_toml_text)
-        spec_bytes = redacted_spec.encode("utf-8")
+        spec_bytes = _redact_spec_toml_text(spec_toml_text).encode("utf-8")
         spec_member = "spec/simbox.toml"
         spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
         embedded[spec_member] = spec_bytes
 
     final_runs: list[SimtraceRun] = []
     for run in runs:
-        redacted_status = _redact_bounded_text(run.status, max_len=_MAX_STATUS_LEN)
-        redacted_warnings = tuple(
-            _redact_bounded_text(w, max_len=_MAX_SUMMARY_LEN) for w in run.warnings
-        )
         redacted_data = redact_sensitive_data(run.data)
-
-        expected_log_member = f"runs/{run.run_id}/logs.txt"
-        log_member: str | None = None
         if run.run_id in logs_map:
             raw_log = logs_map[run.run_id]
             if not isinstance(raw_log, str):
@@ -1385,30 +1167,16 @@ def create_simtrace(
                 raise FabricError(
                     f"run_logs[{run.run_id!r}] must not contain NUL or surrogate characters"
                 )
-            if run.log_member is not None and run.log_member != expected_log_member:
-                raise FabricError(
-                    f"Run {run.run_id!r} log_member {run.log_member!r} must match "
-                    f"{expected_log_member!r}"
-                )
-            redacted_log = redact_sensitive_text(raw_log)
-            log_bytes = redacted_log.encode("utf-8")
-            log_member = expected_log_member
-            embedded[log_member] = log_bytes
-        elif run.log_member is not None:
-            raise FabricError(
-                f"Run {run.run_id!r} declares log_member {run.log_member!r} "
-                "without corresponding run_logs entry"
-            )
+        folder = f"runs/{run.run_id}"
+        log_member = _claim_member(run, "log_member", f"{folder}/logs.txt", "run_logs", logs_map)
+        if log_member is not None:
+            embedded[log_member] = redact_sensitive_text(logs_map[run.run_id]).encode("utf-8")
 
-        expected_shot_member = f"runs/{run.run_id}/screenshot.png"
-        screenshot_member: str | None = None
-        screenshot_sha256: str | None = run.screenshot_sha256
-        if run.run_id in shots_map:
-            if run.screenshot_member is not None and run.screenshot_member != expected_shot_member:
-                raise FabricError(
-                    f"Run {run.run_id!r} screenshot_member {run.screenshot_member!r} must match "
-                    f"{expected_shot_member!r}"
-                )
+        screenshot_sha256 = run.screenshot_sha256
+        screenshot_member = _claim_member(
+            run, "screenshot_member", f"{folder}/screenshot.png", "run_screenshots", shots_map
+        )
+        if screenshot_member is not None:
             png_bytes = _validate_png_payload(
                 shots_map[run.run_id], f"run_screenshots[{run.run_id!r}]"
             )
@@ -1419,20 +1187,16 @@ def create_simtrace(
                 raise FabricError(
                     f"Run {run.run_id!r} screenshot_sha256 does not match provided screenshot bytes"
                 )
-            screenshot_member = expected_shot_member
             screenshot_sha256 = computed_sha
             embedded[screenshot_member] = png_bytes
-        elif run.screenshot_member is not None:
-            raise FabricError(
-                f"Run {run.run_id!r} declares screenshot_member {run.screenshot_member!r} "
-                "without corresponding run_screenshots entry"
-            )
 
         final_runs.append(
             replace(
                 run,
-                status=redacted_status,
-                warnings=redacted_warnings,
+                status=_redact_bounded_text(run.status, max_len=_MAX_STATUS_LEN),
+                warnings=tuple(
+                    _redact_bounded_text(w, max_len=_MAX_SUMMARY_LEN) for w in run.warnings
+                ),
                 data=redacted_data,
                 log_member=log_member,
                 screenshot_member=screenshot_member,
@@ -1442,26 +1206,15 @@ def create_simtrace(
 
     final_diffs: list[SimtraceDiff] = []
     for diff in diffs:
-        expected_diff_member = f"diffs/{diff.pair_id}-diff.png"
-        diff_png_member: str | None = None
-        if diff.pair_id in diff_png_map:
-            if diff.diff_png_member is not None and diff.diff_png_member != expected_diff_member:
-                raise FabricError(
-                    f"Diff {diff.pair_id!r} diff_png_member {diff.diff_png_member!r} must match "
-                    f"{expected_diff_member!r}"
-                )
-            png_bytes = _validate_png_payload(
+        diff_png_member = _claim_member(
+            diff, "diff_png_member", f"diffs/{diff.pair_id}-diff.png", "diff_pngs", diff_png_map
+        )
+        if diff_png_member is not None:
+            embedded[diff_png_member] = _validate_png_payload(
                 diff_png_map[diff.pair_id], f"diff_pngs[{diff.pair_id!r}]"
             )
-            diff_png_member = expected_diff_member
-            embedded[diff_png_member] = png_bytes
-        elif diff.diff_png_member is not None:
-            raise FabricError(
-                f"Diff {diff.pair_id!r} declares diff_png_member {diff.diff_png_member!r} "
-                "without corresponding diff_pngs entry"
-            )
-        redacted_reason = _redact_bounded_text(diff.reason, max_len=_MAX_TOKEN_LEN)
-        final_diffs.append(replace(diff, reason=redacted_reason, diff_png_member=diff_png_member))
+        reason = _redact_bounded_text(diff.reason, max_len=_MAX_TOKEN_LEN)
+        final_diffs.append(replace(diff, reason=reason, diff_png_member=diff_png_member))
 
     member_hashes = {
         name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(embedded.items())
@@ -1493,9 +1246,7 @@ def create_simtrace(
             f"MAX_SIMTRACE_JSON_BYTES ({MAX_SIMTRACE_JSON_BYTES})"
         )
 
-    archive_entries: dict[str, bytes] = dict(embedded)
-    archive_entries["trace.json"] = trace_json_bytes
-
+    archive_entries = {**embedded, "trace.json": trace_json_bytes}
     if len(archive_entries) > MAX_SIMTRACE_MEMBERS:
         raise FabricError(
             f"Simtrace archive has {len(archive_entries)} members, exceeding "
@@ -1599,14 +1350,7 @@ class BundleArchive:
                     for member_name, payload in sorted(archive_entries.items()):
                         info = tarfile.TarInfo(name=member_name)
                         info.size = len(payload)
-                        info.mtime = 0
-                        info.uid = 0
-                        info.gid = 0
-                        info.uname = ""
-                        info.gname = ""
                         info.mode = self._mode(member_name)
-                        info.type = tarfile.REGTYPE
-                        info.pax_headers = {}
                         tf.addfile(info, io.BytesIO(payload))
                 raw_fh.flush()
                 wire_size = raw_fh.tell()
@@ -1639,13 +1383,7 @@ class BundleArchive:
             else:
                 os.mkdir(cur, 0o755)
         target = cur / parts[-1]
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         return os.open(target, flags, self._mode(rel_path))
 
     def _close(self, fd: int) -> None:
@@ -1664,14 +1402,8 @@ class BundleArchive:
             + self.member_limit * _TAR_HEADER_OVERHEAD_PER_MEMBER
             + _TAR_TRAILER_OVERHEAD
         )
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
         try:
-            fd = os.open(path, flags)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise FabricError(
@@ -1721,12 +1453,13 @@ class BundleArchive:
                 raise FabricError(
                     f"{label} exceeds MAX_{self.kind.upper()}_MEMBERS ({self.member_limit})"
                 )
-            if member.issym():
-                raise FabricError(f"{label} contains disallowed symlink: {member.name!r}")
-            if member.islnk():
-                raise FabricError(f"{label} contains disallowed hardlink: {member.name!r}")
-            if member.ischr() or member.isblk() or member.isfifo():
-                raise FabricError(f"{label} contains disallowed special node: {member.name!r}")
+            for bad, kind in (
+                (member.issym(), "symlink"),
+                (member.islnk(), "hardlink"),
+                (member.ischr() or member.isblk() or member.isfifo(), "special node"),
+            ):
+                if bad:
+                    raise FabricError(f"{label} contains disallowed {kind}: {member.name!r}")
             if not member.isreg():
                 raise FabricError(
                     f"{label} contains disallowed non-regular member "
@@ -1880,7 +1613,6 @@ def _stream_verify_simtrace(
     diagnostics: dict[str, bytes] = {}
     crash_count = 0
     actual_hashes: dict[str, str] = {}
-    validated_pngs: set[str] = set()
     seen_paths: set[str] = set()
     total_uncompressed = 0
     with archive.open(bundle_path) as tf:
@@ -1933,7 +1665,6 @@ def _stream_verify_simtrace(
                     diagnostics[norm_path] = data
                 if is_png:
                     _validate_png_payload(data, f"simtrace member {norm_path!r}")
-                    validated_pngs.add(norm_path)
 
     if trace_json_bytes is None:
         raise FabricError("Simtrace archive is missing required 'trace.json'")
@@ -1946,18 +1677,12 @@ def _stream_verify_simtrace(
 
     bundle = SimtraceBundle.from_dict(_require_mapping(parsed_obj, "trace.json"))
 
-    expected_members = set(bundle.member_hashes.keys())
-    actual_members = set(actual_hashes.keys())
-    extra_members = sorted(actual_members - expected_members)
-    if extra_members:
-        raise FabricError(
-            "Simtrace archive contains unhashed extra member(s): " + ", ".join(extra_members)
-        )
-    missing_members = sorted(expected_members - actual_members)
-    if missing_members:
-        raise FabricError(
-            "Simtrace archive is missing listed member(s): " + ", ".join(missing_members)
-        )
+    for problem, names in (
+        ("contains unhashed extra", actual_hashes.keys() - bundle.member_hashes.keys()),
+        ("is missing listed", bundle.member_hashes.keys() - actual_hashes.keys()),
+    ):
+        if names:
+            raise FabricError(f"Simtrace archive {problem} member(s): {', '.join(sorted(names))}")
 
     for member_name, expected_hex in sorted(bundle.member_hashes.items()):
         actual_hex = actual_hashes[member_name]
@@ -1967,26 +1692,12 @@ def _stream_verify_simtrace(
                 f"expected {expected_hex}, got {actual_hex}"
             )
 
-    for run in bundle.runs:
-        if run.screenshot_member is not None and run.screenshot_member not in validated_pngs:
-            raise FabricError(
-                f"Run {run.run_id!r} screenshot_member {run.screenshot_member!r} "
-                "was not a valid PNG"
-            )
-    for diff in bundle.diffs:
-        if diff.diff_png_member is not None and diff.diff_png_member not in validated_pngs:
-            raise FabricError(
-                f"Diff {diff.pair_id!r} diff_png_member {diff.diff_png_member!r} "
-                "was not a valid PNG"
-            )
-
     return _read_diagnostics(bundle, diagnostics, extracting=stage_dir is not None)
 
 
 def load_simtrace(bundle_path: Path | str) -> SimtraceBundle:
     """Stream-validate a ``.simtrace`` bundle (hashes + PNGs) and return its manifest."""
-    clean_bundle = _validate_local_path(bundle_path, "bundle_path")
-    return _stream_verify_simtrace(clean_bundle, stage_dir=None)
+    return _stream_verify_simtrace(_validate_local_path(bundle_path, "bundle_path"))
 
 
 write_simtrace = create_simtrace
@@ -2035,7 +1746,6 @@ def extract_simtrace(
     _reject_symlinks_along_path(abs_dest)
 
     dest_existed = os.path.lexists(abs_dest)
-    dest_was_non_empty = False
     if dest_existed:
         if abs_dest.is_symlink():
             raise FabricError(
@@ -2045,10 +1755,10 @@ def extract_simtrace(
         if not abs_dest.is_dir():
             raise FabricError(f"Extraction destination exists and is not a directory: {abs_dest}")
         try:
-            dest_was_non_empty = any(abs_dest.iterdir())
+            non_empty = any(abs_dest.iterdir())
         except OSError as exc:
             raise FabricError(f"Failed to inspect extraction directory {abs_dest}: {exc}") from exc
-        if dest_was_non_empty and not force:
+        if non_empty and not force:
             raise FabricError(
                 f"Extraction destination directory is not empty: {abs_dest}",
                 hint="Choose an empty/new directory or pass force=True to replace it.",
@@ -2065,23 +1775,21 @@ def extract_simtrace(
 
     # Record missing ancestor directories so we can clean them up on verification failure.
     created_parents: list[Path] = []
-    probe = abs_dest.parent
     missing_ancestors: list[Path] = []
+    probe = abs_dest.parent
     while not os.path.lexists(probe) and probe != probe.parent:
         missing_ancestors.append(probe)
         probe = probe.parent
-    try:
-        for ancestor in reversed(missing_ancestors):
-            os.mkdir(ancestor, 0o755)
-            created_parents.append(ancestor)
-    except OSError as exc:
-        for ancestor in reversed(created_parents):
-            with contextlib.suppress(OSError):
-                os.rmdir(ancestor)
-        raise FabricError(f"Failed to create parent directory {abs_dest.parent}: {exc}") from exc
-
     stage_dir: Path | None = None
     try:
+        try:
+            for ancestor in reversed(missing_ancestors):
+                os.mkdir(ancestor, 0o755)
+                created_parents.append(ancestor)
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to create parent directory {abs_dest.parent}: {exc}"
+            ) from exc
         stage_dir = Path(tempfile.mkdtemp(prefix=".simbox-trace-stage-", dir=abs_dest.parent))
         bundle = _stream_verify_simtrace(clean_bundle, stage_dir=stage_dir)
         fsync_dir(stage_dir)
