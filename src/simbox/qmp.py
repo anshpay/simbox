@@ -351,23 +351,22 @@ class QmpClient:
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             return self._handshake(self._sock)
-        except QmpError as exc:
-            if "timed out" in exc.message.lower() and not exc.hint:
-                raise QmpError(exc.message, hint=_QMP_CONTENTION_HINT) from exc
+        except BaseException as exc:
+            self.close()
+            if isinstance(exc, QmpError):
+                if "timed out" in exc.message.lower() and not exc.hint:
+                    raise QmpError(exc.message, hint=_QMP_CONTENTION_HINT) from exc
+            elif isinstance(exc, TimeoutError):
+                raise QmpError(
+                    f"Timed out connecting to QMP socket {self.socket_path} after {self.timeout}s",
+                    hint=_QMP_CONTENTION_HINT,
+                ) from exc
+            elif isinstance(exc, OSError):
+                raise QmpError(
+                    f"Failed to connect to QMP socket {self.socket_path}: {exc}",
+                    hint="Verify the VM is running and the QMP socket path is accessible.",
+                ) from exc
             raise
-        except TimeoutError as exc:
-            raise QmpError(
-                f"Timed out connecting to QMP socket {self.socket_path} after {self.timeout}s",
-                hint=_QMP_CONTENTION_HINT,
-            ) from exc
-        except OSError as exc:
-            raise QmpError(
-                f"Failed to connect to QMP socket {self.socket_path}: {exc}",
-                hint="Verify the VM is running and the QMP socket path is accessible.",
-            ) from exc
-        finally:
-            if self.greeting is None:
-                self.close()
 
     def _handshake(self, sock: socket.socket) -> dict[str, Any]:
         deadline = time.monotonic() + self.timeout
@@ -661,8 +660,9 @@ class QmpClient:
                     tmp_name = f".simbox-qmp-{secrets.token_hex(8)}.tmp"
                     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                     dst_fd = os.open(tmp_name, flags, 0o600, dir_fd=directory)
+                    cleanup.callback(os.close, dst_fd)
                     cleanup.callback(_unlink_if_left, tmp_name, directory)
-                    with os.fdopen(dst_fd, "wb") as dst:
+                    with os.fdopen(dst_fd, "wb", closefd=False) as dst:
                         shutil.copyfileobj(src, dst, 65536)
                         dst.flush()
                         os.fsync(dst_fd)
