@@ -29,19 +29,12 @@ impl X86SimDriver {
         if strays.is_empty() {
             return Ok(found);
         }
-        Err(DriverError {
-            hint: Some(
-                "Freezing or stopping only part of a phone is unsafe. Use x86Sim itself to pause or stop it."
-                    .into(),
-            ),
-            ..DriverError::new(
-                DriverErrorCode::CapabilityUnsupported,
-                format!(
-                    "not supported yet for this x86Sim phone: {} of its processes cannot be verified (PIDs {strays:?})",
-                    strays.len()
-                ),
-            )
-        })
+        Err(Code::CapabilityUnsupported
+            .err(format!(
+                "not supported yet for this x86Sim phone: {} of its processes cannot be verified (PIDs {strays:?})",
+                strays.len()
+            ))
+            .hint("Freezing or stopping only part of a phone is unsafe. Use x86Sim itself to pause or stop it."))
     }
 
     pub(super) fn no_phone_processes(&self, uuid: &str, device_dir: &Path) -> DriverResult<bool> {

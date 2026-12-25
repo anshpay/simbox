@@ -33,16 +33,16 @@ pub(super) struct InventoryRow {
 impl InventoryRow {
     pub(super) fn uuid(&self) -> DriverResult<&String> {
         if self.uuid_claims.len() > 1 {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!("x86sim device '{}' reports conflicting UUIDs", self.name),
-            ));
+            return Err(Code::IdentityAmbiguous.err(format!(
+                "x86sim device '{}' reports conflicting UUIDs",
+                self.name
+            )));
         }
         let refuse = |why: &str| {
-            DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!("cannot identify x86sim device '{}': {why}", self.name),
-            )
+            Code::IdentityMismatch.err(format!(
+                "cannot identify x86sim device '{}': {why}",
+                self.name
+            ))
         };
         if let Some(why) = &self.fault {
             return Err(refuse(why));
@@ -68,10 +68,7 @@ pub(super) fn phone_dir(devices_root: &Path, candidate: &Path) -> DriverResult<P
     validate_no_nul_or_parent(candidate, "device_dir")?;
     validate_no_nul_or_parent(devices_root, "x86sim_data_dir")?;
     if !candidate.is_absolute() {
-        return Err(DriverError::new(
-            DriverErrorCode::IdentityMismatch,
-            "device_dir must be an absolute path",
-        ));
+        return Err(Code::IdentityMismatch.err("device_dir must be an absolute path"));
     }
     let leaf = candidate
         .file_name()
@@ -83,19 +80,13 @@ pub(super) fn phone_dir(devices_root: &Path, candidate: &Path) -> DriverResult<P
             reject_symlink_component(devices_root, leaf)?;
             Ok(canonical)
         }
-        _ => Err(DriverError {
-            hint: Some(
-                "device_dir must be <x86sim_data_dir>/var/device-a64 or device-a64-<name>.".into(),
-            ),
-            ..DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!(
-                    "device_dir '{}' is not an x86sim phone folder under '{}'",
-                    candidate.display(),
-                    devices_root.display()
-                ),
-            )
-        }),
+        _ => Err(Code::IdentityMismatch
+            .err(format!(
+                "device_dir '{}' is not an x86sim phone folder under '{}'",
+                candidate.display(),
+                devices_root.display()
+            ))
+            .hint("device_dir must be <x86sim_data_dir>/var/device-a64 or device-a64-<name>.")),
     }
 }
 
@@ -236,14 +227,11 @@ pub(super) fn confirm_phone(
     if fault.is_none() && claims.iter().eq([uuid]) {
         return Ok(());
     }
-    Err(DriverError::new(
-        DriverErrorCode::IdentityMismatch,
-        format!(
-            "'{}' no longer belongs to simulator UUID {uuid}{}",
-            device_dir.display(),
-            fault.map(|why| format!(": {why}")).unwrap_or_default()
-        ),
-    ))
+    Err(Code::IdentityMismatch.err(format!(
+        "'{}' no longer belongs to simulator UUID {uuid}{}",
+        device_dir.display(),
+        fault.map(|why| format!(": {why}")).unwrap_or_default()
+    )))
 }
 
 /// Whether nothing is left at the phone's folder path. x86Sim stops listing a
@@ -262,10 +250,9 @@ pub(super) fn refuse_paired_phone(
     deleting: bool,
 ) -> DriverResult<()> {
     let refuse = |message: &str, hint: &str| {
-        Err(DriverError {
-            hint: Some(hint.to_owned()),
-            ..DriverError::new(DriverErrorCode::CapabilityUnsupported, message)
-        })
+        Err(Code::CapabilityUnsupported
+            .err(message)
+            .hint(hint.to_owned()))
     };
     let bytes = match cow::directory(devices_root, false)
         .and_then(|dir| read_anchored_file(&dir, OsStr::new("device_pairs.json"), MAX_PAIRS_BYTES))
@@ -314,7 +301,7 @@ pub(super) fn parse_inventory_json(
     raw: &str,
     devices_root: &Path,
 ) -> DriverResult<Vec<InventoryRow>> {
-    let failed = |message: &str| DriverError::new(DriverErrorCode::CommandFailed, message);
+    let failed = |message: &str| Code::CommandFailed.err(message);
     let doc: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| failed("failed to parse x86sim device list JSON"))?;
     let obj = doc
@@ -363,10 +350,7 @@ fn parse_row(row: &serde_json::Value, devices_root: &Path) -> DriverResult<Inven
         .chain(field("id"))
         .find_map(|name| SafeSegment::new(name).ok())
         .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                "x86sim listed a device with no usable name, folder or id",
-            )
+            Code::IdentityAmbiguous.err("x86sim listed a device with no usable name, folder or id")
         })?;
     // x86Sim's own pause leaves the state at "running" and adds this flag.
     let paused = row.get("paused").and_then(serde_json::Value::as_bool) == Some(true);
@@ -390,7 +374,7 @@ fn check_folder(
     id: Option<&serde_json::Value>,
     devices_root: &Path,
 ) -> DriverResult<PathBuf> {
-    let mismatch = |message| DriverError::new(DriverErrorCode::IdentityMismatch, message);
+    let mismatch = |message| Code::IdentityMismatch.err(message);
     let path = Path::new(path.ok_or_else(|| mismatch("x86sim gave no folder for it"))?);
     let dir = phone_dir(devices_root, path)?;
     if let Some(id) = id {

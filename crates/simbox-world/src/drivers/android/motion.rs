@@ -38,7 +38,7 @@ impl SensorConsole<'_> {
             self.device,
             line,
             deadline,
-            DriverErrorCode::CommandFailed,
+            Code::CommandFailed,
         )
     }
 
@@ -51,7 +51,7 @@ impl SensorConsole<'_> {
                 deadline.min(Instant::now() + REPLY_TIMEOUT),
             )
             .map_err(|mut error| {
-                if error.code == DriverErrorCode::CommandFailed {
+                if error.code == Code::CommandFailed {
                     error.hint = Some(SENSOR_HINT.into());
                 }
                 error
@@ -66,11 +66,8 @@ impl SensorConsole<'_> {
             })
             .map(str::to_owned)
             .ok_or_else(|| {
-                err(
-                    DriverErrorCode::CommandFailed,
-                    format!("the emulator did not report a usable {name} value"),
-                    None,
-                )
+                Code::CommandFailed
+                    .err(format!("the emulator did not report a usable {name} value"))
             })
     }
 
@@ -105,14 +102,12 @@ impl SensorConsole<'_> {
             })?;
             worst = worst.max(start.elapsed().saturating_sub(reading.at));
             if worst > MAX_DELAY {
-                return Err(err(
-                    DriverErrorCode::Timeout,
-                    format!(
+                return Err(Code::Timeout
+                    .err(format!(
                         "the emulator fell more than {} s behind the recording",
                         MAX_DELAY.as_secs()
-                    ),
-                    Some("Close other heavy programs and try again."),
-                ));
+                    ))
+                    .hint("Close other heavy programs and try again."));
             }
             // The emulator stores 32-bit values.
             let [x, y, z] = reading.value.map(|axis| axis as f32);

@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(passes, MAX_PIN_PASSES);
         assert_eq!(
             unstable.unwrap_err().code,
-            super::super::DriverErrorCode::CapabilityUnsupported
+            super::super::Code::CapabilityUnsupported
         );
     }
 
@@ -619,7 +619,7 @@ mod tests {
         });
         assert_eq!(
             result.unwrap_err().code,
-            super::super::DriverErrorCode::CapabilityUnsupported
+            super::super::Code::CapabilityUnsupported
         );
     }
 
@@ -647,7 +647,7 @@ mod tests {
         let expired = Reader::new(file.as_file(), Instant::now()).unwrap();
         assert_eq!(
             expired.read(0, &mut buf).unwrap_err().code,
-            super::super::DriverErrorCode::Timeout
+            super::super::Code::Timeout
         );
     }
 }

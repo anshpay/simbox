@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{DeviceIdentity, DeviceSelector, DriverError, DriverErrorCode, DriverResult};
+use super::{Code, DeviceIdentity, DeviceSelector, DriverResult};
 
 const CANCELLATION_CHECK: Duration = Duration::from_millis(100);
 
@@ -66,7 +66,7 @@ impl Motion {
             }
             _ => return Ok(Self { platform, readings }),
         };
-        Err(DriverError::new(DriverErrorCode::InvalidInput, problem))
+        Err(Code::InvalidInput.err(problem))
     }
 
     pub fn platform(&self) -> Platform {
@@ -84,10 +84,7 @@ impl Motion {
         if self.platform == platform {
             return Ok(());
         }
-        Err(DriverError::new(
-            DriverErrorCode::CapabilityUnsupported,
-            "the recording comes from the other kind of phone",
-        ))
+        Err(Code::CapabilityUnsupported.err("the recording comes from the other kind of phone"))
     }
 
     pub fn readings(&self) -> &[Reading] {
@@ -105,9 +102,9 @@ pub struct PlayRequest {
 
 impl PlayRequest {
     pub(super) fn deadline(&self) -> DriverResult<Instant> {
-        Instant::now().checked_add(self.timeout).ok_or_else(|| {
-            DriverError::new(DriverErrorCode::InvalidInput, "the time limit is too long")
-        })
+        Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| Code::InvalidInput.err("the time limit is too long"))
     }
 }
 
@@ -128,10 +125,7 @@ pub struct PlayOutcome {
 pub(super) fn sleep_until(due: Instant) -> DriverResult<()> {
     loop {
         if crate::cancellation::is_cancelled() {
-            return Err(DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "playback was stopped early",
-            ));
+            return Err(Code::CommandFailed.err("playback was stopped early"));
         }
         let left = due.saturating_duration_since(Instant::now());
         if left.is_zero() {

@@ -237,18 +237,11 @@ impl X86SimDriver {
     /// `KmpLink`, `XcodeAsset`).
     pub fn check_step_provenance(step: StepKind) -> DriverResult<()> {
         if step.requires_apple() {
-            return Err(DriverError {
-                code: DriverErrorCode::ProvenanceRefused,
-                message: format!(
+            return Err(Code::ProvenanceRefused
+                .err(format!(
                     "step {step:?} requires genuine Apple hardware; linux-x86sim has provenance 'linux-emulated'"
-                ),
-                hint: Some(
-                    "Route Sign, Archive, Release, KmpLink, and XcodeAsset steps to a verified mac-native node."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Route Sign, Archive, Release, KmpLink, and XcodeAsset steps to a verified mac-native node."));
         }
         Ok(())
     }
@@ -259,19 +252,14 @@ impl X86SimDriver {
 
     fn require_supported_host(&self) -> DriverResult<()> {
         if !self.is_supported_host() {
-            return Err(DriverError {
-                code: DriverErrorCode::UnsupportedHost,
-                message: format!(
+            return Err(Code::UnsupportedHost
+                .err(format!(
                     "linux-x86sim requires linux/x86_64 (current host: {}/{})",
                     self.cfg.host_os, self.cfg.host_arch
-                ),
-                hint: Some(
-                    "Run linux-x86sim on an x86_64 Linux host or route to mac-native / android."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint(
+                    "Run linux-x86sim on an x86_64 Linux host or route to mac-native / android.",
+                ));
         }
         Ok(())
     }
@@ -302,16 +290,9 @@ impl X86SimDriver {
     fn require_binary(&self) -> DriverResult<PathBuf> {
         self.require_supported_host()?;
         self.find_binary().ok_or_else(|| {
-            DriverError {
-            code: DriverErrorCode::MissingTool,
-            message: "x86sim binary not found under SIMBOX_HOME or PATH".into(),
-            hint: Some(
-                "Install x86sim or add it to PATH; Tier 0 commands remain available without x86sim."
-                    .into(),
-            ),
-            ownership_unconfirmed: false,
-            source: None,
-        }
+            Code::MissingTool
+                .err("x86sim binary not found under SIMBOX_HOME or PATH")
+                .hint("Install x86sim or add it to PATH; Tier 0 commands remain available without x86sim.")
         })
     }
 
@@ -332,10 +313,7 @@ impl X86SimDriver {
         timeout: Duration,
     ) -> DriverResult<CommandOutput> {
         if timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "deadline expired before invoking x86sim",
-            ));
+            return Err(Code::Timeout.err("deadline expired before invoking x86sim"));
         }
         let deadline = Instant::now() + timeout;
         let appimage = is_appimage(binary);
@@ -346,10 +324,9 @@ impl X86SimDriver {
         env_overrides.insert("LC_ALL".into(), "C".into());
         // x86Sim must use the folder that this driver reads.
         let Some(data) = self.cfg.x86sim_data_dir.to_str() else {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "the path of x86Sim's data folder is not valid UTF-8",
-            ));
+            return Err(
+                Code::InvalidInput.err("the path of x86Sim's data folder is not valid UTF-8")
+            );
         };
         env_overrides.insert("X86SIM_DATA".into(), data.into());
         let mut spec = CommandSpec {
@@ -378,7 +355,7 @@ impl X86SimDriver {
         deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| DriverError::new(DriverErrorCode::Timeout, "operation deadline expired"))
+            .ok_or_else(|| Code::Timeout.err("operation deadline expired"))
     }
 
     fn freeze_dir(&self) -> PathBuf {
@@ -416,32 +393,22 @@ impl X86SimDriver {
             device_dir,
         } = expected
         else {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: "expected_identity variant does not match linux-x86sim backend".into(),
-                hint: Some("Supply a DeviceIdentity::X86Sim identity.".into()),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+            return Err(Code::IdentityMismatch
+                .err("expected_identity variant does not match linux-x86sim backend")
+                .hint("Supply a DeviceIdentity::X86Sim identity."));
         };
         if device_name != &selector.name {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: format!(
+            return Err(Code::IdentityMismatch
+                .err(format!(
                     "expected_identity device_name '{}' does not match selector '{}'",
                     device_name, selector.name
-                ),
-                hint: Some("Bind selector.name and expected_identity to the same device.".into()),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Bind selector.name and expected_identity to the same device."));
         }
-        let canonical_uuid = parse_canonical_uuid(uuid).ok_or_else(|| DriverError {
-            code: DriverErrorCode::IdentityMismatch,
-            message: format!("invalid canonical RFC 4122 UUID '{uuid}'"),
-            hint: Some("Use a canonical 36-character RFC 4122 UUID.".into()),
-            ownership_unconfirmed: false,
-            source: None,
+        let canonical_uuid = parse_canonical_uuid(uuid).ok_or_else(|| {
+            Code::IdentityMismatch
+                .err(format!("invalid canonical RFC 4122 UUID '{uuid}'"))
+                .hint("Use a canonical 36-character RFC 4122 UUID.")
         })?;
         let canonical_dir = phone_dir(&self.devices_root(), device_dir)?;
         Ok(Some(X86SimIdentityParts {
@@ -459,24 +426,17 @@ impl X86SimDriver {
             timeout,
         )?;
         if out.status_code != Some(0) || out.stdout_truncated {
-            return Err(DriverError {
-                code: DriverErrorCode::CommandFailed,
-                message: format!(
+            return Err(Code::CommandFailed
+                .err(format!(
                     "x86sim device list --json failed (status={:?}, truncated={}): {}",
                     out.status_code,
                     out.stdout_truncated,
                     truncate_stderr(&out.stderr)
-                ),
-                hint: Some("Check x86sim installation and runtime permissions.".into()),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Check x86sim installation and runtime permissions."));
         }
         let text = std::str::from_utf8(&out.stdout).map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim device list --json returned non-UTF-8 output",
-            )
+            Code::CommandFailed.err("x86sim device list --json returned non-UTF-8 output")
         })?;
         parse_inventory_json(text, &self.devices_root())
     }
@@ -498,10 +458,9 @@ impl X86SimDriver {
                 .as_ref()
                 .is_ok_and(|d| freeze_scan.teardowns.contains_key(&d.uuid))
         {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::UnconfirmedEffect,
-                "previous x86sim teardown requires reconciliation",
-            )));
+            return Err(Code::UnconfirmedEffect
+                .err("previous x86sim teardown requires reconciliation")
+                .unconfirmed());
         }
         device
     }
@@ -514,38 +473,28 @@ impl X86SimDriver {
     ) -> DriverResult<ResolvedDevice> {
         let expected = self.validate_expected_identity(selector)?;
         if freeze_scan.incomplete {
-            return Err(DriverError {
-                ownership_unconfirmed: true,
-                ..DriverError::new(
-                    DriverErrorCode::UnconfirmedEffect,
-                    "cannot verify device with an incomplete freeze journal",
-                )
-            });
+            return Err(Code::UnconfirmedEffect
+                .err("cannot verify device with an incomplete freeze journal")
+                .unconfirmed());
         }
         // Reject duplicate UUID claims across the entire inventory first.
         let uuid_counts = uuid_counts(rows);
         if let Some(exp) = &expected
             && uuid_counts.get(exp.uuid.as_str()).copied().unwrap_or(0) > 1
         {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
-                    "multiple x86sim devices claim canonical UUID '{}'",
-                    exp.uuid
-                ),
-            ));
+            return Err(Code::IdentityAmbiguous.err(format!(
+                "multiple x86sim devices claim canonical UUID '{}'",
+                exp.uuid
+            )));
         }
 
         let name_matches: Vec<&InventoryRow> =
             rows.iter().filter(|r| r.name == selector.name).collect();
         if name_matches.len() > 1 {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
-                    "multiple x86sim devices are called '{}'; rename one in x86Sim",
-                    selector.name
-                ),
-            ));
+            return Err(Code::IdentityAmbiguous.err(format!(
+                "multiple x86sim devices are called '{}'; rename one in x86Sim",
+                selector.name
+            )));
         }
 
         let matched = if let Some(exp) = &expected {
@@ -553,19 +502,14 @@ impl X86SimDriver {
             let uuid_match = rows.iter().find(|r| r.uuid_claims.contains(&exp.uuid));
             if let Some(row) = uuid_match {
                 if row.uuid_claims.len() > 1 {
-                    return Err(DriverError::new(
-                        DriverErrorCode::IdentityAmbiguous,
-                        "conflicting inventory row claims the expected UUID",
-                    ));
+                    return Err(Code::IdentityAmbiguous
+                        .err("conflicting inventory row claims the expected UUID"));
                 }
                 if row.name != exp.device_name {
-                    return Err(DriverError::new(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
-                            "UUID '{}' belongs to device '{}', not '{}'",
-                            exp.uuid, row.name, exp.device_name
-                        ),
-                    ));
+                    return Err(Code::IdentityMismatch.err(format!(
+                        "UUID '{}' belongs to device '{}', not '{}'",
+                        exp.uuid, row.name, exp.device_name
+                    )));
                 }
                 row
             } else if let Some(name_row) = name_matches
@@ -573,80 +517,59 @@ impl X86SimDriver {
                 .copied()
                 .or_else(|| rows.iter().find(|r| r.device_dir == exp.device_dir))
             {
-                return Err(DriverError {
-                    code: DriverErrorCode::IdentityMismatch,
-                    message: format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "device '{}' now has UUID {:?}, expected '{}'",
                         selector.name, name_row.uuid_claims, exp.uuid
-                    ),
-                    hint: Some(
-                        "Refusing to operate on a replacement simulator with a different UUID."
-                            .into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                    ))
+                    .hint(
+                        "Refusing to operate on a replacement simulator with a different UUID.",
+                    ));
             } else {
-                return Err(DriverError::new(
-                    DriverErrorCode::DeviceNotFound,
-                    format!(
-                        "x86sim device '{}' (UUID {}) not found",
-                        selector.name, exp.uuid
-                    ),
-                ));
+                return Err(Code::DeviceNotFound.err(format!(
+                    "x86sim device '{}' (UUID {}) not found",
+                    selector.name, exp.uuid
+                )));
             }
         } else {
             let Some(row) = name_matches.first().copied() else {
-                return Err(DriverError::new(
-                    DriverErrorCode::DeviceNotFound,
-                    format!("x86sim device '{}' not found", selector.name),
-                ));
+                return Err(Code::DeviceNotFound
+                    .err(format!("x86sim device '{}' not found", selector.name)));
             };
             row
         };
 
         let uuid = matched.uuid()?.clone();
         if uuid_counts.get(uuid.as_str()).copied().unwrap_or(0) > 1 {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!("duplicate inventory rows claim UUID '{uuid}'"),
-            ));
+            return Err(Code::IdentityAmbiguous
+                .err(format!("duplicate inventory rows claim UUID '{uuid}'")));
         }
         let device_dir = phone_dir(&self.devices_root(), &matched.device_dir)?;
         if let Some(exp) = &expected
             && (exp.uuid != uuid || exp.device_dir != device_dir)
         {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!(
-                    "resolved identity for '{}' does not match expected UUID/device_dir",
-                    selector.name
-                ),
-            ));
+            return Err(Code::IdentityMismatch.err(format!(
+                "resolved identity for '{}' does not match expected UUID/device_dir",
+                selector.name
+            )));
         }
 
         if freeze_scan.restores.contains(&uuid) {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::UnconfirmedEffect,
-                format!(
+            return Err(Code::UnconfirmedEffect.err(format!(
                     "Keep the device stopped. Inspect {uuid}.restoring and {uuid}.restoring-removal \
                      in x86sim/freeze. The intent and any pending removal marker block reuse. \
                      A marker containing only 'confirmed' and a newline can stay. Verify the app \
                      container and sync repaired files and all affected directories through \
                      app-state before removing the intent and any pending marker. Then sync \
                      the freeze directory."
-                ),
-            )));
+                )).unconfirmed());
         }
         let frozen_record = freeze_scan.records.get(&uuid).cloned();
         if frozen_record
             .as_ref()
             .is_some_and(|r| r.device_name != matched.name.as_str() || r.device_dir != device_dir)
         {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "freeze record does not match device identity",
-            ));
+            return Err(Code::IdentityMismatch.err("freeze record does not match device identity"));
         }
         // Even next to a freeze record, x86Sim's own pause is not ours to undo.
         if matched.paused {
@@ -686,9 +609,7 @@ impl X86SimDriver {
         let bound = device.bound_selector();
         match self.resolve_target_device(rows, &bound, &FreezeJournalScan::default()) {
             Ok(found) => !deleted && found.state == "stopped",
-            Err(err) => {
-                err.code == DriverErrorCode::DeviceNotFound && phone_dir_gone(&device.device_dir)
-            }
+            Err(err) => err.code == Code::DeviceNotFound && phone_dir_gone(&device.device_dir),
         }
     }
 
@@ -701,13 +622,9 @@ impl X86SimDriver {
         })?;
         match cow::subdir(&phone, OsStr::new("app-state")) {
             Ok(dir) => Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(DriverError {
-                hint: Some("x86Sim keeps app data in data/Containers, which Simbox cannot save or restore yet.".into()),
-                ..DriverError::new(
-                    DriverErrorCode::CapabilityUnsupported,
-                    "saving and restoring app data is not supported yet for this x86Sim phone (it has no app-state folder); no app data was changed",
-                )
-            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Code::CapabilityUnsupported
+                .err("saving and restoring app data is not supported yet for this x86Sim phone (it has no app-state folder); no app data was changed")
+                .hint("x86Sim keeps app data in data/Containers, which Simbox cannot save or restore yet.")),
             Err(e) => Err(container_violation_with_source(
                 "x86sim app-state parent is symlinked or not a directory",
                 e,
@@ -731,10 +648,7 @@ impl X86SimDriver {
             container_violation_with_source("cannot canonicalize app container path", e)
         })?;
         if !canon.starts_with(device_dir) {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "x86sim app container escapes device root",
-            ));
+            return Err(Code::ContainerViolation.err("x86sim app container escapes device root"));
         }
         Ok(canon)
     }
@@ -772,25 +686,19 @@ impl X86SimDriver {
             ));
         };
         let cg_rel = device_cgroup_name(uuid);
-        let cg_root_fd = cow::directory(&cg_root, false).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "delegated cgroup v2 root became unavailable",
-            )
+        let cg_root_fd = cow::directory(&cg_root, false).map_err(|e| {
+            Code::QuiescenceFailed
+                .err("delegated cgroup v2 root became unavailable")
+                .caused_by(e)
         })?;
         match cow::subdir(&cg_root_fd, cg_rel.as_ref()) {
             Ok(cg_dir) => Ok(Ok(cg_dir)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Err(format!(
                 "dedicated cgroup '{cg_rel}' not present; falling back to pidfd/SIGSTOP quiescence"
             ))),
-            Err(e) => Err(DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    format!("unsafe or unreadable device cgroup '{cg_rel}'"),
-                )
-            }),
+            Err(e) => Err(Code::QuiescenceFailed
+                .err(format!("unsafe or unreadable device cgroup '{cg_rel}'"))
+                .caused_by(e)),
         }
     }
 
@@ -865,20 +773,16 @@ impl X86SimDriver {
             .and_then(|post_pids| {
                 // A verified process outside the group would keep running while it is frozen.
                 if self.whole_phone(uuid, device_dir)? != post_pids {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "simulator processes changed while its cgroup was being frozen",
-                    ));
+                    return Err(Code::QuiescenceFailed
+                        .err("simulator processes changed while its cgroup was being frozen"));
                 }
                 if record
                     .pids
                     .iter()
                     .any(|pid| post_pids.binary_search(pid).is_err())
                 {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "bound simulator PID escaped cgroup.procs during freeze",
-                    ));
+                    return Err(Code::QuiescenceFailed
+                        .err("bound simulator PID escaped cgroup.procs during freeze"));
                 }
                 record.pids = post_pids;
                 self.finalize_freeze(record)
@@ -905,10 +809,8 @@ impl X86SimDriver {
         let pids = self.verify_cgroup_procs(cg_dir, uuid, device_dir)?;
         self.whole_phone(uuid, device_dir)?;
         if pids.is_empty() {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "device cgroup.procs contains no verified simulator processes",
-            ));
+            return Err(Code::QuiescenceFailed
+                .err("device cgroup.procs contains no verified simulator processes"));
         }
         Ok(pids)
     }
@@ -919,17 +821,15 @@ impl X86SimDriver {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(DriverError::new(
-                    if frozen {
-                        DriverErrorCode::QuiescenceFailed
-                    } else {
-                        DriverErrorCode::Timeout
-                    },
-                    format!(
-                        "timed out waiting for cgroup.events 'frozen {}'",
-                        u8::from(frozen)
-                    ),
-                ));
+                return Err((if frozen {
+                    Code::QuiescenceFailed
+                } else {
+                    Code::Timeout
+                })
+                .err(format!(
+                    "timed out waiting for cgroup.events 'frozen {}'",
+                    u8::from(frozen)
+                )));
             }
             let sleep_for = self
                 .cfg
@@ -948,35 +848,25 @@ impl X86SimDriver {
         device_dir: &Path,
     ) -> DriverResult<Vec<BoundPid>> {
         // Refuse cgroups with descendant sub-cgroups (cgroup.freeze is recursive in v2).
-        for entry in cow::names(cg_dir).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "failed to inspect device cgroup directory",
-            )
+        for entry in cow::names(cg_dir).map_err(|e| {
+            Code::QuiescenceFailed
+                .err("failed to inspect device cgroup directory")
+                .caused_by(e)
         })? {
             if cow::kind(cg_dir, &entry)? == FileType::Directory {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "refusing to control cgroup containing descendant sub-cgroups",
-                ));
+                return Err(Code::QuiescenceFailed
+                    .err("refusing to control cgroup containing descendant sub-cgroups"));
             }
         }
 
         let raw = read_anchored_file(cg_dir, OsStr::new("cgroup.procs"), MAX_PROC_FILE_BYTES)
-            .map_err(|e| DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "failed to read cgroup.procs",
-                )
+            .map_err(|e| {
+                Code::QuiescenceFailed
+                    .err("failed to read cgroup.procs")
+                    .caused_by(e)
             })?;
-        let text = std::str::from_utf8(&raw).map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "non-UTF-8 content in cgroup.procs",
-            )
-        })?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| Code::QuiescenceFailed.err("non-UTF-8 content in cgroup.procs"))?;
         let mut members = BTreeSet::new();
         for line in text.lines() {
             let trimmed = line.trim();
@@ -984,19 +874,14 @@ impl X86SimDriver {
                 continue;
             }
             let pid: u32 = trimmed.parse().map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    format!("invalid PID '{trimmed}' in cgroup.procs"),
-                )
+                Code::QuiescenceFailed.err(format!("invalid PID '{trimmed}' in cgroup.procs"))
             })?;
             members.insert(pid);
         }
         let verified = self.discover_bound_pids(uuid, device_dir)?;
         if !members.iter().copied().eq(verified.iter().map(|bp| bp.pid)) {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "cgroup.procs does not exactly match the verified simulator process tree",
-            ));
+            return Err(Code::QuiescenceFailed
+                .err("cgroup.procs does not exactly match the verified simulator process tree"));
         }
         Ok(verified)
     }
@@ -1004,10 +889,7 @@ impl X86SimDriver {
     fn verify_group_identity(dir: &File, record: &FreezeRecord) -> DriverResult<()> {
         let meta = dir.metadata()?;
         if record.cgroup_id != Some((meta.dev(), meta.ino())) || record.pids.is_empty() {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "device cgroup identity changed since freeze",
-            ));
+            return Err(Code::QuiescenceFailed.err("device cgroup identity changed since freeze"));
         }
         Ok(())
     }
@@ -1015,10 +897,8 @@ impl X86SimDriver {
     fn verify_recorded_group(&self, dir: &File, record: &FreezeRecord) -> DriverResult<()> {
         Self::verify_group_identity(dir, record)?;
         if self.verify_cgroup_procs(dir, &record.uuid, &record.device_dir)? != record.pids {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "device cgroup identity or membership changed since freeze",
-            ));
+            return Err(Code::QuiescenceFailed
+                .err("device cgroup identity or membership changed since freeze"));
         }
         Ok(())
     }
@@ -1026,25 +906,17 @@ impl X86SimDriver {
     fn open_recorded_group(&self, record: &FreezeRecord) -> DriverResult<File> {
         let name = format!("simbox-x86sim-{}", record.uuid);
         if record.cgroup_rel.as_ref() != Some(&name) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "freeze record cgroup_rel does not match bound UUID",
-            ));
+            return Err(
+                Code::IdentityMismatch.err("freeze record cgroup_rel does not match bound UUID")
+            );
         }
-        let root = self.resolve_cgroup_user_root().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "delegated cgroup root unavailable",
-            )
-        })?;
+        let root = self
+            .resolve_cgroup_user_root()
+            .ok_or_else(|| Code::QuiescenceFailed.err("delegated cgroup root unavailable"))?;
         let dir = cow::subdir(&cow::directory(&root, false)?, name.as_ref()).map_err(|e| {
-            DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "cannot open recorded device cgroup",
-                )
-            }
+            Code::QuiescenceFailed
+                .err("cannot open recorded device cgroup")
+                .caused_by(e)
         })?;
         Self::verify_group_identity(&dir, record)?;
         Ok(dir)
@@ -1091,15 +963,11 @@ impl X86SimDriver {
                             err
                         });
                     }
-                    task.handle
-                        .signal(ProcessSignal::Stop)
-                        .map_err(|err| DriverError {
-                            source: Some(Box::new(err)),
-                            ..DriverError::new(
-                                DriverErrorCode::QuiescenceFailed,
-                                format!("failed to send SIGSTOP to bound PID {}", bp.pid),
-                            )
-                        })?;
+                    task.handle.signal(ProcessSignal::Stop).map_err(|err| {
+                        Code::QuiescenceFailed
+                            .err(format!("failed to send SIGSTOP to bound PID {}", bp.pid))
+                            .caused_by(err)
+                    })?;
                 }
             }
 
@@ -1112,10 +980,8 @@ impl X86SimDriver {
                         }
                     }
                     Some(_) => {
-                        return Err(DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            format!("PID {} starttime changed during freeze", bp.pid),
-                        ));
+                        return Err(Code::QuiescenceFailed
+                            .err(format!("PID {} starttime changed during freeze", bp.pid)));
                     }
                     None => {
                         // Process exited while stopping.
@@ -1132,16 +998,9 @@ impl X86SimDriver {
             }
 
             if Instant::now() >= deadline {
-                return Err(DriverError {
-                    code: DriverErrorCode::QuiescenceFailed,
-                    message: "timed out waiting for bound simulator PIDs to enter stopped state"
-                        .into(),
-                    hint: Some(
-                        "Increase quiesce_timeout or use delegated cgroup v2 freezing.".into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                return Err(Code::QuiescenceFailed
+                    .err("timed out waiting for bound simulator PIDs to enter stopped state")
+                    .hint("Increase quiesce_timeout or use delegated cgroup v2 freezing."));
             }
             let sleep_for = self
                 .cfg
@@ -1160,13 +1019,13 @@ impl X86SimDriver {
         deadline: Instant,
     ) -> DriverResult<LifecycleTransition> {
         self.resume_record(record, deadline, Some(scan))
-            .map_err(unconfirmed)
+            .map_err(DriverError::unconfirmed)
     }
 
     fn thaw_record(&self, record: &FreezeRecord, timeout: Duration) -> DriverResult<()> {
         self.resume_record(record, Instant::now() + timeout, None)
             .map(|_| ())
-            .map_err(unconfirmed)
+            .map_err(DriverError::unconfirmed)
     }
 
     fn resume_record(
@@ -1176,10 +1035,7 @@ impl X86SimDriver {
         recovery: Option<&FreezeJournalScan>,
     ) -> DriverResult<LifecycleTransition> {
         if record.pids.is_empty() {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "freeze record has no bound processes",
-            ));
+            return Err(Code::QuiescenceFailed.err("freeze record has no bound processes"));
         }
         // Rollback and temporary freezes manage their own journal. For a
         // recovery, only an intent from a previous attempt can explain frozen 0.
@@ -1215,10 +1071,7 @@ impl X86SimDriver {
                         }
                     }
                     if record.frozen && frozen != Some(true) {
-                        return Err(DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            "recorded cgroup is not frozen",
-                        ));
+                        return Err(Code::QuiescenceFailed.err("recorded cgroup is not frozen"));
                     }
                 }
                 // Retain the request on failed group verification, but never
@@ -1248,13 +1101,9 @@ impl X86SimDriver {
                         return Ok(LifecycleTransition::Thawed);
                     }
                     if Instant::now() >= deadline {
-                        return Err(DriverError {
-                            ownership_unconfirmed: true,
-                            ..DriverError::new(
-                                DriverErrorCode::Timeout,
-                                "timed out waiting for thawed simulator PIDs to resume",
-                            )
-                        });
+                        return Err(Code::Timeout
+                            .err("timed out waiting for thawed simulator PIDs to resume")
+                            .unconfirmed());
                     }
                     let sleep_for = self
                         .cfg
@@ -1280,10 +1129,7 @@ impl X86SimDriver {
             FreezeBackend::CgroupV2 => {
                 let dir = self.open_recorded_group(record)?;
                 if read_cgroup_frozen(&dir)? != Some(false) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "device cgroup did not remain thawed",
-                    ));
+                    return Err(Code::QuiescenceFailed.err("device cgroup did not remain thawed"));
                 }
                 self.verify_cgroup_procs(&dir, &record.uuid, &record.device_dir)?
             }
@@ -1308,10 +1154,7 @@ impl X86SimDriver {
         if running && record.mode == FreezeBackend::CgroupV2 {
             return Ok(false);
         }
-        Err(DriverError::new(
-            DriverErrorCode::UnconfirmedEffect,
-            "cannot confirm a running bound simulator after thaw",
-        ))
+        Err(Code::UnconfirmedEffect.err("cannot confirm a running bound simulator after thaw"))
     }
 
     fn discover_bound_pids(&self, uuid: &str, device_dir: &Path) -> DriverResult<Vec<BoundPid>> {
@@ -1395,10 +1238,8 @@ impl X86SimDriver {
                 };
                 match claim {
                     Some(DeviceClaim::Conflicts) => {
-                        return Err(DriverError::new(
-                            DriverErrorCode::IdentityAmbiguous,
-                            "simulator descendant claims a different device",
-                        ));
+                        return Err(Code::IdentityAmbiguous
+                            .err("simulator descendant claims a different device"));
                     }
                     Some(_) => pending.push(child),
                     None => require_childless(&children, child.pid)?,
@@ -1418,15 +1259,13 @@ impl X86SimDriver {
             .cfg
             .signaler
             .pin(&self.cfg.proc_root, identity.pid)
-            .map_err(|err| DriverError {
-                source: Some(Box::new(err)),
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    format!(
+            .map_err(|err| {
+                Code::QuiescenceFailed
+                    .err(format!(
                         "cannot pin simulator PID {} for safe signaling",
                         identity.pid
-                    ),
-                )
+                    ))
+                    .caused_by(err)
             })?;
         Ok(PinnedTask { identity, handle })
     }
@@ -1467,21 +1306,17 @@ impl X86SimDriver {
             return Ok(());
         }
         if stat.starttime_ticks != bp.starttime_ticks || current.binary_search(bp).is_err() {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                format!(
-                    "simulator PID {} identity or starttime changed after pinning",
-                    bp.pid
-                ),
-            ));
+            return Err(Code::QuiescenceFailed.err(format!(
+                "simulator PID {} identity or starttime changed after pinning",
+                bp.pid
+            )));
         }
         if let Err(err) = pin?.handle.signal(ProcessSignal::Cont)
             && self.generation_alive(bp)?
         {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                format!("failed to resume bound PID {}: {err}", bp.pid),
-            ));
+            return Err(
+                Code::QuiescenceFailed.err(format!("failed to resume bound PID {}: {err}", bp.pid))
+            );
         }
         Ok(())
     }
@@ -1503,10 +1338,8 @@ impl X86SimDriver {
             .collect::<DriverResult<Vec<_>>>()?;
         let current = self.discover_bound_pids(uuid, device_dir)?;
         if pids.iter().any(|bp| current.binary_search(bp).is_err()) {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "simulator PID identity or starttime changed after pinning",
-            ));
+            return Err(Code::QuiescenceFailed
+                .err("simulator PID identity or starttime changed after pinning"));
         }
         Ok(handles)
     }
@@ -1522,10 +1355,7 @@ impl X86SimDriver {
         parse_proc_stat(&String::from_utf8_lossy(&bytes))
             .map(Some)
             .ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    format!("unreadable process state for PID {pid}"),
-                )
+                Code::QuiescenceFailed.err(format!("unreadable process state for PID {pid}"))
             })
     }
 
@@ -1583,21 +1413,16 @@ impl X86SimDriver {
         {
             return Ok(());
         }
-        Err(DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
+        Err(Code::QuiescenceFailed.err(
             "inventory reports stopped but verified bound simulator processes are still alive",
         ))
     }
 
     fn confirm_still_frozen(&self, record: &FreezeRecord) -> DriverResult<()> {
         if !record.frozen || record.ownership_unconfirmed || record.pids.is_empty() {
-            return Err(DriverError {
-                ownership_unconfirmed: true,
-                ..DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "freeze requires recovery before reuse",
-                )
-            });
+            return Err(Code::QuiescenceFailed
+                .err("freeze requires recovery before reuse")
+                .unconfirmed());
         }
         let live = self.whole_phone(&record.uuid, &record.device_dir)?;
         match record.mode {
@@ -1605,29 +1430,22 @@ impl X86SimDriver {
                 let cg_dir = self.open_recorded_group(record)?;
                 self.verify_recorded_group(&cg_dir, record)?;
                 if read_cgroup_frozen(&cg_dir)? != Some(true) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "frozen device cgroup is no longer in 'frozen 1' state",
-                    ));
+                    return Err(Code::QuiescenceFailed
+                        .err("frozen device cgroup is no longer in 'frozen 1' state"));
                 }
                 Ok(())
             }
             FreezeBackend::PidSignal => {
                 if live != record.pids {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "frozen PID membership changed",
-                    ));
+                    return Err(Code::QuiescenceFailed.err("frozen PID membership changed"));
                 }
                 for bp in &record.pids {
                     if !self.read_proc_stat(bp.pid)?.is_some_and(|stat| {
                         stat.starttime_ticks == bp.starttime_ticks
                             && matches!(stat.state, 'T' | 't')
                     }) {
-                        return Err(DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            format!("bound PID {} is no longer stopped", bp.pid),
-                        ));
+                        return Err(Code::QuiescenceFailed
+                            .err(format!("bound PID {} is no longer stopped", bp.pid)));
                     }
                 }
                 Ok(())
@@ -1649,20 +1467,22 @@ impl X86SimDriver {
             return Ok(true);
         };
         if record.device_name != device_name.as_str() || record.device_dir != device_dir {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "teardown record does not match device identity",
-            )));
+            return Err(Code::IdentityMismatch
+                .err("teardown record does not match device identity")
+                .unconfirmed());
         }
         for bp in &record.pids {
             if pinned.binary_search(bp).is_err()
-                && self.generation_alive(bp).map_err(unconfirmed)?
+                && self
+                    .generation_alive(bp)
+                    .map_err(DriverError::unconfirmed)?
             {
                 return Ok(false);
             }
         }
         if pinned.is_empty() {
-            clear_journal_files(&self.freeze_dir(), uuid, &[".stopping"]).map_err(unconfirmed)?;
+            clear_journal_files(&self.freeze_dir(), uuid, &[".stopping"])
+                .map_err(DriverError::unconfirmed)?;
         }
         Ok(true)
     }
@@ -1733,10 +1553,9 @@ impl X86SimDriver {
                 &device.device_dir,
                 &freeze.pids,
             )? {
-                return Err(unconfirmed(DriverError::new(
-                    DriverErrorCode::UnconfirmedEffect,
-                    "surviving simulator process could not be authenticated after interrupted teardown",
-                )));
+                return Err(Code::UnconfirmedEffect
+                    .err("surviving simulator process could not be authenticated after interrupted teardown")
+                    .unconfirmed());
             }
             let record = TeardownRecord {
                 schema: 1,
@@ -1762,7 +1581,8 @@ impl X86SimDriver {
                 return Err(self.after_rollback(&mut freeze, err, rollback));
             }
         };
-        clear_freeze_and_intent(&self.freeze_dir(), &device.uuid).map_err(unconfirmed)?;
+        clear_freeze_and_intent(&self.freeze_dir(), &device.uuid)
+            .map_err(DriverError::unconfirmed)?;
         Ok(pinned)
     }
 
@@ -1799,13 +1619,10 @@ impl X86SimDriver {
             Self::remaining(until)?;
             while self.generation_alive(&task.identity)? {
                 if Instant::now() >= until {
-                    return Err(DriverError::new(
-                        DriverErrorCode::UnconfirmedEffect,
-                        format!(
-                            "cannot confirm exit of pinned simulator PID {}",
-                            task.identity.pid
-                        ),
-                    ));
+                    return Err(Code::UnconfirmedEffect.err(format!(
+                        "cannot confirm exit of pinned simulator PID {}",
+                        task.identity.pid
+                    )));
                 }
                 thread::sleep(
                     self.cfg
@@ -1828,10 +1645,10 @@ impl X86SimDriver {
         let run = || {
             let out = self.run_x86sim(binary, args, Self::remaining(deadline)?)?;
             if out.status_code != Some(0) {
-                return Err(DriverError::new(
-                    DriverErrorCode::CommandFailed,
-                    format!("x86sim {command} failed: {}", truncate_stderr(&out.stderr)),
-                ));
+                return Err(Code::CommandFailed.err(format!(
+                    "x86sim {command} failed: {}",
+                    truncate_stderr(&out.stderr)
+                )));
             }
             Ok(())
         };
@@ -1895,7 +1712,7 @@ impl WorldDriver for X86SimDriver {
         let device = match self.resolve_inventory_device(&rows, &req.selector, &freeze_scan) {
             Ok(device) => device,
             // `teardown` clears up after a phone that is already gone.
-            Err(err) if err.code == DriverErrorCode::DeviceNotFound => return Ok(()),
+            Err(err) if err.code == Code::DeviceNotFound => return Ok(()),
             Err(err) => return Err(err),
         };
         match req.mode {
@@ -2137,10 +1954,7 @@ impl WorldDriver for X86SimDriver {
         let started = Instant::now();
         let binary = self.require_binary()?;
         if req.timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "boot timeout must be non-zero",
-            ));
+            return Err(Code::Timeout.err("boot timeout must be non-zero"));
         }
         let deadline = started + req.timeout;
         if let Some(preset) = &req.preset {
@@ -2155,16 +1969,10 @@ impl WorldDriver for X86SimDriver {
         let _freeze_lock = FreezeDirLock::acquire(&freeze_dir, deadline)?;
         let freeze_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
         if freeze_scan.incomplete {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityAmbiguous,
-                message: "freeze journal contains unreadable or corrupted records; refusing boot"
-                    .into(),
-                hint: Some(
-                    "Inspect and reconcile SIMBOX_HOME/x86sim/freeze before retrying.".into(),
-                ),
-                ownership_unconfirmed: true,
-                source: None,
-            });
+            return Err(Code::IdentityAmbiguous
+                .err("freeze journal contains unreadable or corrupted records; refusing boot")
+                .hint("Inspect and reconcile SIMBOX_HOME/x86sim/freeze before retrying.")
+                .unconfirmed());
         }
 
         // Refuse non-exclusive fallback start if a conflicting freeze record exists for this name.
@@ -2173,19 +1981,12 @@ impl WorldDriver for X86SimDriver {
                 && let Some(exp) = &expected
                 && rec.uuid != exp.uuid
             {
-                return Err(DriverError {
-                    code: DriverErrorCode::IdentityMismatch,
-                    message: format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "conflicting freeze record for '{}' belongs to UUID '{}', expected '{}'",
                         req.selector.name, rec.uuid, exp.uuid
-                    ),
-                    hint: Some(
-                        "Reconcile or clean up the frozen simulator before booting a different UUID."
-                            .into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                    ))
+                    .hint("Reconcile or clean up the frozen simulator before booting a different UUID."));
             }
         }
 
@@ -2200,16 +2001,20 @@ impl WorldDriver for X86SimDriver {
                     // The surviving journal masks inventory state as frozen. Check the raw
                     // inventory against the original binding before removing recovery evidence.
                     let post = self
-                        .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
-                        .map_err(unconfirmed)?;
+                        .query_inventory(
+                            &binary,
+                            Self::remaining(deadline).map_err(DriverError::unconfirmed)?,
+                        )
+                        .map_err(DriverError::unconfirmed)?;
                     let bound = resolved.bound_selector();
                     let confirmed = self
                         .resolve_target_device(&post, &bound, &FreezeJournalScan::default())
-                        .map_err(unconfirmed)?;
+                        .map_err(DriverError::unconfirmed)?;
                     let original_running = self
                         .confirm_running_after_thaw(rec, &confirmed)
-                        .map_err(unconfirmed)?;
-                    clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
+                        .map_err(DriverError::unconfirmed)?;
+                    clear_freeze_and_intent(&freeze_dir, &rec.uuid)
+                        .map_err(DriverError::unconfirmed)?;
                     return Ok(BootOutcome {
                         ownership_confirmed: rec.frozen
                             && original_running
@@ -2237,18 +2042,15 @@ impl WorldDriver for X86SimDriver {
                 for rec in freeze_scan.records.values() {
                     if rec.device_name == resolved.device_name.as_str() && rec.uuid != resolved.uuid
                     {
-                        return Err(DriverError::new(
-                            DriverErrorCode::IdentityMismatch,
-                            format!(
-                                "conflicting freeze record for '{}' (UUID {}) blocks start of UUID {}",
-                                resolved.device_name, rec.uuid, resolved.uuid
-                            ),
-                        ));
+                        return Err(Code::IdentityMismatch.err(format!(
+                            "conflicting freeze record for '{}' (UUID {}) blocks start of UUID {}",
+                            resolved.device_name, rec.uuid, resolved.uuid
+                        )));
                     }
                 }
                 resolved
             }
-            Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
+            Err(e) if e.code == Code::DeviceNotFound => {
                 if expected.is_some() {
                     return Err(e);
                 }
@@ -2261,13 +2063,10 @@ impl WorldDriver for X86SimDriver {
                     .values()
                     .any(|r| r.device_name == req.selector.name.as_str())
                 {
-                    return Err(DriverError::new(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
-                            "conflicting freeze record exists for device name '{}'",
-                            req.selector.name
-                        ),
-                    ));
+                    return Err(Code::IdentityMismatch.err(format!(
+                        "conflicting freeze record exists for device name '{}'",
+                        req.selector.name
+                    )));
                 }
                 let out = self.run_x86sim(
                     &binary,
@@ -2281,20 +2080,20 @@ impl WorldDriver for X86SimDriver {
                     Self::remaining(deadline)?,
                 )?;
                 if out.status_code != Some(0) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::CommandFailed,
-                        format!(
-                            "x86sim device create failed: {}",
-                            truncate_stderr(&out.stderr)
-                        ),
-                    ));
+                    return Err(Code::CommandFailed.err(format!(
+                        "x86sim device create failed: {}",
+                        truncate_stderr(&out.stderr)
+                    )));
                 }
                 // x86Sim picks the folder and the UUID, so ask it which phone this is.
                 let rows = self
-                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
-                    .map_err(unconfirmed)?;
+                    .query_inventory(
+                        &binary,
+                        Self::remaining(deadline).map_err(DriverError::unconfirmed)?,
+                    )
+                    .map_err(DriverError::unconfirmed)?;
                 self.resolve_target_device(&rows, &req.selector, &freeze_scan)
-                    .map_err(unconfirmed)?
+                    .map_err(DriverError::unconfirmed)?
             }
             Err(e) => return Err(e),
         };
@@ -2315,10 +2114,10 @@ impl WorldDriver for X86SimDriver {
                 Self::remaining(deadline)?,
             )?;
             if out.status_code != Some(0) {
-                return Err(DriverError::new(
-                    DriverErrorCode::CommandFailed,
-                    format!("x86sim gpu set failed: {}", truncate_stderr(&out.stderr)),
-                ));
+                return Err(Code::CommandFailed.err(format!(
+                    "x86sim gpu set failed: {}",
+                    truncate_stderr(&out.stderr)
+                )));
             }
         }
 
@@ -2328,39 +2127,37 @@ impl WorldDriver for X86SimDriver {
                 vec!["start".into(), phone],
                 Self::remaining(deadline)?,
             )
-            .map_err(unconfirmed)?;
+            .map_err(DriverError::unconfirmed)?;
         if start_out.status_code != Some(0) {
-            return Err(DriverError {
-                code: DriverErrorCode::CommandFailed,
-                message: format!(
+            return Err(Code::CommandFailed
+                .err(format!(
                     "x86sim start failed: {}",
                     truncate_stderr(&start_out.stderr)
-                ),
-                hint: Some("Inspect x86sim boot logs and inventory before retrying.".into()),
-                ownership_unconfirmed: true,
-                source: None,
-            });
+                ))
+                .hint("Inspect x86sim boot logs and inventory before retrying.")
+                .unconfirmed());
         }
 
         // Affirmatively confirm canonical UUID, device_dir, and running state.
         let post_rows = self
-            .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
-            .map_err(unconfirmed)?;
-        let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
+            .query_inventory(
+                &binary,
+                Self::remaining(deadline).map_err(DriverError::unconfirmed)?,
+            )
+            .map_err(DriverError::unconfirmed)?;
+        let post_scan =
+            scan_freeze_journal_unlocked(&freeze_dir).map_err(DriverError::unconfirmed)?;
         let confirmed = self
             .resolve_target_device(&post_rows, &bound, &post_scan)
-            .map_err(unconfirmed)?;
+            .map_err(DriverError::unconfirmed)?;
         if confirmed.state != "running" {
-            return Err(DriverError {
-                code: DriverErrorCode::UnconfirmedEffect,
-                message: format!(
+            return Err(Code::UnconfirmedEffect
+                .err(format!(
                     "x86sim device '{}' is in state '{}' after start",
                     req.selector.name, confirmed.state
-                ),
-                hint: Some("Reconcile simulator state before retrying or tearing down.".into()),
-                ownership_unconfirmed: true,
-                source: None,
-            });
+                ))
+                .hint("Reconcile simulator state before retrying or tearing down.")
+                .unconfirmed());
         }
 
         Ok(BootOutcome {
@@ -2381,10 +2178,7 @@ impl WorldDriver for X86SimDriver {
     ) -> DriverResult<DeviceIdentity> {
         let binary = self.require_binary()?;
         if timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "install timeout must be non-zero",
-            ));
+            return Err(Code::Timeout.err("install timeout must be non-zero"));
         }
         let deadline = Instant::now() + timeout;
         if let Some(bid) = expected_bundle_id {
@@ -2392,26 +2186,21 @@ impl WorldDriver for X86SimDriver {
         }
         validate_no_nul_or_parent(artifact_path, "artifact_path")?;
         if artifact_path.extension() != Some(OsStr::new("app")) {
-            return Err(DriverError {
-                code: DriverErrorCode::InvalidArtifact,
-                message: format!(
+            return Err(Code::InvalidArtifact
+                .err(format!(
                     "linux-x86sim requires an unpacked .app bundle, got '{}'",
                     artifact_path.display()
-                ),
-                hint: Some("Pass a valid unpacked .app bundle directory.".into()),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Pass a valid unpacked .app bundle directory."));
         }
-        let app_dir = cow::directory(artifact_path, false).map_err(|e| DriverError {
-            code: DriverErrorCode::InvalidArtifact,
-            message: format!(
-                "invalid or symlinked .app bundle '{}'",
-                artifact_path.display()
-            ),
-            hint: Some("Ensure the .app artifact is a real directory without symlinks.".into()),
-            ownership_unconfirmed: false,
-            source: Some(Box::new(e)),
+        let app_dir = cow::directory(artifact_path, false).map_err(|e| {
+            Code::InvalidArtifact
+                .err(format!(
+                    "invalid or symlinked .app bundle '{}'",
+                    artifact_path.display()
+                ))
+                .hint("Ensure the .app artifact is a real directory without symlinks.")
+                .caused_by(e)
         })?;
         validate_app_bundle_tree(&app_dir, expected_bundle_id)?;
 
@@ -2419,12 +2208,10 @@ impl WorldDriver for X86SimDriver {
         let freeze_scan = scan_freeze_journal_locked(&self.freeze_dir(), deadline)?;
         let resolved = self.resolve_target_device(&rows, selector, &freeze_scan)?;
 
-        let canonical_app = artifact_path.canonicalize().map_err(|e| DriverError {
-            code: DriverErrorCode::InvalidArtifact,
-            message: "failed to canonicalize .app bundle path".into(),
-            hint: None,
-            ownership_unconfirmed: false,
-            source: Some(Box::new(e)),
+        let canonical_app = artifact_path.canonicalize().map_err(|e| {
+            Code::InvalidArtifact
+                .err("failed to canonicalize .app bundle path")
+                .caused_by(e)
         })?;
         let out = self.run_x86sim(
             &binary,
@@ -2437,10 +2224,10 @@ impl WorldDriver for X86SimDriver {
             Self::remaining(deadline)?,
         )?;
         if out.status_code != Some(0) {
-            return Err(DriverError::new(
-                DriverErrorCode::CommandFailed,
-                format!("x86sim install failed: {}", truncate_stderr(&out.stderr)),
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "x86sim install failed: {}",
+                truncate_stderr(&out.stderr)
+            )));
         }
         Ok(resolved.identity)
     }
@@ -2453,22 +2240,12 @@ impl WorldDriver for X86SimDriver {
         let binary = self.require_binary()?;
         validate_bundle_id(&req.bundle_id)?;
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "capture and quiesce timeouts must be non-zero",
-            ));
+            return Err(Code::Timeout.err("capture and quiesce timeouts must be non-zero"));
         }
         if req.device_snapshot_tag.is_some() {
-            return Err(DriverError {
-                code: DriverErrorCode::CapabilityUnsupported,
-                message: "device_snapshot_tag is unsupported on linux-x86sim".into(),
-                hint: Some(
-                    "Omit device_snapshot_tag to capture a quiescent app container into WorldStore."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+            return Err(Code::CapabilityUnsupported
+                .err("device_snapshot_tag is unsupported on linux-x86sim")
+                .hint("Omit device_snapshot_tag to capture a quiescent app container into WorldStore."));
         }
         let deadline = Instant::now() + req.timeout;
 
@@ -2521,10 +2298,7 @@ impl WorldDriver for X86SimDriver {
         copy_stats.reflink_files += container_stats.copy_stats.reflink_files;
         copy_stats.copy_files += container_stats.copy_stats.copy_files;
         let snapshot_digest = snap.digest.parse().map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "WorldStore returned invalid snapshot digest",
-            )
+            Code::InvalidArtifact.err("WorldStore returned invalid snapshot digest")
         })?;
 
         Ok(CaptureOutcome {
@@ -2549,10 +2323,7 @@ impl WorldDriver for X86SimDriver {
         let binary = self.require_binary()?;
         validate_bundle_id(&req.bundle_id)?;
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "restore and quiesce timeouts must be non-zero",
-            ));
+            return Err(Code::Timeout.err("restore and quiesce timeouts must be non-zero"));
         }
         let deadline = Instant::now() + req.timeout;
 
@@ -2589,16 +2360,10 @@ impl WorldDriver for X86SimDriver {
         if !manifest.permissions.is_empty() {
             permissions.requested = manifest.permissions.clone();
             if req.strict_permissions {
-                return Err(DriverError {
-                    code: DriverErrorCode::CapabilityUnsupported,
-                    message: format!(
+                return Err(Code::CapabilityUnsupported.err(format!(
                         "linux-x86sim does not enforce TCC permissions (strict_permissions=true): {:?}",
                         manifest.permissions.keys().collect::<Vec<_>>()
-                    ),
-                    hint: Some("Target a mac-native node or set strict_permissions=false.".into()),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                    )).hint("Target a mac-native node or set strict_permissions=false."));
             }
             permissions.unsupported = manifest.permissions.clone();
             warnings.push(
@@ -2632,10 +2397,8 @@ impl WorldDriver for X86SimDriver {
         let current =
             self.resolve_target_device(&rows, &resolved.bound_selector(), &freeze_scan)?;
         if current.state != "stopped" {
-            return Err(DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "stop the x86sim device before restore so the app releases its open files",
-            ));
+            return Err(Code::QuiescenceFailed
+                .err("stop the x86sim device before restore so the app releases its open files"));
         }
         let quiesce_budget = req.quiesce_timeout.min(Self::remaining(deadline)?);
         let (quiesce_guard, q_warnings) = self.acquire_quiescence(&current, quiesce_budget)?;
@@ -2656,10 +2419,10 @@ impl WorldDriver for X86SimDriver {
             });
             let dir = cow::directory(&freeze_dir, true)?;
             let bytes = journal_bytes(&intent)?;
-            atomic_write_private(&dir, &filename, &bytes).map_err(unconfirmed)?;
+            atomic_write_private(&dir, &filename, &bytes).map_err(DriverError::unconfirmed)?;
             let clear_intent = || {
                 clear_restore_intent(self.container_io.as_ref(), &dir, &filename, &bytes)
-                    .map_err(unconfirmed)
+                    .map_err(DriverError::unconfirmed)
             };
             let previous = match atomic_swap_container(
                 self.container_io.as_ref(),
@@ -2679,7 +2442,7 @@ impl WorldDriver for X86SimDriver {
                         original
                             .message
                             .push_str(&format!("; rollback directory sync failed: {sync}"));
-                        return Err(unconfirmed(original));
+                        return Err(original.unconfirmed());
                     }
                     if let Err(cleanup) = clear_intent() {
                         original.ownership_unconfirmed |= cleanup.ownership_unconfirmed;
@@ -2699,7 +2462,7 @@ impl WorldDriver for X86SimDriver {
             self.container_io
                 .sync_parent(&app_state_fd)
                 .map_err(|err| {
-                    let mut failure = unconfirmed(DriverError::from(err));
+                    let mut failure = DriverError::from(err).unconfirmed();
                     failure.message = format!(
                         "restored container published but directory sync failed: {}",
                         failure.message
@@ -2738,10 +2501,7 @@ impl WorldDriver for X86SimDriver {
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         let binary = self.require_binary()?;
         if req.timeout.is_zero() {
-            return Err(DriverError::new(
-                DriverErrorCode::Timeout,
-                "teardown timeout must be non-zero",
-            ));
+            return Err(Code::Timeout.err("teardown timeout must be non-zero"));
         }
         let deadline = Instant::now() + req.timeout;
 
@@ -2750,32 +2510,22 @@ impl WorldDriver for X86SimDriver {
         if (req.require_confirmed_identity || req.mode == TeardownMode::DestroyDisposable)
             && expected.is_none()
         {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: format!(
+            return Err(Code::IdentityMismatch
+                .err(format!(
                     "teardown of '{}' requires confirmed DeviceIdentity::X86Sim (UUID + device_dir)",
                     req.selector.name
-                ),
-                hint: Some(
-                    "Set selector.expected_identity to the bound DeviceIdentity::X86Sim before teardown."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Set selector.expected_identity to the bound DeviceIdentity::X86Sim before teardown."));
         }
 
         let freeze_dir = self.freeze_dir();
         let _freeze_lock = FreezeDirLock::acquire(&freeze_dir, deadline)?;
         let freeze_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
         if freeze_scan.incomplete {
-            return Err(DriverError {
-                code: DriverErrorCode::UnconfirmedEffect,
-                message: "freeze journal scan incomplete; cannot safely confirm teardown".into(),
-                hint: Some("Inspect SIMBOX_HOME/x86sim/freeze for corrupted records.".into()),
-                ownership_unconfirmed: true,
-                source: None,
-            });
+            return Err(Code::UnconfirmedEffect
+                .err("freeze journal scan incomplete; cannot safely confirm teardown")
+                .hint("Inspect SIMBOX_HOME/x86sim/freeze for corrupted records.")
+                .unconfirmed());
         }
 
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
@@ -2783,7 +2533,7 @@ impl WorldDriver for X86SimDriver {
 
         let resolved = match self.resolve_inventory_device(&rows, &req.selector, &freeze_scan) {
             Ok(res) => res,
-            Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
+            Err(e) if e.code == Code::DeviceNotFound => {
                 // Device is already absent from live inventory. If we have an expected
                 // identity, clean up any stale freeze record strictly matching that UUID.
                 if let Some(exp) = &expected {
@@ -2814,13 +2564,13 @@ impl WorldDriver for X86SimDriver {
                         if rec.device_name != exp.device_name.as_str()
                             || rec.device_dir != exp.device_dir
                         {
-                            return Err(unconfirmed(DriverError::new(
-                                DriverErrorCode::IdentityMismatch,
-                                "freeze record does not match absent device identity",
-                            )));
+                            return Err(Code::IdentityMismatch
+                                .err("freeze record does not match absent device identity")
+                                .unconfirmed());
                         }
                         self.recover_thaw(rec, &freeze_scan, deadline)?;
-                        clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
+                        clear_freeze_and_intent(&freeze_dir, &rec.uuid)
+                            .map_err(DriverError::unconfirmed)?;
                     }
                     let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
                     let cleared = cohort_cleared
@@ -2911,7 +2661,8 @@ impl WorldDriver for X86SimDriver {
                 self.check_stop(&resolved, delete)?;
                 if let Some(rec) = &resolved.frozen_record {
                     self.recover_thaw(rec, &freeze_scan, deadline)?;
-                    clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
+                    clear_freeze_and_intent(&freeze_dir, &rec.uuid)
+                        .map_err(DriverError::unconfirmed)?;
                 }
                 if delete || !was_stopped {
                     let pinned = self.pin_for_teardown(&resolved, &freeze_scan, deadline)?;
@@ -2935,18 +2686,22 @@ impl WorldDriver for X86SimDriver {
                             err.message
                                 .push_str(&format!("; teardown cleanup unconfirmed: {cleanup}"));
                         }
-                        return Err(unconfirmed(err));
+                        return Err(err.unconfirmed());
                     }
-                    cleanup.map_err(unconfirmed)?;
+                    cleanup.map_err(DriverError::unconfirmed)?;
                 }
 
                 let post_rows = self
-                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
-                    .map_err(unconfirmed)?;
-                let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
+                    .query_inventory(
+                        &binary,
+                        Self::remaining(deadline).map_err(DriverError::unconfirmed)?,
+                    )
+                    .map_err(DriverError::unconfirmed)?;
+                let post_scan =
+                    scan_freeze_journal_unlocked(&freeze_dir).map_err(DriverError::unconfirmed)?;
                 let processes_gone = self
                     .no_phone_processes(&resolved.uuid, &resolved.device_dir)
-                    .map_err(unconfirmed)?;
+                    .map_err(DriverError::unconfirmed)?;
                 let cleared = self.teardown_inventory_cleared(&post_rows, &resolved, delete)
                     && !post_scan.has_pending_effects(&resolved.uuid)
                     && processes_gone;
@@ -3043,7 +2798,7 @@ impl WorldDriver for X86SimDriver {
                     Observation::Unknown
                 }
             }
-            Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
+            Err(e) if e.code == Code::DeviceNotFound => {
                 let has_surviving = expected
                     .as_ref()
                     .is_some_and(|exp| freeze_scan.has_pending_effects(&exp.uuid))
@@ -3092,11 +2847,11 @@ impl QuiescenceGuard<'_> {
         let result = operation();
         match (result, self.finish()) {
             (result, Ok(())) => result,
-            (Ok(_), Err(cleanup)) => Err(unconfirmed(cleanup)),
+            (Ok(_), Err(cleanup)) => Err(cleanup.unconfirmed()),
             (Err(mut err), Err(cleanup)) => {
                 err.message
                     .push_str(&format!("; temporary thaw failed: {cleanup}"));
-                Err(unconfirmed(err))
+                Err(err.unconfirmed())
             }
         }
     }
@@ -3112,10 +2867,7 @@ impl QuiescenceGuard<'_> {
         if let Err(err) = thaw {
             return Err(self.driver.after_rollback(
                 &mut record,
-                DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "temporary freeze cleanup failed",
-                ),
+                Code::QuiescenceFailed.err("temporary freeze cleanup failed"),
                 Err(err),
             ));
         }
@@ -3161,12 +2913,10 @@ impl ResolvedDevice {
 
     /// How to name this phone to x86Sim. Only its folder always means one phone.
     fn phone_arg(&self) -> DriverResult<String> {
-        self.device_dir.to_str().map(str::to_owned).ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "x86sim device_dir is not valid UTF-8",
-            )
-        })
+        self.device_dir
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Code::InvalidInput.err("x86sim device_dir is not valid UTF-8"))
     }
 
     fn require_freeze_record(&self) -> DriverResult<&FreezeRecord> {
@@ -3175,10 +2925,9 @@ impl ResolvedDevice {
 }
 
 fn paused_elsewhere() -> DriverError {
-    unconfirmed(DriverError::new(
-        DriverErrorCode::QuiescenceFailed,
-        "x86Sim reports this phone as paused, but Simbox did not pause it. Resume it where it was paused",
-    ))
+    Code::QuiescenceFailed
+        .err("x86Sim reports this phone as paused, but Simbox did not pause it. Resume it where it was paused")
+        .unconfirmed()
 }
 
 struct CheckProbe {
@@ -3316,11 +3065,6 @@ fn default_x86sim_data_dir(variable: impl Fn(&str) -> Option<OsString>) -> PathB
     PathBuf::from("/tmp/x86sim")
 }
 
-fn unconfirmed(mut err: DriverError) -> DriverError {
-    err.ownership_unconfirmed = true;
-    err
-}
-
 fn invalid_io(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -3340,13 +3084,7 @@ fn truncate_stderr(bytes: &[u8]) -> String {
 }
 
 fn container_violation_with_source(msg: &str, err: io::Error) -> DriverError {
-    DriverError {
-        code: DriverErrorCode::ContainerViolation,
-        message: msg.into(),
-        hint: None,
-        ownership_unconfirmed: false,
-        source: Some(Box::new(err)),
-    }
+    Code::ContainerViolation.err(msg).caused_by(err)
 }
 
 /// An AppImage takes page and phone names too. `x86sim` first makes it read a command.
@@ -3384,16 +3122,11 @@ fn is_executable_regular_file(path: &Path) -> bool {
 fn validate_no_nul_or_parent(path: &Path, label: &str) -> DriverResult<()> {
     let raw = path.as_os_str().as_bytes();
     if raw.is_empty() || raw.contains(&0) || raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            format!("{label} contains empty or control characters"),
-        ));
+        return Err(Code::InvalidInput.err(format!("{label} contains empty or control characters")));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            format!("{label} must not contain parent '..' components"),
-        ));
+        return Err(Code::ContainerViolation
+            .err(format!("{label} must not contain parent '..' components")));
     }
     Ok(())
 }
@@ -3407,10 +3140,7 @@ fn validate_safe_arg(val: &str, label: &str) -> DriverResult<()> {
         || val.contains('\\')
         || val.chars().any(char::is_control)
     {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            format!("invalid {label}: '{val}'"),
-        ));
+        return Err(Code::InvalidInput.err(format!("invalid {label}: '{val}'")));
     }
     Ok(())
 }
@@ -3428,10 +3158,7 @@ fn validate_bundle_id(bundle_id: &str) -> DriverResult<()> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         });
     if !valid {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            format!("invalid bundle_id '{bundle_id}'"),
-        ));
+        return Err(Code::InvalidInput.err(format!("invalid bundle_id '{bundle_id}'")));
     }
     Ok(())
 }
@@ -3484,19 +3211,16 @@ fn canonicalize_or_lexical(path: &Path) -> DriverResult<PathBuf> {
 fn reject_symlink_component(devices_root: &Path, device_name: &str) -> DriverResult<()> {
     if let Ok(meta) = std::fs::symlink_metadata(devices_root) {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "x86sim devices root must be a real directory, not a symlink",
-            ));
+            return Err(Code::ContainerViolation
+                .err("x86sim devices root must be a real directory, not a symlink"));
         }
         let dev_path = devices_root.join(device_name);
         if let Ok(dev_meta) = std::fs::symlink_metadata(&dev_path)
             && (dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_dir())
         {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("x86sim device directory '{device_name}' is a symlink or non-directory"),
-            ));
+            return Err(Code::ContainerViolation.err(format!(
+                "x86sim device directory '{device_name}' is a symlink or non-directory"
+            )));
         }
     }
     Ok(())
@@ -3534,17 +3258,11 @@ fn require_childless(children: &BTreeMap<u32, Vec<BoundPid>>, pid: u32) -> Drive
 }
 
 fn no_verified_processes() -> DriverError {
-    DriverError::new(
-        DriverErrorCode::QuiescenceFailed,
-        "no verified bound simulator PIDs found for SIGSTOP quiescence",
-    )
+    Code::QuiescenceFailed.err("no verified bound simulator PIDs found for SIGSTOP quiescence")
 }
 
 fn changed_during_discovery() -> DriverError {
-    DriverError::new(
-        DriverErrorCode::QuiescenceFailed,
-        "simulator process changed during discovery",
-    )
+    Code::QuiescenceFailed.err("simulator process changed during discovery")
 }
 
 /// A `/proc` read, or `None` when the process has exited. A process that exits
@@ -3701,33 +3419,18 @@ fn parse_proc_stat(text: &str) -> Option<ProcStat> {
 }
 
 fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
-    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "failed to parse x86sim check JSON",
-        )
-    })?;
-    let obj = doc.as_object().ok_or_else(|| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "x86sim check JSON root must be an object",
-        )
-    })?;
+    let doc: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim check JSON"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON root must be an object"))?;
     if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "unsupported x86sim check JSON schema",
-        ));
+        return Err(Code::CommandFailed.err("unsupported x86sim check JSON schema"));
     }
     let ready = obj
         .get("ready")
         .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim check JSON missing boolean 'ready'",
-            )
-        })?;
+        .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON missing boolean 'ready'"))?;
     let version = obj
         .get("version")
         .and_then(serde_json::Value::as_str)
@@ -3736,12 +3439,7 @@ fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
     let checks = obj
         .get("checks")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim check JSON missing 'checks' array",
-            )
-        })?;
+        .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON missing 'checks' array"))?;
 
     let mut missing_assets = Vec::new();
     let mut rootless_darling = false;
@@ -3810,32 +3508,19 @@ fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
 }
 
 fn parse_runtimes_json(raw: &str) -> DriverResult<(Vec<String>, BTreeSet<String>)> {
-    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "failed to parse x86sim runtime list JSON",
-        )
-    })?;
+    let doc: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim runtime list JSON"))?;
     let obj = doc.as_object().ok_or_else(|| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "x86sim runtime list JSON root must be an object",
-        )
+        Code::CommandFailed.err("x86sim runtime list JSON root must be an object")
     })?;
     if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "unsupported x86sim runtime list JSON schema",
-        ));
+        return Err(Code::CommandFailed.err("unsupported x86sim runtime list JSON schema"));
     }
     let rows = obj
         .get("runtimes")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim runtime list JSON missing 'runtimes' array",
-            )
+            Code::CommandFailed.err("x86sim runtime list JSON missing 'runtimes' array")
         })?;
 
     let mut runtimes = Vec::new();
@@ -3911,33 +3596,18 @@ fn parse_runtimes_json(raw: &str) -> DriverResult<(Vec<String>, BTreeSet<String>
 }
 
 fn parse_gpu_json(raw: &str) -> DriverResult<GpuProbe> {
-    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "failed to parse x86sim gpu JSON",
-        )
-    })?;
-    let obj = doc.as_object().ok_or_else(|| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "x86sim gpu JSON root must be an object",
-        )
-    })?;
+    let doc: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim gpu JSON"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| Code::CommandFailed.err("x86sim gpu JSON root must be an object"))?;
     if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "unsupported x86sim gpu JSON schema",
-        ));
+        return Err(Code::CommandFailed.err("unsupported x86sim gpu JSON schema"));
     }
     let gpus = obj
         .get("gpus")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "x86sim gpu JSON missing 'gpus' array",
-            )
-        })?;
+        .ok_or_else(|| Code::CommandFailed.err("x86sim gpu JSON missing 'gpus' array"))?;
 
     let mut hw_name: Option<String> = None;
     let mut sw_name: Option<String> = None;
@@ -4056,34 +3726,25 @@ fn write_cgroup_freeze(cg_dir: &File, freeze: bool) -> DriverResult<()> {
         OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
     )
-    .map_err(|e| DriverError {
-        source: Some(Box::new(io::Error::from(e))),
-        ..DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            "failed to open cgroup.freeze",
-        )
+    .map_err(|e| {
+        Code::QuiescenceFailed
+            .err("failed to open cgroup.freeze")
+            .caused_by(io::Error::from(e))
     })?
     .into();
-    let meta = rfs::fstat(&file).map_err(|e| DriverError {
-        source: Some(Box::new(io::Error::from(e))),
-        ..DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            "failed to stat cgroup.freeze",
-        )
+    let meta = rfs::fstat(&file).map_err(|e| {
+        Code::QuiescenceFailed
+            .err("failed to stat cgroup.freeze")
+            .caused_by(io::Error::from(e))
     })?;
     if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
-        return Err(DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            "cgroup.freeze is not a regular file",
-        ));
+        return Err(Code::QuiescenceFailed.err("cgroup.freeze is not a regular file"));
     }
     let payload: &[u8] = if freeze { b"1\n" } else { b"0\n" };
-    file.write_all(payload).map_err(|e| DriverError {
-        source: Some(Box::new(e)),
-        ..DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            "failed to write cgroup.freeze",
-        )
+    file.write_all(payload).map_err(|e| {
+        Code::QuiescenceFailed
+            .err("failed to write cgroup.freeze")
+            .caused_by(e)
     })?;
     Ok(())
 }
@@ -4099,24 +3760,19 @@ fn refuse_frozen_group(cg_dir: &File) -> DriverResult<()> {
     if wanted.trim_ascii() == b"0" && read_cgroup_frozen(cg_dir)? == Some(false) {
         return Ok(());
     }
-    Err(DriverError::new(
-        DriverErrorCode::QuiescenceFailed,
-        "this phone's cgroup is already frozen, but Simbox did not freeze it. Unfreeze it where it was frozen",
-    ))
+    Err(Code::QuiescenceFailed
+        .err("this phone's cgroup is already frozen, but Simbox did not freeze it. Unfreeze it where it was frozen"))
 }
 
 fn read_cgroup_frozen(cg_dir: &File) -> DriverResult<Option<bool>> {
     let bytes = read_anchored_file(cg_dir, OsStr::new("cgroup.events"), MAX_PROC_FILE_BYTES)
-        .map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::QuiescenceFailed,
-                "failed to read cgroup.events",
-            )
+        .map_err(|e| {
+            Code::QuiescenceFailed
+                .err("failed to read cgroup.events")
+                .caused_by(e)
         })?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| {
-        DriverError::new(DriverErrorCode::QuiescenceFailed, "non-UTF-8 cgroup.events")
-    })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Code::QuiescenceFailed.err("non-UTF-8 cgroup.events"))?;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed == "frozen 1" {
@@ -4150,10 +3806,7 @@ impl FreezeDirLock {
         .into();
         let meta = rfs::fstat(&lock_file).map_err(io::Error::from)?;
         if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "freeze lock path is not a regular file",
-            ));
+            return Err(Code::ContainerViolation.err("freeze lock path is not a regular file"));
         }
         loop {
             let remaining = X86SimDriver::remaining(deadline)?;
@@ -4315,17 +3968,10 @@ fn write_journal_record(
 }
 
 fn journal_bytes(record: &impl Serialize) -> DriverResult<Vec<u8>> {
-    let bytes = serde_json::to_vec(record).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::IoError,
-            "failed to serialize x86sim journal record",
-        )
-    })?;
+    let bytes = serde_json::to_vec(record)
+        .map_err(|_| Code::IoError.err("failed to serialize x86sim journal record"))?;
     if bytes.len() as u64 > MAX_FREEZE_RECORD_BYTES {
-        return Err(DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            "x86sim record exceeds the journal read limit",
-        ));
+        return Err(Code::QuiescenceFailed.err("x86sim record exceeds the journal read limit"));
     }
     Ok(bytes)
 }
@@ -4407,48 +4053,37 @@ fn validate_app_bundle_tree(app_dir: &File, expected_bundle_id: Option<&str>) ->
         let dir = if rel.as_os_str().is_empty() {
             app_dir.try_clone()?
         } else {
-            cow::descend(app_dir, &rel).map_err(|e| DriverError {
-                code: DriverErrorCode::InvalidArtifact,
-                message: "unsafe directory inside .app bundle".into(),
-                hint: None,
-                ownership_unconfirmed: false,
-                source: Some(Box::new(e)),
+            cow::descend(app_dir, &rel).map_err(|e| {
+                Code::InvalidArtifact
+                    .err("unsafe directory inside .app bundle")
+                    .caused_by(e)
             })?
         };
         for entry in cow::names(&dir)? {
             budget = budget.checked_sub(1).ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    ".app bundle exceeds maximum entry count",
-                )
+                Code::InvalidArtifact.err(".app bundle exceeds maximum entry count")
             })?;
-            let kind = cow::kind(&dir, &entry).map_err(|e| DriverError {
-                code: DriverErrorCode::InvalidArtifact,
-                message: "unreadable entry inside .app bundle".into(),
-                hint: None,
-                ownership_unconfirmed: false,
-                source: Some(Box::new(e)),
+            let kind = cow::kind(&dir, &entry).map_err(|e| {
+                Code::InvalidArtifact
+                    .err("unreadable entry inside .app bundle")
+                    .caused_by(e)
             })?;
             match kind {
                 FileType::Directory => pending.push(rel.join(&entry)),
                 FileType::RegularFile => {
                     if rel.as_os_str().is_empty() && entry == OsStr::new("Info.plist") {
                         let bytes = read_anchored_file(&dir, &entry, MAX_SIMSTATE_JSON_BYTES)
-                            .map_err(|e| DriverError {
-                                code: DriverErrorCode::InvalidArtifact,
-                                message: "failed to read Info.plist in .app bundle".into(),
-                                hint: None,
-                                ownership_unconfirmed: false,
-                                source: Some(Box::new(e)),
+                            .map_err(|e| {
+                                Code::InvalidArtifact
+                                    .err("failed to read Info.plist in .app bundle")
+                                    .caused_by(e)
                             })?;
                         info_plist_bytes = Some(bytes);
                     }
                 }
                 _ => {
-                    return Err(DriverError::new(
-                        DriverErrorCode::InvalidArtifact,
-                        "refusing symlink or special file inside .app bundle",
-                    ));
+                    return Err(Code::InvalidArtifact
+                        .err("refusing symlink or special file inside .app bundle"));
                 }
             }
         }
@@ -4456,48 +4091,26 @@ fn validate_app_bundle_tree(app_dir: &File, expected_bundle_id: Option<&str>) ->
 
     if let Some(expected_bid) = expected_bundle_id {
         let bytes = info_plist_bytes.ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "expected_bundle_id requires a readable Info.plist",
-            )
+            Code::InvalidArtifact.err("expected_bundle_id requires a readable Info.plist")
         })?;
         if bytes.starts_with(b"bplist") {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "cannot verify expected_bundle_id in a binary Info.plist",
-            ));
+            return Err(Code::InvalidArtifact
+                .err("cannot verify expected_bundle_id in a binary Info.plist"));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "Info.plist is not valid UTF-8 XML",
-            )
-        })?;
-        let (map, _) = parse_xml_plist(text).map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "malformed XML Info.plist in .app bundle",
-            )
-        })?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Code::InvalidArtifact.err("Info.plist is not valid UTF-8 XML"))?;
+        let (map, _) = parse_xml_plist(text)
+            .map_err(|_| Code::InvalidArtifact.err("malformed XML Info.plist in .app bundle"))?;
         let actual_bid = map
             .get("CFBundleIdentifier")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "Info.plist requires a string CFBundleIdentifier",
-                )
+                Code::InvalidArtifact.err("Info.plist requires a string CFBundleIdentifier")
             })?;
         if actual_bid != expected_bid {
-            return Err(DriverError {
-                code: DriverErrorCode::InvalidArtifact,
-                message: format!(
+            return Err(Code::InvalidArtifact.err(format!(
                     ".app Info.plist CFBundleIdentifier '{actual_bid}' does not match expected '{expected_bid}'"
-                ),
-                hint: Some("Build or pass the .app matching expected_bundle_id.".into()),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                )).hint("Build or pass the .app matching expected_bundle_id."));
         }
     }
     Ok(())
@@ -4647,10 +4260,9 @@ fn atomic_swap_container(
         }
         Ok(FileType::Directory) => {}
         Ok(_) => {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("live app container '{bundle_id}' is a symlink or non-directory"),
-            ));
+            return Err(Code::ContainerViolation.err(format!(
+                "live app container '{bundle_id}' is a symlink or non-directory"
+            )));
         }
         Err(e) => return Err(e.into()),
     }
@@ -4665,25 +4277,21 @@ fn atomic_swap_container(
         let install_io = io::Error::from(install_err);
         if let Err(rb_err) = rfs::renameat(app_state_fd, backup_name, app_state_fd, bundle_id) {
             let preserved = app_state_path.join(backup_name);
-            return Err(DriverError {
-                code: DriverErrorCode::IoError,
-                message: format!(
+            return Err(Code::IoError
+                .err(format!(
                     "container replace failed ({install_io}) and rollback failed ({}); original backup preserved at '{}'",
                     io::Error::from(rb_err),
                     preserved.display()
-                ),
-                hint: Some("Manually restore from the preserved backup directory.".into()),
-                ownership_unconfirmed: true,
-                source: Some(Box::new(install_io)),
-            });
+                ))
+                .hint("Manually restore from the preserved backup directory.")
+                .unconfirmed()
+                .caused_by(install_io));
         }
-        return Err(DriverError {
-            code: DriverErrorCode::IoError,
-            message: format!("container replace failed and rolled back cleanly: {install_io}"),
-            hint: None,
-            ownership_unconfirmed: false,
-            source: Some(Box::new(install_io)),
-        });
+        return Err(Code::IoError
+            .err(format!(
+                "container replace failed and rolled back cleanly: {install_io}"
+            ))
+            .caused_by(install_io));
     }
     Ok(Some(backup_name.to_owned()))
 }
@@ -4721,23 +4329,20 @@ fn read_preferences_defaults(
             let kind = cow::kind(&prefs_dir, &entry)
                 .map_err(|e| container_violation_with_source("unreadable preferences entry", e))?;
             if kind != FileType::RegularFile {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    format!("preferences entry '{name}' is a symlink or non-regular file"),
-                ));
+                return Err(Code::ContainerViolation.err(format!(
+                    "preferences entry '{name}' is a symlink or non-regular file"
+                )));
             }
             matches.push(entry);
         }
     }
 
     if matches.len() > 1 {
-        return Err(DriverError {
-            code: DriverErrorCode::ContainerViolation,
-            message: format!("case-colliding duplicate preferences plists found for '{bundle_id}'"),
-            hint: Some("Remove duplicate case-colliding .plist files before capture.".into()),
-            ownership_unconfirmed: false,
-            source: None,
-        });
+        return Err(Code::ContainerViolation
+            .err(format!(
+                "case-colliding duplicate preferences plists found for '{bundle_id}'"
+            ))
+            .hint("Remove duplicate case-colliding .plist files before capture."));
     }
     let Some(matched_name) = matches.pop() else {
         return Ok((None, Vec::new()));
@@ -4747,20 +4352,16 @@ fn read_preferences_defaults(
         .map_err(|e| container_violation_with_source("failed to open preferences plist", e))?;
     let meta = file.metadata()?;
     if meta.nlink() != 1 || meta.len() > MAX_SIMSTATE_JSON_BYTES {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "preferences plist is hard-linked or exceeds size cap",
-        ));
+        return Err(
+            Code::ContainerViolation.err("preferences plist is hard-linked or exceeds size cap")
+        );
     }
     let mut bytes = Vec::new();
     file.rewind()?;
     file.take(MAX_SIMSTATE_JSON_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SIMSTATE_JSON_BYTES {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "preferences plist exceeds size cap",
-        ));
+        return Err(Code::ContainerViolation.err("preferences plist exceeds size cap"));
     }
 
     if bytes.starts_with(b"bplist00") {
@@ -4775,12 +4376,8 @@ fn read_preferences_defaults(
         ));
     }
 
-    let text = std::str::from_utf8(&bytes).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "preferences plist is not valid UTF-8 XML",
-        )
-    })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Code::ContainerViolation.err("preferences plist is not valid UTF-8 XML"))?;
     match parse_xml_plist(text)? {
         (map, false) => Ok((Some(map), Vec::new())),
         (_, true) => Ok((
@@ -4840,10 +4437,7 @@ fn write_xml_dict(
     depth: usize,
 ) -> DriverResult<()> {
     if depth > MAX_PLIST_DEPTH {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "plist nesting exceeds maximum depth",
-        ));
+        return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
     if map.is_empty() {
         out.push_str("<dict/>\n");
@@ -4862,10 +4456,7 @@ fn write_xml_dict(
 
 fn write_xml_value(out: &mut String, val: &serde_json::Value, depth: usize) -> DriverResult<()> {
     if depth > MAX_PLIST_DEPTH {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "plist nesting exceeds maximum depth",
-        ));
+        return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
     match val {
         serde_json::Value::Bool(true) => out.push_str("<true/>\n"),
@@ -4884,10 +4475,9 @@ fn write_xml_value(out: &mut String, val: &serde_json::Value, depth: usize) -> D
                 out.push_str(&f.to_string());
                 out.push_str("</real>\n");
             } else {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "non-finite numeric value in plist defaults",
-                ));
+                return Err(
+                    Code::ContainerViolation.err("non-finite numeric value in plist defaults")
+                );
             }
         }
         serde_json::Value::String(s) => {
@@ -4961,31 +4551,23 @@ impl<'a> XmlCursor<'a> {
             }
             if self.rest().starts_with("<!--") {
                 let end = self.rest().find("-->").ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "unterminated XML comment in plist",
-                    )
+                    Code::ContainerViolation.err("unterminated XML comment in plist")
                 })?;
                 self.pos += end + 3;
                 continue;
             }
             if self.rest().starts_with("<?") {
                 let end = self.rest().find("?>").ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "unterminated XML processing instruction in plist",
-                    )
+                    Code::ContainerViolation.err("unterminated XML processing instruction in plist")
                 })?;
                 self.pos += end + 2;
                 continue;
             }
             if self.rest().starts_with("<!DOCTYPE") {
-                let end = self.rest().find('>').ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "unterminated DOCTYPE in plist",
-                    )
-                })?;
+                let end = self
+                    .rest()
+                    .find('>')
+                    .ok_or_else(|| Code::ContainerViolation.err("unterminated DOCTYPE in plist"))?;
                 self.pos += end + 1;
                 continue;
             }
@@ -4997,17 +4579,12 @@ impl<'a> XmlCursor<'a> {
     fn read_tag(&mut self) -> DriverResult<(&'a str, bool, bool)> {
         self.skip_ws_and_prolog()?;
         if !self.rest().starts_with('<') {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "expected XML tag in plist",
-            ));
+            return Err(Code::ContainerViolation.err("expected XML tag in plist"));
         }
-        let close = self.rest().find('>').ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "unterminated XML tag in plist",
-            )
-        })?;
+        let close = self
+            .rest()
+            .find('>')
+            .ok_or_else(|| Code::ContainerViolation.err("unterminated XML tag in plist"))?;
         let inner = &self.rest()[1..close];
         self.pos += close + 1;
         let trimmed = inner.trim();
@@ -5016,29 +4593,22 @@ impl<'a> XmlCursor<'a> {
         let core = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
         let name = core.split_ascii_whitespace().next().unwrap_or_default();
         if name.is_empty() {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "empty XML tag name in plist",
-            ));
+            return Err(Code::ContainerViolation.err("empty XML tag name in plist"));
         }
         Ok((name, is_closing, is_self_closing))
     }
 
     fn read_text_until_close(&mut self, expected_tag: &str) -> DriverResult<String> {
         let lt = self.rest().find('<').ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("missing closing tag </{expected_tag}> in plist"),
-            )
+            Code::ContainerViolation.err(format!("missing closing tag </{expected_tag}> in plist"))
         })?;
         let raw_text = &self.rest()[..lt];
         self.pos += lt;
         let (tag, is_closing, _) = self.read_tag()?;
         if !is_closing || tag != expected_tag {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("mismatched closing tag </{tag}>, expected </{expected_tag}>"),
-            ));
+            return Err(Code::ContainerViolation.err(format!(
+                "mismatched closing tag </{tag}>, expected </{expected_tag}>"
+            )));
         }
         xml_unescape(raw_text)
     }
@@ -5046,10 +4616,9 @@ impl<'a> XmlCursor<'a> {
     fn parse_value(&mut self, depth: usize) -> DriverResult<serde_json::Value> {
         let (tag, is_closing, is_self_closing) = self.read_tag()?;
         if is_closing {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("unexpected closing tag </{tag}> in plist"),
-            ));
+            return Err(
+                Code::ContainerViolation.err(format!("unexpected closing tag </{tag}> in plist"))
+            );
         }
         self.parse_value_after_open(tag, is_self_closing, depth)
     }
@@ -5061,10 +4630,7 @@ impl<'a> XmlCursor<'a> {
         depth: usize,
     ) -> DriverResult<serde_json::Value> {
         if depth > MAX_PLIST_DEPTH {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "XML plist nesting exceeds maximum depth",
-            ));
+            return Err(Code::ContainerViolation.err("XML plist nesting exceeds maximum depth"));
         }
         match tag {
             "true" => {
@@ -5097,10 +4663,7 @@ impl<'a> XmlCursor<'a> {
             }
             "integer" => {
                 if is_self_closing {
-                    return Err(DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "empty <integer/> in plist",
-                    ));
+                    return Err(Code::ContainerViolation.err("empty <integer/> in plist"));
                 }
                 let text = self.read_text_until_close("integer")?;
                 let trimmed = text.trim();
@@ -5109,31 +4672,20 @@ impl<'a> XmlCursor<'a> {
                 } else if let Ok(u) = trimmed.parse::<u64>() {
                     Ok(serde_json::Value::Number(u.into()))
                 } else {
-                    Err(DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid <integer> value in plist",
-                    ))
+                    Err(Code::ContainerViolation.err("invalid <integer> value in plist"))
                 }
             }
             "real" => {
                 if is_self_closing {
-                    return Err(DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "empty <real/> in plist",
-                    ));
+                    return Err(Code::ContainerViolation.err("empty <real/> in plist"));
                 }
                 let text = self.read_text_until_close("real")?;
-                let f: f64 = text.trim().parse().map_err(|_| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid <real> value in plist",
-                    )
-                })?;
+                let f: f64 = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| Code::ContainerViolation.err("invalid <real> value in plist"))?;
                 let num = serde_json::Number::from_f64(f).ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "non-finite <real> value in plist",
-                    )
+                    Code::ContainerViolation.err("non-finite <real> value in plist")
                 })?;
                 Ok(serde_json::Value::Number(num))
             }
@@ -5148,10 +4700,9 @@ impl<'a> XmlCursor<'a> {
                         if next_tag == "array" {
                             return Ok(serde_json::Value::Array(items));
                         }
-                        return Err(DriverError::new(
-                            DriverErrorCode::ContainerViolation,
-                            "mismatched closing tag inside <array>",
-                        ));
+                        return Err(
+                            Code::ContainerViolation.err("mismatched closing tag inside <array>")
+                        );
                     }
                     items.push(self.parse_value_after_open(next_tag, next_self, depth + 1)?);
                 }
@@ -5164,10 +4715,10 @@ impl<'a> XmlCursor<'a> {
                 }
                 Ok(serde_json::Value::Object(obj))
             }
-            other => Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("unsupported XML plist element <{other}>"),
-            )),
+            other => {
+                Err(Code::ContainerViolation
+                    .err(format!("unsupported XML plist element <{other}>")))
+            }
         }
     }
 
@@ -5177,10 +4728,7 @@ impl<'a> XmlCursor<'a> {
         depth: usize,
     ) -> DriverResult<BTreeMap<String, serde_json::Value>> {
         if depth > MAX_PLIST_DEPTH {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "XML plist nesting exceeds maximum depth",
-            ));
+            return Err(Code::ContainerViolation.err("XML plist nesting exceeds maximum depth"));
         }
         let mut map = BTreeMap::new();
         if is_self_closing {
@@ -5192,16 +4740,12 @@ impl<'a> XmlCursor<'a> {
                 if tag == "dict" {
                     return Ok(map);
                 }
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    format!("unexpected closing tag </{tag}> inside <dict>"),
-                ));
+                return Err(Code::ContainerViolation
+                    .err(format!("unexpected closing tag </{tag}> inside <dict>")));
             }
             if tag != "key" {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    format!("expected <key> inside <dict>, got <{tag}>"),
-                ));
+                return Err(Code::ContainerViolation
+                    .err(format!("expected <key> inside <dict>, got <{tag}>")));
             }
             let key = if is_self {
                 String::new()
@@ -5210,10 +4754,7 @@ impl<'a> XmlCursor<'a> {
             };
             let value = self.parse_value(depth + 1)?;
             if map.insert(key, value).is_some() {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "duplicate dictionary key in XML plist",
-                ));
+                return Err(Code::ContainerViolation.err("duplicate dictionary key in XML plist"));
             }
         }
     }
@@ -5225,12 +4766,9 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let semi = after.find(';').ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "unterminated XML entity in plist",
-            )
-        })?;
+        let semi = after
+            .find(';')
+            .ok_or_else(|| Code::ContainerViolation.err("unterminated XML entity in plist"))?;
         let entity = &after[..semi];
         match entity {
             "amp" => out.push('&'),
@@ -5239,40 +4777,25 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with("#x") || num.starts_with("#X") => {
-                let code = u32::from_str_radix(&num[2..], 16).map_err(|_| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid hex XML entity in plist",
-                    )
-                })?;
+                let code = u32::from_str_radix(&num[2..], 16)
+                    .map_err(|_| Code::ContainerViolation.err("invalid hex XML entity in plist"))?;
                 let ch = char::from_u32(code).ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid Unicode code point in XML entity",
-                    )
+                    Code::ContainerViolation.err("invalid Unicode code point in XML entity")
                 })?;
                 out.push(ch);
             }
             num if num.starts_with('#') => {
                 let code: u32 = num[1..].parse().map_err(|_| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid decimal XML entity in plist",
-                    )
+                    Code::ContainerViolation.err("invalid decimal XML entity in plist")
                 })?;
                 let ch = char::from_u32(code).ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "invalid Unicode code point in XML entity",
-                    )
+                    Code::ContainerViolation.err("invalid Unicode code point in XML entity")
                 })?;
                 out.push(ch);
             }
             _ => {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    format!("unknown XML entity '&{entity};' in plist"),
-                ));
+                return Err(Code::ContainerViolation
+                    .err(format!("unknown XML entity '&{entity};' in plist")));
             }
         }
         rest = &after[semi + 1..];
@@ -5285,32 +4808,20 @@ fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
     let mut cursor = XmlCursor::new(raw);
     let (root_tag, is_closing, is_self) = cursor.read_tag()?;
     if root_tag != "plist" || is_closing || is_self {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "XML plist missing opening <plist> root element",
-        ));
+        return Err(Code::ContainerViolation.err("XML plist missing opening <plist> root element"));
     }
     let (dict_tag, dict_closing, dict_self) = cursor.read_tag()?;
     if dict_tag != "dict" || dict_closing {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "XML plist root payload must be a <dict>",
-        ));
+        return Err(Code::ContainerViolation.err("XML plist root payload must be a <dict>"));
     }
     let map = cursor.parse_dict_body(dict_self, 0)?;
     let (end_tag, end_closing, _) = cursor.read_tag()?;
     if end_tag != "plist" || !end_closing {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "XML plist missing closing </plist> tag",
-        ));
+        return Err(Code::ContainerViolation.err("XML plist missing closing </plist> tag"));
     }
     cursor.skip_ws_and_prolog()?;
     if !cursor.rest().is_empty() {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "unexpected trailing content after </plist>",
-        ));
+        return Err(Code::ContainerViolation.err("unexpected trailing content after </plist>"));
     }
     Ok((map, cursor.requires_raw))
 }

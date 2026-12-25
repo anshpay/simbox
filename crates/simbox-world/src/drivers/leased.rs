@@ -51,10 +51,7 @@ impl LeaseCoordinator<FileJournal> {
         device: &DeviceIdentity,
     ) -> DriverResult<Self> {
         if !device.valid_for(driver.backend()) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "invalid device identity",
-            ));
+            return Err(Code::IdentityMismatch.err("invalid device identity"));
         }
         if matches!(
             device,
@@ -63,10 +60,7 @@ impl LeaseCoordinator<FileJournal> {
                 ..
             }
         ) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "Android requires a transport_id",
-            ));
+            return Err(Code::IdentityMismatch.err("Android requires a transport_id"));
         }
         let (namespace, stable_id) = device.lease_identity();
         let key = |bytes: &[u8]| Sha256Digest::of(bytes).to_string();
@@ -78,21 +72,13 @@ impl LeaseCoordinator<FileJournal> {
         };
         // Replay follows the same stable identifier as the locked file. The
         // full live binding above is still checked on every dispatch.
-        let bytes =
-            serde_json::to_vec(&(&binding.node_id, binding.backend, stable_id)).map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "cannot encode device identity",
-                )
-            })?;
+        let bytes = serde_json::to_vec(&(&binding.node_id, binding.backend, stable_id))
+            .map_err(|_| Code::InvalidInput.err("cannot encode device identity"))?;
         let slot =
             SafeSegment::new(key(&bytes)).map_err(|_| map_lease_err(&LeaseError::InvalidLog))?;
         let dir = cow::directory(root, true)?;
         if dir.metadata()?.mode() & 0o077 != 0 {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "lease directory must be private",
-            ));
+            return Err(Code::LeaseFenced.err("lease directory must be private"));
         }
         let file: File = openat(
             &dir,
@@ -104,10 +90,7 @@ impl LeaseCoordinator<FileJournal> {
         .into();
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "unsafe device journal",
-            ));
+            return Err(Code::LeaseFenced.err("unsafe device journal"));
         }
         dir.sync_all()?;
         // FileJournal maps both lock failure and uncertain journal I/O to
@@ -117,13 +100,9 @@ impl LeaseCoordinator<FileJournal> {
             match file.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(DriverError {
-                        hint: Some("Retry when the current operation finishes.".into()),
-                        ..DriverError::new(
-                            DriverErrorCode::LeaseBusy,
-                            "Android device lease is busy",
-                        )
-                    });
+                    return Err(Code::LeaseBusy
+                        .err("Android device lease is busy")
+                        .hint("Retry when the current operation finishes."));
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
@@ -175,10 +154,8 @@ impl<J: Journal> LeaseCoordinator<J> {
                     SlotState::Idle | SlotState::Released(_)
                 )
             {
-                return Err(DriverError::new(
-                    DriverErrorCode::QuiescenceFailed,
-                    "restore needs a stopped x86sim device, and real x86Sim phones do not support it yet",
-                ));
+                return Err(Code::QuiescenceFailed
+                    .err("restore needs a stopped x86sim device, and real x86Sim phones do not support it yet"));
             }
             self.lock_table()?
                 .acquire_stopped_restore(owner, &evidence)
@@ -195,13 +172,9 @@ impl<J: Journal> LeaseCoordinator<J> {
 
     fn confirm_outcome(&self, identity: &DeviceIdentity) -> DriverResult<()> {
         if identity != &self.binding.device {
-            return Err(DriverError {
-                ownership_unconfirmed: true,
-                ..DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    "driver returned an identity outside the lease",
-                )
-            });
+            return Err(Code::IdentityMismatch
+                .err("driver returned an identity outside the lease")
+                .unconfirmed());
         }
         Ok(())
     }

@@ -212,35 +212,11 @@ fn is_supported_host(host_os: &str, host_arch: &str) -> bool {
     matches!(host_os, "linux" | "darwin") && matches!(host_arch, "x86_64" | "aarch64" | "arm64")
 }
 
-fn err(code: DriverErrorCode, message: impl Into<String>, hint: Option<&str>) -> DriverError {
-    DriverError {
-        code,
-        message: message.into(),
-        hint: hint.map(str::to_owned),
-        ownership_unconfirmed: false,
-        source: None,
-    }
-}
-
-fn unconfirmed_err(
-    code: DriverErrorCode,
-    message: impl Into<String>,
-    hint: Option<&str>,
-) -> DriverError {
-    DriverError {
-        code,
-        message: message.into(),
-        hint: hint.map(str::to_owned),
-        ownership_unconfirmed: true,
-        source: None,
-    }
-}
-
 fn remaining_budget(deadline: Instant, cap: Duration) -> DriverResult<Duration> {
     let rem = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
-        .ok_or_else(|| err(DriverErrorCode::Timeout, "operation deadline expired", None))?;
+        .ok_or_else(|| Code::Timeout.err("operation deadline expired"))?;
     Ok(rem.min(cap))
 }
 
@@ -277,16 +253,14 @@ pub fn is_valid_android_package(pkg: &str) -> bool {
     })
 }
 
-fn validate_android_package(pkg: &str, code: DriverErrorCode) -> DriverResult<()> {
+fn validate_android_package(pkg: &str, code: Code) -> DriverResult<()> {
     if !is_valid_android_package(pkg) {
-        return Err(err(
-            code,
-            format!(
+        return Err(code
+            .err(format!(
                 "invalid Android package identifier '{}'",
                 sanitize_single_line(pkg, 64)
-            ),
-            Some("Provide a valid reverse-DNS Android package ID such as 'com.example.app'."),
-        ));
+            ))
+            .hint("Provide a valid reverse-DNS Android package ID such as 'com.example.app'."));
     }
     Ok(())
 }
@@ -295,14 +269,14 @@ fn validate_gpu_mode(mode: &str) -> DriverResult<()> {
     if ALLOWED_GPU_MODES.contains(&mode) {
         Ok(())
     } else {
-        Err(err(
-            DriverErrorCode::InvalidInput,
-            format!(
+        Err(Code::InvalidInput
+            .err(format!(
                 "unsupported Android emulator gpu_mode '{}'",
                 sanitize_single_line(mode, 64)
-            ),
-            Some("Use one of: auto, host, swiftshader_indirect, angle_indirect, guest, off, mesa."),
-        ))
+            ))
+            .hint(
+                "Use one of: auto, host, swiftshader_indirect, angle_indirect, guest, off, mesa.",
+            ))
     }
 }
 
@@ -371,36 +345,30 @@ fn validate_selector_identity(selector: &DeviceSelector) -> DriverResult<Option<
             transport_id,
         } => {
             if avd_name != &selector.name {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "selector name '{}' does not match expected Android AVD '{}'",
                         selector.name, avd_name
-                    ),
-                    Some("Match selector.name to expected_identity.avd_name."),
-                ));
+                    ))
+                    .hint("Match selector.name to expected_identity.avd_name."));
             }
             if parse_emulator_port(serial).is_none() {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "expected Android serial '{}' is not a valid emulator-<port> identity",
                         sanitize_single_line(serial, 64)
-                    ),
-                    Some("Provide a canonical emulator-<port> serial."),
-                ));
+                    ))
+                    .hint("Provide a canonical emulator-<port> serial."));
             }
             if let Some(tid) = transport_id
                 && !is_valid_transport_id(tid)
             {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "expected Android transport_id '{}' is invalid",
                         sanitize_single_line(tid, 32)
-                    ),
-                    Some("Provide a positive numeric ADB transport_id."),
-                ));
+                    ))
+                    .hint("Provide a positive numeric ADB transport_id."));
             }
             Ok(Some(ExpectedAndroid {
                 avd_name: avd_name.clone(),
@@ -408,11 +376,9 @@ fn validate_selector_identity(selector: &DeviceSelector) -> DriverResult<Option<
                 transport_id: transport_id.clone(),
             }))
         }
-        _ => Err(err(
-            DriverErrorCode::IdentityMismatch,
-            "selector expected_identity is not an Android DeviceIdentity",
-            Some("Provide a DeviceIdentity::Android for AndroidDriver operations."),
-        )),
+        _ => Err(Code::IdentityMismatch
+            .err("selector expected_identity is not an Android DeviceIdentity")
+            .hint("Provide a DeviceIdentity::Android for AndroidDriver operations.")),
     }
 }
 
@@ -479,11 +445,9 @@ impl AdbInventory {
                 && d.transport_id.is_none()
                 && expected.is_none_or(|id| id.serial == d.serial)
         }) {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                "cannot confirm emulator identity without an ADB transport_id",
-                Some("Check that adb devices -l reports a transport_id for the emulator."),
-            ));
+            return Err(Code::IdentityMismatch
+                .err("cannot confirm emulator identity without an ADB transport_id")
+                .hint("Check that adb devices -l reports a transport_id for the emulator."));
         }
         Ok(())
     }
@@ -513,21 +477,15 @@ fn parse_adb_devices_output(stdout: &str) -> DriverResult<Vec<RawAdbDevice>> {
             continue;
         }
         if !seen.insert(serial) {
-            return Err(err(
-                DriverErrorCode::IdentityAmbiguous,
-                "duplicate emulator serial in adb inventory",
-                None,
-            ));
+            return Err(Code::IdentityAmbiguous.err("duplicate emulator serial in adb inventory"));
         }
         let mut transport_id = None;
         for tok in parts {
             if let Some(val) = tok.strip_prefix("transport_id:") {
                 if transport_id.is_some() || !is_valid_transport_id(val) {
-                    return Err(err(
-                        DriverErrorCode::IdentityAmbiguous,
-                        "invalid or duplicate emulator transport ID",
-                        None,
-                    ));
+                    return Err(
+                        Code::IdentityAmbiguous.err("invalid or duplicate emulator transport ID")
+                    );
                 }
                 transport_id = Some(val.to_owned());
             }
@@ -555,15 +513,11 @@ impl DeviceRecord {
 }
 
 fn missing_console_token(serial: &str) -> DriverError {
-    err(
-        DriverErrorCode::MissingCapability,
-        format!(
+    Code::MissingCapability
+        .err(format!(
             "cannot authenticate emulator console for '{serial}': .emulator_console_auth_token is missing or unreadable"
-        ),
-        Some(
-            "Ensure the emulator and adb use the same home and a readable ~/.emulator_console_auth_token.",
-        ),
-    )
+        ))
+        .hint("Ensure the emulator and adb use the same home and a readable ~/.emulator_console_auth_token.")
 }
 
 fn parse_avd_name_output(stdout: &str) -> Option<SafeSegment> {
@@ -745,21 +699,15 @@ struct AvdImage {
 }
 
 fn unsupported_image() -> DriverError {
-    err(
-        DriverErrorCode::CapabilityUnsupported,
+    Code::CapabilityUnsupported.err(
         "AVD requires a compatible ABI and a complete local SDK kernel, ramdisk and system image",
-        None,
     )
 }
 
 fn unsupported_checkpoint() -> DriverError {
-    err(
-        DriverErrorCode::CapabilityUnsupported,
-        "Quick Boot requires verifiable SDK images, local RAM and pinned snapshot disks",
-        Some(
-            "Use raw tag-local disks or paired local QCOW2 overlays with a matching internal snapshot.",
-        ),
-    )
+    Code::CapabilityUnsupported
+        .err("Quick Boot requires verifiable SDK images, local RAM and pinned snapshot disks")
+        .hint("Use raw tag-local disks or paired local QCOW2 overlays with a matching internal snapshot.")
 }
 
 // Android external/qemu android/emu/protos/snapshot.proto. Read only the
@@ -1057,22 +1005,19 @@ impl AvdLockGuard {
             OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )
-        .map_err(|e| DriverError {
-            source: Some(Box::new(io::Error::from(e))),
-            ..err(
-                DriverErrorCode::IoError,
-                format!("failed to open AVD checkpoint lock for '{avd_name}'"),
-                None,
-            )
+        .map_err(|e| {
+            Code::IoError
+                .err(format!(
+                    "failed to open AVD checkpoint lock for '{avd_name}'"
+                ))
+                .caused_by(io::Error::from(e))
         })?
         .into();
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "AVD checkpoint lock path is not a regular file",
-                None,
-            ));
+            return Err(
+                Code::ContainerViolation.err("AVD checkpoint lock path is not a regular file")
+            );
         }
         loop {
             let pause = remaining_budget(deadline, Duration::from_millis(10))?;
@@ -1173,21 +1118,19 @@ impl AndroidDriver {
 
     fn require_adb(&self) -> DriverResult<PathBuf> {
         self.find_adb().ok_or_else(|| {
-            err(
-                DriverErrorCode::MissingTool,
-                "Android 'adb' binary was not found in ANDROID_HOME, ANDROID_SDK_ROOT, or PATH",
-                Some("Install Android platform-tools and set ANDROID_HOME or add adb to PATH."),
-            )
+            Code::MissingTool
+                .err(
+                    "Android 'adb' binary was not found in ANDROID_HOME, ANDROID_SDK_ROOT, or PATH",
+                )
+                .hint("Install Android platform-tools and set ANDROID_HOME or add adb to PATH.")
         })
     }
 
     fn require_emulator(&self) -> DriverResult<PathBuf> {
         self.find_emulator().ok_or_else(|| {
-            err(
-                DriverErrorCode::MissingTool,
-                "Android 'emulator' binary was not found in ANDROID_HOME, ANDROID_SDK_ROOT, or PATH",
-                Some("Install the Android Emulator SDK package and set ANDROID_HOME or add emulator to PATH."),
-            )
+            Code::MissingTool
+                .err("Android 'emulator' binary was not found in ANDROID_HOME, ANDROID_SDK_ROOT, or PATH")
+                .hint("Install the Android Emulator SDK package and set ANDROID_HOME or add emulator to PATH.")
         })
     }
 
@@ -1407,13 +1350,9 @@ impl AndroidDriver {
         if self.config.assume_remote_adb
             || !is_local_adb_server(&socket.to_string_lossy(), &address.to_string_lossy())
         {
-            return Err(err(
-                DriverErrorCode::CapabilityUnsupported,
-                "adb is set to use another computer, and Simbox can only use emulators on this one",
-                Some(
-                    "Unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS, or run Simbox on the computer that runs the emulator.",
-                ),
-            ));
+            return Err(Code::CapabilityUnsupported
+                .err("adb is set to use another computer, and Simbox can only use emulators on this one")
+                .hint("Unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS, or run Simbox on the computer that runs the emulator."));
         }
         Ok(())
     }
@@ -1430,14 +1369,12 @@ impl AndroidDriver {
             DEFAULT_STDIO_LIMIT,
         )?;
         if out.status_code != Some(0) || out.stdout_truncated {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
+            return Err(Code::CommandFailed
+                .err(format!(
                     "adb devices -l failed: {}",
                     sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ),
-                Some("Verify the adb server is healthy and reachable."),
-            ));
+                ))
+                .hint("Verify the adb server is healthy and reachable."));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         parse_adb_devices_output(&stdout)
@@ -1545,49 +1482,39 @@ impl AndroidDriver {
         if let Some(exp) = expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 if found.avd_name != exp.avd_name {
-                    return Err(err(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
+                    return Err(Code::IdentityMismatch
+                        .err(format!(
                             "serial '{}' is running AVD '{}', not expected '{}'",
                             found.serial, found.avd_name, exp.avd_name
-                        ),
-                        Some("Refresh device inventory before targeting this emulator."),
-                    ));
+                        ))
+                        .hint("Refresh device inventory before targeting this emulator."));
                 }
                 if let Some(exp_tid) = &exp.transport_id
                     && &found.transport_id != exp_tid
                 {
-                    return Err(err(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
+                    return Err(Code::IdentityMismatch
+                        .err(format!(
                             "serial '{}' transport_id {:?} does not match expected '{}'",
                             found.serial, found.transport_id, exp_tid
-                        ),
-                        Some(
-                            "The emulator port was reused by another instance; re-resolve identity.",
-                        ),
-                    ));
+                        ))
+                        .hint("The emulator port was reused by another instance; re-resolve identity."));
                 }
                 return Ok(found.clone());
             }
             if inv.resolved.iter().any(|d| d.avd_name == exp.avd_name) {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "AVD '{}' is running on a different serial than expected '{}'",
                         exp.avd_name, exp.serial
-                    ),
-                    Some("Update selector.expected_identity to match the active emulator."),
-                ));
+                    ))
+                    .hint("Update selector.expected_identity to match the active emulator."));
             }
-            return Err(err(
-                DriverErrorCode::DeviceNotFound,
-                format!(
+            return Err(Code::DeviceNotFound
+                .err(format!(
                     "expected Android emulator '{}' ({}) is not running",
                     exp.avd_name, exp.serial
-                ),
-                Some("Boot the target AVD before running this operation."),
-            ));
+                ))
+                .hint("Boot the target AVD before running this operation."));
         }
 
         let matches: Vec<&ResolvedEmulator> = inv
@@ -1596,15 +1523,15 @@ impl AndroidDriver {
             .filter(|d| d.avd_name == selector.name)
             .collect();
         match matches.as_slice() {
-            [] => Err(err(
-                DriverErrorCode::DeviceNotFound,
-                format!("Android AVD '{}' is not currently running", selector.name),
-                Some("Boot the AVD first or check `adb devices -l`."),
-            )),
+            [] => Err(Code::DeviceNotFound
+                .err(format!(
+                    "Android AVD '{}' is not currently running",
+                    selector.name
+                ))
+                .hint("Boot the AVD first or check `adb devices -l`.")),
             [single] => Ok((*single).clone()),
-            _ => Err(err(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
+            _ => Err(Code::IdentityAmbiguous
+                .err(format!(
                     "multiple running emulators match AVD '{}' ({})",
                     selector.name,
                     matches
@@ -1612,9 +1539,10 @@ impl AndroidDriver {
                         .map(|m| m.serial.as_str())
                         .collect::<Vec<_>>()
                         .join(", ")
-                ),
-                Some("Supply selector.expected_identity with an explicit serial and transport_id."),
-            )),
+                ))
+                .hint(
+                    "Supply selector.expected_identity with an explicit serial and transport_id.",
+                )),
         }
     }
 
@@ -1646,24 +1574,16 @@ impl AndroidDriver {
                 return Ok(());
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(err(
-                    DriverErrorCode::Timeout,
-                    format!(
-                        "timed out waiting for '{}' sys.boot_completed == 1",
-                        target.serial
-                    ),
-                    None,
-                ));
+                return Err(Code::Timeout.err(format!(
+                    "timed out waiting for '{}' sys.boot_completed == 1",
+                    target.serial
+                )));
             };
             if rem.is_zero() {
-                return Err(err(
-                    DriverErrorCode::Timeout,
-                    format!(
-                        "timed out waiting for '{}' sys.boot_completed == 1",
-                        target.serial
-                    ),
-                    None,
-                ));
+                return Err(Code::Timeout.err(format!(
+                    "timed out waiting for '{}' sys.boot_completed == 1",
+                    target.serial
+                )));
             }
             thread::sleep(self.config.poll_interval.min(rem));
         }
@@ -1686,16 +1606,14 @@ impl AndroidDriver {
         ]);
         let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
         if out.status_code != Some(0) {
-            return Err(err(
-                DriverErrorCode::QuiescenceFailed,
-                format!(
+            return Err(Code::QuiescenceFailed
+                .err(format!(
                     "failed to force-stop '{}' on '{}': {}",
                     pkg,
                     target.serial,
                     sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ),
-                Some("Ensure the device is online and the package is installed."),
-            ));
+                ))
+                .hint("Ensure the device is online and the package is installed."));
         }
         Ok(())
     }
@@ -1727,9 +1645,8 @@ impl AndroidDriver {
                 },
                 256,
             );
-            return Err(err(
-                DriverErrorCode::CapabilityUnsupported,
-                format!(
+            return Err(Code::CapabilityUnsupported
+                .err(format!(
                     "run-as refused for package '{}' on '{}': {}",
                     pkg,
                     target.serial,
@@ -1738,9 +1655,8 @@ impl AndroidDriver {
                     } else {
                         &detail
                     }
-                ),
-                Some(DEBUGGABLE_HINT),
-            ));
+                ))
+                .hint(DEBUGGABLE_HINT));
         }
         Ok(())
     }
@@ -1777,16 +1693,12 @@ impl AndroidDriver {
         match out.status_code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            other => Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "run-as test -e '{}' returned unexpected status {:?}: {}",
-                    path,
-                    other,
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ),
-                None,
-            )),
+            other => Err(Code::CommandFailed.err(format!(
+                "run-as test -e '{}' returned unexpected status {:?}: {}",
+                path,
+                other,
+                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+            ))),
         }
     }
 
@@ -1800,15 +1712,11 @@ impl AndroidDriver {
     ) -> DriverResult<()> {
         let out = self.run_as_cmd(adb, target, pkg, &["rm", "-rf", path], deadline)?;
         if out.status_code != Some(0) {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "run-as rm -rf '{}' failed: {}",
-                    path,
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "run-as rm -rf '{}' failed: {}",
+                path,
+                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+            )));
         }
         Ok(())
     }
@@ -1824,16 +1732,12 @@ impl AndroidDriver {
     ) -> DriverResult<()> {
         let out = self.run_as_cmd(adb, target, pkg, &["mv", src, dst], deadline)?;
         if out.status_code != Some(0) {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "run-as mv '{}' '{}' failed: {}",
-                    src,
-                    dst,
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "run-as mv '{}' '{}' failed: {}",
+                src,
+                dst,
+                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+            )));
         }
         Ok(())
     }
@@ -1877,13 +1781,10 @@ impl AndroidDriver {
             OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
         )
-        .map_err(|e| DriverError {
-            source: Some(Box::new(io::Error::from(e))),
-            ..err(
-                DriverErrorCode::IoError,
-                format!("failed to open private emulator log for '{avd}'"),
-                None,
-            )
+        .map_err(|e| {
+            Code::IoError
+                .err(format!("failed to open private emulator log for '{avd}'"))
+                .caused_by(io::Error::from(e))
         })?
         .into();
         let stderr_file = log_file.try_clone()?;
@@ -1895,16 +1796,15 @@ impl AndroidDriver {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file))
             .spawn()
-            .map_err(|e| DriverError {
-                code: if e.kind() == io::ErrorKind::NotFound {
-                    DriverErrorCode::MissingTool
+            .map_err(|e| {
+                (if e.kind() == io::ErrorKind::NotFound {
+                    Code::MissingTool
                 } else {
-                    DriverErrorCode::CommandFailed
-                },
-                message: format!("failed to spawn Android emulator for '{avd}': {e}"),
-                hint: Some("Verify the Android emulator binary and AVD configuration.".to_owned()),
-                ownership_unconfirmed: false,
-                source: Some(Box::new(e)),
+                    Code::CommandFailed
+                })
+                .err(format!("failed to spawn Android emulator for '{avd}': {e}"))
+                .hint("Verify the Android emulator binary and AVD configuration.")
+                .caused_by(e)
             })
     }
 
@@ -1965,36 +1865,32 @@ impl AndroidDriver {
     ) -> DriverResult<BufReader<TcpStream>> {
         let serial = &target.serial;
         let Some(port) = parse_emulator_port(serial) else {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                format!("cannot bind emulator console for non-emulator serial '{serial}'"),
-                None,
-            ));
+            return Err(Code::IdentityMismatch.err(format!(
+                "cannot bind emulator console for non-emulator serial '{serial}'"
+            )));
         };
         let Ok(timeout) = remaining_budget(deadline, Duration::from_secs(10)) else {
-            return Err(unconfirmed_err(
-                DriverErrorCode::Timeout,
-                format!("timed out before connecting to emulator console for '{serial}'"),
-                None,
-            ));
+            return Err(Code::Timeout
+                .err(format!(
+                    "timed out before connecting to emulator console for '{serial}'"
+                ))
+                .unconfirmed());
         };
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
-            unconfirmed_err(
-                DriverErrorCode::UnconfirmedEffect,
-                format!("cannot bind emulator console for '{serial}': {e}"),
-                None,
-            )
+            Code::UnconfirmedEffect
+                .err(format!("cannot bind emulator console for '{serial}': {e}"))
+                .unconfirmed()
         })?;
         let _ = stream.set_nodelay(true);
         let mut reader = BufReader::new(stream);
         let (banner, status) = read_console_response(&mut reader, deadline);
         if status != ConsoleStatus::Ok {
-            return Err(unconfirmed_err(
-                DriverErrorCode::CommandFailed,
-                format!("emulator console handshake failed for '{serial}' ({status:?})"),
-                None,
-            ));
+            return Err(Code::CommandFailed
+                .err(format!(
+                    "emulator console handshake failed for '{serial}' ({status:?})"
+                ))
+                .unconfirmed());
         }
         if banner
             .iter()
@@ -2006,13 +1902,9 @@ impl AndroidDriver {
             send_console_line(reader.get_mut(), &format!("auth {token}"), deadline)?;
             let (_, auth_status) = read_console_response(&mut reader, deadline);
             if auth_status != ConsoleStatus::Ok {
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
-                        "emulator console authentication failed for '{serial}' ({auth_status:?})"
-                    ),
-                    None,
-                ));
+                return Err(Code::CommandFailed.err(format!(
+                    "emulator console authentication failed for '{serial}' ({auth_status:?})"
+                )));
             }
         }
         Self::verify_console_avd(&mut reader, target, deadline)?;
@@ -2038,11 +1930,10 @@ impl AndroidDriver {
             .iter()
             .find(|target| online.get(&target.serial) != Some(&target.transport_id))
         {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                format!("emulator transport changed for '{}'", target.serial),
-                None,
-            ));
+            return Err(Code::IdentityMismatch.err(format!(
+                "emulator transport changed for '{}'",
+                target.serial
+            )));
         }
         Ok(())
     }
@@ -2057,23 +1948,19 @@ impl AndroidDriver {
         send_console_line(reader.get_mut(), "avd name", deadline)?;
         let (mut name_lines, name_status) = read_console_response(reader, deadline);
         if name_status != ConsoleStatus::Ok {
-            return Err(unconfirmed_err(
-                DriverErrorCode::CommandFailed,
-                format!("bound console AVD identity query failed for '{serial}' ({name_status:?})"),
-                None,
-            ));
+            return Err(Code::CommandFailed
+                .err(format!(
+                    "bound console AVD identity query failed for '{serial}' ({name_status:?})"
+                ))
+                .unconfirmed());
         }
         name_lines.retain(|line| !line.starts_with("OK:"));
         let actual_avd = parse_avd_name_output(&name_lines.join("\n"));
         if actual_avd.as_ref() != Some(expected_avd) {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                format!(
+            return Err(Code::IdentityMismatch.err(format!(
                     "refusing command for '{serial}': bound console belongs to AVD {:?}, not '{expected_avd}'",
                     actual_avd.map(|s| s.to_string())
-                ),
-                Some("Re-resolve device inventory; another AVD rebound this console port."),
-            ));
+                )).hint("Re-resolve device inventory; another AVD rebound this console port."));
         }
         Ok(())
     }
@@ -2090,14 +1977,12 @@ impl AndroidDriver {
         let (kill_lines, kill_status) =
             read_console_reply(&mut reader, deadline, ConsoleReply::Kill);
         if !matches!(kill_status, ConsoleStatus::Ok | ConsoleStatus::Eof) {
-            return Err(unconfirmed_err(
-                DriverErrorCode::CommandFailed,
-                format!(
+            return Err(Code::CommandFailed
+                .err(format!(
                     "bound console kill failed for '{serial}' ({kill_status:?}): {}",
                     sanitize_single_line(&kill_lines.join(" "), 256)
-                ),
-                None,
-            ));
+                ))
+                .unconfirmed());
         }
         Ok(())
     }
@@ -2139,8 +2024,8 @@ impl AndroidDriver {
     // UnconfirmedEffect independently trigger lease recovery.
     fn before_effect(mut error: DriverError) -> DriverError {
         error.ownership_unconfirmed = false;
-        if error.code == DriverErrorCode::UnconfirmedEffect {
-            error.code = DriverErrorCode::IoError;
+        if error.code == Code::UnconfirmedEffect {
+            error.code = Code::IoError;
         }
         error
     }
@@ -2150,11 +2035,11 @@ impl AndroidDriver {
         dev: &ResolvedEmulator,
         line: &str,
         deadline: Instant,
-        refusal: DriverErrorCode,
+        refusal: Code,
     ) -> DriverResult<Vec<String>> {
         send_console_line(console.get_mut(), line, deadline).map_err(|mut error| {
             if error.ownership_unconfirmed {
-                error.code = DriverErrorCode::UnconfirmedEffect;
+                error.code = Code::UnconfirmedEffect;
             }
             error.message = format!("{line} failed for '{}': {}", dev.serial, error.message);
             error
@@ -2171,9 +2056,9 @@ impl AndroidDriver {
             message = format!("{message}: {}", sanitize_single_line(&lines.join(" "), 256));
         }
         Err(match status {
-            ConsoleStatus::Ko => err(refusal, message, None),
-            ConsoleStatus::Timeout => unconfirmed_err(DriverErrorCode::Timeout, message, None),
-            _ => unconfirmed_err(DriverErrorCode::UnconfirmedEffect, message, None),
+            ConsoleStatus::Ko => refusal.err(message),
+            ConsoleStatus::Timeout => Code::Timeout.err(message).unconfirmed(),
+            _ => Code::UnconfirmedEffect.err(message).unconfirmed(),
         })
     }
 
@@ -2186,13 +2071,7 @@ impl AndroidDriver {
         deadline: Instant,
         pin: impl FnOnce() -> DriverResult<QuickBootPin>,
     ) -> DriverResult<QuickBootPin> {
-        Self::console_command(
-            console,
-            dev,
-            "avd stop",
-            deadline,
-            DriverErrorCode::QuiescenceFailed,
-        )?;
+        Self::console_command(console, dev, "avd stop", deadline, Code::QuiescenceFailed)?;
 
         // Never propagate a pin error until we've attempted to resume. The
         // hash may have consumed the entire operation budget.
@@ -2203,7 +2082,7 @@ impl AndroidDriver {
             dev,
             "avd start",
             resume_deadline,
-            DriverErrorCode::UnconfirmedEffect,
+            Code::UnconfirmedEffect,
         ) {
             // Even a clean refusal leaves the emulator potentially paused.
             error.ownership_unconfirmed = true;
@@ -2343,14 +2222,12 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<Vec<u8>> {
         let root = cow::directory(snap_dir, false).map_err(|_| {
-            err(
-                DriverErrorCode::CapabilityUnsupported,
-                format!(
+            Code::CapabilityUnsupported
+                .err(format!(
                     "Quick Boot snapshot directory '{}' is inaccessible or contains symlinks",
                     snap_dir.display()
-                ),
-                Some("Ensure the AVD stores Quick Boot checkpoint files locally without symlinks."),
-            )
+                ))
+                .hint("Ensure the AVD stores Quick Boot checkpoint files locally without symlinks.")
         })?;
         let mut pending = vec![String::new()];
         let mut metadata = Vec::new();
@@ -2366,18 +2243,11 @@ impl AndroidDriver {
             for child in cow::names(&dir)? {
                 *count += 1;
                 if *count > MAX_SIMSTATE_FILES {
-                    return Err(err(
-                        DriverErrorCode::ContainerViolation,
-                        "Quick Boot snapshot directory exceeds file count limit",
-                        None,
-                    ));
+                    return Err(Code::ContainerViolation
+                        .err("Quick Boot snapshot directory exceeds file count limit"));
                 }
                 let leaf = child.to_str().ok_or_else(|| {
-                    err(
-                        DriverErrorCode::ContainerViolation,
-                        "non-UTF-8 entry in Quick Boot snapshot directory",
-                        None,
-                    )
+                    Code::ContainerViolation.err("non-UTF-8 entry in Quick Boot snapshot directory")
                 })?;
                 // Only the driver may introduce an ancestor's manifest
                 // prefix. A child file must never impersonate its parent.
@@ -2394,11 +2264,9 @@ impl AndroidDriver {
                     FileType::RegularFile => {
                         let file = cow::regular(&dir, &child)?;
                         if file.metadata()?.nlink() != 1 {
-                            return Err(err(
-                                DriverErrorCode::ContainerViolation,
-                                format!("hard link rejected in Quick Boot snapshot: '{next_rel}'"),
-                                None,
-                            ));
+                            return Err(Code::ContainerViolation.err(format!(
+                                "hard link rejected in Quick Boot snapshot: '{next_rel}'"
+                            )));
                         }
                         if leaf.ends_with(".qcow2") {
                             return Err(unsupported_checkpoint());
@@ -2420,13 +2288,9 @@ impl AndroidDriver {
                         insert_payload(payloads, format!("{prefix}{next_rel}"), digest)?;
                     }
                     _ => {
-                        return Err(err(
-                            DriverErrorCode::ContainerViolation,
-                            format!(
-                                "symlink or special file rejected in Quick Boot snapshot: '{next_rel}'"
-                            ),
-                            None,
-                        ));
+                        return Err(Code::ContainerViolation.err(format!(
+                            "symlink or special file rejected in Quick Boot snapshot: '{next_rel}'"
+                        )));
                     }
                 }
             }
@@ -2457,11 +2321,8 @@ impl AndroidDriver {
             }
         }
         if enrolled_dirs.is_empty() {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "Android app container has none of the enrolled data directories",
-                None,
-            ));
+            return Err(Code::ContainerViolation
+                .err("Android app container has none of the enrolled data directories"));
         }
         let mut args = dev.args();
         args.extend([
@@ -2476,35 +2337,27 @@ impl AndroidDriver {
         let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
         let out = self.run_cmd(adb, args, None, 0, timeout, TAR_STREAM_LIMIT)?;
         if out.stdout_truncated {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "Android app container tar stream exceeded the encoded archive limit",
-                Some("Reduce app data size or use Quick Boot checkpoints."),
-            ));
+            return Err(Code::ContainerViolation
+                .err("Android app container tar stream exceeded the encoded archive limit")
+                .hint("Reduce app data size or use Quick Boot checkpoints."));
         }
         if out.status_code != Some(0) {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
             if is_run_as_refusal(&stderr, &stdout) {
-                return Err(err(
-                    DriverErrorCode::CapabilityUnsupported,
-                    format!(
+                return Err(Code::CapabilityUnsupported
+                    .err(format!(
                         "run-as tar capture refused for '{}': {}",
                         req.bundle_id,
                         sanitize_single_line(&stderr, 256)
-                    ),
-                    Some(DEBUGGABLE_HINT),
-                ));
+                    ))
+                    .hint(DEBUGGABLE_HINT));
             }
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "adb exec-out run-as tar failed (status {:?}): {}",
-                    out.status_code,
-                    sanitize_single_line(&stderr, 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "adb exec-out run-as tar failed (status {:?}): {}",
+                out.status_code,
+                sanitize_single_line(&stderr, 256)
+            )));
         }
 
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-cap")?;
@@ -2528,11 +2381,7 @@ impl AndroidDriver {
         copy_stats.reflink_files += stage_stats.copy_stats.reflink_files;
         copy_stats.copy_files += stage_stats.copy_stats.copy_files;
         let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "WorldStore returned malformed snapshot digest",
-                None,
-            )
+            Code::InvalidArtifact.err("WorldStore returned malformed snapshot digest")
         })?;
         Ok(CaptureOutcome {
             snapshot_digest,
@@ -2561,35 +2410,25 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<CaptureOutcome> {
         let tag = SafeSegment::new(raw_tag).map_err(|_| {
-            err(
-                DriverErrorCode::InvalidInput,
-                format!(
+            Code::InvalidInput
+                .err(format!(
                     "invalid Quick Boot snapshot tag '{}'",
                     sanitize_single_line(raw_tag, 64)
-                ),
-                Some("Provide a SafeSegment tag (ASCII alphanumerics, '.', '_', '-')."),
-            )
+                ))
+                .hint("Provide a SafeSegment tag (ASCII alphanumerics, '.', '_', '-').")
         })?;
         // QEMU resolves IDs before names when replacing a snapshot. The
         // console's snapshot list may hide those IDs behind "--".
         if tag.as_str().bytes().all(|b| b.is_ascii_digit()) {
-            return Err(err(
-                DriverErrorCode::InvalidInput,
-                format!("numeric Quick Boot snapshot tag '{tag}' is unsafe"),
-                Some(
-                    "Include a non-digit character to avoid collisions with QEMU internal snapshot IDs.",
-                ),
-            ));
+            return Err(Code::InvalidInput
+                .err(format!("numeric Quick Boot snapshot tag '{tag}' is unsafe"))
+                .hint("Include a non-digit character to avoid collisions with QEMU internal snapshot IDs."));
         }
         let avd_dir = self.locate_avd_dir(&dev.avd_name).ok_or_else(|| {
-            err(
-                DriverErrorCode::CapabilityUnsupported,
-                format!(
+            Code::CapabilityUnsupported.err(format!(
                     "cannot locate local AVD directory for '{}' to verify Quick Boot payload integrity",
                     dev.avd_name
-                ),
-                Some("Configure ANDROID_AVD_HOME so Simbox can hash Quick Boot payloads."),
-            )
+                )).hint("Configure ANDROID_AVD_HOME so Simbox can hash Quick Boot payloads.")
         })?;
         let _lock = AvdLockGuard::acquire(
             &self.simbox_android_root().join("locks"),
@@ -2608,7 +2447,7 @@ impl AndroidDriver {
             dev,
             "avd snapshot list",
             deadline.min(Instant::now() + Duration::from_secs(15)),
-            DriverErrorCode::CommandFailed,
+            Code::CommandFailed,
         )
         .map_err(Self::before_effect)?;
         let existing = parse_snapshot_list_tags(&list.join("\n"));
@@ -2626,11 +2465,11 @@ impl AndroidDriver {
             Err(e) => return Err(e.into()),
         };
         if occupied || existing.contains(tag.as_str()) {
-            return Err(err(
-                DriverErrorCode::InvalidInput,
-                format!("Quick Boot snapshot tag '{tag}' already exists; refusing to overwrite"),
-                Some("Choose a unique immutable snapshot tag."),
-            ));
+            return Err(Code::InvalidInput
+                .err(format!(
+                    "Quick Boot snapshot tag '{tag}' already exists; refusing to overwrite"
+                ))
+                .hint("Choose a unique immutable snapshot tag."));
         }
 
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
@@ -2657,7 +2496,7 @@ impl AndroidDriver {
                 dev,
                 &format!("avd snapshot save {tag}"),
                 deadline.min(Instant::now() + Duration::from_secs(120)),
-                DriverErrorCode::CommandFailed,
+                Code::CommandFailed,
             )
         });
         let acknowledged = saved.is_ok();
@@ -2679,7 +2518,7 @@ impl AndroidDriver {
                 .and_then(io::Error::get_ref)
                 .and_then(|e| e.downcast_ref::<cow::DurabilityUnconfirmed>())
             {
-                error.code = DriverErrorCode::UnconfirmedEffect;
+                error.code = Code::UnconfirmedEffect;
                 error.ownership_unconfirmed = true;
                 error.message = format!(
                     "Quick Boot checkpoint '{tag}' preserved for reconciliation: {sync_error}"
@@ -2697,7 +2536,7 @@ impl AndroidDriver {
                     dev,
                     &format!("avd snapshot delete {tag}"),
                     Instant::now() + QUICK_BOOT_RESUME_TIMEOUT,
-                    DriverErrorCode::CommandFailed,
+                    Code::CommandFailed,
                 );
                 match cow::kind(&snapshots, name) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -2750,11 +2589,7 @@ impl AndroidDriver {
         copy_stats.reflink_files += stage_stats.copy_stats.reflink_files;
         copy_stats.copy_files += stage_stats.copy_stats.copy_files;
         let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "WorldStore returned malformed snapshot digest",
-                None,
-            )
+            Code::InvalidArtifact.err("WorldStore returned malformed snapshot digest")
         })?;
         Ok(CaptureOutcome {
             snapshot_digest,
@@ -2783,14 +2618,10 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<RestoreOutcome> {
         let avd_dir = self.locate_avd_dir(&dev.avd_name).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                format!(
-                    "cannot locate local AVD directory for '{}' to verify Quick Boot snapshot '{}'",
-                    dev.avd_name, pin.qb_tag
-                ),
-                None,
-            )
+            Code::InvalidArtifact.err(format!(
+                "cannot locate local AVD directory for '{}' to verify Quick Boot snapshot '{}'",
+                dev.avd_name, pin.qb_tag
+            ))
         })?;
         let _lock = AvdLockGuard::acquire(
             &self.simbox_android_root().join("locks"),
@@ -2805,8 +2636,8 @@ impl AndroidDriver {
             let read = |mode| {
                 self.quick_boot_pin(&avd_dir, &pin.qb_tag, mode, deadline)
                     .map_err(|mut e| {
-                        if e.code != DriverErrorCode::Timeout {
-                            e.code = DriverErrorCode::InvalidArtifact;
+                        if e.code != Code::Timeout {
+                            e.code = Code::InvalidArtifact;
                         }
                         e
                     })
@@ -2822,31 +2653,21 @@ impl AndroidDriver {
             Ok(actual)
         })?;
         if actual.qb_image_sha256 != pin.qb_image_sha256 {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "AVD system-image fingerprint mismatch; refusing Quick Boot restore",
-                None,
-            ));
+            return Err(Code::InvalidArtifact
+                .err("AVD system-image fingerprint mismatch; refusing Quick Boot restore"));
         }
         if actual.qb_payload_sha256 != pin.qb_payload_sha256 || actual.payloads != pin.payloads {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                format!(
+            return Err(Code::InvalidArtifact.err(format!(
                     "Quick Boot checkpoint '{}' payload digest mismatch (RAM/disk or snapshot.pb modified)",
                     pin.qb_tag
-                ),
-                Some("Refusing to load a tampered or drifted Quick Boot checkpoint."),
-            ));
+                )).hint("Refusing to load a tampered or drifted Quick Boot checkpoint."));
         }
 
         // Once load is dispatched, even a lost reply can mean the whole
         // device was restored. Never reconnect or release on uncertain state.
         let restored = self
             .load_quick_boot(adb, dev, &mut console, &pin.qb_tag, deadline)
-            .map_err(|error| DriverError {
-                ownership_unconfirmed: true,
-                ..error
-            })?;
+            .map_err(DriverError::unconfirmed)?;
         Ok(RestoreOutcome {
             identity: restored.identity(),
             files_restored: 0,
@@ -2875,15 +2696,14 @@ impl AndroidDriver {
         )?;
         let (_, status) = read_console_response(console, load_deadline);
         if status != ConsoleStatus::Ok {
-            return Err(err(
-                if status == ConsoleStatus::Timeout {
-                    DriverErrorCode::Timeout
-                } else {
-                    DriverErrorCode::CommandFailed
-                },
-                format!("bound console snapshot load '{tag}' failed ({status:?})"),
-                None,
-            ));
+            return Err((if status == ConsoleStatus::Timeout {
+                Code::Timeout
+            } else {
+                Code::CommandFailed
+            })
+            .err(format!(
+                "bound console snapshot load '{tag}' failed ({status:?})"
+            )));
         }
 
         // adbd may restart after the first post-load inventory. Poll by
@@ -2895,11 +2715,7 @@ impl AndroidDriver {
                 .find(|d| d.serial == dev.serial && d.adb_state == "device")
             {
                 let transport_id = row.transport_id.ok_or_else(|| {
-                    err(
-                        DriverErrorCode::IdentityMismatch,
-                        "restored emulator has no ADB transport ID",
-                        None,
-                    )
+                    Code::IdentityMismatch.err("restored emulator has no ADB transport ID")
                 })?;
                 let candidate = ResolvedEmulator {
                     transport_id,
@@ -2940,11 +2756,8 @@ impl AndroidDriver {
 
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
         if tar_bytes.len() > TAR_STREAM_LIMIT {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "Android restore tar stream exceeded the encoded archive limit",
-                None,
-            ));
+            return Err(Code::ContainerViolation
+                .err("Android restore tar stream exceeded the encoded archive limit"));
         }
 
         let suffix = format!("{:016x}", rand::random::<u64>());
@@ -2957,14 +2770,10 @@ impl AndroidDriver {
             if out.status_code != Some(0) {
                 let _ =
                     self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
-                        "failed to create app-owned staging directory '{dir_name}': {}",
-                        sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                    ),
-                    None,
-                ));
+                return Err(Code::CommandFailed.err(format!(
+                    "failed to create app-owned staging directory '{dir_name}': {}",
+                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                )));
             }
         }
 
@@ -3037,25 +2846,19 @@ impl AndroidDriver {
             let stderr = String::from_utf8_lossy(&stream_out.stderr);
             let stdout = String::from_utf8_lossy(&stream_out.stdout);
             if is_run_as_refusal(&stderr, &stdout) {
-                return Err(err(
-                    DriverErrorCode::CapabilityUnsupported,
-                    format!(
+                return Err(Code::CapabilityUnsupported
+                    .err(format!(
                         "run-as refused during restore tar stream for '{}': {}",
                         pkg,
                         sanitize_single_line(&stderr, 256)
-                    ),
-                    Some(DEBUGGABLE_HINT),
-                ));
+                    ))
+                    .hint(DEBUGGABLE_HINT));
             }
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "streaming tar restore into app staging failed (status {:?}): {}",
-                    stream_out.status_code,
-                    sanitize_single_line(&stderr, 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "streaming tar restore into app staging failed (status {:?}): {}",
+                stream_out.status_code,
+                sanitize_single_line(&stderr, 256)
+            )));
         }
 
         // Verify exact staged file inventory & SHA-256 digests BEFORE touching live roots.
@@ -3193,14 +2996,10 @@ impl AndroidDriver {
             MAX_SIMSTATE_FILES * (4096 + 256),
         )?;
         if output.status_code != Some(0) || output.stdout_truncated {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "failed to hash staged files: {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&output.stderr), 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "failed to hash staged files: {}",
+                sanitize_single_line(&String::from_utf8_lossy(&output.stderr), 256)
+            )));
         }
         let prefix = format!("{stage_name}/");
         let mut verified = BTreeSet::new();
@@ -3218,11 +3017,8 @@ impl AndroidDriver {
             }
         }
         if verified.len() != expected.len() {
-            return Err(err(
-                DriverErrorCode::ContainerViolation,
-                "guest staged file SHA-256 verification failed against WorldStore manifest",
-                None,
-            ));
+            return Err(Code::ContainerViolation
+                .err("guest staged file SHA-256 verification failed against WorldStore manifest"));
         }
         Ok(())
     }
@@ -3251,13 +3047,12 @@ impl AndroidDriver {
                 (Ok(l), Ok(b), Ok(s)) => (l, b, s),
                 _ => {
                     // Fail closed: preserve all three paths intact.
-                    return Err(unconfirmed_err(
-                        DriverErrorCode::UnconfirmedEffect,
-                        format!(
+                    return Err(Code::UnconfirmedEffect
+                        .err(format!(
                             "rollback triad probe failed for root '{root}'; preserving '{root}', '{bak_name}', and '{stage_name}' intact"
-                        ),
-                        Some("Inspect guest app data directory manually before retrying."),
-                    ));
+                        ))
+                        .hint("Inspect guest app data directory manually before retrying.")
+                        .unconfirmed());
                 }
             };
             let existed = initial_exists.get(root).copied().unwrap_or(false);
@@ -3268,13 +3063,9 @@ impl AndroidDriver {
                         .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
                         .is_err()
                     {
-                        return Err(unconfirmed_err(
-                            DriverErrorCode::UnconfirmedEffect,
-                            format!(
+                        return Err(Code::UnconfirmedEffect.err(format!(
                                 "failed to restore backup '{bak_path}' -> '{root}'; preserving '{bak_name}' and '{stage_name}'"
-                            ),
-                            None,
-                        ));
+                            )).unconfirmed());
                     }
                 }
                 // Step B installed staged -> live, original intact in backup.
@@ -3284,40 +3075,31 @@ impl AndroidDriver {
                             .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
                             .is_err()
                     {
-                        return Err(unconfirmed_err(
-                            DriverErrorCode::UnconfirmedEffect,
-                            format!(
+                        return Err(Code::UnconfirmedEffect.err(format!(
                                 "failed to roll back installed root '{root}' from '{bak_path}'; preserving remaining backup paths"
-                            ),
-                            None,
-                        ));
+                            )).unconfirmed());
                     }
                 }
                 // Initially-absent root was installed: remove live to return to absent.
                 (false, true, false, false) => {
                     if self.run_as_rm_rf(adb, target, pkg, root, deadline).is_err() {
-                        return Err(unconfirmed_err(
-                            DriverErrorCode::UnconfirmedEffect,
-                            format!(
+                        return Err(Code::UnconfirmedEffect
+                            .err(format!(
                                 "failed to remove newly installed root '{root}' during rollback"
-                            ),
-                            None,
-                        ));
+                            ))
+                            .unconfirmed());
                     }
                 }
                 // Step A never occurred on guest; live still holds original bytes (or absent as initially).
                 (true, true, false, true) | (false, false, false, true) => {}
                 // Ambiguous triad (e.g., all three present, or initially present with both live & backup missing).
                 _ => {
-                    return Err(unconfirmed_err(
-                        DriverErrorCode::UnconfirmedEffect,
-                        format!(
+                    return Err(Code::UnconfirmedEffect
+                        .err(format!(
                             "ambiguous rollback triad for root '{root}' (existed={existed}, live={live}, backup={backup}, staging={staging}); preserving '{root}', '{bak_name}', and '{stage_name}' intact"
-                        ),
-                        Some(
-                            "Do not delete backup or staging directories until reconciled manually.",
-                        ),
-                    ));
+                        ))
+                        .hint("Do not delete backup or staging directories until reconciled manually.")
+                        .unconfirmed());
                 }
             }
         }
@@ -3338,20 +3120,16 @@ enum ConsoleStatus {
 fn send_console_line(stream: &mut TcpStream, line: &str, deadline: Instant) -> DriverResult<()> {
     let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| {
-        unconfirmed_err(
-            DriverErrorCode::IoError,
-            format!("failed setting console write timeout: {e}"),
-            None,
-        )
+        Code::IoError
+            .err(format!("failed setting console write timeout: {e}"))
+            .unconfirmed()
     })?;
     stream
         .write_all(format!("{line}\r\n").as_bytes())
         .map_err(|e| {
-            unconfirmed_err(
-                DriverErrorCode::CommandFailed,
-                format!("failed writing to emulator console: {e}"),
-                None,
-            )
+            Code::CommandFailed
+                .err(format!("failed writing to emulator console: {e}"))
+                .unconfirmed()
         })
 }
 
@@ -3447,19 +3225,15 @@ fn reap_on_exit(mut child: Child) -> DriverResult<()> {
         });
     if let Err(error) = waiter {
         let _ = terminate_process_group_and_reap(&mut child);
-        return Err(unconfirmed_err(
-            DriverErrorCode::CommandFailed,
-            format!("failed to start emulator reaper: {error}"),
-            None,
-        ));
+        return Err(Code::CommandFailed
+            .err(format!("failed to start emulator reaper: {error}"))
+            .unconfirmed());
     }
     sender.send(child).map_err(|mut error| {
         let _ = terminate_process_group_and_reap(&mut error.0);
-        unconfirmed_err(
-            DriverErrorCode::CommandFailed,
-            "emulator reaper disconnected",
-            None,
-        )
+        Code::CommandFailed
+            .err("emulator reaper disconnected")
+            .unconfirmed()
     })
 }
 
@@ -3495,10 +3269,7 @@ impl WorldDriver for AndroidDriver {
 
     fn check_tools(&self, deadline: Instant) -> DriverResult<()> {
         if !is_supported_host(&self.config.host_os, &self.config.host_arch) {
-            return Err(DriverError::new(
-                DriverErrorCode::UnsupportedHost,
-                "unsupported Android emulator host",
-            ));
+            return Err(Code::UnsupportedHost.err("unsupported Android emulator host"));
         }
         let adb = self.require_adb()?;
         self.require_local_adb_server()?;
@@ -3756,11 +3527,7 @@ impl WorldDriver for AndroidDriver {
     fn boot(&self, req: &BootRequest) -> DriverResult<BootOutcome> {
         let started = Instant::now();
         if req.timeout.is_zero() {
-            return Err(err(
-                DriverErrorCode::Timeout,
-                "boot timeout must be greater than zero",
-                None,
-            ));
+            return Err(Code::Timeout.err("boot timeout must be greater than zero"));
         }
         let deadline = started + req.timeout;
         let expected = validate_selector_identity(&req.selector)?;
@@ -3797,14 +3564,12 @@ impl WorldDriver for AndroidDriver {
             .filter(|d| d.avd_name == req.selector.name)
             .collect();
         if existing_matches.len() > 1 {
-            return Err(err(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
+            return Err(Code::IdentityAmbiguous
+                .err(format!(
                     "multiple running emulators already match AVD '{}'",
                     req.selector.name
-                ),
-                Some("Pass expected_identity to select one specific instance."),
-            ));
+                ))
+                .hint("Pass expected_identity to select one specific instance."));
         }
         if let Some(existing) = existing_matches.first() {
             if let Some(exp) = &expected
@@ -3814,18 +3579,14 @@ impl WorldDriver for AndroidDriver {
                         .as_ref()
                         .is_some_and(|t| &existing.transport_id != t))
             {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
+                return Err(Code::IdentityMismatch.err(format!(
                         "running AVD '{}' has serial '{}' / transport_id {:?}, not expected '{}' / {:?}",
                         req.selector.name,
                         existing.serial,
                         existing.transport_id,
                         exp.serial,
                         exp.transport_id
-                    ),
-                    None,
-                ));
+                    )));
             }
             self.wait_boot_completed(&adb, existing, deadline)?;
             return Ok(BootOutcome {
@@ -3848,22 +3609,18 @@ impl WorldDriver for AndroidDriver {
             DEFAULT_STDIO_LIMIT,
         )?;
         if list_out.status_code != Some(0) || list_out.stdout_truncated {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "emulator -list-avds failed: {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&list_out.stderr), 256)
-                ),
-                None,
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "emulator -list-avds failed: {}",
+                sanitize_single_line(&String::from_utf8_lossy(&list_out.stderr), 256)
+            )));
         }
         let avds = parse_list_avds_output(&String::from_utf8_lossy(&list_out.stdout));
         if !avds.contains(&req.selector.name) {
-            return Err(err(
-                DriverErrorCode::DeviceNotFound,
-                format!("Android AVD '{}' was not found", req.selector.name),
-                Some("Create the AVD with avdmanager or pick an AVD from `emulator -list-avds`."),
-            ));
+            return Err(Code::DeviceNotFound
+                .err(format!("Android AVD '{}' was not found", req.selector.name))
+                .hint(
+                    "Create the AVD with avdmanager or pick an AVD from `emulator -list-avds`.",
+                ));
         }
 
         if !self.avd_is_compatible_on_disk(&req.selector.name) {
@@ -3910,15 +3667,11 @@ impl WorldDriver for AndroidDriver {
                 DEFAULT_STDIO_LIMIT,
             )?;
             if out.status_code != Some(0) {
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
-                        "emulator launch failed for '{}': {}",
-                        req.selector.name,
-                        sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                    ),
-                    None,
-                ));
+                return Err(Code::CommandFailed.err(format!(
+                    "emulator launch failed for '{}': {}",
+                    req.selector.name,
+                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                )));
             }
         } else {
             spawned_child =
@@ -3930,15 +3683,13 @@ impl WorldDriver for AndroidDriver {
             if let Some(child) = spawned_child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
-                return Err(err(
-                    DriverErrorCode::CommandFailed,
-                    format!(
+                return Err(Code::CommandFailed
+                    .err(format!(
                         "Android emulator for '{}' exited prematurely with status {:?}",
                         req.selector.name,
                         status.code()
-                    ),
-                    Some("Check SIMBOX_HOME/android/logs/<avd>.log for details."),
-                ));
+                    ))
+                    .hint("Check SIMBOX_HOME/android/logs/<avd>.log for details."));
             }
 
             if let Ok(inv) = self.scan_adb_inventory(&adb, deadline) {
@@ -3955,14 +3706,12 @@ impl WorldDriver for AndroidDriver {
                     if let Some(child) = spawned_child.as_mut() {
                         let _ = terminate_process_group_and_reap(child);
                     }
-                    return Err(unconfirmed_err(
-                        DriverErrorCode::IdentityAmbiguous,
-                        format!(
+                    return Err(Code::IdentityAmbiguous
+                        .err(format!(
                             "multiple newly attached emulators resolved AVD '{}'",
                             req.selector.name
-                        ),
-                        None,
-                    ));
+                        ))
+                        .unconfirmed());
                 }
                 if let Some(found) = new_matches.first() {
                     if let Some(exp) = &expected
@@ -3975,18 +3724,14 @@ impl WorldDriver for AndroidDriver {
                         if let Some(child) = spawned_child.as_mut() {
                             let _ = terminate_process_group_and_reap(child);
                         }
-                        return Err(unconfirmed_err(
-                            DriverErrorCode::IdentityMismatch,
-                            format!(
+                        return Err(Code::IdentityMismatch.err(format!(
                                 "newly booted AVD '{}' attached as '{}' ({:?}), not expected '{}' ({:?})",
                                 req.selector.name,
                                 found.serial,
                                 found.transport_id,
                                 exp.serial,
                                 exp.transport_id
-                            ),
-                            None,
-                        ));
+                            )).unconfirmed());
                     }
                     if self
                         .is_boot_completed(&adb, found, deadline)
@@ -4010,21 +3755,23 @@ impl WorldDriver for AndroidDriver {
                 if let Some(child) = spawned_child.as_mut() {
                     let _ = terminate_process_group_and_reap(child);
                 }
-                return Err(unconfirmed_err(
-                    DriverErrorCode::Timeout,
-                    format!("timed out booting Android AVD '{}'", req.selector.name),
-                    None,
-                ));
+                return Err(Code::Timeout
+                    .err(format!(
+                        "timed out booting Android AVD '{}'",
+                        req.selector.name
+                    ))
+                    .unconfirmed());
             };
             if rem.is_zero() {
                 if let Some(child) = spawned_child.as_mut() {
                     let _ = terminate_process_group_and_reap(child);
                 }
-                return Err(unconfirmed_err(
-                    DriverErrorCode::Timeout,
-                    format!("timed out booting Android AVD '{}'", req.selector.name),
-                    None,
-                ));
+                return Err(Code::Timeout
+                    .err(format!(
+                        "timed out booting Android AVD '{}'",
+                        req.selector.name
+                    ))
+                    .unconfirmed());
             }
             thread::sleep(self.config.poll_interval.min(rem));
         }
@@ -4038,27 +3785,19 @@ impl WorldDriver for AndroidDriver {
         timeout: Duration,
     ) -> DriverResult<DeviceIdentity> {
         if timeout.is_zero() {
-            return Err(err(
-                DriverErrorCode::Timeout,
-                "install timeout must be greater than zero",
-                None,
-            ));
+            return Err(Code::Timeout.err("install timeout must be greater than zero"));
         }
         if let Some(expected_pkg) = expected_bundle_id {
-            validate_android_package(expected_pkg, DriverErrorCode::InvalidInput)?;
+            validate_android_package(expected_pkg, Code::InvalidInput)?;
         }
         let deadline = Instant::now() + timeout;
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-apk")?;
         let dir = cow::directory(work.path(), false)?;
         let staged = stage_and_inspect_apk(artifact_path, expected_bundle_id, &dir, deadline)?;
         let abs_apk = std::path::absolute(work.path().join("app.apk"))?;
-        let apk_arg = abs_apk.to_str().ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "private APK staging path must be UTF-8",
-                None,
-            )
-        })?;
+        let apk_arg = abs_apk
+            .to_str()
+            .ok_or_else(|| Code::InvalidArtifact.err("private APK staging path must be UTF-8"))?;
 
         let adb = self.require_adb()?;
         let dev = self.resolve_running_device(&adb, selector, deadline)?;
@@ -4084,15 +3823,13 @@ impl WorldDriver for AndroidDriver {
             || !combined.contains("Success")
             || combined.contains("Failure [")
         {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
+            return Err(Code::CommandFailed
+                .err(format!(
                     "adb install failed on '{}': {}",
                     dev.serial,
                     sanitize_single_line(&combined, 256)
-                ),
-                Some("Ensure the APK is valid, ABI-compatible, and signed for installation."),
-            ));
+                ))
+                .hint("Ensure the APK is valid, ABI-compatible, and signed for installation."));
         }
         Ok(dev.identity())
     }
@@ -4103,13 +3840,9 @@ impl WorldDriver for AndroidDriver {
 
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
-            return Err(err(
-                DriverErrorCode::Timeout,
-                "capture and quiesce timeouts must be greater than zero",
-                None,
-            ));
+            return Err(Code::Timeout.err("capture and quiesce timeouts must be greater than zero"));
         }
-        validate_android_package(&req.bundle_id, DriverErrorCode::InvalidInput)?;
+        validate_android_package(&req.bundle_id, Code::InvalidInput)?;
         let deadline = Instant::now() + req.timeout;
         let adb = self.require_adb()?;
         let dev = self.resolve_running_device(&adb, &req.selector, deadline)?;
@@ -4131,13 +3864,9 @@ impl WorldDriver for AndroidDriver {
         req: &RestoreRequest,
     ) -> DriverResult<(RestoreOutcome, Option<leased::VerifiedQuickBoot>)> {
         if req.timeout.is_zero() || req.quiesce_timeout.is_zero() {
-            return Err(err(
-                DriverErrorCode::Timeout,
-                "restore and quiesce timeouts must be greater than zero",
-                None,
-            ));
+            return Err(Code::Timeout.err("restore and quiesce timeouts must be greater than zero"));
         }
-        validate_android_package(&req.bundle_id, DriverErrorCode::InvalidInput)?;
+        validate_android_package(&req.bundle_id, Code::InvalidInput)?;
         let deadline = Instant::now() + req.timeout;
         let adb = self.require_adb()?;
 
@@ -4156,13 +3885,9 @@ impl WorldDriver for AndroidDriver {
         let mut warnings = Vec::new();
         if !manifest.permissions.is_empty() {
             if req.strict_permissions {
-                return Err(err(
-                    DriverErrorCode::CapabilityUnsupported,
-                    "Android restore does not apply Apple TCC permissions in strict_permissions mode",
-                    Some(
-                        "Disable strict_permissions or omit TCC permissions for Android restores.",
-                    ),
-                ));
+                return Err(Code::CapabilityUnsupported
+                    .err("Android restore does not apply Apple TCC permissions in strict_permissions mode")
+                    .hint("Disable strict_permissions or omit TCC permissions for Android restores."));
             }
             permissions.requested = manifest.permissions.clone();
             permissions.unsupported = manifest.permissions;
@@ -4193,29 +3918,19 @@ impl WorldDriver for AndroidDriver {
 
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         if req.timeout.is_zero() {
-            return Err(err(
-                DriverErrorCode::Timeout,
-                "teardown timeout must be greater than zero",
-                None,
-            ));
+            return Err(Code::Timeout.err("teardown timeout must be greater than zero"));
         }
         let deadline = Instant::now() + req.timeout;
         let expected = validate_selector_identity(&req.selector)?;
         if req.require_confirmed_identity && expected.is_none() {
-            return Err(err(
-                DriverErrorCode::IdentityMismatch,
-                "teardown requires selector.expected_identity when require_confirmed_identity is true",
-                Some(
-                    "Pass the confirmed DeviceIdentity::Android returned by boot() or list_devices().",
-                ),
-            ));
+            return Err(Code::IdentityMismatch
+                .err("teardown requires selector.expected_identity when require_confirmed_identity is true")
+                .hint("Pass the confirmed DeviceIdentity::Android returned by boot() or list_devices()."));
         }
         if req.mode == TeardownMode::DestroyDisposable {
-            return Err(err(
-                DriverErrorCode::CapabilityUnsupported,
-                "AndroidDriver does not support DestroyDisposable AVD deletion",
-                Some("Use TeardownMode::Stop or TeardownMode::Freeze."),
-            ));
+            return Err(Code::CapabilityUnsupported
+                .err("AndroidDriver does not support DestroyDisposable AVD deletion")
+                .hint("Use TeardownMode::Stop or TeardownMode::Freeze."));
         }
 
         let adb = self.require_adb()?;
@@ -4225,55 +3940,37 @@ impl WorldDriver for AndroidDriver {
         let target: Option<ResolvedEmulator> = if let Some(exp) = &expected {
             if let Some(found) = inv.resolved.iter().find(|d| d.serial == exp.serial) {
                 if found.avd_name != exp.avd_name {
-                    return Err(err(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
+                    return Err(Code::IdentityMismatch
+                        .err(format!(
                             "refusing to stop '{}': running AVD '{}' does not match expected '{}'",
                             found.serial, found.avd_name, exp.avd_name
-                        ),
-                        Some("Never stop a replacement emulator bound to the same serial."),
-                    ));
+                        ))
+                        .hint("Never stop a replacement emulator bound to the same serial."));
                 }
                 if let Some(exp_tid) = &exp.transport_id
                     && &found.transport_id != exp_tid
                 {
-                    return Err(err(
-                        DriverErrorCode::IdentityMismatch,
-                        format!(
-                            "refusing to stop '{}': transport_id {:?} does not match expected '{}'",
-                            found.serial, found.transport_id, exp_tid
-                        ),
-                        None,
-                    ));
+                    return Err(Code::IdentityMismatch.err(format!(
+                        "refusing to stop '{}': transport_id {:?} does not match expected '{}'",
+                        found.serial, found.transport_id, exp_tid
+                    )));
                 }
                 Some(found.clone())
             } else if inv.unresolved.iter().any(|u| u.serial == exp.serial) {
-                return Err(unconfirmed_err(
-                    DriverErrorCode::UnconfirmedEffect,
-                    format!(
+                return Err(Code::UnconfirmedEffect.err(format!(
                         "expected serial '{}' is present in an unresolved ADB state; cannot confirm identity or stopped state",
                         exp.serial
-                    ),
-                    None,
-                ));
+                    )).unconfirmed());
             } else if inv.resolved.iter().any(|d| d.avd_name == exp.avd_name) {
-                return Err(err(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
-                        "AVD '{}' is running on a different serial than expected '{}'",
-                        exp.avd_name, exp.serial
-                    ),
-                    None,
-                ));
+                return Err(Code::IdentityMismatch.err(format!(
+                    "AVD '{}' is running on a different serial than expected '{}'",
+                    exp.avd_name, exp.serial
+                )));
             } else if !inv.unresolved.is_empty() {
-                return Err(unconfirmed_err(
-                    DriverErrorCode::UnconfirmedEffect,
-                    format!(
+                return Err(Code::UnconfirmedEffect.err(format!(
                         "unresolved emulator entries exist while AVD '{}' is absent from resolved inventory; cannot confirm stopped",
                         exp.avd_name
-                    ),
-                    None,
-                ));
+                    )).unconfirmed());
             } else {
                 None
             }
@@ -4286,27 +3983,19 @@ impl WorldDriver for AndroidDriver {
             match matches.as_slice() {
                 [] => {
                     if !inv.unresolved.is_empty() {
-                        return Err(unconfirmed_err(
-                            DriverErrorCode::UnconfirmedEffect,
-                            format!(
+                        return Err(Code::UnconfirmedEffect.err(format!(
                                 "unresolved emulator entries exist while AVD '{}' is absent from resolved inventory",
                                 req.selector.name
-                            ),
-                            None,
-                        ));
+                            )).unconfirmed());
                     }
                     None
                 }
                 [single] => Some((*single).clone()),
                 _ => {
-                    return Err(err(
-                        DriverErrorCode::IdentityAmbiguous,
-                        format!(
+                    return Err(Code::IdentityAmbiguous.err(format!(
                             "multiple running emulators match AVD '{}'; refusing ambiguous teardown",
                             req.selector.name
-                        ),
-                        Some("Provide selector.expected_identity with an explicit serial."),
-                    ));
+                        )).hint("Provide selector.expected_identity with an explicit serial."));
                 }
             }
         };
@@ -4327,22 +4016,17 @@ impl WorldDriver for AndroidDriver {
                 .and_then(|id| id.transport_id.as_ref())
                 .is_none()
         {
-            return Err(unconfirmed_err(
-                DriverErrorCode::UnconfirmedEffect,
-                "shutdown requires a confirmed transport ID and a bound emulator console",
-                None,
-            ));
+            return Err(Code::UnconfirmedEffect
+                .err("shutdown requires a confirmed transport ID and a bound emulator console")
+                .unconfirmed());
         }
         self.kill_bound_console(&adb, &target, deadline)?;
 
         // Poll until `(serial, transport_id)` disappears from `adb devices -l`.
         loop {
-            let check_inv =
-                self.scan_adb_inventory(&adb, deadline)
-                    .map_err(|error| DriverError {
-                        ownership_unconfirmed: true,
-                        ..error
-                    })?;
+            let check_inv = self
+                .scan_adb_inventory(&adb, deadline)
+                .map_err(DriverError::unconfirmed)?;
             let still_present = check_inv
                 .resolved
                 .iter()
@@ -4367,24 +4051,20 @@ impl WorldDriver for AndroidDriver {
                 });
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(unconfirmed_err(
-                    DriverErrorCode::Timeout,
-                    format!(
+                return Err(Code::Timeout
+                    .err(format!(
                         "timed out waiting for '{}' ({}) to exit after kill",
                         target.avd_name, target.serial
-                    ),
-                    None,
-                ));
+                    ))
+                    .unconfirmed());
             };
             if rem.is_zero() {
-                return Err(unconfirmed_err(
-                    DriverErrorCode::Timeout,
-                    format!(
+                return Err(Code::Timeout
+                    .err(format!(
                         "timed out waiting for '{}' ({}) to exit after kill",
                         target.avd_name, target.serial
-                    ),
-                    None,
-                ));
+                    ))
+                    .unconfirmed());
             }
             thread::sleep(self.config.poll_interval.min(rem));
         }
@@ -4451,47 +4131,29 @@ fn stage_and_inspect_apk(
             .to_str()
             .is_some_and(|s| s.chars().any(char::is_control))
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK path is empty or contains control characters",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK path is empty or contains control characters"));
     }
     if artifact_path
         .extension()
         .and_then(OsStr::to_str)
         .is_none_or(|ext| !ext.eq_ignore_ascii_case("apk"))
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "Android install artifact must have a .apk extension",
-            Some("Provide a valid regular .apk file."),
-        ));
+        return Err(Code::InvalidArtifact
+            .err("Android install artifact must have a .apk extension")
+            .hint("Provide a valid regular .apk file."));
     }
     let parent_path = artifact_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file_name = artifact_path.file_name().ok_or_else(|| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "APK path lacks a file name",
-            None,
-        )
-    })?;
+    let file_name = artifact_path
+        .file_name()
+        .ok_or_else(|| Code::InvalidArtifact.err("APK path lacks a file name"))?;
     let parent_dir = cow::directory(parent_path, false).map_err(|_| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "APK parent directory is inaccessible or contains symlinks",
-            None,
-        )
+        Code::InvalidArtifact.err("APK parent directory is inaccessible or contains symlinks")
     })?;
     let source = cow::regular(&parent_dir, file_name).map_err(|_| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "APK artifact must be a regular non-symlink file",
-            None,
-        )
+        Code::InvalidArtifact.err("APK artifact must be a regular non-symlink file")
     })?;
 
     // Inspect only the private copy. A rename or in-place edit of the
@@ -4499,11 +4161,7 @@ fn stage_and_inspect_apk(
     let mut apk_file = cow::create_file(dir, OsStr::new("app.apk"))?;
     let size = source.metadata()?.len();
     if size > 4 * 1024 * 1024 * 1024 {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK exceeds 4 GiB staging limit",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK exceeds 4 GiB staging limit"));
     }
     let space = rustix::fs::fstatvfs(dir).map_err(io::Error::from)?;
     if size > space.f_bavail.saturating_mul(space.f_frsize) {
@@ -4515,11 +4173,7 @@ fn stage_and_inspect_apk(
         remaining_budget(deadline, Duration::MAX)?;
         let n = input.read(&mut buf)?;
         if n == 0 {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "APK truncated while staging",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("APK truncated while staging"));
         }
         apk_file.write_all(&buf[..n])?;
     }
@@ -4528,11 +4182,11 @@ fn stage_and_inspect_apk(
     if let Some(expected) = expected_bundle_id
         && package != expected
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            format!("APK manifest package '{package}' does not match expected '{expected}'"),
-            Some("Provide the APK built for the requested Android package ID."),
-        ));
+        return Err(Code::InvalidArtifact
+            .err(format!(
+                "APK manifest package '{package}' does not match expected '{expected}'"
+            ))
+            .hint("Provide the APK built for the requested Android package ID."));
     }
 
     Ok(apk_file)
@@ -4541,63 +4195,27 @@ fn stage_and_inspect_apk(
 fn read_u16_le(data: &[u8], off: usize) -> DriverResult<u16> {
     let bytes: [u8; 2] = data
         .get(off..off + 2)
-        .ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?
+        .ok_or_else(|| Code::InvalidArtifact.err("truncated APK binary data"))?
         .try_into()
-        .map_err(|_| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?;
+        .map_err(|_| Code::InvalidArtifact.err("truncated APK binary data"))?;
     Ok(u16::from_le_bytes(bytes))
 }
 
 fn read_u32_le(data: &[u8], off: usize) -> DriverResult<u32> {
     let bytes: [u8; 4] = data
         .get(off..off + 4)
-        .ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?
+        .ok_or_else(|| Code::InvalidArtifact.err("truncated APK binary data"))?
         .try_into()
-        .map_err(|_| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?;
+        .map_err(|_| Code::InvalidArtifact.err("truncated APK binary data"))?;
     Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_u64_le(data: &[u8], off: usize) -> DriverResult<u64> {
     let bytes: [u8; 8] = data
         .get(off..off + 8)
-        .ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?
+        .ok_or_else(|| Code::InvalidArtifact.err("truncated APK binary data"))?
         .try_into()
-        .map_err(|_| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated APK binary data",
-                None,
-            )
-        })?;
+        .map_err(|_| Code::InvalidArtifact.err("truncated APK binary data"))?;
     Ok(u64::from_le_bytes(bytes))
 }
 
@@ -4607,11 +4225,7 @@ fn read_u64_le(data: &[u8], off: usize) -> DriverResult<u64> {
 pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
     let file_len = file.metadata()?.len();
     if file_len < 22 {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK file is too small to be a valid ZIP archive",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK file is too small to be a valid ZIP archive"));
     }
 
     let tail_len = file_len.min(65535 + 22) as usize;
@@ -4632,11 +4246,7 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
         }
     }
     let eocd_off = eocd_rel.ok_or_else(|| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "APK lacks a valid ZIP End of Central Directory record",
-            None,
-        )
+        Code::InvalidArtifact.err("APK lacks a valid ZIP End of Central Directory record")
     })?;
     let eocd_abs = tail_start + eocd_off as u64;
 
@@ -4647,39 +4257,23 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
     // Handle ZIP64 EOCD locator when 32-bit fields are saturated.
     if cd_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         if eocd_abs < 20 {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "invalid ZIP64 EOCD locator offset",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("invalid ZIP64 EOCD locator offset"));
         }
         let mut loc = [0u8; 20];
         file.seek(SeekFrom::Start(eocd_abs - 20))?;
         file.read_exact(&mut loc)?;
         if loc[0..4] != [0x50, 0x4b, 0x06, 0x07] {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "missing ZIP64 EOCD locator",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("missing ZIP64 EOCD locator"));
         }
         let zip64_off = read_u64_le(&loc, 8)?;
         if zip64_off.checked_add(56).is_none_or(|end| end > file_len) {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "ZIP64 EOCD record out of bounds",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("ZIP64 EOCD record out of bounds"));
         }
         let mut z64 = [0u8; 56];
         file.seek(SeekFrom::Start(zip64_off))?;
         file.read_exact(&mut z64)?;
         if z64[0..4] != [0x50, 0x4b, 0x06, 0x06] {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "invalid ZIP64 EOCD signature",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("invalid ZIP64 EOCD signature"));
         }
         cd_entries = read_u64_le(&z64, 32)?;
         cd_size = read_u64_le(&z64, 40)?;
@@ -4691,19 +4285,12 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
             .checked_add(cd_size)
             .is_none_or(|end| end > file_len)
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "Android APK ZIP central directory exceeds 8 MiB limit or file bounds",
-            None,
-        ));
+        return Err(Code::InvalidArtifact
+            .err("Android APK ZIP central directory exceeds 8 MiB limit or file bounds"));
     }
 
     let cd_len = usize::try_from(cd_size).map_err(|_| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "Android APK ZIP central directory size overflow",
-            None,
-        )
+        Code::InvalidArtifact.err("Android APK ZIP central directory size overflow")
     })?;
     file.seek(SeekFrom::Start(cd_offset))?;
     let mut cd = vec![0u8; cd_len];
@@ -4726,11 +4313,7 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
 
     while pos < cd.len() && parsed_entries < cd_entries {
         if cd.get(pos..pos + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "malformed ZIP central directory header",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("malformed ZIP central directory header"));
         }
         let flags = read_u16_le(&cd, pos + 8)?;
         let method = read_u16_le(&cd, pos + 10)?;
@@ -4748,11 +4331,7 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
         let comment_start = extra_start + extra_len;
         let next = comment_start + comment_len;
         if next > cd.len() {
-            return Err(err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated ZIP central directory entry",
-                None,
-            ));
+            return Err(Code::InvalidArtifact.err("truncated ZIP central directory entry"));
         }
         let name_bytes = &cd[name_start..extra_start];
         if name_bytes == b"AndroidManifest.xml" {
@@ -4801,11 +4380,9 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
     }
 
     if manifest_count != 1 {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "Android APK requires exactly one AndroidManifest.xml entry",
-            None,
-        ));
+        return Err(
+            Code::InvalidArtifact.err("Android APK requires exactly one AndroidManifest.xml entry")
+        );
     }
     let Some(entry) = manifest else {
         unreachable!("manifest_count == 1 guarantees Some");
@@ -4821,10 +4398,8 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
         || entry.comp_size > (MAX_APK_XML_BYTES + 65536) as u64
         || entry.uncomp_size > MAX_APK_INFLATE_RATIO.saturating_mul(entry.comp_size)
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
+        return Err(Code::InvalidArtifact.err(
             "unsafe Android APK AndroidManifest.xml entry, mode, encryption, or compression ratio",
-            None,
         ));
     }
 
@@ -4833,52 +4408,32 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
         .checked_add(30)
         .is_none_or(|end| end > file_len)
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK local file header out of bounds",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK local file header out of bounds"));
     }
     file.seek(SeekFrom::Start(entry.local_offset))?;
     let mut lfh = [0u8; 30];
     file.read_exact(&mut lfh)?;
     if lfh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "invalid APK local file header signature",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("invalid APK local file header signature"));
     }
     let lfh_name_len = read_u16_le(&lfh, 26)? as usize;
     let lfh_extra_len = read_u16_le(&lfh, 28)? as usize;
     let mut lfh_name = vec![0u8; lfh_name_len];
     file.read_exact(&mut lfh_name)?;
     if lfh_name != b"AndroidManifest.xml" {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK local header filename mismatch for AndroidManifest.xml",
-            None,
-        ));
+        return Err(
+            Code::InvalidArtifact.err("APK local header filename mismatch for AndroidManifest.xml")
+        );
     }
     let data_offset = entry
         .local_offset
         .checked_add(30 + lfh_name_len as u64 + lfh_extra_len as u64)
-        .ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "APK offset overflow",
-                None,
-            )
-        })?;
+        .ok_or_else(|| Code::InvalidArtifact.err("APK offset overflow"))?;
     if data_offset
         .checked_add(entry.comp_size)
         .is_none_or(|end| end > file_len)
     {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK manifest payload exceeds file bounds",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK manifest payload exceeds file bounds"));
     }
     file.seek(SeekFrom::Start(data_offset))?;
     let mut compressed = vec![0u8; entry.comp_size as usize];
@@ -4887,11 +4442,9 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
     let xml_bytes = match entry.method {
         0 => {
             if entry.comp_size != entry.uncomp_size {
-                return Err(err(
-                    DriverErrorCode::InvalidArtifact,
-                    "stored APK AndroidManifest.xml size mismatch",
-                    None,
-                ));
+                return Err(
+                    Code::InvalidArtifact.err("stored APK AndroidManifest.xml size mismatch")
+                );
             }
             compressed
         }
@@ -4903,18 +4456,12 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
                 .take((MAX_APK_XML_BYTES + 1) as u64)
                 .read_to_end(&mut out)
                 .map_err(|_| {
-                    err(
-                        DriverErrorCode::InvalidArtifact,
-                        "failed to inflate APK AndroidManifest.xml",
-                        None,
-                    )
+                    Code::InvalidArtifact.err("failed to inflate APK AndroidManifest.xml")
                 })?;
             if out.len() as u64 != entry.uncomp_size {
-                return Err(err(
-                    DriverErrorCode::InvalidArtifact,
-                    "inflated APK AndroidManifest.xml size mismatch",
-                    None,
-                ));
+                return Err(
+                    Code::InvalidArtifact.err("inflated APK AndroidManifest.xml size mismatch")
+                );
             }
             out
         }
@@ -4924,11 +4471,7 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
     let mut crc = Crc::new();
     crc.update(&xml_bytes);
     if crc.sum() != entry.crc32 {
-        return Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "APK AndroidManifest.xml CRC-32 checksum mismatch",
-            None,
-        ));
+        return Err(Code::InvalidArtifact.err("APK AndroidManifest.xml CRC-32 checksum mismatch"));
     }
 
     parse_binary_axml(&xml_bytes)
@@ -4938,32 +4481,24 @@ fn axml_require(cond: bool) -> DriverResult<()> {
     if cond {
         Ok(())
     } else {
-        Err(err(
-            DriverErrorCode::InvalidArtifact,
-            "malformed Android APK binary AndroidManifest.xml",
-            None,
-        ))
+        Err(Code::InvalidArtifact.err("malformed Android APK binary AndroidManifest.xml"))
     }
 }
 
 fn axml_length(data: &[u8], mut pos: usize, width: usize) -> DriverResult<(usize, usize)> {
     if width == 1 {
-        let first = usize::from(*data.get(pos).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "truncated AXML string length",
-                None,
-            )
-        })?);
+        let first = usize::from(
+            *data
+                .get(pos)
+                .ok_or_else(|| Code::InvalidArtifact.err("truncated AXML string length"))?,
+        );
         pos += 1;
         if (first & 0x80) != 0 {
-            let second = usize::from(*data.get(pos).ok_or_else(|| {
-                err(
-                    DriverErrorCode::InvalidArtifact,
-                    "truncated AXML string length",
-                    None,
-                )
-            })?);
+            let second = usize::from(
+                *data
+                    .get(pos)
+                    .ok_or_else(|| Code::InvalidArtifact.err("truncated AXML string length"))?,
+            );
             Ok((((first ^ 0x80) << 8) | second, pos + 1))
         } else {
             Ok((first, pos))
@@ -5002,13 +4537,9 @@ fn axml_parse_string_pool(chunk: &[u8], header: usize) -> DriverResult<Vec<Strin
     let mut budget = MAX_APK_XML_BYTES;
     for i in 0..count {
         let offset = read_u32_le(chunk, header + i * 4)? as usize;
-        let mut pos = start.checked_add(offset).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "AXML string offset overflow",
-                None,
-            )
-        })?;
+        let mut pos = start
+            .checked_add(offset)
+            .ok_or_else(|| Code::InvalidArtifact.err("AXML string offset overflow"))?;
         axml_require(pos.is_multiple_of(width))?;
         let (units, next_pos) = axml_length(chunk, pos, width)?;
         pos = next_pos;
@@ -5017,59 +4548,32 @@ fn axml_parse_string_pool(chunk: &[u8], header: usize) -> DriverResult<Vec<Strin
             pos = after_len;
             byte_len
         } else {
-            units.checked_mul(2).ok_or_else(|| {
-                err(
-                    DriverErrorCode::InvalidArtifact,
-                    "AXML string size overflow",
-                    None,
-                )
-            })?
+            units
+                .checked_mul(2)
+                .ok_or_else(|| Code::InvalidArtifact.err("AXML string size overflow"))?
         };
         budget = budget.checked_sub(size).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "AXML string pool decoding budget exceeded",
-                None,
-            )
+            Code::InvalidArtifact.err("AXML string pool decoding budget exceeded")
         })?;
-        let end = pos.checked_add(size).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "AXML string end overflow",
-                None,
-            )
-        })?;
-        let term_end = end.checked_add(width).ok_or_else(|| {
-            err(
-                DriverErrorCode::InvalidArtifact,
-                "AXML string terminator overflow",
-                None,
-            )
-        })?;
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| Code::InvalidArtifact.err("AXML string end overflow"))?;
+        let term_end = end
+            .checked_add(width)
+            .ok_or_else(|| Code::InvalidArtifact.err("AXML string terminator overflow"))?;
         axml_require(term_end <= chunk.len())?;
         axml_require(chunk[end..term_end].iter().all(|&b| b == 0))?;
         let value = if width == 1 {
             std::str::from_utf8(&chunk[pos..end])
-                .map_err(|_| {
-                    err(
-                        DriverErrorCode::InvalidArtifact,
-                        "invalid UTF-8 in AXML",
-                        None,
-                    )
-                })?
+                .map_err(|_| Code::InvalidArtifact.err("invalid UTF-8 in AXML"))?
                 .to_owned()
         } else {
             let mut u16s = Vec::with_capacity(units);
             for &pair in chunk[pos..end].as_chunks::<2>().0 {
                 u16s.push(u16::from_le_bytes(pair));
             }
-            String::from_utf16(&u16s).map_err(|_| {
-                err(
-                    DriverErrorCode::InvalidArtifact,
-                    "invalid UTF-16 in AXML",
-                    None,
-                )
-            })?
+            String::from_utf16(&u16s)
+                .map_err(|_| Code::InvalidArtifact.err("invalid UTF-16 in AXML"))?
         };
         axml_require(value.encode_utf16().count() == units && !value.contains('\0'))?;
         strings.push(value);
@@ -5110,7 +4614,7 @@ fn axml_parse_attributes(
             axml_require(package.is_none() && typ == 3)?;
             let pkg = &strings[value as usize];
             axml_require(raw == AXML_NONE || strings[raw as usize] == *pkg)?;
-            validate_android_package(pkg, DriverErrorCode::InvalidArtifact)?;
+            validate_android_package(pkg, Code::InvalidArtifact)?;
             package = Some(pkg.clone());
         }
     }
@@ -5188,31 +4692,22 @@ fn parse_binary_axml(data: &[u8]) -> DriverResult<String> {
                 let found = axml_parse_attributes(chunk, &strings, is_root)?;
                 if is_root {
                     package = Some(found.ok_or_else(|| {
-                        err(
-                            DriverErrorCode::InvalidArtifact,
-                            "Android APK manifest lacks an unqualified package attribute",
-                            None,
-                        )
+                        Code::InvalidArtifact
+                            .err("Android APK manifest lacks an unqualified package attribute")
                     })?);
                 }
                 elements.push((ns, name));
             }
             _ => {
-                return Err(err(
-                    DriverErrorCode::InvalidArtifact,
-                    format!("unsupported Android APK binary XML chunk 0x{kind:x}"),
-                    None,
-                ));
+                return Err(Code::InvalidArtifact.err(format!(
+                    "unsupported Android APK binary XML chunk 0x{kind:x}"
+                )));
             }
         }
     }
     axml_require(elements.is_empty() && namespaces.is_empty())?;
     package.ok_or_else(|| {
-        err(
-            DriverErrorCode::InvalidArtifact,
-            "incomplete Android APK manifest or missing package attribute",
-            None,
-        )
+        Code::InvalidArtifact.err("incomplete Android APK manifest or missing package attribute")
     })
 }
 
@@ -5221,7 +4716,7 @@ fn parse_binary_axml(data: &[u8]) -> DriverResult<String> {
 // ============================================================================
 
 fn violation(msg: impl Into<String>) -> DriverError {
-    err(DriverErrorCode::ContainerViolation, msg, None)
+    Code::ContainerViolation.err(msg)
 }
 
 fn tar_parse_octal(field: &[u8]) -> DriverResult<u64> {

@@ -142,7 +142,7 @@ fn quick_boot_keeps_checkpoint_accepted_by_peer_before_sync_failure() {
     };
     let error = driver.capture(&store, &req).unwrap_err();
     server.join().unwrap();
-    assert_eq!(error.code, DriverErrorCode::UnconfirmedEffect);
+    assert_eq!(error.code, Code::UnconfirmedEffect);
     assert!(error.ownership_unconfirmed && error.requires_reconciliation());
     assert!(error.message.contains("retained"));
     let source = error.source.unwrap().downcast::<io::Error>().unwrap();
@@ -281,7 +281,7 @@ fn restore_chain_with_writes(
         result.unwrap();
     } else {
         let error = result.unwrap_err();
-        assert_eq!(error.code, DriverErrorCode::InvalidArtifact);
+        assert_eq!(error.code, Code::InvalidArtifact);
         assert!(!error.requires_reconciliation());
     }
     assert_no_console_connection(listener);
@@ -323,14 +323,10 @@ fn quick_boot_rechecks_saved_cluster_changed_during_restore_hash() {
 #[test]
 fn quick_boot_never_pins_without_acknowledged_stop_and_resumes_after_expiry() {
     for (reply, expected, uncertain) in [
-        (
-            Some("KO: already stopped\n"),
-            DriverErrorCode::QuiescenceFailed,
-            false,
-        ),
-        (None, DriverErrorCode::UnconfirmedEffect, true),
-        (Some(""), DriverErrorCode::Timeout, true),
-        (Some("OK\n"), DriverErrorCode::Timeout, false),
+        (Some("KO: already stopped\n"), Code::QuiescenceFailed, false),
+        (None, Code::UnconfirmedEffect, true),
+        (Some(""), Code::Timeout, true),
+        (Some("OK\n"), Code::Timeout, false),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let serial = format!("emulator-{}", listener.local_addr().unwrap().port());

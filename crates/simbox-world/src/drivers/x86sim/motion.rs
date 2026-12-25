@@ -80,7 +80,7 @@ impl Held {
 }
 
 fn failed(message: impl Into<String>, hint: String) -> DriverError {
-    let mut error = DriverError::new(DriverErrorCode::CommandFailed, message);
+    let mut error = Code::CommandFailed.err(message);
     error.hint = Some(hint);
     error
 }
@@ -153,15 +153,12 @@ fn track(motion: &Motion, sensor: Sensor) -> DriverResult<Track> {
         .collect();
     if track.is_empty() {
         // x86Sim would make up the other one.
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            "an iPhone recording needs both accelerometer and gyroscope readings",
-        ));
+        return Err(Code::InvalidInput
+            .err("an iPhone recording needs both accelerometer and gyroscope readings"));
     }
     if track.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         // One moment can hold one value, so the other would be lost.
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
+        return Err(Code::InvalidInput.err(
             format!("the recording has two {sensor:?} readings at the same time").to_lowercase(),
         ));
     }
@@ -248,8 +245,8 @@ impl Table {
 /// For an error after which no x86sim process is left and the phone's state is known.
 fn settled(mut error: DriverError) -> DriverError {
     error.ownership_unconfirmed = false;
-    if error.code == DriverErrorCode::UnconfirmedEffect {
-        error.code = DriverErrorCode::CommandFailed;
+    if error.code == Code::UnconfirmedEffect {
+        error.code = Code::CommandFailed;
     }
     error
 }
@@ -269,10 +266,10 @@ impl X86SimDriver {
         args.extend(arguments);
         let out = self.run_x86sim_with_input(binary, args, input.into_bytes(), timeout)?;
         if out.status_code != Some(0) {
-            return Err(DriverError::new(
-                DriverErrorCode::CommandFailed,
-                format!("x86sim motion failed: {}", truncate_stderr(&out.stderr)),
-            ));
+            return Err(Code::CommandFailed.err(format!(
+                "x86sim motion failed: {}",
+                truncate_stderr(&out.stderr)
+            )));
         }
         Ok(())
     }
@@ -309,14 +306,11 @@ impl X86SimDriver {
             .as_deref()
             .is_some_and(|os| os.starts_with("iOS "))
         {
-            return Err(DriverError::new(
-                DriverErrorCode::CapabilityUnsupported,
-                format!(
-                    "{} runs {}, and only iPhone and iPad simulators can play movement",
-                    phone.device_name,
-                    phone.runtime.as_deref().unwrap_or("an unknown system")
-                ),
-            ));
+            return Err(Code::CapabilityUnsupported.err(format!(
+                "{} runs {}, and only iPhone and iPad simulators can play movement",
+                phone.device_name,
+                phone.runtime.as_deref().unwrap_or("an unknown system")
+            )));
         }
         let device = open_phone_dir(&self.devices_root(), &phone.device_dir)?;
         let start = current_start(&device)?;
@@ -361,12 +355,8 @@ impl X86SimDriver {
         let clear = format!("To clear the recording: {command} motion stop");
         // Keeps the doubts of an earlier error.
         let unreadable = |earlier: Option<DriverError>, reason: io::Error| {
-            let mut error = earlier.unwrap_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::CommandFailed,
-                    "the playback cannot be confirmed",
-                )
-            });
+            let mut error = earlier
+                .unwrap_or_else(|| Code::CommandFailed.err("the playback cannot be confirmed"));
             let _ = write!(
                 error.message,
                 ", and what {} holds now cannot be read: {reason}",
@@ -383,10 +373,7 @@ impl X86SimDriver {
             if (now.dev(), now.ino()) == (then.dev(), then.ino()) {
                 return Ok(());
             }
-            Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!("another phone is now at '{folder}'"),
-            ))
+            Err(Code::IdentityMismatch.err(format!("another phone is now at '{folder}'")))
         };
 
         same_phone()?;
@@ -599,14 +586,14 @@ mod tests {
         ] {
             let motion = Motion::new(Platform::Ios, readings).unwrap();
             let error = Table::new(&motion, HOLD / 2).err().unwrap();
-            assert_eq!(error.code, DriverErrorCode::InvalidInput);
+            assert_eq!(error.code, Code::InvalidInput);
             assert!(error.message.contains(expected), "{error}");
         }
     }
 
     #[test]
     fn an_endless_or_android_playback_is_refused() {
-        use DriverErrorCode::{CapabilityUnsupported, InvalidInput};
+        use Code::{CapabilityUnsupported, InvalidInput};
         let driver = X86SimDriver::with_config(X86SimConfig::default_host());
         for (platform, timeout, code, expected) in [
             (Platform::Ios, Duration::MAX, InvalidInput, "time limit"),

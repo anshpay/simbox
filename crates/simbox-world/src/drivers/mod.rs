@@ -33,6 +33,8 @@ mod motion;
 pub use motion::{Motion, Platform, PlayOutcome, PlayRequest, Reading, Sensor};
 pub mod x86sim;
 
+use DriverErrorCode as Code;
+
 /// Stable machine-readable error codes emitted in CLI `--json` and MCP responses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -416,10 +418,7 @@ pub trait WorldDriver: Send + Sync {
     /// Play recorded movement into the device's virtual sensors, then put back
     /// the values they had before.
     fn play(&self, _req: &PlayRequest) -> DriverResult<PlayOutcome> {
-        Err(DriverError::new(
-            DriverErrorCode::CapabilityUnsupported,
-            "this driver cannot play recorded movement",
-        ))
+        Err(Code::CapabilityUnsupported.err("this driver cannot play recorded movement"))
     }
 
     /// Identity-safe stop, freeze, or disposable destroy, returning kernel `Observation`.
@@ -503,15 +502,9 @@ impl DriverRegistry {
         let mut seen = BTreeSet::new();
         for driver in &drivers {
             if !seen.insert(driver.node_id().clone()) {
-                return Err(DriverError {
-                    code: DriverErrorCode::IdentityAmbiguous,
-                    message: format!("duplicate driver node_id '{}'", driver.node_id()),
-                    hint: Some(
-                        "Assign a unique SafeSegment node_id to each registered driver.".into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                return Err(Code::IdentityAmbiguous
+                    .err(format!("duplicate driver node_id '{}'", driver.node_id()))
+                    .hint("Assign a unique SafeSegment node_id to each registered driver."));
             }
         }
         Ok(Self { drivers })
@@ -529,10 +522,9 @@ impl DriverRegistry {
         deadline: Instant,
     ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
         let [_] = self.drivers.as_slice() else {
-            return Err(DriverError::new(
-                DriverErrorCode::MissingCapability,
-                "device operations require one registered backend",
-            ));
+            return Err(
+                Code::MissingCapability.err("device operations require one registered backend")
+            );
         };
         self.route_checked(StepKind::Verify, policy, deadline)
     }
@@ -548,10 +540,7 @@ impl DriverRegistry {
         match (self.route_device(policy, deadline), self.drivers.as_slice()) {
             (Err(error), [driver])
                 if driver.backend() == BackendKind::Android
-                    && matches!(
-                        error.code,
-                        DriverErrorCode::MissingCapability | DriverErrorCode::MissingTool
-                    )
+                    && matches!(error.code, Code::MissingCapability | Code::MissingTool)
                     && !policy.require_apple_hardware_for.contains(&step) =>
             {
                 // Without a list, nothing could tell what still runs.
@@ -571,7 +560,7 @@ impl DriverRegistry {
         deadline: Instant,
     ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
         match self.route(step, policy, deadline) {
-            Err(e) if e.code == DriverErrorCode::MissingCapability => {
+            Err(e) if e.code == Code::MissingCapability => {
                 let mut reason = match self.drivers.as_slice() {
                     [driver] => driver.check_tools(deadline).err().unwrap_or(e),
                     _ => e,
@@ -579,7 +568,7 @@ impl DriverRegistry {
                 if step.requires_apple() || policy.require_apple_hardware_for.contains(&step) {
                     let apple = "Route this step to a verified genuine Apple hardware node.";
                     reason.hint = Some(match (reason.code, reason.hint.take()) {
-                        (DriverErrorCode::MissingTool, Some(tool)) => format!(
+                        (Code::MissingTool, Some(tool)) => format!(
                             "{apple} Installing tools alone cannot satisfy this requirement. For supported local operations: {tool}"
                         ),
                         _ => apple.into(),
@@ -606,42 +595,28 @@ impl DriverRegistry {
     ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
         let mut reports = self.probe_all(deadline);
         if reports.len() != self.drivers.len() {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: "probed report count does not match registered drivers".into(),
-                hint: None,
-                ownership_unconfirmed: false,
-                source: None,
-            });
+            return Err(
+                Code::IdentityMismatch.err("probed report count does not match registered drivers")
+            );
         }
         let mut seen_ids = BTreeSet::new();
         let mut owned_nodes = Vec::with_capacity(reports.len());
         for (driver, report) in self.drivers.iter().zip(reports.iter()) {
             if report.node.id != *driver.node_id() || report.node.backend != driver.backend() {
-                return Err(DriverError {
-                    code: DriverErrorCode::IdentityMismatch,
-                    message: format!(
+                return Err(Code::IdentityMismatch
+                    .err(format!(
                         "driver '{}' ({:?}) returned mismatched report '{}' ({:?})",
                         driver.node_id(),
                         driver.backend(),
                         report.node.id,
                         report.node.backend
-                    ),
-                    hint: Some(
-                        "Each driver must report its own canonical node_id and backend.".into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                    ))
+                    .hint("Each driver must report its own canonical node_id and backend."));
             }
             if !seen_ids.insert(report.node.id.clone()) {
-                return Err(DriverError {
-                    code: DriverErrorCode::IdentityAmbiguous,
-                    message: format!("duplicate probed node_id '{}'", report.node.id),
-                    hint: Some("Ensure every registered driver has a unique node_id.".into()),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                return Err(Code::IdentityAmbiguous
+                    .err(format!("duplicate probed node_id '{}'", report.node.id))
+                    .hint("Ensure every registered driver has a unique node_id."));
             }
             owned_nodes.push(NodeCapabilities {
                 id: report.node.id.clone(),
@@ -662,28 +637,17 @@ impl DriverRegistry {
             Ok(admitted) => owned_nodes
                 .iter()
                 .position(|candidate| std::ptr::eq(candidate, admitted))
-                .ok_or_else(|| DriverError {
-                    code: DriverErrorCode::IdentityMismatch,
-                    message: "admitted node reference is not in candidate slice".into(),
-                    hint: None,
-                    ownership_unconfirmed: false,
-                    source: None,
+                .ok_or_else(|| {
+                    Code::IdentityMismatch.err("admitted node reference is not in candidate slice")
                 })?,
             Err(RouteError::Denied) => {
-                return Err(DriverError {
-                    code: DriverErrorCode::PolicyDenied,
-                    message: format!("policy forbids step {step:?}"),
-                    hint: Some("Remove the step from policy.deny to permit execution.".into()),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                return Err(Code::PolicyDenied
+                    .err(format!("policy forbids step {step:?}"))
+                    .hint("Remove the step from policy.deny to permit execution."));
             }
             // The checks were cut short, so what they found missing may be there.
             Err(RouteError::Unavailable) if crate::cancellation::is_cancelled() => {
-                return Err(DriverError::new(
-                    DriverErrorCode::CommandFailed,
-                    "stopped before it began",
-                ));
+                return Err(Code::CommandFailed.err("stopped before it began"));
             }
             Err(RouteError::Unavailable) => {
                 let restricted =
@@ -700,7 +664,7 @@ impl DriverRegistry {
                     || (restricted && any_apple_provenance_failed)
                 {
                     (
-                        DriverErrorCode::ProvenanceRefused,
+                        Code::ProvenanceRefused,
                         format!(
                             "ready or Darwin candidate refused by hardware provenance for {step:?}"
                         ),
@@ -715,18 +679,12 @@ impl DriverRegistry {
                         _ => String::new(),
                     };
                     (
-                        DriverErrorCode::MissingCapability,
+                        Code::MissingCapability,
                         format!("no ready node is available with capability for {step:?}{reason}"),
                         "Install the required host toolchain/runtime or enroll a node supporting this step.",
                     )
                 };
-                return Err(DriverError {
-                    code,
-                    message,
-                    hint: Some(hint.into()),
-                    ownership_unconfirmed: false,
-                    source: None,
-                });
+                return Err(code.err(message).hint(hint));
             }
         };
         Ok((
@@ -815,7 +773,7 @@ impl TeardownLeaseError {
                 error
             }
             Self::RetainedReleased { mut error, .. } => {
-                if error.code == DriverErrorCode::LeaseFenced {
+                if error.code == Code::LeaseFenced {
                     error.hint = Some(
                         "The lease was released. Address the refusal before retrying teardown."
                             .into(),
@@ -833,10 +791,7 @@ impl TeardownLeaseError {
 fn with_time_left(req: &TeardownRequest, started: Instant) -> DriverResult<TeardownRequest> {
     let timeout = req.timeout.saturating_sub(started.elapsed());
     if timeout.is_zero() {
-        return Err(DriverError::new(
-            DriverErrorCode::Timeout,
-            "no time left to start the teardown",
-        ));
+        return Err(Code::Timeout.err("no time left to start the teardown"));
     }
     Ok(TeardownRequest {
         timeout,
@@ -869,21 +824,15 @@ impl<J: Journal> LeaseCoordinator<J> {
         selector: &DeviceSelector,
     ) -> DriverResult<()> {
         if driver.node_id() != &self.binding.node_id || driver.backend() != self.binding.backend {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: format!(
+            return Err(Code::IdentityMismatch
+                .err(format!(
                     "driver '{}' ({:?}) does not match slot binding '{}' ({:?})",
                     driver.node_id(),
                     driver.backend(),
                     self.binding.node_id,
                     self.binding.backend
-                ),
-                hint: Some(
-                    "Dispatch lease operations only through the bound driver handle.".into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+                ))
+                .hint("Dispatch lease operations only through the bound driver handle."));
         }
         let name = match &self.binding.device {
             DeviceIdentity::Android { avd_name, .. } => avd_name,
@@ -894,16 +843,9 @@ impl<J: Journal> LeaseCoordinator<J> {
             || &selector.name != name
             || selector.expected_identity.as_ref() != Some(&self.binding.device)
         {
-            return Err(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: "selector device identity does not match leased slot binding".into(),
-                hint: Some(
-                    "Set selector.expected_identity to the exact canonical DeviceIdentity bound to this slot."
-                        .into(),
-                ),
-                ownership_unconfirmed: false,
-                source: None,
-            });
+            return Err(Code::IdentityMismatch
+                .err("selector device identity does not match leased slot binding")
+                .hint("Set selector.expected_identity to the exact canonical DeviceIdentity bound to this slot."));
         }
         Ok(())
     }
@@ -943,10 +885,9 @@ impl<J: Journal> LeaseCoordinator<J> {
 
     fn verify_active_slot(table: &LeaseFencingTable<J>, grant: &LeaseGrant) -> DriverResult<()> {
         if table.snapshot().is_ok_and(|s| &s.slot != grant.slot()) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "active grant belongs to a different device slot",
-            ));
+            return Err(
+                Code::IdentityMismatch.err("active grant belongs to a different device slot")
+            );
         }
         Ok(())
     }
@@ -994,15 +935,9 @@ impl<J: Journal> LeaseCoordinator<J> {
         if !req.require_confirmed_identity {
             return Err(TeardownLeaseError::RetainedActive {
                 grant,
-                error: DriverError {
-                    code: DriverErrorCode::InvalidInput,
-                    message: "leased teardown requires require_confirmed_identity == true".into(),
-                    hint: Some(
-                        "Enable require_confirmed_identity before cooling a leased slot.".into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                },
+                error: Code::InvalidInput
+                    .err("leased teardown requires require_confirmed_identity == true")
+                    .hint("Enable require_confirmed_identity before cooling a leased slot."),
             });
         }
         if let Err(error) = driver.check_teardown(req) {
@@ -1072,15 +1007,9 @@ impl<J: Journal> LeaseCoordinator<J> {
         if !req.require_confirmed_identity {
             return Err(TeardownLeaseError::RetainedReleased {
                 grant: released_grant,
-                error: DriverError {
-                    code: DriverErrorCode::InvalidInput,
-                    message: "leased teardown requires require_confirmed_identity == true".into(),
-                    hint: Some(
-                        "Enable require_confirmed_identity before cooling a released slot.".into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                },
+                error: Code::InvalidInput
+                    .err("leased teardown requires require_confirmed_identity == true")
+                    .hint("Enable require_confirmed_identity before cooling a released slot."),
             });
         }
         if let Err(error) = driver.check_teardown(req) {
@@ -1155,16 +1084,9 @@ impl<J: Journal> LeaseCoordinator<J> {
         if !req.require_confirmed_identity {
             return Err(TeardownLeaseError::RetainedCooling {
                 grant: cooling_grant,
-                error: DriverError {
-                    code: DriverErrorCode::InvalidInput,
-                    message: "leased teardown requires require_confirmed_identity == true".into(),
-                    hint: Some(
-                        "Enable require_confirmed_identity before completing cooling teardown."
-                            .into(),
-                    ),
-                    ownership_unconfirmed: false,
-                    source: None,
-                },
+                error: Code::InvalidInput
+                    .err("leased teardown requires require_confirmed_identity == true")
+                    .hint("Enable require_confirmed_identity before completing cooling teardown."),
             });
         }
         let (slot, revision) = {
@@ -1201,25 +1123,17 @@ impl<J: Journal> LeaseCoordinator<J> {
             }
         };
         if outcome.ownership_unconfirmed {
-            return Err(TeardownLeaseError::Uncertain(DriverError {
-                ownership_unconfirmed: true,
-                ..DriverError::new(
-                    DriverErrorCode::UnconfirmedEffect,
-                    "teardown ownership unconfirmed",
-                )
-            }));
+            return Err(TeardownLeaseError::Uncertain(
+                Code::UnconfirmedEffect
+                    .err("teardown ownership unconfirmed")
+                    .unconfirmed(),
+            ));
         }
         if outcome.identity.as_ref() != Some(&self.binding.device) {
-            return Err(TeardownLeaseError::Uncertain(DriverError {
-                code: DriverErrorCode::IdentityMismatch,
-                message: "teardown outcome identity does not match leased slot binding".into(),
-                hint: Some(
-                    "Do not credit a foreign device teardown to this slot; reopen via recover() and reconcile."
-                        .into(),
-                ),
-                ownership_unconfirmed: true,
-                source: None,
-            }));
+            return Err(TeardownLeaseError::Uncertain(Code::IdentityMismatch
+                .err("teardown outcome identity does not match leased slot binding")
+                .hint("Do not credit a foreign device teardown to this slot; reopen via recover() and reconcile.")
+                .unconfirmed()));
         }
         let evidence = Evidence {
             slot,
@@ -1249,12 +1163,11 @@ impl<J: Journal> LeaseCoordinator<J> {
     /// `SlotState::Leased` or `SlotState::Cooling` slot and transitions it to `SlotState::Recovering`
     /// so `reconcile_recovering` can confirm `Observation::AllEffectsCleared` and restore `Idle`.
     pub fn recover(self, slot: SafeSegment) -> DriverResult<Self> {
-        let table = self.table.into_inner().map_err(|_| DriverError {
-            code: DriverErrorCode::UnconfirmedEffect,
-            message: "lease coordinator mutex poisoned during recovery".into(),
-            hint: Some("Reopen the lease journal directly with LeaseFencingTable::open.".into()),
-            ownership_unconfirmed: true,
-            source: None,
+        let table = self.table.into_inner().map_err(|_| {
+            Code::UnconfirmedEffect
+                .err("lease coordinator mutex poisoned during recovery")
+                .hint("Reopen the lease journal directly with LeaseFencingTable::open.")
+                .unconfirmed()
         })?;
         let journal = table.into_journal();
         let reopened = LeaseFencingTable::open(slot, journal).map_err(|e| map_lease_err(&e))?;
@@ -1290,12 +1203,11 @@ impl<J: Journal> LeaseCoordinator<J> {
     }
 
     fn lock_table(&self) -> DriverResult<std::sync::MutexGuard<'_, LeaseFencingTable<J>>> {
-        self.table.lock().map_err(|_| DriverError {
-            code: DriverErrorCode::LeaseFenced,
-            message: "lease coordinator mutex poisoned".into(),
-            hint: Some("Reopen the lease journal and reconcile before retrying.".into()),
-            ownership_unconfirmed: true,
-            source: None,
+        self.table.lock().map_err(|_| {
+            Code::LeaseFenced
+                .err("lease coordinator mutex poisoned")
+                .hint("Reopen the lease journal and reconcile before retrying.")
+                .unconfirmed()
         })
     }
 }
@@ -1304,9 +1216,9 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
     let ownership_unconfirmed = matches!(err, LeaseError::Uncertain);
     DriverError {
         code: if ownership_unconfirmed {
-            DriverErrorCode::UnconfirmedEffect
+            Code::UnconfirmedEffect
         } else {
-            DriverErrorCode::LeaseFenced
+            Code::LeaseFenced
         },
         message: err.to_string(),
         hint: Some("Reload the lease journal and reconcile slot state before retrying.".into()),
@@ -1315,10 +1227,35 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
     }
 }
 
+impl DriverErrorCode {
+    pub(crate) fn err(self, message: impl Into<String>) -> DriverError {
+        DriverError::new(self, message)
+    }
+}
+
 impl DriverError {
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn caused_by(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.source = Some(Box::new(source));
+        self
+    }
+
+    /// Mark that the device may have changed and must be reconciled before a retry.
+    pub(crate) fn unconfirmed(mut self) -> Self {
+        self.ownership_unconfirmed = true;
+        self
+    }
+
     /// A caller must resolve this boundary before attempting another mutation.
     pub fn requires_reconciliation(&self) -> bool {
-        if self.ownership_unconfirmed || self.code == DriverErrorCode::UnconfirmedEffect {
+        if self.ownership_unconfirmed || self.code == Code::UnconfirmedEffect {
             return true;
         }
         match self
@@ -1328,7 +1265,7 @@ impl DriverError {
         {
             Some(DiscardedGrant::Abandoned(_)) => true,
             Some(DiscardedGrant::Released(_)) => false,
-            None => self.code == DriverErrorCode::LeaseFenced,
+            None => self.code == Code::LeaseFenced,
         }
     }
 
@@ -1347,7 +1284,7 @@ impl From<std::io::Error> for DriverError {
     fn from(error: std::io::Error) -> Self {
         Self {
             source: Some(Box::new(error)),
-            ..Self::new(DriverErrorCode::IoError, "driver I/O failed")
+            ..Self::new(Code::IoError, "driver I/O failed")
         }
     }
 }
@@ -1545,22 +1482,13 @@ mod process {
         fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
             let mut input = spec.stdin.as_deref().unwrap_or_default();
             if input.len() > spec.max_stdin_bytes {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "stdin exceeds command limit",
-                ));
+                return Err(Code::InvalidInput.err("stdin exceeds command limit"));
             }
             if spec.timeout.is_zero() {
-                return Err(DriverError::new(
-                    DriverErrorCode::Timeout,
-                    "deadline expired before spawn",
-                ));
+                return Err(Code::Timeout.err("deadline expired before spawn"));
             }
             if crate::cancellation::is_cancelled() {
-                return Err(DriverError::new(
-                    DriverErrorCode::CommandFailed,
-                    "request cancelled before spawn",
-                ));
+                return Err(Code::CommandFailed.err("request cancelled before spawn"));
             }
             let start = Instant::now();
             let child = Command::new(&spec.program)
@@ -1574,9 +1502,9 @@ mod process {
                 .spawn()
                 .map_err(|e| DriverError {
                     code: match e.kind() {
-                        io::ErrorKind::NotFound => DriverErrorCode::MissingTool,
-                        io::ErrorKind::InvalidInput => DriverErrorCode::InvalidInput,
-                        _ => DriverErrorCode::CommandFailed,
+                        io::ErrorKind::NotFound => Code::MissingTool,
+                        io::ErrorKind::InvalidInput => Code::InvalidInput,
+                        _ => Code::CommandFailed,
                     },
                     message: format!("could not start {}", spec.program.display()),
                     ..e.into()
@@ -1586,10 +1514,7 @@ mod process {
                 reaped: false,
             };
             let child = &mut group.child;
-            let uncertain = |error: io::Error| DriverError {
-                ownership_unconfirmed: true,
-                ..error.into()
-            };
+            let uncertain = |error: io::Error| DriverError::from(error).unconfirmed();
             let nonblock = |e: rustix::io::Errno| uncertain(e.into());
             if let Some(pipe) = &child.stdin {
                 fcntl_setfl(pipe, OFlags::NONBLOCK).map_err(nonblock)?;
@@ -1612,19 +1537,12 @@ mod process {
                 if crate::cancellation::is_cancelled() {
                     // Drop reaps the local group. A device might already have
                     // acted, so retain the same recovery fence as a timeout.
-                    return Err(DriverError {
-                        ownership_unconfirmed: true,
-                        ..DriverError::new(
-                            DriverErrorCode::UnconfirmedEffect,
-                            "request cancelled after spawn",
-                        )
-                    });
+                    return Err(Code::UnconfirmedEffect
+                        .err("request cancelled after spawn")
+                        .unconfirmed());
                 }
                 if start.elapsed() >= spec.timeout {
-                    return Err(DriverError {
-                        ownership_unconfirmed: true,
-                        ..DriverError::new(DriverErrorCode::Timeout, "command exceeded deadline")
-                    });
+                    return Err(Code::Timeout.err("command exceeded deadline").unconfirmed());
                 }
                 let mut progress = match feed(&mut child.stdin, &mut input) {
                     Ok(progressed) => progressed,
@@ -1841,14 +1759,11 @@ mod container {
     ];
 
     fn violation(message: &str) -> DriverError {
-        DriverError::new(DriverErrorCode::ContainerViolation, message)
+        Code::ContainerViolation.err(message)
     }
 
     fn unsafe_path(e: io::Error) -> DriverError {
-        DriverError {
-            source: Some(Box::new(e)),
-            ..violation("unsafe or inaccessible container path")
-        }
+        violation("unsafe or inaccessible container path").caused_by(e)
     }
 
     /// Matches fabric.protocol.is_keychain_artifact, including backup extensions.
@@ -2190,7 +2105,7 @@ mod container {
         bundle_id: &str,
     ) -> DriverResult<(DriverCaptureManifest, ContainerStats)> {
         let image = store.image(&digest.to_string()).map_err(|e| DriverError {
-            code: DriverErrorCode::InvalidArtifact,
+            code: Code::InvalidArtifact,
             ..e.into()
         })?;
         let mut bytes = Vec::new();
@@ -2198,13 +2113,9 @@ mod container {
             .file(Path::new(MANIFEST))
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
-                    DriverError {
-                        code: DriverErrorCode::InvalidArtifact,
-                        message: format!("missing {MANIFEST} in snapshot"),
-                        hint: None,
-                        ownership_unconfirmed: false,
-                        source: Some(Box::new(e)),
-                    }
+                    Code::InvalidArtifact
+                        .err(format!("missing {MANIFEST} in snapshot"))
+                        .caused_by(e)
                 } else {
                     e.into()
                 }

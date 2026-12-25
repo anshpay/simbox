@@ -35,10 +35,10 @@ use simbox_kernel::{
 use crate::{WorldStore, cow};
 
 use super::{
-    BootOutcome, BootRequest, CapabilityReport, CaptureOutcome, CaptureRequest, CommandOutput,
-    CommandSpec, ConsistencyBoundary, CopyMode, CopyStats, DarwinHardwareCheck, DefaultToolRunner,
-    DeviceIdentity, DeviceRecord, DeviceSelector, DriverCaptureManifest, DriverError,
-    DriverErrorCode, DriverReadiness, DriverResult, LeaseCoordinator, LifecycleTransition,
+    BootOutcome, BootRequest, CapabilityReport, CaptureOutcome, CaptureRequest, Code,
+    CommandOutput, CommandSpec, ConsistencyBoundary, CopyMode, CopyStats, DarwinHardwareCheck,
+    DefaultToolRunner, DeviceIdentity, DeviceRecord, DeviceSelector, DriverCaptureManifest,
+    DriverError, DriverReadiness, DriverResult, LeaseCoordinator, LifecycleTransition,
     PermissionsReport, RestoreOutcome, RestoreRequest, SlotBinding, TeardownLeaseError,
     TeardownMode, TeardownOutcome, TeardownRequest, ToolRunner, WorldDriver, restore_container,
     stage_container,
@@ -207,10 +207,7 @@ impl MacNativeDriver {
         validate_ios_bundle_id(bundle_id)?;
         for arg in args {
             if arg.contains('\0') {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "launch argument contains NUL byte",
-                ));
+                return Err(Code::InvalidInput.err("launch argument contains NUL byte"));
             }
         }
         let xcrun = self.require_ready_xcrun(deadline)?;
@@ -256,27 +253,19 @@ impl MacNativeDriver {
         let deadline = start_deadline(timeout)?;
         validate_host_path(dest_path, "screenshot destination")?;
         let dest_parent = dest_path.parent().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "screenshot destination has no parent directory",
-            )
+            Code::InvalidInput.err("screenshot destination has no parent directory")
         })?;
-        let dest_name = dest_path.file_name().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "screenshot destination has no file name",
-            )
-        })?;
+        let dest_name = dest_path
+            .file_name()
+            .ok_or_else(|| Code::InvalidInput.err("screenshot destination has no file name"))?;
         let xcrun = self.require_ready_xcrun(deadline)?;
         let resolved = self.resolve_device(&xcrun, selector, deadline)?;
 
         let tmp_dir = self.screenshot_tmp_dir();
-        let tmp_root = cow::directory(&tmp_dir, true).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::IoError,
-                "could not open screenshot temp directory",
-            )
+        let tmp_root = cow::directory(&tmp_dir, true).map_err(|e| {
+            Code::IoError
+                .err("could not open screenshot temp directory")
+                .caused_by(e)
         })?;
         let tmp_name = format!("simbox-shot-{:032x}.png", rand::random::<u128>());
         let tmp_path = tmp_dir.join(&tmp_name);
@@ -317,20 +306,12 @@ impl MacNativeDriver {
                         .map(|home| PathBuf::from(home).join(".local/share/simbox"))
                 })
                 .filter(|home| home.is_absolute())
-                .ok_or_else(|| {
-                    DriverError::new(
-                        DriverErrorCode::InvalidInput,
-                        "missing absolute Simbox home",
-                    )
-                })?
+                .ok_or_else(|| Code::InvalidInput.err("missing absolute Simbox home"))?
                 .join("leases/mac-native")
         };
         let dir = cow::directory(&root.join(self.id.as_str()), create)?;
         if dir.metadata()?.mode() & 0o077 != 0 {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "clone journal directory must be private",
-            ));
+            return Err(Code::LeaseFenced.err("clone journal directory must be private"));
         }
         Ok(dir)
     }
@@ -349,10 +330,7 @@ impl MacNativeDriver {
         let before = self.list_sim_devices(&xcrun, deadline)?;
         let resolved = resolve_device_from_list(&before, selector)?;
         if before.iter().any(|d| d.name == disposable_name.as_str()) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                "clone name already exists",
-            ));
+            return Err(Code::IdentityAmbiguous.err("clone name already exists"));
         }
         let argv = vec![
             "simctl".into(),
@@ -362,7 +340,7 @@ impl MacNativeDriver {
         ];
         let output = self
             .run_cmd(&xcrun, argv, deadline, MAX_SHORT_OUTPUT_BYTES)
-            .map_err(unconfirmed)?;
+            .map_err(DriverError::unconfirmed)?;
         require_success(&output, "simctl clone", true)?;
         let udid = std::str::from_utf8(&output.stdout)
             .unwrap_or_default()
@@ -371,14 +349,13 @@ impl MacNativeDriver {
             || !is_canonical_uuid(udid)
             || before.iter().any(|d| d.udid.eq_ignore_ascii_case(udid))
         {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "simctl clone did not return a fresh canonical UDID",
-            )));
+            return Err(Code::IdentityMismatch
+                .err("simctl clone did not return a fresh canonical UDID")
+                .unconfirmed());
         }
         let after = self
             .list_sim_devices(&xcrun, deadline)
-            .map_err(unconfirmed)?;
+            .map_err(DriverError::unconfirmed)?;
         let mut named = after.iter().filter(|d| d.name == disposable_name.as_str());
         let Some(clone) = named.next().filter(|d| {
             d.udid.eq_ignore_ascii_case(udid)
@@ -386,10 +363,9 @@ impl MacNativeDriver {
                 && d.is_available
                 && named.next().is_none()
         }) else {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "inventory did not uniquely confirm the new clone",
-            )));
+            return Err(Code::IdentityMismatch
+                .err("inventory did not uniquely confirm the new clone")
+                .unconfirmed());
         };
         let identity = DeviceIdentity::CoreSimulator {
             device_name: disposable_name.clone(),
@@ -405,7 +381,7 @@ impl MacNativeDriver {
             stage.publish(OsStr::new(&udid.to_ascii_uppercase()))?;
             Ok(())
         };
-        publish().map_err(unconfirmed)?;
+        publish().map_err(DriverError::unconfirmed)?;
         Ok(identity)
     }
 
@@ -416,18 +392,10 @@ impl MacNativeDriver {
         identity: &DeviceIdentity,
     ) -> DriverResult<()> {
         let bytes = read_bounded_regular(dir, name.as_ref(), 4096)?;
-        let binding: (SafeSegment, DeviceIdentity) =
-            serde_json::from_slice(&bytes).map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::LeaseFenced,
-                    "invalid clone journal binding",
-                )
-            })?;
+        let binding: (SafeSegment, DeviceIdentity) = serde_json::from_slice(&bytes)
+            .map_err(|_| Code::LeaseFenced.err("invalid clone journal binding"))?;
         if binding.0 != self.id || &binding.1 != identity {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "clone journal binding mismatch",
-            ));
+            return Err(Code::IdentityMismatch.err("clone journal binding mismatch"));
         }
         Ok(())
     }
@@ -445,19 +413,14 @@ impl MacNativeDriver {
         ] {
             match cow::kind(dir, candidate.name().as_ref()) {
                 Ok(_) if record.is_some() => {
-                    return Err(DriverError::new(
-                        DriverErrorCode::LeaseFenced,
-                        "conflicting clone bindings",
-                    ));
+                    return Err(Code::LeaseFenced.err("conflicting clone bindings"));
                 }
                 Ok(_) => record = Some(candidate),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
             }
         }
-        let record = record.ok_or_else(|| {
-            DriverError::new(DriverErrorCode::LeaseFenced, "missing clone binding")
-        })?;
+        let record = record.ok_or_else(|| Code::LeaseFenced.err("missing clone binding"))?;
         self.verify_binding(dir, record.name(), identity)?;
         Ok(record)
     }
@@ -474,23 +437,23 @@ impl MacNativeDriver {
     ) -> DriverResult<Observation> {
         let devices = self
             .list_sim_devices(xcrun, deadline)
-            .map_err(unconfirmed)?;
+            .map_err(DriverError::unconfirmed)?;
         if devices.iter().any(|d| d.udid.eq_ignore_ascii_case(udid)) {
-            return Err(unconfirmed(DriverError::new(
-                if record == CloneRecord::Deleted {
-                    DriverErrorCode::LeaseFenced
-                } else {
-                    DriverErrorCode::UnconfirmedEffect
-                },
-                "clone UDID present after deletion intent",
-            )));
+            return Err((if record == CloneRecord::Deleted {
+                Code::LeaseFenced
+            } else {
+                Code::UnconfirmedEffect
+            })
+            .err("clone UDID present after deletion intent")
+            .unconfirmed());
         }
         if record == CloneRecord::Deleting {
             record
                 .advance(dir, CloneRecord::Deleted)
-                .map_err(|e| unconfirmed(e.into()))?;
+                .map_err(|e| DriverError::from(e).unconfirmed())?;
         } else {
-            dir.sync_all().map_err(|e| unconfirmed(e.into()))?;
+            dir.sync_all()
+                .map_err(|e| DriverError::from(e).unconfirmed())?;
         }
         Ok(Observation::AllEffectsCleared)
     }
@@ -499,20 +462,13 @@ impl MacNativeDriver {
     /// never creates a fresh grant or resets the generation.
     pub fn open_clone_lease(&self, identity: &DeviceIdentity) -> DriverResult<CloneLease> {
         let DeviceIdentity::CoreSimulator { udid, .. } = identity else {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "expected CoreSimulator clone",
-            ));
+            return Err(Code::IdentityMismatch.err("expected CoreSimulator clone"));
         };
         if !is_canonical_uuid(udid) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "invalid clone UDID",
-            ));
+            return Err(Code::IdentityMismatch.err("invalid clone UDID"));
         }
-        let slot = SafeSegment::new(udid.to_ascii_uppercase()).map_err(|_| {
-            DriverError::new(DriverErrorCode::IdentityMismatch, "invalid clone slot")
-        })?;
+        let slot = SafeSegment::new(udid.to_ascii_uppercase())
+            .map_err(|_| Code::IdentityMismatch.err("invalid clone slot"))?;
         let dir = cow::subdir(&self.lease_directory(false)?, slot.as_str().as_ref())?;
         let file: File = rfs::openat(
             &dir,
@@ -527,10 +483,7 @@ impl MacNativeDriver {
         .into();
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "unsafe clone journal",
-            ));
+            return Err(Code::LeaseFenced.err("unsafe clone journal"));
         }
         let journal = FileJournal::lock(file, super::MAX_SIMSTATE_JSON_BYTES)
             .map_err(|e| super::map_lease_err(&e))?;
@@ -547,10 +500,7 @@ impl MacNativeDriver {
                 SlotState::Recovering(_)
             )
         {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "clone deletion has started",
-            ));
+            return Err(Code::LeaseFenced.err("clone deletion has started"));
         }
         let binding = SlotBinding {
             node_id: self.id.clone(),
@@ -568,16 +518,12 @@ impl MacNativeDriver {
 
     fn require_darwin_provenance(&self, deadline: Instant) -> DriverResult<DarwinHardwareCheck> {
         if self.host_os != "darwin" {
-            return Err(DriverError {
-                hint: Some("Run mac-native operations on a verified macOS host.".into()),
-                ..DriverError::new(
-                    DriverErrorCode::CapabilityUnsupported,
-                    format!(
-                        "mac-native driver is unsupported on '{}' (requires macOS/Darwin)",
-                        self.host_os
-                    ),
-                )
-            });
+            return Err(Code::CapabilityUnsupported
+                .err(format!(
+                    "mac-native driver is unsupported on '{}' (requires macOS/Darwin)",
+                    self.host_os
+                ))
+                .hint("Run mac-native operations on a verified macOS host."));
         }
         let hw = DarwinHardwareCheck::probe(
             self.runner.as_ref(),
@@ -586,30 +532,22 @@ impl MacNativeDriver {
             deadline,
         );
         if !hw.verified() {
-            return Err(DriverError {
-                hint: Some(
-                    "Route mac-native operations to verified genuine Apple hardware.".into(),
-                ),
-                ..DriverError::new(
-                    DriverErrorCode::ProvenanceRefused,
-                    format!(
-                        "Darwin host failed genuine Apple hardware verification (provenance: {:?})",
-                        hw.provenance
-                    ),
-                )
-            });
+            return Err(Code::ProvenanceRefused
+                .err(format!(
+                    "Darwin host failed genuine Apple hardware verification (provenance: {:?})",
+                    hw.provenance
+                ))
+                .hint("Route mac-native operations to verified genuine Apple hardware."));
         }
         Ok(hw)
     }
 
     fn require_ready_xcrun(&self, deadline: Instant) -> DriverResult<PathBuf> {
         let _ = self.require_darwin_provenance(deadline)?;
-        self.runner.which("xcrun").ok_or_else(|| DriverError {
-            hint: Some("Install Xcode or Apple Command Line Tools so xcrun is on PATH.".into()),
-            ..DriverError::new(
-                DriverErrorCode::MissingTool,
-                "missing required tool 'xcrun'",
-            )
+        self.runner.which("xcrun").ok_or_else(|| {
+            Code::MissingTool
+                .err("missing required tool 'xcrun'")
+                .hint("Install Xcode or Apple Command Line Tools so xcrun is on PATH.")
         })
     }
 
@@ -634,12 +572,10 @@ impl MacNativeDriver {
     }
 
     fn verify_bundle_id(&self, app: &Path, expected: &str, deadline: Instant) -> DriverResult<()> {
-        let root = cow::directory(app, false).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "could not open app bundle",
-            )
+        let root = cow::directory(app, false).map_err(|e| {
+            Code::InvalidArtifact
+                .err("could not open app bundle")
+                .caused_by(e)
         })?;
         let bytes = read_bounded_regular(
             &root,
@@ -647,7 +583,7 @@ impl MacNativeDriver {
             super::MAX_SIMSTATE_JSON_BYTES,
         )
         .map_err(|e| DriverError {
-            code: DriverErrorCode::InvalidArtifact,
+            code: Code::InvalidArtifact,
             ..e
         })?;
         // Decode binary and XML plists from the bounded, no-follow read. -n suppresses
@@ -678,10 +614,9 @@ impl MacNativeDriver {
             || output.stdout_truncated
             || output.stdout != expected.as_bytes()
         {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                format!("could not verify Info.plist CFBundleIdentifier against '{expected}'"),
-            ));
+            return Err(Code::InvalidArtifact.err(format!(
+                "could not verify Info.plist CFBundleIdentifier against '{expected}'"
+            )));
         }
         Ok(())
     }
@@ -700,10 +635,9 @@ impl MacNativeDriver {
         )?;
         require_success(&output, "simctl list devices --json", false)?;
         if output.stdout_truncated || output.stdout.len() > MAX_JSON_OUTPUT_BYTES {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "simctl list devices --json output exceeded size limit",
-            )));
+            return Err(Code::CommandFailed
+                .err("simctl list devices --json output exceeded size limit")
+                .unconfirmed());
         }
         parse_simctl_devices(&output.stdout)
     }
@@ -738,8 +672,8 @@ impl MacNativeDriver {
                 MAX_SHORT_OUTPUT_BYTES,
             )
             .map_err(|e| DriverError {
-                code: if e.code == DriverErrorCode::Timeout {
-                    DriverErrorCode::QuiescenceFailed
+                code: if e.code == Code::Timeout {
+                    Code::QuiescenceFailed
                 } else {
                     e.code
                 },
@@ -757,13 +691,10 @@ impl MacNativeDriver {
         if combined.contains("found nothing to terminate") || combined.contains("not running") {
             return Ok(());
         }
-        Err(DriverError::new(
-            DriverErrorCode::QuiescenceFailed,
-            format!(
-                "failed to quiesce app '{bundle_id}' on simulator {udid}: {}",
-                combined.trim()
-            ),
-        ))
+        Err(Code::QuiescenceFailed.err(format!(
+            "failed to quiesce app '{bundle_id}' on simulator {udid}: {}",
+            combined.trim()
+        )))
     }
 
     fn get_app_container(
@@ -787,16 +718,10 @@ impl MacNativeDriver {
         )?;
         require_success(&output, "simctl get_app_container", false)?;
         if output.stdout_truncated {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "truncated app container path",
-            ));
+            return Err(Code::ContainerViolation.err("truncated app container path"));
         }
         let raw = String::from_utf8(output.stdout).map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "simctl get_app_container returned non-UTF-8 path",
-            )
+            Code::ContainerViolation.err("simctl get_app_container returned non-UTF-8 path")
         })?;
         normalize_container_path(raw.trim_end_matches(['\r', '\n']))
     }
@@ -820,9 +745,10 @@ impl MacNativeDriver {
     }
 
     fn lock_container(&self, path: &Path) -> DriverResult<Container> {
-        let root = cow::directory(path, false).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(DriverErrorCode::ContainerViolation, "unsafe app container")
+        let root = cow::directory(path, false).map_err(|e| {
+            Code::ContainerViolation
+                .err("unsafe app container")
+                .caused_by(e)
         })?;
         root.try_lock().map_err(io::Error::from)?;
         let meta = root.metadata()?;
@@ -831,7 +757,7 @@ impl MacNativeDriver {
             journal: self.lease_directory(true)?,
             record: format!("restore-{}-{}.json", meta.dev(), meta.ino()),
         };
-        container.recover().map_err(unconfirmed)?;
+        container.recover().map_err(DriverError::unconfirmed)?;
         Ok(container)
     }
 
@@ -882,10 +808,7 @@ impl WorldDriver for MacNativeDriver {
 
     fn check_tools(&self, deadline: Instant) -> DriverResult<()> {
         if self.host_os != "darwin" {
-            return Err(DriverError::new(
-                DriverErrorCode::UnsupportedHost,
-                "mac-native requires macOS",
-            ));
+            return Err(Code::UnsupportedHost.err("mac-native requires macOS"));
         }
         self.require_ready_xcrun(deadline).map(|_| ())
     }
@@ -1084,10 +1007,7 @@ impl WorldDriver for MacNativeDriver {
                     deadline,
                     MAX_SHORT_OUTPUT_BYTES,
                 )
-                .map_err(|e| DriverError {
-                    ownership_unconfirmed: true,
-                    ..e
-                })?;
+                .map_err(DriverError::unconfirmed)?;
             if output.status_code == Some(0) {
                 (LifecycleTransition::Booted, true)
             } else {
@@ -1100,17 +1020,13 @@ impl WorldDriver for MacNativeDriver {
                 if combined.contains("unable to boot device in current state: booted") {
                     (LifecycleTransition::AlreadyRunning, false)
                 } else {
-                    return Err(DriverError {
-                        ownership_unconfirmed: true,
-                        ..DriverError::new(
-                            DriverErrorCode::CommandFailed,
-                            format!(
-                                "simctl boot failed for {}: {}",
-                                resolved.udid,
-                                combined.trim()
-                            ),
-                        )
-                    });
+                    return Err(Code::CommandFailed
+                        .err(format!(
+                            "simctl boot failed for {}: {}",
+                            resolved.udid,
+                            combined.trim()
+                        ))
+                        .unconfirmed());
                 }
             }
         };
@@ -1128,10 +1044,7 @@ impl WorldDriver for MacNativeDriver {
                 deadline,
                 MAX_SHORT_OUTPUT_BYTES,
             )
-            .map_err(|e| DriverError {
-                ownership_unconfirmed: true,
-                ..e
-            })?;
+            .map_err(DriverError::unconfirmed)?;
         require_success(&status_out, "simctl bootstatus -b", true)?;
 
         Ok(BootOutcome {
@@ -1178,10 +1091,8 @@ impl WorldDriver for MacNativeDriver {
     fn capture(&self, store: &WorldStore, req: &CaptureRequest) -> DriverResult<CaptureOutcome> {
         let deadline = start_deadline(req.timeout)?;
         if req.device_snapshot_tag.is_some() {
-            return Err(DriverError::new(
-                DriverErrorCode::CapabilityUnsupported,
-                "mac-native driver does not support Android Quick Boot device_snapshot_tag",
-            ));
+            return Err(Code::CapabilityUnsupported
+                .err("mac-native driver does not support Android Quick Boot device_snapshot_tag"));
         }
         validate_ios_bundle_id(&req.bundle_id)?;
         let xcrun = self.require_ready_xcrun(deadline)?;
@@ -1226,10 +1137,7 @@ impl WorldDriver for MacNativeDriver {
         copy_stats.copy_files += stage_stats.copy_stats.copy_files;
 
         let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "WorldStore returned an invalid snapshot digest",
-            )
+            Code::InvalidArtifact.err("WorldStore returned an invalid snapshot digest")
         })?;
         if !manifest.excluded_paths.is_empty() {
             warnings.push(format!(
@@ -1376,27 +1284,22 @@ impl WorldDriver for MacNativeDriver {
             }
             let failure = unconfirmed.or_else(|| {
                 (req.strict_permissions && !permissions.failed.is_empty()).then(|| {
-                    DriverError::new(
-                        DriverErrorCode::CommandFailed,
-                        format!(
-                            "strict_permissions enabled and {} TCC service(s) failed",
-                            permissions.failed.len()
-                        ),
-                    )
+                    Code::CommandFailed.err(format!(
+                        "strict_permissions enabled and {} TCC service(s) failed",
+                        permissions.failed.len()
+                    ))
                 })
             });
             if let Some(err) = failure {
-                return Err(DriverError {
-                    ownership_unconfirmed: true,
-                    hint: Some("Container committed. Reconcile failed privacy actions without replaying the restore.".into()),
-                    source: Some(Box::new(PartialRestore {
+                return Err(err
+                    .hint("Container committed. Reconcile failed privacy actions without replaying the restore.")
+                    .unconfirmed()
+                    .caused_by(PartialRestore {
                         container_committed: true,
                         identity: resolved.identity(&req.selector),
                         permissions,
                         warnings,
-                    })),
-                    ..err
-                });
+                    }));
             }
         }
 
@@ -1415,52 +1318,36 @@ impl WorldDriver for MacNativeDriver {
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         let deadline = start_deadline(req.timeout)?;
         if req.mode == TeardownMode::Freeze {
-            return Err(DriverError::new(
-                DriverErrorCode::CapabilityUnsupported,
-                "mac-native CoreSimulator does not support cgroup/Quick Boot freeze",
-            ));
+            return Err(Code::CapabilityUnsupported
+                .err("mac-native CoreSimulator does not support cgroup/Quick Boot freeze"));
         }
         let xcrun = self.require_ready_xcrun(deadline)?;
 
         // Identity-safe teardown gate: never shut down or delete an unconfirmed simulator.
         if req.require_confirmed_identity || req.mode == TeardownMode::DestroyDisposable {
             if req.mode == TeardownMode::DestroyDisposable && !req.require_confirmed_identity {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "DestroyDisposable requires require_confirmed_identity == true",
-                ));
+                return Err(Code::InvalidInput
+                    .err("DestroyDisposable requires require_confirmed_identity == true"));
             }
             match &req.selector.expected_identity {
                 Some(DeviceIdentity::CoreSimulator { device_name, udid })
                     if device_name == &req.selector.name && is_canonical_uuid(udid) => {}
                 _ => {
-                    return Err(DriverError {
-                        hint: Some(
-                            "Provide the exact confirmed CoreSimulator UDID in selector.expected_identity.".into(),
-                        ),
-                        ..DriverError::new(
-                            DriverErrorCode::IdentityMismatch,
-                            "refusing teardown without confirmed canonical CoreSimulator UDID",
-                        )
-                    });
+                    return Err(Code::IdentityMismatch
+                        .err("refusing teardown without confirmed canonical CoreSimulator UDID")
+                        .hint("Provide the exact confirmed CoreSimulator UDID in selector.expected_identity."));
                 }
             }
         }
 
         let destroy = if req.mode == TeardownMode::DestroyDisposable {
             let dir = self.cooling_binding.as_ref().ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::LeaseFenced,
-                    "destroy requires a registered clone and a cooling grant",
-                )
+                Code::LeaseFenced.err("destroy requires a registered clone and a cooling grant")
             })?;
             let Some(identity @ DeviceIdentity::CoreSimulator { udid, .. }) =
                 &req.selector.expected_identity
             else {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    "missing clone identity",
-                ));
+                return Err(Code::IdentityMismatch.err("missing clone identity"));
             };
             let record = self.verify_clone_record(dir, identity)?;
             if record != CloneRecord::Active {
@@ -1477,10 +1364,7 @@ impl WorldDriver for MacNativeDriver {
             && (resolved.name != req.selector.name.as_str()
                 || req.selector.expected_identity.as_ref() != Some(&identity))
         {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "clone identity changed",
-            ));
+            return Err(Code::IdentityMismatch.err("clone identity changed"));
         }
 
         // Shutdown step.
@@ -1491,10 +1375,7 @@ impl WorldDriver for MacNativeDriver {
                 deadline,
                 MAX_SHORT_OUTPUT_BYTES,
             )
-            .map_err(|e| DriverError {
-                ownership_unconfirmed: true,
-                ..e
-            })?;
+            .map_err(DriverError::unconfirmed)?;
         let was_already_stopped = if shutdown_out.status_code == Some(0) {
             false
         } else {
@@ -1507,17 +1388,13 @@ impl WorldDriver for MacNativeDriver {
             if combined.contains("current state: shutdown") {
                 true
             } else {
-                return Err(DriverError {
-                    ownership_unconfirmed: true,
-                    ..DriverError::new(
-                        DriverErrorCode::CommandFailed,
-                        format!(
-                            "simctl shutdown failed for {}: {}",
-                            resolved.udid,
-                            combined.trim()
-                        ),
-                    )
-                });
+                return Err(Code::CommandFailed
+                    .err(format!(
+                        "simctl shutdown failed for {}: {}",
+                        resolved.udid,
+                        combined.trim()
+                    ))
+                    .unconfirmed());
             }
         };
 
@@ -1525,17 +1402,16 @@ impl WorldDriver for MacNativeDriver {
             None => {
                 let post_devices = self
                     .list_sim_devices(&xcrun, deadline)
-                    .map_err(unconfirmed)?;
+                    .map_err(DriverError::unconfirmed)?;
                 if !post_devices.iter().any(|d| {
                     d.udid.eq_ignore_ascii_case(&resolved.udid)
                         && d.name == resolved.name
                         && d.runtime == resolved.runtime
                         && d.state.eq_ignore_ascii_case("Shutdown")
                 }) {
-                    return Err(unconfirmed(DriverError::new(
-                        DriverErrorCode::UnconfirmedEffect,
-                        "inventory did not confirm Shutdown for the selected simulator",
-                    )));
+                    return Err(Code::UnconfirmedEffect
+                        .err("inventory did not confirm Shutdown for the selected simulator")
+                        .unconfirmed());
                 }
                 Ok(TeardownOutcome {
                     transition: if was_already_stopped {
@@ -1552,7 +1428,7 @@ impl WorldDriver for MacNativeDriver {
             Some(dir) => {
                 CloneRecord::Active
                     .advance(dir, CloneRecord::Deleting)
-                    .map_err(|e| unconfirmed(e.into()))?;
+                    .map_err(|e| DriverError::from(e).unconfirmed())?;
                 let del_out = self
                     .run_cmd(
                         &xcrun,
@@ -1560,10 +1436,7 @@ impl WorldDriver for MacNativeDriver {
                         deadline,
                         MAX_SHORT_OUTPUT_BYTES,
                     )
-                    .map_err(|e| DriverError {
-                        ownership_unconfirmed: true,
-                        ..e
-                    })?;
+                    .map_err(DriverError::unconfirmed)?;
                 require_success(&del_out, "simctl delete", true)?;
 
                 self.confirm_deletion(
@@ -1589,8 +1462,7 @@ impl WorldDriver for MacNativeDriver {
         let observation = match &selector.expected_identity {
             Some(identity @ DeviceIdentity::CoreSimulator { device_name, udid }) => {
                 if device_name != &selector.name || !is_canonical_uuid(udid) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::IdentityMismatch,
+                    return Err(Code::IdentityMismatch.err(
                         "selector expected_identity does not match selector name or canonical UDID",
                     ));
                 }
@@ -1616,10 +1488,8 @@ impl WorldDriver for MacNativeDriver {
                 }
             }
             Some(_) => {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    "non-CoreSimulator expected_identity passed to mac-native driver",
-                ));
+                return Err(Code::IdentityMismatch
+                    .err("non-CoreSimulator expected_identity passed to mac-native driver"));
             }
             None => {
                 let devices = self.list_sim_devices(&xcrun, deadline)?;
@@ -1716,20 +1586,13 @@ struct SimRuntime {
 }
 
 fn parse_simctl_runtimes(stdout: &[u8]) -> DriverResult<Vec<SimRuntime>> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::CommandFailed,
-            "failed to parse simctl list runtimes --json",
-        )
-    })?;
+    let value: serde_json::Value = serde_json::from_slice(stdout)
+        .map_err(|_| Code::CommandFailed.err("failed to parse simctl list runtimes --json"))?;
     let arr = value
         .get("runtimes")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::CommandFailed,
-                "simctl list runtimes --json missing 'runtimes' array",
-            )
+            Code::CommandFailed.err("simctl list runtimes --json missing 'runtimes' array")
         })?;
     let mut out = Vec::new();
     for item in arr {
@@ -1766,13 +1629,6 @@ fn infer_platform_from_runtime(identifier: &str) -> Option<String> {
         Some("visionOS".into())
     } else {
         None
-    }
-}
-
-fn unconfirmed(error: DriverError) -> DriverError {
-    DriverError {
-        ownership_unconfirmed: true,
-        ..error
     }
 }
 
@@ -1846,10 +1702,9 @@ fn parse_simctl_devices(stdout: &[u8]) -> DriverResult<Vec<SimDevice>> {
     serde_json::from_slice::<Inventory>(stdout)
         .map(|inventory| inventory.devices)
         .map_err(|e| {
-            unconfirmed(DriverError::new(
-                DriverErrorCode::CommandFailed,
-                format!("invalid simctl device inventory: {e}"),
-            ))
+            Code::CommandFailed
+                .err(format!("invalid simctl device inventory: {e}"))
+                .unconfirmed()
         })
 }
 
@@ -1859,42 +1714,32 @@ fn resolve_device_from_list(
 ) -> DriverResult<SimDevice> {
     if let Some(expected) = &selector.expected_identity {
         let DeviceIdentity::CoreSimulator { device_name, udid } = expected else {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "expected_identity is not a CoreSimulator identity",
-            ));
+            return Err(
+                Code::IdentityMismatch.err("expected_identity is not a CoreSimulator identity")
+            );
         };
         if device_name != &selector.name || !is_canonical_uuid(udid) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "selector name or expected CoreSimulator UDID is invalid",
-            ));
+            return Err(Code::IdentityMismatch
+                .err("selector name or expected CoreSimulator UDID is invalid"));
         }
         if let Some(found) = devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid)) {
             if found.safe_name() != selector.name {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    format!(
-                        "simulator UDID {} belongs to '{}', not '{}'",
-                        found.udid, found.name, selector.name
-                    ),
-                ));
+                return Err(Code::IdentityMismatch.err(format!(
+                    "simulator UDID {} belongs to '{}', not '{}'",
+                    found.udid, found.name, selector.name
+                )));
             }
             return Ok(found.clone());
         }
         if devices.iter().any(|d| d.safe_name() == selector.name) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                format!(
-                    "simulator '{}' exists under a different UDID than expected '{}'",
-                    selector.name, udid
-                ),
-            ));
+            return Err(Code::IdentityMismatch.err(format!(
+                "simulator '{}' exists under a different UDID than expected '{}'",
+                selector.name, udid
+            )));
         }
-        return Err(DriverError::new(
-            DriverErrorCode::DeviceNotFound,
-            format!("simulator '{}' ({udid}) not found", selector.name),
-        ));
+        return Err(
+            Code::DeviceNotFound.err(format!("simulator '{}' ({udid}) not found", selector.name))
+        );
     }
 
     let matches: Vec<&SimDevice> = devices
@@ -1902,22 +1747,15 @@ fn resolve_device_from_list(
         .filter(|d| d.is_available && d.safe_name() == selector.name)
         .collect();
     match matches.as_slice() {
-        [] => Err(DriverError::new(
-            DriverErrorCode::DeviceNotFound,
-            format!("simulator '{}' not found", selector.name),
-        )),
+        [] => Err(Code::DeviceNotFound.err(format!("simulator '{}' not found", selector.name))),
         [single] => Ok((*single).clone()),
-        _ => Err(DriverError {
-            hint: Some("Specify the exact canonical UDID via selector.expected_identity.".into()),
-            ..DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                format!(
-                    "multiple simulators match '{}' ({} candidates)",
-                    selector.name,
-                    matches.len()
-                ),
-            )
-        }),
+        _ => Err(Code::IdentityAmbiguous
+            .err(format!(
+                "multiple simulators match '{}' ({} candidates)",
+                selector.name,
+                matches.len()
+            ))
+            .hint("Specify the exact canonical UDID via selector.expected_identity.")),
     }
 }
 
@@ -1992,10 +1830,7 @@ fn validate_ios_bundle_id(bundle_id: &str) -> DriverResult<()> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         });
     if !valid {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            format!("invalid iOS bundle identifier '{bundle_id}'"),
-        ));
+        return Err(Code::InvalidInput.err(format!("invalid iOS bundle identifier '{bundle_id}'")));
     }
     Ok(())
 }
@@ -2010,23 +1845,17 @@ fn is_safe_tcc_service(service: &str) -> bool {
 
 fn start_deadline(timeout: Duration) -> DriverResult<Instant> {
     if timeout.is_zero() {
-        return Err(DriverError::new(
-            DriverErrorCode::Timeout,
-            "operation timeout must be non-zero",
-        ));
+        return Err(Code::Timeout.err("operation timeout must be non-zero"));
     }
-    Instant::now().checked_add(timeout).ok_or_else(|| {
-        DriverError::new(
-            DriverErrorCode::Timeout,
-            "operation timeout exceeds host clock range",
-        )
-    })
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Code::Timeout.err("operation timeout exceeds host clock range"))
 }
 
 fn remaining(deadline: Instant) -> DriverResult<Duration> {
     deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| DriverError::new(DriverErrorCode::Timeout, "operation deadline expired"))
+        .ok_or_else(|| Code::Timeout.err("operation deadline expired"))
 }
 
 fn require_success(
@@ -2046,37 +1875,32 @@ fn require_success(
     };
     Err(DriverError {
         ownership_unconfirmed,
-        ..DriverError::new(
-            DriverErrorCode::CommandFailed,
-            format!("{label} failed (exit {:?}): {detail}", output.status_code),
-        )
+        ..Code::CommandFailed.err(format!(
+            "{label} failed (exit {:?}): {detail}",
+            output.status_code
+        ))
     })
 }
 
 fn validate_host_path(path: &Path, label: &str) -> DriverResult<()> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.is_empty() || bytes.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r') {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidInput,
-            format!("{label} contains empty or control characters"),
-        ));
+        return Err(Code::InvalidInput.err(format!("{label} contains empty or control characters")));
     }
     Ok(())
 }
 
 fn normalize_container_path(raw: &str) -> DriverResult<PathBuf> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "container path is empty or contains control characters",
-        ));
+        return Err(
+            Code::ContainerViolation.err("container path is empty or contains control characters")
+        );
     }
     let path = Path::new(raw);
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            format!("container path '{raw}' must be absolute without '..'"),
-        ));
+        return Err(Code::ContainerViolation.err(format!(
+            "container path '{raw}' must be absolute without '..'"
+        )));
     }
     // Rewrite macOS /var -> /private/var and /tmp -> /private/tmp so O_NOFOLLOW traversal succeeds.
     let rewritten = if cfg!(target_os = "macos") {
@@ -2103,32 +1927,23 @@ fn validate_app_bundle(artifact_path: &Path) -> DriverResult<PathBuf> {
         .and_then(OsStr::to_str)
         .unwrap_or("");
     if !ext.eq_ignore_ascii_case("app") {
-        return Err(DriverError {
-            hint: Some("Unpack the .ipa and pass the extracted .app directory.".into()),
-            ..DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                format!(
-                    "simctl install requires an unpacked .app bundle, got '{}'",
-                    artifact_path.display()
-                ),
-            )
-        });
+        return Err(Code::InvalidArtifact
+            .err(format!(
+                "simctl install requires an unpacked .app bundle, got '{}'",
+                artifact_path.display()
+            ))
+            .hint("Unpack the .ipa and pass the extracted .app directory."));
     }
-    let canonical = fs::canonicalize(artifact_path).map_err(|e| DriverError {
-        source: Some(Box::new(e)),
-        ..DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            format!(
+    let canonical = fs::canonicalize(artifact_path).map_err(|e| {
+        Code::InvalidArtifact
+            .err(format!(
                 "app bundle '{}' could not be resolved",
                 artifact_path.display()
-            ),
-        )
+            ))
+            .caused_by(e)
     })?;
     if !canonical.is_dir() {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "app bundle path is not a directory",
-        ));
+        return Err(Code::InvalidArtifact.err("app bundle path is not a directory"));
     }
     // Verify no internal symlinks escape the canonical .app bundle root.
     verify_bundle_containment(&canonical)?;
@@ -2140,47 +1955,35 @@ fn verify_bundle_containment(root: &Path) -> DriverResult<()> {
     let mut stack = vec![root.to_path_buf()];
     let mut budget = MAX_BUNDLE_SCAN_ENTRIES;
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "could not read app bundle",
-            )
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            Code::InvalidArtifact
+                .err("could not read app bundle")
+                .caused_by(e)
         })?;
         for entry in entries {
             budget = budget.checked_sub(1).ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "app bundle exceeds maximum entry scan limit",
-                )
+                Code::InvalidArtifact.err("app bundle exceeds maximum entry scan limit")
             })?;
-            let entry = entry.map_err(|e| DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "could not stat bundle entry",
-                )
+            let entry = entry.map_err(|e| {
+                Code::InvalidArtifact
+                    .err("could not stat bundle entry")
+                    .caused_by(e)
             })?;
             let path = entry.path();
-            let ft = entry.file_type().map_err(|e| DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "could not inspect bundle entry type",
-                )
+            let ft = entry.file_type().map_err(|e| {
+                Code::InvalidArtifact
+                    .err("could not inspect bundle entry type")
+                    .caused_by(e)
             })?;
             if ft.is_symlink() {
                 let target = fs::canonicalize(&path).map_err(|_| {
-                    DriverError::new(
-                        DriverErrorCode::InvalidArtifact,
-                        "dangling or cyclic symlink inside .app bundle",
-                    )
+                    Code::InvalidArtifact.err("dangling or cyclic symlink inside .app bundle")
                 })?;
                 if !target.starts_with(root) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::InvalidArtifact,
-                        format!("symlink '{}' escapes .app bundle root", path.display()),
-                    ));
+                    return Err(Code::InvalidArtifact.err(format!(
+                        "symlink '{}' escapes .app bundle root",
+                        path.display()
+                    )));
                 }
             } else if ft.is_dir() {
                 stack.push(path);
@@ -2202,23 +2005,17 @@ fn read_preferences_plist(
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(DriverError {
-                source: Some(Box::new(e)),
-                ..DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "unsafe Library/Preferences path in container",
-                )
-            });
+            return Err(Code::ContainerViolation
+                .err("unsafe Library/Preferences path in container")
+                .caused_by(e));
         }
     };
     let target_name = format!("{bundle_id}.plist");
     let mut matched = Vec::new();
-    for child in cow::names(&prefs_dir).map_err(|e| DriverError {
-        source: Some(Box::new(e)),
-        ..DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "could not list Library/Preferences",
-        )
+    for child in cow::names(&prefs_dir).map_err(|e| {
+        Code::ContainerViolation
+            .err("could not list Library/Preferences")
+            .caused_by(e)
     })? {
         if let Some(s) = child.to_str()
             && s.eq_ignore_ascii_case(&target_name)
@@ -2227,37 +2024,28 @@ fn read_preferences_plist(
         }
     }
     if matched.len() > 1 {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            format!("case-colliding preferences plist files for '{bundle_id}'"),
-        ));
+        return Err(Code::ContainerViolation.err(format!(
+            "case-colliding preferences plist files for '{bundle_id}'"
+        )));
     }
     let Some(plist_name) = matched.pop() else {
         return Ok(None);
     };
-    let kind = cow::kind(&prefs_dir, &plist_name).map_err(|e| DriverError {
-        source: Some(Box::new(e)),
-        ..DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "could not inspect preferences plist",
-        )
+    let kind = cow::kind(&prefs_dir, &plist_name).map_err(|e| {
+        Code::ContainerViolation
+            .err("could not inspect preferences plist")
+            .caused_by(e)
     })?;
     if kind != FileType::RegularFile {
-        return Err(DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "preferences plist is not a regular file",
-        ));
+        return Err(Code::ContainerViolation.err("preferences plist is not a regular file"));
     }
     let bytes = read_bounded_regular(&prefs_dir, &plist_name, super::MAX_SIMSTATE_JSON_BYTES)?;
     // Keep the original plist bytes in the staged container. The manifest must
     // contain the whole dictionary or capture fails, never a partial prefix.
     let json = convert_plist(runner, bytes, "json", deadline)?;
-    serde_json::from_slice(&json).map(Some).map_err(|_| {
-        DriverError::new(
-            DriverErrorCode::ContainerViolation,
-            "invalid preferences dictionary",
-        )
-    })
+    serde_json::from_slice(&json)
+        .map(Some)
+        .map_err(|_| Code::ContainerViolation.err("invalid preferences dictionary"))
 }
 
 fn convert_plist(
@@ -2284,10 +2072,9 @@ fn convert_plist(
         || output.stdout.is_empty()
         || output.stdout.len() > limit
     {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "preferences plist conversion failed or exceeded size limit",
-        ));
+        return Err(
+            Code::InvalidArtifact.err("preferences plist conversion failed or exceeded size limit")
+        );
     }
     Ok(output.stdout)
 }
@@ -2342,21 +2129,14 @@ fn directory_inode(parent: &File, name: &str) -> DriverResult<Option<u64>> {
         Ok(dir) => {
             let meta = dir.metadata()?;
             if meta.dev() != parent.metadata()?.dev() {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "cross-device restore root",
-                ));
+                return Err(Code::ContainerViolation.err("cross-device restore root"));
             }
             Ok(Some(meta.ino()))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                format!("unsafe restore root '{name}'"),
-            )
-        }),
+        Err(e) => Err(Code::ContainerViolation
+            .err(format!("unsafe restore root '{name}'"))
+            .caused_by(e)),
     }
 }
 
@@ -2429,10 +2209,7 @@ impl Container {
         if let SwapPhase::Pending { inode, slots } = record.phase {
             let stage = cow::subdir(&self.root, name.as_ref())?;
             if stage.metadata()?.ino() != inode {
-                return Err(DriverError::new(
-                    DriverErrorCode::UnconfirmedEffect,
-                    "restore staging directory was replaced",
-                ));
+                return Err(Code::UnconfirmedEffect.err("restore staging directory was replaced"));
             }
             let library = cow::subdir(&self.root, "Library".as_ref())?;
             for (i, slot) in slots.iter().enumerate().rev() {
@@ -2445,10 +2222,9 @@ impl Container {
                     continue;
                 }
                 if live != Some(slot.replacement) || staged != slot.original {
-                    return Err(DriverError::new(
-                        DriverErrorCode::UnconfirmedEffect,
-                        format!("restore identities changed, preserving {name} for reconciliation"),
-                    ));
+                    return Err(Code::UnconfirmedEffect.err(format!(
+                        "restore identities changed, preserving {name} for reconciliation"
+                    )));
                 }
                 move_root(parent, leaf, &stage, &backup, slot.original.is_some())?;
             }
@@ -2474,10 +2250,7 @@ impl Container {
                     CleanupMode::Remove,
                 )?,
                 SwapPhase::Pending { .. } => {
-                    return Err(DriverError::new(
-                        DriverErrorCode::UnconfirmedEffect,
-                        "unresolved container restore",
-                    ));
+                    return Err(Code::UnconfirmedEffect.err("unresolved container restore"));
                 }
             }
         }
@@ -2503,10 +2276,7 @@ impl Container {
                 dir
             }
             Err(_) => {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "unsafe Library root",
-                ));
+                return Err(Code::ContainerViolation.err("unsafe Library root"));
             }
         };
         // A displaced root becomes a child of the stage. Reserve one level
@@ -2523,12 +2293,10 @@ impl Container {
                     CLEANUP_DEPTH - 1,
                     CleanupMode::Check,
                 )
-                .map_err(|e| DriverError {
-                    source: Some(Box::new(e)),
-                    ..DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "displaced restore root cannot be cleaned safely",
-                    )
+                .map_err(|e| {
+                    Code::ContainerViolation
+                        .err("displaced restore root cannot be cleaned safely")
+                        .caused_by(e)
                 })?;
             }
         }
@@ -2538,10 +2306,7 @@ impl Container {
         };
         let name = record.stage_name();
         if directory_inode(&self.root, &name)?.is_some() {
-            return Err(DriverError::new(
-                DriverErrorCode::ContainerViolation,
-                "restore staging name collision",
-            ));
+            return Err(Code::ContainerViolation.err("restore staging name collision"));
         }
         self.persist(&record)?;
         let result = (|| -> DriverResult<CopyStats> {
@@ -2585,19 +2350,18 @@ impl Container {
                 if directory_inode(parent, leaf)? != slot.original
                     || directory_inode(&stage, &staged)? != Some(slot.replacement)
                 {
-                    return Err(DriverError::new(
-                        DriverErrorCode::ContainerViolation,
-                        "restore root replaced during staging",
-                    ));
+                    return Err(
+                        Code::ContainerViolation.err("restore root replaced during staging")
+                    );
                 }
                 move_root(&stage, &staged, parent, leaf, slot.original.is_some())?;
             }
             record.phase = SwapPhase::Cleanup { inode };
-            self.persist(&record).map_err(unconfirmed)?;
+            self.persist(&record).map_err(DriverError::unconfirmed)?;
             Ok(stats)
         })();
         // A pending record rolls back. A committed one only needs cleanup.
-        self.recover().map_err(unconfirmed)?;
+        self.recover().map_err(DriverError::unconfirmed)?;
         result
     }
 }
@@ -2623,10 +2387,8 @@ fn copy_tree_cow(
                 stats.record(method);
             }
             _ => {
-                return Err(DriverError::new(
-                    DriverErrorCode::ContainerViolation,
-                    "unexpected symlink or special file during container restore",
-                ));
+                return Err(Code::ContainerViolation
+                    .err("unexpected symlink or special file during container restore"));
             }
         }
     }
@@ -2634,36 +2396,29 @@ fn copy_tree_cow(
 }
 
 fn read_bounded_regular(dir: &File, name: &OsStr, max_bytes: u64) -> DriverResult<Vec<u8>> {
-    let file = cow::regular(dir, name).map_err(|e| DriverError {
-        source: Some(Box::new(e)),
-        ..DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "expected a regular non-symlink file",
-        )
+    let file = cow::regular(dir, name).map_err(|e| {
+        Code::InvalidArtifact
+            .err("expected a regular non-symlink file")
+            .caused_by(e)
     })?;
     let len = file.metadata()?.len();
     if len > max_bytes {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            format!("file exceeds maximum allowed size ({len} > {max_bytes} bytes)"),
-        ));
+        return Err(Code::InvalidArtifact.err(format!(
+            "file exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+        )));
     }
     let mut buf = Vec::with_capacity(len as usize);
     file.take(max_bytes + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "file grew beyond maximum allowed size while reading",
-        ));
+        return Err(
+            Code::InvalidArtifact.err("file grew beyond maximum allowed size while reading")
+        );
     }
     Ok(buf)
 }
 
 fn invalid_pixels() -> DriverError {
-    DriverError::new(
-        DriverErrorCode::InvalidArtifact,
-        "invalid or oversized PNG scanline data",
-    )
+    Code::InvalidArtifact.err("invalid or oversized PNG scanline data")
 }
 
 // (bytes per scanline including filter byte, scanline count) for each nonempty pass.
@@ -2758,10 +2513,9 @@ fn validate_scanlines(compressed: &[u8], passes: &[(usize, usize)]) -> DriverRes
 fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if data.len() < 8 + 12 + 13 + 12 || &data[..8] != SIG {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "screenshot is not a valid PNG (bad signature or truncated)",
-        ));
+        return Err(
+            Code::InvalidArtifact.err("screenshot is not a valid PNG (bad signature or truncated)")
+        );
     }
     let mut pos = 8usize;
     let mut passes = Vec::new();
@@ -2774,55 +2528,34 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
 
     while pos < data.len() {
         if pos + 12 > data.len() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "truncated PNG chunk header",
-            ));
+            return Err(Code::InvalidArtifact.err("truncated PNG chunk header"));
         }
         let len =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let chunk_type = &data[pos + 4..pos + 8];
         if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG contains non-ASCII chunk type",
-            ));
+            return Err(Code::InvalidArtifact.err("PNG contains non-ASCII chunk type"));
         }
         let data_start = pos + 8;
         let Some(data_end) = data_start.checked_add(len) else {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk length overflow",
-            ));
+            return Err(Code::InvalidArtifact.err("PNG chunk length overflow"));
         };
         let Some(crc_end) = data_end.checked_add(4) else {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk CRC offset overflow",
-            ));
+            return Err(Code::InvalidArtifact.err("PNG chunk CRC offset overflow"));
         };
         if crc_end > data.len() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "truncated PNG chunk payload",
-            ));
+            return Err(Code::InvalidArtifact.err("truncated PNG chunk payload"));
         }
         let mut crc = flate2::Crc::new();
         crc.update(&data[pos + 4..data_end]);
         if data[data_end..crc_end] != crc.sum().to_be_bytes() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk CRC mismatch",
-            ));
+            return Err(Code::InvalidArtifact.err("PNG chunk CRC mismatch"));
         }
         let payload = &data[data_start..data_end];
 
         if header.is_none() {
             if chunk_type != b"IHDR" || len != 13 {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG must begin with 13-byte IHDR chunk",
-                ));
+                return Err(Code::InvalidArtifact.err("PNG must begin with 13-byte IHDR chunk"));
             }
             let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             let height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
@@ -2844,10 +2577,7 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
                 || filter != 0
                 || interlace > 1
             {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IHDR contains invalid image parameters",
-                ));
+                return Err(Code::InvalidArtifact.err("PNG IHDR contains invalid image parameters"));
             }
             passes = png_passes(width, height, bit_depth, color_type, interlace)?;
             header = Some((color_type, bit_depth));
@@ -2860,33 +2590,22 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
                 || len > 768
                 || matches!(header, Some((3, depth)) if len > 3 * (1usize << depth))
             {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "invalid or misplaced PNG palette",
-                ));
+                return Err(Code::InvalidArtifact.err("invalid or misplaced PNG palette"));
             }
             seen_plte = true;
         } else if chunk_type == b"IDAT" {
             if matches!(header, Some((3, _))) && !seen_plte {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "indexed PNG requires a palette before IDAT",
-                ));
+                return Err(Code::InvalidArtifact.err("indexed PNG requires a palette before IDAT"));
             }
             if idat_finished {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IDAT chunks must be consecutive",
-                ));
+                return Err(Code::InvalidArtifact.err("PNG IDAT chunks must be consecutive"));
             }
             compressed.extend_from_slice(payload);
             seen_idat = true;
         } else if chunk_type == b"IEND" {
             if len != 0 || crc_end != data.len() {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IEND chunk must be empty and terminate the file",
-                ));
+                return Err(Code::InvalidArtifact
+                    .err("PNG IEND chunk must be empty and terminate the file"));
             }
             seen_iend = true;
         } else {
@@ -2896,20 +2615,14 @@ fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
             // Reject unknown critical chunks (uppercase first byte / bit 5 clear).
             let is_critical = (chunk_type[0] & 0x20) == 0;
             if is_critical {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG contains unknown critical chunk",
-                ));
+                return Err(Code::InvalidArtifact.err("PNG contains unknown critical chunk"));
             }
         }
         pos = crc_end;
     }
 
     if header.is_none() || !seen_idat || !seen_iend {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "PNG missing required IHDR, IDAT, or IEND chunk",
-        ));
+        return Err(Code::InvalidArtifact.err("PNG missing required IHDR, IDAT, or IEND chunk"));
     }
     validate_scanlines(&compressed, &passes)
 }
