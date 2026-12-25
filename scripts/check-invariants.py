@@ -68,7 +68,6 @@ src/simbox/native/models.py missing-timeout 22966b5a2a
 src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
-src/simbox/smoke.py suppression e8c7b5ff9f
 src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
 src/simbox/turbo/pool.py suppression 0774d94295
 src/simbox/turbo/pool.py unused-definition freeze_lock
