@@ -15,6 +15,7 @@ import pytest
 
 from simbox.errors import HostCheckError, IphoneBridgeError
 from simbox.fabric import warm_pool_index
+from simbox.fabric.warm_pool_freeze import FreezeRecordRefs
 from simbox.paths import SimboxPaths
 from simbox.turbo import (
     TRANSLATOR_PRESETS,
@@ -8210,7 +8211,12 @@ def test_round82_exclusive_retained_fd_claim_and_unwritable_guard_recovery(
         # thaw_recovery_needed=True as tainted.
         e_idx = warm_pool_index.build_x86sim_freeze_index(e_paths)
         assert e_idx.by_name["phone"] == (True, False, None, False)
-        assert warm_pool_index.lookup_x86sim_freeze_record(e_paths, "phone") == (True, None, False)
+        assert warm_pool_index.lookup_x86sim_freeze_record_status(e_paths, "phone") == (
+            True,
+            False,
+            None,
+            False,
+        )
         # UUID-bound embedded thaw_recovery_needed=True also taints its UUID in warm_pool.
         udid_e = "eeeeeeee-1111-4222-8333-eeeeeeeeeeee"
         e_uid_paths = SimboxPaths(home=tmp_path / "embedded-recovery-uuid")
@@ -8228,9 +8234,10 @@ def test_round82_exclusive_retained_fd_claim_and_unwritable_guard_recovery(
         e_uid_idx = warm_pool_index.build_x86sim_freeze_index(e_uid_paths)
         assert e_uid_idx.by_name["phone"] == (True, False, None, False)
         assert e_uid_idx.tainted_uuid_basenames == {udid_e: ("phone.json",)}
-        assert warm_pool_index.lookup_x86sim_freeze_record(e_uid_paths, "phone") == (
+        assert warm_pool_index.lookup_x86sim_freeze_record_status(e_uid_paths, "phone") == (
             True,
-            None,
+            False,
+            udid_e,
             False,
         )
         # Operator/thaw_device can still recover PID B and clean up phone.json.
@@ -8654,21 +8661,24 @@ def test_round83_cgroup_handoff_revert_unusable_record_guard_ki_and_owner_uuid(
             assert manual_a is False
             assert manual_b is True
             for idx_arg in (None, w_idx):
-                assert warm_pool_index.x86sim_freeze_record_matches(
-                    w_paths, "phone", frozenset({udid_b}), freeze_index=idx_arg
-                ) == (False, True)
-                assert warm_pool_index.x86sim_freeze_record_matches(
-                    w_paths, "phone", frozenset({udid_a}), freeze_index=idx_arg
-                ) == (False, False)
+                match = warm_pool_index.check_prior_freeze(
+                    w_paths, ("phone",), frozenset({udid_b}), FreezeRecordRefs(), index=idx_arg
+                )
+                assert (match.confirmed, match.unverified) == (False, True)
+                match = warm_pool_index.check_prior_freeze(
+                    w_paths, ("phone",), frozenset({udid_a}), FreezeRecordRefs(), index=idx_arg
+                )
+                assert (match.confirmed, match.unverified) == (False, False)
         else:
             # Genuinely UUID-less record stays unverified for everyone.
             assert conflict is None
             assert manual_a is True
             assert manual_b is True
             for idx_arg in (None, w_idx):
-                assert warm_pool_index.x86sim_freeze_record_matches(
-                    w_paths, "phone", frozenset({udid_a}), freeze_index=idx_arg
-                ) == (False, True)
+                match = warm_pool_index.check_prior_freeze(
+                    w_paths, ("phone",), frozenset({udid_a}), FreezeRecordRefs(), index=idx_arg
+                )
+                assert (match.confirmed, match.unverified) == (False, True)
 
 
 def test_round84_ambiguous_indexed_owner_double_ki_retry_and_surviving_copy_guard(
@@ -8740,19 +8750,17 @@ def test_round84_ambiguous_indexed_owner_double_ki_retry_and_surviving_copy_guar
         )
         amb_idx = warm_pool_index.build_x86sim_freeze_index(amb_paths)
         direct_status = warm_pool_index.lookup_x86sim_freeze_record_status(amb_paths, "phone")
-        indexed_status = warm_pool_index.lookup_x86sim_freeze_record_status(
-            amb_paths, "phone", freeze_index=amb_idx
-        )
         assert direct_status == (True, False, None, False)
-        assert indexed_status == direct_status
+        assert amb_idx.by_name["phone"] == direct_status
         assert "phone.json" not in amb_idx.tainted_basename_owners
         assert amb_idx.tainted_uuid_basenames.get(udid_b) == ("phone.json",)
         for idx_arg in (None, amb_idx):
-            assert warm_pool_index.x86sim_freeze_record_matches(
-                amb_paths, "phone", frozenset({udid_a}), freeze_index=idx_arg
-            ) == (False, True)
-        check_a = warm_pool_index.check_x86sim_freeze_records(
-            amb_paths, ["phone"], frozenset({udid_a}), freeze_index=amb_idx
+            match = warm_pool_index.check_prior_freeze(
+                amb_paths, ("phone",), frozenset({udid_a}), FreezeRecordRefs(), index=idx_arg
+            )
+            assert (match.confirmed, match.unverified) == (False, True)
+        check_a = warm_pool_index.check_prior_freeze(
+            amb_paths, ["phone"], frozenset({udid_a}), FreezeRecordRefs(), index=amb_idx
         )
         assert check_a.confirmed is False
         assert check_a.unverified is True

@@ -20045,10 +20045,13 @@ class TestWarmPoolRound27Regressions:
                 self.name = f"entry{idx}" + (".txt" if kind == "non_json" else ".json")
                 self.path = str(paths.native_freeze_dir / self.name)
 
-            def is_symlink(self) -> bool:
+            def stat(self, *, follow_symlinks: bool) -> os.stat_result:
+                return os.stat(tmp_path)
+
+            def is_file(self, *, follow_symlinks: bool) -> bool:
                 if kind == "stat_error":
                     raise OSError("simulated type check failure")
-                return kind == "symlink"
+                return kind != "symlink"
 
         def _gen() -> Any:
             for i in range(count):

@@ -21,7 +21,7 @@ from simbox.fabric.warm_pool import (
 )
 from simbox.fabric.warm_pool_cooldown import next_cool_freeze_refs
 from simbox.fabric.warm_pool_freeze import FreezeRecordRefs, X86SimFreezeCheckResult
-from simbox.fabric.warm_pool_index import check_x86sim_freeze_records
+from simbox.fabric.warm_pool_index import check_prior_freeze
 from simbox.paths import SimboxPaths
 from simbox.turbo.freeze import FrozenDeviceRecord, thaw_intent_paths
 
@@ -93,10 +93,10 @@ def test_missing_index_entries_never_trigger_unlocked_reread(
 ) -> None:
     paths = SimboxPaths(home=tmp_path)
     _record(paths)
-    index = warm_pool_index.X86SimFreezeIndex({}, frozenset(), {}, True)
+    index = warm_pool_index.X86SimFreezeIndex({}, scan_incomplete=True)
     read = Mock(side_effect=AssertionError("read outside the validated index"))
     monkeypatch.setattr(warm_pool_index, "inspect_x86sim_freeze_file_with_digest", read)
-    check = check_x86sim_freeze_records(paths, ("old",), frozenset({A}), freeze_index=index)
+    check = check_prior_freeze(paths, ("old",), frozenset({A}), FreezeRecordRefs(), index=index)
     assert not check.confirmed and check.unverified
     read.assert_not_called()
 
@@ -188,33 +188,25 @@ def test_journal_reassignment_and_conflicting_current_owners(
         )
     prior = FreezeRecordRefs("phone", record.name, (record.name,), ((record.name, B),))
     expected = frozenset({A, B} if multi else {A})
-    check = check_x86sim_freeze_records(
+    check = check_prior_freeze(
         paths,
         ("phone",),
         expected,
-        prior_freeze_record_name=prior.name,
-        prior_freeze_record_basename=prior.basename,
-        prior_tracked_freeze_basenames=prior.tracked_basenames,
-        prior_tracked_freeze_owners=dict(prior.tracked_owners),
-        prior_tracked_freeze_overflow=prior.overflow,
+        prior,
     )
     assert check.confirmed is (not multi and intent is None)
     assert check.unverified is (multi or intent is not None)
-    single = check_x86sim_freeze_records(paths, ("phone",), frozenset({A}))
+    single = check_prior_freeze(paths, ("phone",), frozenset({A}), FreezeRecordRefs())
     assert single.confirmed is (intent is None)
     assert single.unverified is (intent is not None)
     refs = check.refs_after_refusal(prior)
     assert refs.tracked_basenames == (record.name,)
     assert refs.tracked_owners == (() if intent == B else ((record.name, A),))
-    sibling = check_x86sim_freeze_records(
+    sibling = check_prior_freeze(
         paths,
         ("phone",),
         frozenset({B}),
-        prior_freeze_record_name=prior.name,
-        prior_freeze_record_basename=prior.basename,
-        prior_tracked_freeze_basenames=prior.tracked_basenames,
-        prior_tracked_freeze_owners=dict(prior.tracked_owners),
-        prior_tracked_freeze_overflow=prior.overflow,
+        prior,
     )
     assert sibling.unverified is (intent == B)
     assert not sibling.confirmed
@@ -222,15 +214,11 @@ def test_journal_reassignment_and_conflicting_current_owners(
         marker.unlink(missing_ok=True)
     record.write_text("{", encoding="utf-8")
     for uid in (A, B):
-        damaged = check_x86sim_freeze_records(
+        damaged = check_prior_freeze(
             paths,
             ("phone",),
             frozenset({uid}),
-            prior_freeze_record_name=refs.name,
-            prior_freeze_record_basename=refs.basename,
-            prior_tracked_freeze_basenames=refs.tracked_basenames,
-            prior_tracked_freeze_owners=dict(refs.tracked_owners),
-            prior_tracked_freeze_overflow=refs.overflow,
+            refs,
         )
         assert damaged.unverified is (uid == A or intent == B)
         assert not damaged.confirmed
@@ -259,7 +247,7 @@ def test_only_matching_tombstone_clears_a_tracked_record(tmp_path: Path, device:
         {"device": device, "thawed": True, "thawed_at": "2026-12-15T00:00:00Z"},
         mode=0o600,
     )
-    check = check_x86sim_freeze_records(paths, ("phone",), frozenset({A}))
+    check = check_prior_freeze(paths, ("phone",), frozenset({A}), FreezeRecordRefs())
     assert check.unverified is (device != "phone")
     assert not check.confirmed
 
@@ -272,30 +260,22 @@ def test_full_set_of_discoverable_copies_cannot_evict_a_damaged_sibling(tmp_path
         (old.parent / f"copy{i}.json").write_bytes(old.read_bytes())
     old.write_text("{", encoding="utf-8")
     prior = FreezeRecordRefs(tracked_basenames=("old.json",), tracked_owners=(("old.json", B),))
-    check = check_x86sim_freeze_records(
+    check = check_prior_freeze(
         paths,
         ("phone",),
         frozenset({A}),
-        prior_freeze_record_name=prior.name,
-        prior_freeze_record_basename=prior.basename,
-        prior_tracked_freeze_basenames=prior.tracked_basenames,
-        prior_tracked_freeze_owners=dict(prior.tracked_owners),
-        prior_tracked_freeze_overflow=prior.overflow,
+        prior,
     )
     assert check.confirmed
     assert check.confirmed_basename == f"{check.confirmed_name}.json"
     refs = check.refs_after_refusal(prior)
     assert len(refs.tracked_basenames) == 32
     assert ("old.json", B) in refs.tracked_owners
-    assert check_x86sim_freeze_records(
+    assert check_prior_freeze(
         paths,
         (),
         frozenset({B}),
-        prior_freeze_record_name=refs.name,
-        prior_freeze_record_basename=refs.basename,
-        prior_tracked_freeze_basenames=refs.tracked_basenames,
-        prior_tracked_freeze_owners=dict(refs.tracked_owners),
-        prior_tracked_freeze_overflow=refs.overflow,
+        refs,
     ).unverified
 
 
@@ -367,11 +347,11 @@ def test_digest_only_thaw_intent_travels_with_renamed_bytes(tmp_path: Path) -> N
         },
         mode=0o600,
     )
-    check = check_x86sim_freeze_records(paths, ("phone",), frozenset({A}))
+    check = check_prior_freeze(paths, ("phone",), frozenset({A}), FreezeRecordRefs())
     assert not check.confirmed and check.unverified
     assert check.tracked_basenames == ("old.json",)
     marker.unlink()
-    clean = check_x86sim_freeze_records(paths, ("phone",), frozenset({A}))
+    clean = check_prior_freeze(paths, ("phone",), frozenset({A}), FreezeRecordRefs())
     assert clean.confirmed and not clean.unverified
 
 

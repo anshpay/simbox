@@ -82,7 +82,6 @@ from simbox.fabric.warm_pool_freeze import (
 from simbox.fabric.warm_pool_freeze import (
     override_tracked_freeze_owners as _override_tracked_freeze_owners,
 )
-from simbox.fabric.warm_pool_freeze import valid_freeze_record_name as _valid_freeze_record_name
 from simbox.fabric.warm_pool_identity import ALIAS_CAPABLE_BACKENDS as _ALIAS_CAPABLE_BACKENDS
 from simbox.fabric.warm_pool_identity import MAX_ALIASES_PER_SLOT as _MAX_ALIASES_PER_SLOT
 from simbox.fabric.warm_pool_identity import UUID_SIMULATOR_BACKENDS as _UUID_SIMULATOR_BACKENDS
@@ -1654,8 +1653,8 @@ def _check_x86sim_pre_warm_freeze_conflict(
             dispatch_device_name, (False, False, None, None)
         )
         dispatch_owner = owner if exists and valid else None
-        target_is_frozen = target_uuid in index.verified_uuids
-        verified_name = _valid_freeze_record_name(index.verified_uuid_names.get(target_uuid))
+        target_is_frozen = target_uuid in index.verified_uuid_basenames
+        verified_name = index.verified_name(target_uuid)
         boot_thaws = isinstance(resolved_driver, LinuxX86SimDriver) or not callable(
             getattr(resolved_driver, "thaw_device", None)
         )
