@@ -21,29 +21,15 @@ from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.subproc import run_bounded
 from simbox.core.validate import (
     has_control_chars,
-    safe_int_repr,
-    safe_num_repr,
-    strict_json_loads,
+    validate_finite_float,
+    validate_int_range,
+    validate_non_negative_int,
+    validate_positive_timeout,
 )
-from simbox.errors import (
-    HostCheckError,
-    IphoneBridgeError,
-    SubprocessError,
-)
-from simbox.paths import (
-    SIMBOX_X86SIM_BIN_ENV,
-    SimboxPaths,
-    find_x86sim_binary,
-    xdg_data_home,
-)
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
+from simbox.paths import SIMBOX_X86SIM_BIN_ENV, SimboxPaths, find_x86sim_binary, xdg_data_home
 
 logger = logging.getLogger("simbox.native")
-
-_has_control_chars = has_control_chars
-_safe_int_repr = safe_int_repr
-_safe_num_repr = safe_num_repr
-_strict_json_loads = strict_json_loads
-
 
 X86SIM_RELEASES_API = "https://api.github.com/repos/x86sim/x86sim/releases"
 DEFAULT_X86SIM_TIMEOUT = 30.0
@@ -51,67 +37,47 @@ DEFAULT_X86SIM_FETCH_TIMEOUT = 3600.0
 # x86sim 0.12.9 can begin stall recovery at 180s. CPU first boots can take five minutes.
 DEFAULT_X86SIM_BOOT_TIMEOUT = 360.0
 DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB = 45.0
-RUNTIME_PEAK_FREE_GB_BY_PLATFORM: dict[str, float] = {
-    "watchos": 13.0,
-    "tvos": 13.0,
-    "xros": 34.0,
-    "visionos": 34.0,
-    "ios": 38.0,
-    "ipados": 38.0,
+
+
+def _platform_gb(small: float, spatial: float, ios: float) -> dict[str, float]:
+    return {
+        **dict.fromkeys(("watchos", "tvos"), small),
+        **dict.fromkeys(("xros", "visionos"), spatial),
+        **dict.fromkeys(("ios", "ipados"), ios),
+    }
+
+
+RUNTIME_PEAK_FREE_GB_BY_PLATFORM = _platform_gb(13.0, 34.0, 38.0)
+RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM = _platform_gb(18.0, 40.0, 45.0)
+BUILD_LETTER_TO_PLATFORM: dict[str, str] = {
+    **dict.fromkeys(("A", "B", "C"), "ios"),
+    **dict.fromkeys(("J", "K"), "tvos"),
+    **dict.fromkeys(("M", "N"), "xros"),
+    **dict.fromkeys(("R", "S"), "watchos"),
 }
-RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM: dict[str, float] = {
-    "watchos": 18.0,
-    "tvos": 18.0,
-    "xros": 40.0,
-    "visionos": 40.0,
-    "ios": 45.0,
-    "ipados": 45.0,
-}
-_BUILD_LETTER_TO_PLATFORM: dict[str, str] = {
-    "A": "ios",
-    "B": "ios",
-    "C": "ios",
-    "J": "tvos",
-    "K": "tvos",
-    "M": "xros",
-    "N": "xros",
-    "R": "watchos",
-    "S": "watchos",
-}
-_BUILD_PREFIX_LETTER_RE = re.compile(r"^[0-9]{2}([A-Za-z])")
+BUILD_PREFIX_LETTER_RE = re.compile(r"^[0-9]{2}([A-Za-z])")
 DUO_RUNTIME_BUILD = "24B91016s"
 DEFAULT_IOS_RUNTIME_BUILD = "24B8117"
 DEFAULT_WATCHOS_RUNTIME_BUILD = "24S118"
 DEFAULT_TVOS_RUNTIME_BUILD = "24K150"
 DEFAULT_VISIONOS_RUNTIME_BUILD = "24N120"
-MIN_X86SIM_INSTALL_FREE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
-MAX_X86SIM_APPIMAGE_BYTES = 1024 * 1024 * 1024  # 1 GiB
-MAX_XCODE_PKG_BYTES = 512 * 1024 * 1024  # 512 MiB
-MAX_USDZ_BYTES = 256 * 1024 * 1024  # 256 MiB
+MIN_X86SIM_INSTALL_FREE_BYTES = 1 * 1024 * 1024 * 1024
+MAX_X86SIM_APPIMAGE_BYTES = 1024 * 1024 * 1024
+MAX_XCODE_PKG_BYTES = 512 * 1024 * 1024
+MAX_USDZ_BYTES = 256 * 1024 * 1024
 MAX_BENCHMARK_SAMPLES = 100
-_MAX_OUTPUT_CHARS = 2 * 1024 * 1024  # 2 MiB text cap
-_MAX_ERROR_SNIPPET_CHARS = 2000  # x86sim output tail quoted in SubprocessError message
-_MAX_ERROR_OUTPUT_CHARS = 64 * 1024  # bounded x86sim tail stored on SubprocessError
-_MAX_JSON_OUTPUT_CHARS = 8 * 1024 * 1024  # 8 MiB safety cap before json.loads
-_MAX_CAPTURE_BYTES = 4 * _MAX_JSON_OUTPUT_CHARS  # Allow up to four UTF-8 bytes per character.
+MAX_OUTPUT_CHARS = 2 * 1024 * 1024
+_MAX_ERROR_SNIPPET_CHARS = 2000
+_MAX_ERROR_OUTPUT_CHARS = 64 * 1024
+MAX_JSON_OUTPUT_CHARS = 8 * 1024 * 1024
+_MAX_CAPTURE_BYTES = 4 * MAX_JSON_OUTPUT_CHARS
 _SWIFT_TOOLCHAIN_REL = Path("x86sim-dev") / "swift" / "usr" / "bin"
-_MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
+MAX_MANIFEST_BYTES = 256 * 1024
 _DEV_FUSE = Path("/dev/fuse")
 _DEV_UDMABUF = Path("/dev/udmabuf")
-_ELF_MAGIC = b"\x7fELF"
-_ELFCLASS64 = 2
-_ELFDATA2LSB = 1
-_EV_CURRENT = 1
-_ET_EXEC = 2
-_ET_DYN = 3
-_EM_X86_64 = 62
-_ELF64_EHDR_SIZE = 64
-_ELF64_PHDR_MIN_SIZE = 56
-_ELF64_SHDR_MIN_SIZE = 64
-_MAX_RELEASE_PAGES = 5
-_MAX_TIMEOUT_SECONDS = 86_400.0
-_MAX_MIN_FREE_GB = 1_000_000.0
-_SAFE_INT_FORMAT_BITS = 14_000
+MAX_RELEASE_PAGES = 5
+MAX_TIMEOUT_SECONDS = 86_400.0
+MAX_MIN_FREE_GB = 1_000_000.0
 _LIBFUSE2_FALLBACK_PATHS: tuple[Path, ...] = (
     Path("/usr/lib64/libfuse.so.2"),
     Path("/usr/lib/x86_64-linux-gnu/libfuse.so.2"),
@@ -119,145 +85,115 @@ _LIBFUSE2_FALLBACK_PATHS: tuple[Path, ...] = (
     Path("/lib64/libfuse.so.2"),
     Path("/usr/lib/libfuse.so.2"),
 )
-_LDCONFIG_FALLBACK_PATHS: tuple[Path, ...] = (
-    Path("/sbin/ldconfig"),
-    Path("/usr/sbin/ldconfig"),
-)
+_LDCONFIG_FALLBACK_PATHS: tuple[Path, ...] = (Path("/sbin/ldconfig"), Path("/usr/sbin/ldconfig"))
 
-_VALID_RUNTIME_PLATFORMS: frozenset[str] = frozenset(
-    {"ios", "tvos", "watchos", "xros", "visionos", "all"}
-)
-_RUNTIME_PLATFORM_CLI_MAP: dict[str, str] = {
-    "ios": "ios",
-    "tvos": "tvos",
-    "watchos": "watchos",
-    "xros": "xros",
+VALID_RUNTIME_PLATFORMS = frozenset({"ios", "tvos", "watchos", "xros", "visionos", "all"})
+RUNTIME_PLATFORM_CLI_MAP: dict[str, str] = {
+    **{p: p for p in VALID_RUNTIME_PLATFORMS},
     "visionos": "xros",
-    "all": "all",
 }
-_VALID_CHECK_LEVELS: frozenset[str] = frozenset({"ok", "warn", "fail"})
-_VALID_GPU_TYPES: frozenset[str] = frozenset({"integrated", "discrete", "virtual", "cpu", "other"})
-_VALID_SIZE_UNITS: frozenset[str] = frozenset({"GB", "MB", "GiB", "MiB"})
-_POSTURE_TO_DEGREES: dict[str, float] = {
-    "folded": 0.0,
-    "closed": 0.0,
-    "half": 90.0,
-    "half-portrait": 90.0,
-    "half-landscape": 90.0,
-    "unfolded": 180.0,
-    "open": 180.0,
+VALID_CHECK_LEVELS = frozenset({"ok", "warn", "fail"})
+VALID_GPU_TYPES = frozenset({"integrated", "discrete", "virtual", "cpu", "other"})
+VALID_SIZE_UNITS = frozenset({"GB", "MB", "GiB", "MiB"})
+POSTURE_TO_DEGREES: dict[str, float] = {
+    **dict.fromkeys(("folded", "closed"), 0.0),
+    **dict.fromkeys(("half", "half-portrait", "half-landscape"), 90.0),
+    **dict.fromkeys(("unfolded", "open"), 180.0),
 }
-VALID_BUTTONS: frozenset[str] = frozenset(
+VALID_BUTTONS = frozenset(
     {
-        "select",
-        "menu",
-        "tv",
-        "playpause",
-        "siri",
-        "home",
-        "lock",
-        "side",
-        "volup",
-        "voldown",
-        "action",
-        "wallet",
-        "back",
-        "mute",
+        *("select", "menu", "tv", "playpause", "siri", "home", "lock"),
+        *("side", "volup", "voldown", "action", "wallet", "back", "mute"),
     }
 )
-VALID_ROTATE_DIRECTIONS: frozenset[str] = frozenset({"left", "right"})
-VALID_ORIENTATIONS: frozenset[str] = frozenset(
-    {
-        "portrait",
-        "portraitUpsideDown",
-        "landscapeLeft",
-        "landscapeRight",
-        "faceUp",
-        "faceDown",
-    }
+VALID_ROTATE_DIRECTIONS = frozenset({"left", "right"})
+VALID_ORIENTATIONS = frozenset(
+    {"portrait", "portraitUpsideDown", "landscapeLeft", "landscapeRight", "faceUp", "faceDown"}
 )
-VALID_GESTURES: frozenset[str] = frozenset({"doubletap", "wristflick"})
-VALID_BIOMETRIC_ACTIONS: frozenset[str] = frozenset({"enroll", "unenroll", "match", "nomatch"})
-VALID_BIOMETRIC_KINDS: frozenset[str] = frozenset({"face", "touch", "optic"})
-VALID_FIDELITY_MODES: frozenset[str] = frozenset({"fast", "high"})
-VALID_SWIPE_DIRECTIONS: frozenset[str] = frozenset({"up", "down", "left", "right", "home", "back"})
-VALID_POINTER_ACTIONS: frozenset[str] = frozenset(
-    {"move", "at", "click", "down", "up", "scroll", "remove"}
-)
-VALID_OPEN_PAGES: frozenset[str] = frozenset(
-    {"devices", "versions", "aot", "settings", "setup", "develop"}
-)
-VALID_SERVE_ACTIONS: frozenset[str] = frozenset({"status", "start", "stop", "link"})
-VALID_SERVE_TUNNELS: frozenset[str] = frozenset({"tailscale", "funnel", "cloudflared"})
-VALID_PRESET_PLATFORMS: frozenset[str] = frozenset(
-    {"ios", "ipados", "watchos", "tvos", "visionos", "xros", "all"}
-)
-_PAIR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z")
-_LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
-_TTL_RE = re.compile(r"^[1-9][0-9]{0,5}[smhd]\Z")
+VALID_GESTURES = frozenset({"doubletap", "wristflick"})
+VALID_BIOMETRIC_ACTIONS = frozenset({"enroll", "unenroll", "match", "nomatch"})
+VALID_BIOMETRIC_KINDS = frozenset({"face", "touch", "optic"})
+VALID_FIDELITY_MODES = frozenset({"fast", "high"})
+VALID_SWIPE_DIRECTIONS = frozenset({"up", "down", "left", "right", "home", "back"})
+VALID_POINTER_ACTIONS = frozenset({"move", "at", "click", "down", "up", "scroll", "remove"})
+VALID_OPEN_PAGES = frozenset({"devices", "versions", "aot", "settings", "setup", "develop"})
+VALID_SERVE_ACTIONS = frozenset({"status", "start", "stop", "link"})
+VALID_SERVE_TUNNELS = frozenset({"tailscale", "funnel", "cloudflared"})
+VALID_PRESET_PLATFORMS = frozenset({"ios", "ipados", "watchos", "tvos", "visionos", "xros", "all"})
 
-# Strictly bounded single-token validators (no overlapping quantifiers; O(N) guaranteed).
-_ASCII_UINT_RE = re.compile(r"^[0-9]{1,9}\Z")
-_ASCII_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
-_DEVICE_ID_RE = re.compile(r"^[A-Za-z]+[0-9]+,[0-9]+\Z")
-_RESOLUTION_RE = re.compile(r"^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}\Z")
-_SCALE_RE = re.compile(r"^@([1-9][0-9]?)x\Z")
-_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}\Z")
+LISTEN_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,128}\Z")
+TTL_RE = re.compile(r"^[1-9][0-9]{0,5}[smhd]\Z")
+ASCII_UINT_RE = re.compile(r"^[0-9]{1,9}\Z")
+ASCII_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
+DEVICE_ID_RE = re.compile(r"^[A-Za-z]+[0-9]+,[0-9]+\Z")
+RESOLUTION_RE = re.compile(r"^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}\Z")
+SCALE_RE = re.compile(r"^@([1-9][0-9]?)x\Z")
+BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}\Z")
+_PAIR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z")
 _DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
 _GPU_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,\-/ ()]{0,127}\Z")
-_FPS_NUMBER_RE = re.compile(r"\b([0-9]+(?:\.[0-9]+)?)\s*fps\b", re.IGNORECASE)
+FPS_NUMBER_RE = re.compile(r"\b([0-9]+(?:\.[0-9]+)?)\s*fps\b", re.IGNORECASE)
 _CANONICAL_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
 _MAX_SIM_ENV_BYTES = 65_536
+_DEVICE_DIR_MARKERS = (("data", True), ("sim.env", False), ("name", False), ("model", False))
+_EXPLICIT_UUID_FIELDS = ("udid", "uuid", "device_uuid", "id", "device_id")
+_DEV_UTF8_SUBCOMMANDS = frozenset({"build", "run", "test", "ship", "flutter", "pod"})
+
+FUSE_PROBE_MAX_TIMEOUT = 5.0
+FUSE_PROBE_BUDGET_FRACTION = 0.25
+FUSE_PROBE_MIN_BUDGET = 0.4
 
 
 def extract_x86sim_uuid(raw: object) -> str | None:
-    """Return a canonical lowercase UUID if ``raw`` is a UUID string, else ``None``."""
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    if not _CANONICAL_UUID_RE.fullmatch(cleaned):
-        return None
-    return cleaned.lower()
+    return cleaned.lower() if _CANONICAL_UUID_RE.fullmatch(cleaned) else None
 
 
-def _open_x86sim_device_dir_fd_with_status(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
-    require_all_markers_valid: bool = True,
+def _device_dir_has_valid_markers(dir_fd: int) -> bool:
+    found = 0
+    for marker_name, expect_dir in _DEVICE_DIR_MARKERS:
+        try:
+            mode = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not (stat.S_ISDIR if expect_dir else stat.S_ISREG)(mode):
+            return False
+        found += 1
+    return found > 0
+
+
+def _open_device_dir(
+    raw_path: object, *, expected_id: str | None = None, require_all_markers_valid: bool = True
 ) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
-    """Validate an x86sim device path and return ``(status, path, dir_fd)`` via ``O_NOFOLLOW``."""
     if raw_path is None:
         return "absent", None, None
-    if isinstance(raw_path, Path):
-        raw_str = str(raw_path)
-    elif isinstance(raw_path, str):
-        raw_str = raw_path
-    else:
+    if not isinstance(raw_path, (Path, str)):
         return "invalid", None, None
+    raw_str = str(raw_path)
     if not raw_str:
         return "absent", None, None
-    if raw_str != raw_str.strip() or raw_str.startswith("-") or _has_control_chars(raw_str):
-        return "invalid", None, None
     candidate = Path(raw_str)
-    if not candidate.is_absolute() or ".." in candidate.parts or candidate == candidate.parent:
+    if (
+        raw_str != raw_str.strip()
+        or raw_str.startswith("-")
+        or has_control_chars(raw_str)
+        or not candidate.is_absolute()
+        or ".." in candidate.parts
+        or candidate == candidate.parent
+    ):
         return "invalid", None, None
     if isinstance(expected_id, str):
         clean_id = expected_id.strip()
         if clean_id and extract_x86sim_uuid(clean_id) is None and candidate.name != clean_id:
             return "invalid", None, None
-    try:
-        st_path = os.lstat(candidate)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return "absent", None, None
-        return "invalid", None, None
-    if not stat.S_ISDIR(st_path.st_mode):
-        return "invalid", None, None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -267,90 +203,35 @@ def _open_x86sim_device_dir_fd_with_status(
     try:
         dir_fd = os.open(candidate, flags)
     except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return "absent", None, None
-        return "invalid", None, None
+        return ("absent" if exc.errno == errno.ENOENT else "invalid"), None, None
     try:
-        st_dir = os.fstat(dir_fd)
-        if not stat.S_ISDIR(st_dir.st_mode):
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode) or (
+            require_all_markers_valid and not _device_dir_has_valid_markers(dir_fd)
+        ):
             os.close(dir_fd)
             return "invalid", None, None
-        if require_all_markers_valid:
-            has_marker = False
-            for marker_name, expect_dir in (
-                ("data", True),
-                ("sim.env", False),
-                ("name", False),
-                ("model", False),
-            ):
-                try:
-                    m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    os.close(dir_fd)
-                    return "invalid", None, None
-                if expect_dir:
-                    if not stat.S_ISDIR(m_st.st_mode):
-                        os.close(dir_fd)
-                        return "invalid", None, None
-                    has_marker = True
-                else:
-                    if not stat.S_ISREG(m_st.st_mode):
-                        os.close(dir_fd)
-                        return "invalid", None, None
-                    has_marker = True
-            if not has_marker:
-                os.close(dir_fd)
-                return "invalid", None, None
     except BaseException:
         os.close(dir_fd)
         raise
     return "ok", candidate, dir_fd
 
 
-def _open_x86sim_device_dir_fd(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
-) -> tuple[Path, int] | None:
-    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
-    status, candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
-        raw_path, expected_id=expected_id
-    )
+def validate_x86sim_device_path(raw_path: object, *, expected_id: str | None = None) -> Path | None:
+    status, candidate, dir_fd = _open_device_dir(raw_path, expected_id=expected_id)
     if status != "ok" or candidate is None or dir_fd is None:
         return None
-    return candidate, dir_fd
-
-
-def validate_x86sim_device_path(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
-) -> Path | None:
-    """Return a validated absolute x86sim device directory ``Path``, or ``None``."""
-    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
-    if opened is None:
-        return None
-    candidate, dir_fd = opened
     os.close(dir_fd)
     return candidate
 
 
-def _read_x86sim_sim_env_bytes(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
-    require_all_markers_valid: bool = True,
+def _read_sim_env(
+    raw_path: object, *, expected_id: str | None = None, require_all_markers_valid: bool = True
 ) -> tuple[Literal["ok", "absent", "invalid"], bytes | None]:
-    """Read bounded ``<device_path>/sim.env`` bytes via anchored ``dir_fd``."""
-    dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
-        raw_path,
-        expected_id=expected_id,
-        require_all_markers_valid=require_all_markers_valid,
+    status, _candidate, dir_fd = _open_device_dir(
+        raw_path, expected_id=expected_id, require_all_markers_valid=require_all_markers_valid
     )
-    if dir_status != "ok" or dir_fd is None:
-        return dir_status, None
+    if status != "ok" or dir_fd is None:
+        return status, None
     try:
         return "ok", read_bounded_regular_bytes("sim.env", _MAX_SIM_ENV_BYTES, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -361,12 +242,10 @@ def _read_x86sim_sim_env_bytes(
         os.close(dir_fd)
 
 
-def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
-    """Return ``(canonical_uuids, saw_malformed_declaration)`` from ``sim.env`` bytes."""
-    text = raw_bytes.decode("utf-8", errors="replace")
-    found_uuids: set[str] = set()
-    saw_malformed = False
-    for raw_line in text.splitlines():
+def _parse_sim_env_uuids(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
+    found: set[str] = set()
+    malformed = False
+    for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -375,96 +254,75 @@ def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
         key, sep, val = line.partition("=")
         if sep != "=" or key.strip() != "SIMULATOR_UDID":
             continue
-        cleaned_val = val.strip()
-        if len(cleaned_val) >= 2 and cleaned_val[0] == cleaned_val[-1] and cleaned_val[0] in "'\"":
-            cleaned_val = cleaned_val[1:-1].strip()
-        uid = extract_x86sim_uuid(cleaned_val)
-        if uid is None:
-            saw_malformed = True
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1].strip()
+        if uid := extract_x86sim_uuid(val):
+            found.add(uid)
         else:
-            found_uuids.add(uid)
-    return frozenset(found_uuids), saw_malformed
+            malformed = True
+    return frozenset(found), malformed
+
+
+def _device_field(dev: Any, key: str) -> Any:
+    return dev.get(key) if isinstance(dev, Mapping) else getattr(dev, key, None)
+
+
+def _explicit_device_uuids(dev: Any) -> set[str]:
+    return {
+        uid
+        for key in _EXPLICIT_UUID_FIELDS
+        if (uid := extract_x86sim_uuid(_device_field(dev, key))) is not None
+    }
 
 
 def collect_x86sim_device_path_uuid_claims(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
+    raw_path: object, *, expected_id: str | None = None
 ) -> frozenset[str]:
-    """Collect every canonical UUID declared in ``<device_path>/sim.env`` for duplicate detection.
-
-    Unlike ``inspect_x86sim_device_udid_from_path`` (which rejects conflicting declarations for
-    positive identity resolution), this helper retains every valid canonical UUID claim even when
-    ``sim.env`` contains multiple conflicting declarations.
-    """
-    status, raw_bytes = _read_x86sim_sim_env_bytes(
+    """Every UUID ``sim.env`` declares, conflicting ones included, to spot duplicate claims."""
+    status, raw_bytes = _read_sim_env(
         raw_path, expected_id=expected_id, require_all_markers_valid=False
     )
-    if status != "ok" or raw_bytes is None:
-        return frozenset()
-    claims, _saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
-    return claims
+    return (
+        _parse_sim_env_uuids(raw_bytes)[0]
+        if status == "ok" and raw_bytes is not None
+        else frozenset()
+    )
 
 
 def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
-    """Return True if ``dev`` claims ``target_uuid`` via explicit fields or ``sim.env``.
+    """Whether ``dev`` claims the UUID in a field or ``sim.env``.
 
-    Checks explicit identity fields first, then reads ``sim.env`` at most once without
-    ``expected_id`` restriction so siblings with mismatched folder IDs or conflicting
-    ``sim.env`` declarations are still counted as competing UUID claims.
+    ``expected_id`` is not passed on, so siblings with a mismatched folder still count as rivals.
     """
-    if dev is None:
-        return False
     clean_target = extract_x86sim_uuid(target_uuid)
-    if clean_target is None:
+    if dev is None or clean_target is None:
         return False
-    if isinstance(dev, Mapping):
-        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
-            if extract_x86sim_uuid(dev.get(key)) == clean_target:
-                return True
-        raw_paths: tuple[object, ...] = (dev.get("path"), dev.get("device_path"))
-    else:
-        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
-            if extract_x86sim_uuid(getattr(dev, attr, None)) == clean_target:
-                return True
-        raw_paths = (getattr(dev, "path", None), getattr(dev, "device_path", None))
-    checked_paths: list[str | Path] = []
-    for raw_path in raw_paths:
-        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked_paths:
-            checked_paths.append(raw_path)
+    if clean_target in _explicit_device_uuids(dev):
+        return True
+    checked: list[str | Path] = []
+    for raw_path in (_device_field(dev, "path"), _device_field(dev, "device_path")):
+        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked:
+            checked.append(raw_path)
             if clean_target in collect_x86sim_device_path_uuid_claims(raw_path):
                 return True
     return False
 
 
 def inspect_x86sim_device_udid_from_path(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
+    raw_path: object, *, expected_id: str | None = None
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
-    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
-
-    Returns:
-    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
-    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
-    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
-      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
-    """
-    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
+    """``absent`` only when nothing is there; anything unreadable or conflicting is ``invalid``."""
+    status, raw_bytes = _read_sim_env(raw_path, expected_id=expected_id)
     if status != "ok" or raw_bytes is None:
         return status, None
-    found_uuids, saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
-    if saw_malformed or len(found_uuids) != 1:
-        return "invalid", None
-    return "ok", next(iter(found_uuids))
+    found, malformed = _parse_sim_env_uuids(raw_bytes)
+    return ("invalid", None) if malformed or len(found) != 1 else ("ok", next(iter(found)))
 
 
 def read_x86sim_device_udid_from_path(
-    raw_path: object,
-    *,
-    expected_id: str | None = None,
+    raw_path: object, *, expected_id: str | None = None
 ) -> str | None:
-    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
     status, uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
     return uid if status == "ok" else None
 
@@ -472,149 +330,138 @@ def read_x86sim_device_udid_from_path(
 def inspect_x86sim_device_identity(
     dev: Any,
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
-    """Inspect and resolve a canonical lowercase simulator UUID from one ``sim.env`` read.
-
-    Returns:
-    - ``("ok", uuid)`` when explicit UUID fields and/or ``<device.path>/sim.env`` agree on
-      exactly one canonical lowercase UUID.
-    - ``("absent", None)`` when no explicit UUID is present and ``sim.env``/path metadata is
-      genuinely absent.
-    - ``("invalid", None)`` when multiple explicit UUIDs disagree, path/``sim.env`` metadata is
-      invalid/corrupt/conflicting, or an explicit UUID disagrees with ``sim.env``.
-    """
+    """``ok`` only when explicit fields and ``sim.env`` agree on exactly one UUID."""
     if dev is None:
         return "absent", None
-    explicit_uuids: set[str] = set()
-    if isinstance(dev, Mapping):
-        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
-            uid = extract_x86sim_uuid(dev.get(key))
-            if uid is not None:
-                explicit_uuids.add(uid)
-        raw_path = dev.get("path")
-        raw_id = dev.get("id")
-    else:
-        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
-            uid = extract_x86sim_uuid(getattr(dev, attr, None))
-            if uid is not None:
-                explicit_uuids.add(uid)
-        raw_path = getattr(dev, "path", None)
-        raw_id = getattr(dev, "id", None)
-    if len(explicit_uuids) > 1:
+    explicit = _explicit_device_uuids(dev)
+    if len(explicit) > 1:
         return "invalid", None
-    expected_id = raw_id if isinstance(raw_id, str) else None
-    env_status, env_uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    raw_id = _device_field(dev, "id")
+    env_status, env_uid = inspect_x86sim_device_udid_from_path(
+        _device_field(dev, "path"), expected_id=raw_id if isinstance(raw_id, str) else None
+    )
     if env_status == "invalid":
         return "invalid", None
-    if explicit_uuids:
-        explicit_uid = next(iter(explicit_uuids))
-        if env_status == "ok" and env_uid != explicit_uid:
-            return "invalid", None
-        return "ok", explicit_uid
-    if env_status == "ok" and env_uid is not None:
-        return "ok", env_uid
-    return "absent", None
+    if explicit:
+        uid = next(iter(explicit))
+        return ("invalid", None) if env_status == "ok" and env_uid != uid else ("ok", uid)
+    return ("ok", env_uid) if env_status == "ok" and env_uid is not None else ("absent", None)
 
 
 def resolve_x86sim_device_uuid(dev: Any) -> str | None:
-    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
-
-    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
-    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
-    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
-    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
-    and ``sim.env``.
-    """
     status, uid = inspect_x86sim_device_identity(dev)
     return uid if status == "ok" else None
 
 
 def _validate_timeout(
-    timeout: float,
-    *,
-    label: str = "timeout",
-    max_value: float = _MAX_TIMEOUT_SECONDS,
+    timeout: float, *, label: str = "timeout", max_value: float = MAX_TIMEOUT_SECONDS
 ) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise HostCheckError(f"{label} must be a finite number > 0, got {type(timeout).__name__}")
-    try:
-        numeric = float(timeout)
-    except OverflowError as exc:
-        raise HostCheckError(f"{label} is too large to represent as a finite float") from exc
-    if not math.isfinite(numeric) or numeric <= 0.0:
-        raise HostCheckError(f"{label} must be a finite number > 0, got {numeric!r}")
-    if numeric > max_value:
-        raise HostCheckError(f"{label} must be <= {max_value:g}, got {numeric!r}")
-    return numeric
+    return validate_positive_timeout(timeout, label, max_value=max_value, error_cls=HostCheckError)
 
 
-def _validate_non_neg_int(value: int, *, label: str, max_value: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise HostCheckError(f"{label} must be a non-negative integer, got {_safe_num_repr(value)}")
-    if max_value is not None and value > max_value:
-        raise HostCheckError(f"{label} must be <= {max_value}, got {_safe_num_repr(value)}")
-    return value
+_validate_non_neg_int = validate_non_negative_int
+_validate_int_range = validate_int_range
+_validate_finite_float = validate_finite_float
 
 
-def _validate_int_range(
-    value: int,
-    *,
+def _check_stripped(
+    value: str,
     label: str,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise IphoneBridgeError(f"{label} must be an integer, got {type(value).__name__}")
-    if minimum is not None and value < minimum:
-        raise IphoneBridgeError(f"{label} must be >= {minimum}, got {_safe_num_repr(value)}")
-    if maximum is not None and value > maximum:
-        raise IphoneBridgeError(f"{label} must be <= {maximum}, got {_safe_num_repr(value)}")
-    return value
-
-
-def _validate_finite_float(
-    value: float,
+    hint: str,
     *,
-    label: str,
-    minimum: float | None = None,
-    maximum: float | None = None,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise IphoneBridgeError(f"{label} must be a finite number, got {type(value).__name__}")
-    try:
-        numeric = float(value)
-    except OverflowError as exc:
-        raise IphoneBridgeError(f"{label} is too large to represent as a finite float") from exc
-    if not math.isfinite(numeric):
-        raise IphoneBridgeError(f"{label} must be a finite number, got {numeric!r}")
-    if minimum is not None and numeric < minimum:
-        raise IphoneBridgeError(f"{label} must be >= {minimum:g}, got {numeric!r}")
-    if maximum is not None and numeric > maximum:
-        raise IphoneBridgeError(f"{label} must be <= {maximum:g}, got {numeric!r}")
-    return numeric
+    max_len: int | None = None,
+    pattern: re.Pattern[str] | None = None,
+    error_cls: type[SimboxError] = IphoneBridgeError,
+) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value.strip().startswith("-")
+        or has_control_chars(value)
+        or (max_len is not None and len(value) > max_len)
+        or (pattern is not None and not pattern.match(value.strip()))
+    ):
+        raise error_cls(f"Invalid {label}: {value!r}", hint=hint)
+    return value.strip()
+
+
+def _check_pattern(value: str, pattern: re.Pattern[str], label: str, hint: str) -> str:
+    if not isinstance(value, str) or not pattern.match(value):
+        raise IphoneBridgeError(f"Invalid {label}: {value!r}", hint=hint)
+    return value
 
 
 def _validate_pair_id(pair_id: str) -> str:
-    if not isinstance(pair_id, str) or not _PAIR_ID_RE.match(pair_id):
-        raise IphoneBridgeError(
-            f"Invalid watch-phone pair identifier: {pair_id!r}",
-            hint="Run 'simbox native pairs' to list active pair UUIDs.",
-        )
-    return pair_id
+    return _check_pattern(
+        pair_id,
+        _PAIR_ID_RE,
+        "watch-phone pair identifier",
+        "Run 'simbox native pairs' to list active pair UUIDs.",
+    )
+
+
+def _validate_device_name(name: str) -> str:
+    return _check_pattern(
+        name,
+        _DEVICE_NAME_RE,
+        "native simulator device name",
+        "Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
+    )
+
+
+def _validate_build_id(build: str) -> str:
+    return _check_pattern(
+        build,
+        BUILD_ID_RE,
+        "Apple runtime build identifier",
+        "Run 'simbox native runtime list ios' to list valid builds (e.g. 24B8117).",
+    )
+
+
+def _validate_bundle_id(bundle_id: str) -> str:
+    return _check_pattern(
+        bundle_id,
+        _BUNDLE_ID_RE,
+        "bundle identifier",
+        "Pass a valid bundle ID such as com.apple.mobilesafari.",
+    )
+
+
+def _validate_url(url: str) -> str:
+    return _check_pattern(
+        url,
+        _URL_SCHEME_RE,
+        "URL or deep link",
+        "Pass a valid URL with scheme (e.g. https://example.com or exp://...).",
+    )
+
+
+def _validate_model_name(model: str) -> str:
+    return _check_stripped(
+        model,
+        "simulator device model",
+        "Run 'simbox native models' to see supported models (e.g. 'iPhone 18 Pro').",
+        max_len=128,
+    )
+
+
+def _validate_gpu_selector(selector: str) -> str:
+    return _check_stripped(
+        selector,
+        "GPU selector",
+        "Use 'auto', 'cpu', a vendor/name ('amd', 'nvidia', 'intel'), or a GPU id.",
+        pattern=_GPU_SELECTOR_RE,
+        error_cls=HostCheckError,
+    )
 
 
 def _validate_target_selector(target: str, *, label: str = "target") -> str:
-    if (
-        not isinstance(target, str)
-        or not target.strip()
-        or target.strip().startswith("-")
-        or _has_control_chars(target)
-        or len(target) > 512
-    ):
-        raise IphoneBridgeError(
-            f"Invalid accessibility {label}: {target!r}",
-            hint="Use an @ref (e.g. @e3), id:IDENTIFIER, ROLE:label, or visible label text.",
-        )
-    return target.strip()
+    return _check_stripped(
+        target,
+        f"accessibility {label}",
+        "Use an @ref (e.g. @e3), id:IDENTIFIER, ROLE:label, or visible label text.",
+        max_len=512,
+    )
 
 
 def _validate_input_text(text: str, *, label: str = "text", max_len: int = 4096) -> str:
@@ -634,7 +481,7 @@ def _validate_input_text(text: str, *, label: str = "text", max_len: int = 4096)
 
 def _validate_path(path: Path | str, label: str) -> Path:
     raw = str(path)
-    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or _has_control_chars(raw):
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or has_control_chars(raw):
         raise HostCheckError(f"Invalid {label} path: {raw!r}")
     try:
         return Path(raw).expanduser()
@@ -642,76 +489,8 @@ def _validate_path(path: Path | str, label: str) -> Path:
         raise HostCheckError(f"Failed to expand {label} path {raw!r}: {exc}") from exc
 
 
-def _validate_device_name(name: str) -> str:
-    if not isinstance(name, str) or not _DEVICE_NAME_RE.match(name):
-        raise IphoneBridgeError(
-            f"Invalid native simulator device name: {name!r}",
-            hint="Use 1-64 ASCII alphanumeric characters, dots, underscores, or hyphens.",
-        )
-    return name
-
-
-def _validate_model_name(model: str) -> str:
-    if (
-        not isinstance(model, str)
-        or not model.strip()
-        or model.strip().startswith("-")
-        or _has_control_chars(model)
-        or len(model) > 128
-    ):
-        raise IphoneBridgeError(
-            f"Invalid simulator device model: {model!r}",
-            hint="Run 'simbox native models' to see supported models (e.g. 'iPhone 18 Pro').",
-        )
-    return model.strip()
-
-
-def _validate_build_id(build: str) -> str:
-    if not isinstance(build, str) or not _BUILD_ID_RE.match(build):
-        raise IphoneBridgeError(
-            f"Invalid Apple runtime build identifier: {build!r}",
-            hint="Run 'simbox native runtime list ios' to list valid builds (e.g. 24B8117).",
-        )
-    return build
-
-
-def _validate_bundle_id(bundle_id: str) -> str:
-    if not isinstance(bundle_id, str) or not _BUNDLE_ID_RE.match(bundle_id):
-        raise IphoneBridgeError(
-            f"Invalid bundle identifier: {bundle_id!r}",
-            hint="Pass a valid bundle ID such as com.apple.mobilesafari.",
-        )
-    return bundle_id
-
-
-def _validate_url(url: str) -> str:
-    if not isinstance(url, str) or not _URL_SCHEME_RE.match(url):
-        raise IphoneBridgeError(
-            f"Invalid URL or deep link: {url!r}",
-            hint="Pass a valid URL with scheme (e.g. https://example.com or exp://...).",
-        )
-    return url
-
-
-def _validate_gpu_selector(selector: str) -> str:
-    if (
-        not isinstance(selector, str)
-        or not selector.strip()
-        or selector.strip().startswith("-")
-        or _has_control_chars(selector)
-        or not _GPU_SELECTOR_RE.match(selector.strip())
-    ):
-        raise HostCheckError(
-            f"Invalid GPU selector: {selector!r}",
-            hint="Use 'auto', 'cpu', a vendor/name ('amd', 'nvidia', 'intel'), or a GPU id.",
-        )
-    return selector.strip()
-
-
 def _coerce_non_neg_int(value: object, *, default: int | None = None) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return default
-    return value
+    return default if isinstance(value, bool) or not isinstance(value, int) or value < 0 else value
 
 
 def _coerce_finite_float(value: object, *, default: float | None = None) -> float | None:
@@ -724,67 +503,58 @@ def _coerce_finite_float(value: object, *, default: float | None = None) -> floa
     return numeric if math.isfinite(numeric) else default
 
 
-def classify_gpu_vendor(pci: str = "", name: str = "", driver: str = "", gpu_type: str = "") -> str:
-    """Classify a Vulkan GPU vendor/type cleanly across Intel, AMD, NVIDIA, Virtual, and CPU."""
-    if gpu_type == "cpu":
-        return "cpu"
-    if gpu_type == "virtual":
-        return "virtual"
-    pci_norm = pci.strip().lower()
-    if "," in pci_norm:
-        pci_norm = pci_norm.rsplit(",", 1)[-1].strip()
-    vendor_id = pci_norm.split(":", 1)[0] if ":" in pci_norm else ""
-    if vendor_id == "10de":
-        return "nvidia"
-    if vendor_id == "1002":
-        return "amd"
-    if vendor_id == "8086":
-        return "intel"
+_PCI_VENDOR_MAP = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
+_GPU_VENDOR_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("cpu", ("llvmpipe", "lavapipe", "swiftshader")),
+    ("nvidia", ("nvidia", "geforce", "rtx", "quadro", "nvk")),
+    ("amd", ("amd", "radeon", "radv")),
+    ("intel", ("intel", "anv", "iris", "arc ")),
+)
+_GPU_TRANSPORT: dict[str, str | tuple[str, str]] = {
+    "nvidia": "VK_EXT_external_memory_host (direct zero-copy; /dev/udmabuf not required)",
+    "amd": (
+        "mirrored copy fallback (enable /dev/udmabuf rw access for zero-copy on AMD RADV)",
+        "VK_EXT_external_memory_dma_buf via /dev/udmabuf (zero-copy)",
+    ),
+    "intel": (
+        "Intel ANV Vulkan (direct host-pointer or mirrored fallback)",
+        "Intel ANV Vulkan (zero-copy via host-pointer / /dev/udmabuf)",
+    ),
+    "cpu": "lavapipe software Vulkan (CPU rendering — works without hardware GPU)",
+    "virtual": "virtualized Vulkan GPU",
+}
 
+
+def classify_gpu_vendor(pci: str = "", name: str = "", driver: str = "", gpu_type: str = "") -> str:
+    if gpu_type in ("cpu", "virtual"):
+        return gpu_type
+    pci_norm = pci.strip().lower().rsplit(",", 1)[-1].strip()
+    if ":" in pci_norm and (vendor := _PCI_VENDOR_MAP.get(pci_norm.split(":", 1)[0])):
+        return vendor
     combined = f"{name} {driver}".lower()
-    if any(tok in combined for tok in ("llvmpipe", "lavapipe", "swiftshader")):
-        return "cpu"
-    if any(tok in combined for tok in ("nvidia", "geforce", "rtx", "quadro", "nvk")):
-        return "nvidia"
-    if any(tok in combined for tok in ("amd", "radeon", "radv")):
-        return "amd"
-    if any(tok in combined for tok in ("intel", "anv", "iris", "arc ")):
-        return "intel"
-    return "other"
+    return next((v for v, toks in _GPU_VENDOR_TOKENS if any(t in combined for t in toks)), "other")
 
 
 def describe_gpu_transport(vendor: str, *, udmabuf_shared: bool = False) -> str:
-    """Return a concise vendor-accurate GPU buffer sharing description for open-source hosts."""
-    if vendor == "nvidia":
-        return "VK_EXT_external_memory_host (direct zero-copy; /dev/udmabuf not required)"
-    if vendor == "amd":
-        if udmabuf_shared:
-            return "VK_EXT_external_memory_dma_buf via /dev/udmabuf (zero-copy)"
-        return "mirrored copy fallback (enable /dev/udmabuf rw access for zero-copy on AMD RADV)"
-    if vendor == "intel":
-        if udmabuf_shared:
-            return "Intel ANV Vulkan (zero-copy via host-pointer / /dev/udmabuf)"
-        return "Intel ANV Vulkan (direct host-pointer or mirrored fallback)"
-    if vendor == "cpu":
-        return "lavapipe software Vulkan (CPU rendering — works without hardware GPU)"
-    if vendor == "virtual":
-        return "virtualized Vulkan GPU"
-    return "Vulkan GPU"
+    entry = _GPU_TRANSPORT.get(vendor, "Vulkan GPU")
+    return entry[bool(udmabuf_shared)] if isinstance(entry, tuple) else entry
+
+
+def _is_rw_char_device(path: Path) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode) and os.access(path, os.R_OK | os.W_OK)
 
 
 def _has_libfuse2(*, timeout: float = 5.0) -> bool:
-    """Return True if native 64-bit libfuse.so.2 is available for type-2 AppImage mounts."""
     arch = platform.machine().lower()
     abi_marker = "x86-64" if arch in {"x86_64", "amd64"} else "aarch64"
-    ldconfig_bin = shutil.which("ldconfig")
-    if ldconfig_bin is None:
-        for candidate in _LDCONFIG_FALLBACK_PATHS:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                ldconfig_bin = str(candidate)
-                break
+    ldconfig_bin = shutil.which("ldconfig") or next(
+        (str(c) for c in _LDCONFIG_FALLBACK_PATHS if c.is_file() and os.access(c, os.X_OK)), None
+    )
     if ldconfig_bin is not None:
-        env = dict(os.environ)
-        env["LC_ALL"] = "C"
         try:
             proc = subprocess.run(
                 [ldconfig_bin, "-p"],
@@ -794,14 +564,14 @@ def _has_libfuse2(*, timeout: float = 5.0) -> bool:
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
-                env=env,
+                env={**os.environ, "LC_ALL": "C"},
                 check=False,
             )
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("libfuse.so.2 ") and abi_marker in stripped:
-                        return True
+            if proc.returncode == 0 and any(
+                line.strip().startswith("libfuse.so.2 ") and abi_marker in line
+                for line in proc.stdout.splitlines()
+            ):
+                return True
         except (OSError, subprocess.SubprocessError):
             pass
     for lib_path in _LIBFUSE2_FALLBACK_PATHS:
@@ -814,29 +584,15 @@ def _has_libfuse2(*, timeout: float = 5.0) -> bool:
 
 
 def has_usable_fuse(*, timeout: float = 5.0) -> bool:
-    """Return True if /dev/fuse is R/W AND native libfuse.so.2 is available for AppImages."""
-    try:
-        st = os.stat(_DEV_FUSE)
-    except OSError:
-        return False
-    if not (stat.S_ISCHR(st.st_mode) and os.access(_DEV_FUSE, os.R_OK | os.W_OK)):
-        return False
-    return _has_libfuse2(timeout=timeout)
+    return _is_rw_char_device(_DEV_FUSE) and _has_libfuse2(timeout=timeout)
 
 
 def has_usable_udmabuf() -> bool:
-    """Return True if /dev/udmabuf exists and is readable/writable by the current user."""
-    try:
-        st = os.stat(_DEV_UDMABUF)
-    except OSError:
-        return False
-    return stat.S_ISCHR(st.st_mode) and os.access(_DEV_UDMABUF, os.R_OK | os.W_OK)
+    return _is_rw_char_device(_DEV_UDMABUF)
 
 
 def check_x86sim_host_supported() -> tuple[bool, str, str]:
-    """Check whether the current OS and CPU architecture support the Linux-native x86sim backend."""
-    sys_name = platform.system()
-    arch = platform.machine().lower()
+    sys_name, arch = platform.system(), platform.machine().lower()
     if sys_name != "Linux":
         return (
             False,
@@ -1377,13 +1133,10 @@ class NativeBenchmarkResult:
 
 
 def resolve_x86sim_binary(
-    binary_path: Path | str | None = None,
-    *,
-    paths: SimboxPaths | None = None,
+    binary_path: Path | str | None = None, *, paths: SimboxPaths | None = None
 ) -> Path:
-    """Resolve and verify an executable `x86sim` binary or `.AppImage` path."""
     if binary_path is not None:
-        candidate = _validate_path(binary_path, "x86sim binary")
+        candidate = validate_path(binary_path, "x86sim binary")
         try:
             resolved = candidate.resolve(strict=True)
             st = resolved.stat()
@@ -1399,30 +1152,26 @@ def resolve_x86sim_binary(
             )
         return resolved
 
-    found = find_x86sim_binary(paths)
-    if found is None:
-        raw_env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip()
-        if raw_env_bin:
-            raise HostCheckError(
-                f"{SIMBOX_X86SIM_BIN_ENV} points to an invalid or non-executable binary: "
-                f"{raw_env_bin!r}",
-                hint=(
-                    f"Fix or unset {SIMBOX_X86SIM_BIN_ENV}, or install the managed binary with "
-                    "'simbox engine install --backend x86sim'."
-                ),
-            )
+    if found := find_x86sim_binary(paths):
+        return resolve_x86sim_binary(found, paths=paths)
+    if raw_env := os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip():
         raise HostCheckError(
-            "x86sim binary not found",
+            f"{SIMBOX_X86SIM_BIN_ENV} points to an invalid or non-executable binary: {raw_env!r}",
             hint=(
-                "Install it with 'simbox engine install --backend x86sim' or set "
-                "SIMBOX_X86SIM_BIN=/path/to/x86sim-*-x86_64.AppImage."
+                f"Fix or unset {SIMBOX_X86SIM_BIN_ENV}, or install the managed binary with "
+                "'simbox engine install --backend x86sim'."
             ),
         )
-    return resolve_x86sim_binary(found, paths=paths)
+    raise HostCheckError(
+        "x86sim binary not found",
+        hint=(
+            "Install it with 'simbox engine install --backend x86sim' or set "
+            "SIMBOX_X86SIM_BIN=/path/to/x86sim-*-x86_64.AppImage."
+        ),
+    )
 
 
 def build_x86sim_argv(binary_path: Path, args: Sequence[str]) -> list[str]:
-    """Build safe argv for either a standalone `x86sim` binary or an `.AppImage`."""
     prefix = (
         [str(binary_path), "x86sim"]
         if binary_path.name.lower().endswith(".appimage")
@@ -1433,22 +1182,19 @@ def build_x86sim_argv(binary_path: Path, args: Sequence[str]) -> list[str]:
 
 def _is_appimage_fuse_error(stderr: str, stdout: str) -> bool:
     combined = f"{stderr}\n{stdout}".lower()
-    return (
-        "libfuse.so.2" in combined
-        or "appimages require fuse" in combined
-        or "cannot mount appimage" in combined
+    return any(
+        tok in combined
+        for tok in ("libfuse.so.2", "appimages require fuse", "cannot mount appimage")
     )
 
 
 def _which_in_path(cmd: str, path: str | None) -> str | None:
-    """Resolve ``cmd`` against an explicit ``PATH`` while tolerating 1-arg test stubs."""
     if not path:
         return None
-    which_fn = shutil.which
     try:
-        return which_fn(cmd, path=path)
+        return shutil.which(cmd, path=path)
     except TypeError:
-        return which_fn(cmd)
+        return shutil.which(cmd)
 
 
 def _executable_file(path: Path) -> bool:
@@ -1459,38 +1205,35 @@ def _executable_file(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
 
 
-def _merge_validated_x86sim_env(
-    env_overrides: Mapping[str, str] | None = None,
+def _apply_env_overrides(
+    env: dict[str, str], env_overrides: Mapping[str, str] | None
 ) -> dict[str, str]:
-    env = dict(os.environ)
-    if env_overrides:
-        for key, value in env_overrides.items():
-            if (
-                not isinstance(key, str)
-                or not isinstance(value, str)
-                or not key
-                or "=" in key
-                or "\x00" in key
-                or "\x00" in value
-            ):
-                raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
-            env[key] = value
+    for key, value in (env_overrides or {}).items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(value, str)
+            or not key
+            or "=" in key
+            or "\x00" in key
+            or "\x00" in value
+        ):
+            raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
+        env[key] = value
     return env
 
 
 def _managed_swift_bin_dir_from_env(env: Mapping[str, str]) -> Path | None:
-    """Resolve x86sim's user-only Swift bin dir from child env without failing on missing HOME."""
-    raw_xdg = env.get("XDG_DATA_HOME", "")
-    if raw_xdg and not _has_control_chars(raw_xdg):
-        candidate = Path(raw_xdg)
-        if candidate.is_absolute():
-            return candidate / _SWIFT_TOOLCHAIN_REL
-    raw_home = env.get("HOME", "")
-    if raw_home and not _has_control_chars(raw_home):
-        home_path = Path(raw_home)
-        if home_path.is_absolute():
-            return home_path / ".local" / "share" / _SWIFT_TOOLCHAIN_REL
-        return None
+    for var, suffix in (
+        ("XDG_DATA_HOME", _SWIFT_TOOLCHAIN_REL),
+        ("HOME", Path(".local/share") / _SWIFT_TOOLCHAIN_REL),
+    ):
+        raw = env.get(var, "")
+        if raw and not has_control_chars(raw):
+            base = Path(raw)
+            if base.is_absolute():
+                return base / suffix
+            if var == "HOME":
+                return None
     try:
         return xdg_data_home() / _SWIFT_TOOLCHAIN_REL
     except (RuntimeError, ValueError, OSError):
@@ -1498,32 +1241,18 @@ def _managed_swift_bin_dir_from_env(env: Mapping[str, str]) -> Path | None:
 
 
 def resolve_swift_binary(env_overrides: Mapping[str, str] | None = None) -> Path | None:
-    """Return ``swift`` from child PATH or x86sim's managed toolchain, if executable."""
-    merged = _merge_validated_x86sim_env(env_overrides)
-    on_path = _which_in_path("swift", merged.get("PATH", os.defpath))
-    if on_path:
+    merged = _apply_env_overrides(dict(os.environ), env_overrides)
+    if on_path := _which_in_path("swift", merged.get("PATH", os.defpath)):
         return Path(on_path)
     swift_bin = _managed_swift_bin_dir_from_env(merged)
-    if swift_bin is None:
-        return None
-    candidate = swift_bin / "swift"
-    return candidate if _executable_file(candidate) else None
+    candidate = swift_bin / "swift" if swift_bin is not None else None
+    return candidate if candidate is not None and _executable_file(candidate) else None
 
 
-def _bounded_tail(text: str, max_chars: int) -> str:
-    """Return at most ``max_chars`` characters from the end of ``text``."""
-    if max_chars <= 0:
-        return ""
-    if len(text) <= max_chars:
-        return text
-    if max_chars <= 3:
-        return text[-max_chars:]
-    return "..." + text[-(max_chars - 3) :]
-
-
-FUSE_PROBE_MAX_TIMEOUT = 5.0
-FUSE_PROBE_BUDGET_FRACTION = 0.25
-FUSE_PROBE_MIN_BUDGET = 0.4
+def _has_explicit_extract_env(env_overrides: Mapping[str, str] | None) -> bool:
+    return "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
+        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
+    )
 
 
 def _build_x86sim_env(
@@ -1532,83 +1261,75 @@ def _build_x86sim_env(
     *,
     fuse_timeout: float | None = 5.0,
 ) -> dict[str, str]:
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"
+    env = {**os.environ, "LC_ALL": "C"}
     is_appimage = binary_path.name.lower().endswith(".appimage")
-    explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in env or (
-        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
-    )
-    # Auto-enable extract-and-run for AppImages on FUSE-less / fuse3-only Linux hosts.
     if (
         is_appimage
-        and not explicit_extract_env
+        and not _has_explicit_extract_env(env_overrides)
         and (fuse_timeout is None or fuse_timeout <= 0 or not has_usable_fuse(timeout=fuse_timeout))
     ):
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-    if env_overrides:
-        for key, value in env_overrides.items():
-            if (
-                not isinstance(key, str)
-                or not isinstance(value, str)
-                or not key
-                or "=" in key
-                or "\x00" in key
-                or "\x00" in value
-            ):
-                raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
-            env[key] = value
+    _apply_env_overrides(env, env_overrides)
     if _which_in_path("swift", env.get("PATH", os.defpath)) is None:
         swift_bin = _managed_swift_bin_dir_from_env(env)
         if swift_bin is not None and _executable_file(swift_bin / "swift"):
-            current_path = env.get("PATH", os.defpath)
-            env["PATH"] = (
-                f"{swift_bin}{os.pathsep}{current_path}" if current_path else str(swift_bin)
-            )
+            cur = env.get("PATH", os.defpath)
+            env["PATH"] = f"{swift_bin}{os.pathsep}{cur}" if cur else str(swift_bin)
     return env
 
 
-def _run_x86sim(
+def _bounded_tail(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[-max_chars:] if max_chars <= 3 else "..." + text[-(max_chars - 3) :]
+
+
+def _run_x86sim_impl(
     binary_path: Path,
     args: Sequence[str],
-    *,
-    timeout: float = DEFAULT_X86SIM_TIMEOUT,
-    env_overrides: Mapping[str, str] | None = None,
-    allowed_returncodes: frozenset[int] = frozenset({0}),
-    cwd: Path | str | None = None,
+    timeout: float,
+    env_overrides: Mapping[str, str] | None,
+    allowed_returncodes: frozenset[int],
+    cwd: Path | str | None,
+    interactive: bool,
     on_stderr_chunk: Callable[[bytes], None] | None = None,
-) -> subprocess.CompletedProcess[str]:
+) -> subprocess.CompletedProcess[Any]:
     # The tunnel command adds a minute of setup/teardown to the maximum 24h hold.
-    limit = _MAX_TIMEOUT_SECONDS + (60 if list(args[:3]) == ["dev", "device", "tailnet"] else 0)
-    clean_timeout = _validate_timeout(timeout, max_value=limit)
-    deadline = time.monotonic() + clean_timeout
-    clean_cwd: str | None = (
-        str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
+    limit = MAX_TIMEOUT_SECONDS + (
+        60 if not interactive and list(args[:3]) == ["dev", "device", "tailnet"] else 0
     )
+    clean_timeout = validate_timeout(timeout, max_value=limit)
+    deadline = 0.0 if interactive else time.monotonic() + clean_timeout
+    clean_cwd = str(validate_path(cwd, "working directory").absolute()) if cwd is not None else None
     argv = build_x86sim_argv(binary_path, args)
     is_appimage = binary_path.name.lower().endswith(".appimage")
-    explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
-        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
-    )
-    # CocoaPods normalizes project paths in Ruby. LC_ALL=C overrides x86sim's
-    # UTF-8 LANG fallback and makes those paths binary strings.
-    if (
-        len(args) >= 2
-        and args[0] == "dev"
-        and args[1] in {"build", "run", "test", "ship", "flutter", "pod"}
-    ):
-        env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
-    fuse_timeout: float | None = None
-    if is_appimage and not explicit_extract_env:
-        remaining_before_probe = deadline - time.monotonic()
-        if remaining_before_probe >= FUSE_PROBE_MIN_BUDGET:
-            fuse_timeout = min(
-                remaining_before_probe * FUSE_PROBE_BUDGET_FRACTION,
-                FUSE_PROBE_MAX_TIMEOUT,
-            )
-    env = _build_x86sim_env(binary_path, env_overrides, fuse_timeout=fuse_timeout)
+    explicit_extract = _has_explicit_extract_env(env_overrides)
 
-    def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    if interactive:
+        env = build_x86sim_env(binary_path, env_overrides)
+        # Inherited stdio hides stderr, so the FUSE retry below cannot help here.
+        if is_appimage and not explicit_extract:
+            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+    else:
+        # CocoaPods normalizes project paths in Ruby; LC_ALL=C breaks non-ASCII paths.
+        if len(args) >= 2 and args[0] == "dev" and args[1] in _DEV_UTF8_SUBCOMMANDS:
+            env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
+        fuse_timeout: float | None = None
+        if is_appimage and not explicit_extract:
+            rem = deadline - time.monotonic()
+            if rem >= FUSE_PROBE_MIN_BUDGET:
+                fuse_timeout = min(rem * FUSE_PROBE_BUDGET_FRACTION, FUSE_PROBE_MAX_TIMEOUT)
+        env = build_x86sim_env(binary_path, env_overrides, fuse_timeout=fuse_timeout)
+
+    def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[Any]:
         try:
+            if interactive:
+                extra: dict[str, Any] = {"cwd": clean_cwd} if clean_cwd is not None else {}
+                return subprocess.run(
+                    argv, timeout=clean_timeout, env=run_env, check=False, **extra
+                )
             remaining = deadline - time.monotonic() if is_appimage else clean_timeout
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, clean_timeout)
@@ -1621,10 +1342,15 @@ def _run_x86sim(
                 on_stderr_chunk=on_stderr_chunk,
             )
         except subprocess.TimeoutExpired as exc:
+            hint = (
+                "Verify host load and that no interactive prompt stalled."
+                if interactive
+                else "Verify host load and that no x86sim daemon is wedged."
+            )
             raise SubprocessError(
                 f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
                 cmd=argv,
-                hint="Verify host load and that no x86sim daemon is wedged.",
+                hint=hint,
             ) from exc
         except OSError as exc:
             raise SubprocessError(
@@ -1638,30 +1364,29 @@ def _run_x86sim(
 
     proc = _exec_once(env)
     if (
-        is_appimage
+        not interactive
+        and is_appimage
         and proc.returncode not in allowed_returncodes
-        and not explicit_extract_env
+        and not explicit_extract
         and env.get("APPIMAGE_EXTRACT_AND_RUN") != "1"
-        and _is_appimage_fuse_error(proc.stderr, proc.stdout)
+        and is_appimage_fuse_error(proc.stderr, proc.stdout)
     ):
-        retry_env = dict(env)
-        retry_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-        proc = _exec_once(retry_env)
+        proc = _exec_once({**env, "APPIMAGE_EXTRACT_AND_RUN": "1"})
 
     if proc.returncode not in allowed_returncodes:
-        # Check the exit code BEFORE output size: long builds may emit megabytes and succeed,
-        # and the actionable compiler/build failure sits at the tail of the log, not the head.
-        combined = proc.stderr.strip() or proc.stdout.strip()
-        tail = _bounded_tail(combined, _MAX_ERROR_SNIPPET_CHARS)
-        output_truncated = (
-            len(proc.stdout) > _MAX_OUTPUT_CHARS or len(proc.stderr) > _MAX_OUTPUT_CHARS
-        )
-        hint_parts: list[str] = []
-        if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout):
-            hint_parts.append("Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1.")
-        if output_truncated:
-            hint_parts.append(
-                f"x86sim printed more than {_MAX_OUTPUT_CHARS} characters; only the tail "
+        if interactive:
+            raise SubprocessError(
+                f"x86sim {' '.join(args)} failed with exit code {proc.returncode}",
+                cmd=argv,
+                returncode=proc.returncode,
+            )
+        tail = _bounded_tail(proc.stderr.strip() or proc.stdout.strip(), _MAX_ERROR_SNIPPET_CHARS)
+        hints: list[str] = []
+        if is_appimage and is_appimage_fuse_error(proc.stderr, proc.stdout):
+            hints.append("Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1.")
+        if len(proc.stdout) > MAX_OUTPUT_CHARS or len(proc.stderr) > MAX_OUTPUT_CHARS:
+            hints.append(
+                f"x86sim printed more than {MAX_OUTPUT_CHARS} characters; only the tail "
                 "is shown. Re-run the x86sim command directly to see the full log."
             )
         raise SubprocessError(
@@ -1671,9 +1396,24 @@ def _run_x86sim(
             returncode=proc.returncode,
             stdout=_bounded_tail(proc.stdout, _MAX_ERROR_OUTPUT_CHARS),
             stderr=_bounded_tail(proc.stderr, _MAX_ERROR_OUTPUT_CHARS),
-            hint=" ".join(hint_parts) or None,
+            hint=" ".join(hints) or None,
         )
     return proc
+
+
+def _run_x86sim(
+    binary_path: Path,
+    args: Sequence[str],
+    *,
+    timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    env_overrides: Mapping[str, str] | None = None,
+    allowed_returncodes: frozenset[int] = frozenset({0}),
+    cwd: Path | str | None = None,
+    on_stderr_chunk: Callable[[bytes], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_x86sim_impl(
+        binary_path, args, timeout, env_overrides, allowed_returncodes, cwd, False, on_stderr_chunk
+    )
 
 
 def _run_x86sim_interactive(
@@ -1685,56 +1425,12 @@ def _run_x86sim_interactive(
     allowed_returncodes: frozenset[int] = frozenset({0}),
     cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[Any]:
-    """Run an interactive x86sim command with inherited stdio (TTY prompts / LLDB)."""
-    clean_timeout = _validate_timeout(timeout)
-    clean_cwd: str | None = (
-        str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
+    return _run_x86sim_impl(
+        binary_path, args, timeout, env_overrides, allowed_returncodes, cwd, True
     )
-    argv = build_x86sim_argv(binary_path, args)
-    is_appimage = binary_path.name.lower().endswith(".appimage")
-    explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
-        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
-    )
-    env = _build_x86sim_env(binary_path, env_overrides)
-    if is_appimage and not explicit_extract_env:
-        # Interactive runs inherit terminal stdio and cannot inspect stderr for FUSE fallback;
-        # enable extract-and-run by default for AppImages unless explicitly overridden.
-        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-    run_kwargs: dict[str, Any] = {
-        "timeout": clean_timeout,
-        "env": env,
-        "check": False,
-    }
-    if clean_cwd is not None:
-        run_kwargs["cwd"] = clean_cwd
-    try:
-        proc = subprocess.run(argv, **run_kwargs)
-    except subprocess.TimeoutExpired as exc:
-        raise SubprocessError(
-            f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
-            cmd=argv,
-            hint="Verify host load and that no interactive prompt stalled.",
-        ) from exc
-    except OSError as exc:
-        raise SubprocessError(
-            f"Failed to execute x86sim ({binary_path}): {exc}",
-            cmd=argv,
-            hint=(
-                "Verify executable permissions and FUSE/libfuse2 support "
-                "(or set APPIMAGE_EXTRACT_AND_RUN=1)."
-            ),
-        ) from exc
-
-    if proc.returncode not in allowed_returncodes:
-        raise SubprocessError(
-            f"x86sim {' '.join(args)} failed with exit code {proc.returncode}",
-            cmd=argv,
-            returncode=proc.returncode,
-        )
-    return proc
 
 
-# Public names for clean intra-package and cross-package imports (no _private imports)
+# Pickled callables from earlier releases refer to the original underscored names.
 validate_timeout = _validate_timeout
 validate_non_neg_int = _validate_non_neg_int
 validate_int_range_native = _validate_int_range
@@ -1755,27 +1451,3 @@ is_appimage_fuse_error = _is_appimage_fuse_error
 build_x86sim_env = _build_x86sim_env
 run_x86sim = _run_x86sim
 run_x86sim_interactive = _run_x86sim_interactive
-
-BUILD_ID_RE = _BUILD_ID_RE
-BUILD_LETTER_TO_PLATFORM = _BUILD_LETTER_TO_PLATFORM
-BUILD_PREFIX_LETTER_RE = _BUILD_PREFIX_LETTER_RE
-MAX_OUTPUT_CHARS = _MAX_OUTPUT_CHARS
-MAX_JSON_OUTPUT_CHARS = _MAX_JSON_OUTPUT_CHARS
-MAX_MANIFEST_BYTES = _MAX_MANIFEST_BYTES
-MAX_TIMEOUT_SECONDS = _MAX_TIMEOUT_SECONDS
-MAX_MIN_FREE_GB = _MAX_MIN_FREE_GB
-MAX_RELEASE_PAGES = _MAX_RELEASE_PAGES
-POSTURE_TO_DEGREES = _POSTURE_TO_DEGREES
-VALID_RUNTIME_PLATFORMS = _VALID_RUNTIME_PLATFORMS
-RUNTIME_PLATFORM_CLI_MAP = _RUNTIME_PLATFORM_CLI_MAP
-VALID_CHECK_LEVELS = _VALID_CHECK_LEVELS
-VALID_GPU_TYPES = _VALID_GPU_TYPES
-VALID_SIZE_UNITS = _VALID_SIZE_UNITS
-LISTEN_ADDR_RE = _LISTEN_ADDR_RE
-TTL_RE = _TTL_RE
-ASCII_UINT_RE = _ASCII_UINT_RE
-ASCII_FLOAT_RE = _ASCII_FLOAT_RE
-DEVICE_ID_RE = _DEVICE_ID_RE
-RESOLUTION_RE = _RESOLUTION_RE
-SCALE_RE = _SCALE_RE
-FPS_NUMBER_RE = _FPS_NUMBER_RE
