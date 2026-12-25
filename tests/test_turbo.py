@@ -4083,7 +4083,7 @@ def test_round71_early_sigstop_rollback_interrupt_persists_unresumed_pids(
     monkeypatch.setattr(
         turbo_pool,
         "_discover_device_pids",
-        lambda _name, **_kw: [(4242, 777), (4243, 888)],
+        lambda _name, **_kw: [(4241, 666), (4242, 777), (4243, 888)],
     )
     fd_to_pid: dict[int, int] = {}
 
@@ -4096,10 +4096,10 @@ def test_round71_early_sigstop_rollback_interrupt_persists_unresumed_pids(
 
     def _send_sig(fd: int, sig: int, *_a: Any) -> None:
         pid = fd_to_pid[fd]
-        if pid == 4242 and sig == _signal.SIGSTOP:
+        if pid in (4241, 4242) and sig == _signal.SIGSTOP:
             return
         if pid == 4243 and sig == _signal.SIGSTOP:
-            raise PermissionError(_errno.EPERM, "second stop denied")
+            raise PermissionError(_errno.EPERM, "last stop denied")
         if pid == 4242 and sig == _signal.SIGCONT and interrupt_rollback:
             raise KeyboardInterrupt("interrupted during rollback")
 
@@ -6505,7 +6505,7 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
             assert intents_pr
 
     # 3b. Unlink/invalidation rollback: PID stays running ('S') vs stops ('T') vs exits (ESRCH).
-    for unlink_mode in ("still_running", "stopped", "exited"):
+    for unlink_mode in ("still_running", "stopped", "exited", "interrupted_cleanup"):
         ul_dir = tmp_path / f"refreeze-unlink-{unlink_mode}"
         ul_paths = SimboxPaths(home=ul_dir / "home")
         ul_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
@@ -6551,7 +6551,7 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
                     f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n"
                 )
             elif sig == signal_mod.SIGSTOP:
-                if _mode == "stopped":
+                if _mode in {"stopped", "interrupted_cleanup"}:
                     (_proc / str(pid) / "stat").write_text(
                         f"{pid} (x86sim) T " + " ".join(["0"] * 18) + f" {st} 0 0\n"
                     )
@@ -6567,10 +6567,17 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
         orig_unlink = Path.unlink
 
         def _deny_ul_state(
-            self_p: Path, *a: Any, _st: Path = ul_state, _orig: Any = orig_unlink, **kw: Any
+            self_p: Path,
+            *a: Any,
+            _st: Path = ul_state,
+            _orig: Any = orig_unlink,
+            _mode: str = unlink_mode,
+            **kw: Any,
         ) -> None:
             if self_p == _st:
                 raise PermissionError(errno_mod.EACCES, "cannot unlink state")
+            if _mode == "interrupted_cleanup" and self_p in thaw_intent_paths(_st.parent, "phone"):
+                raise KeyboardInterrupt
             _orig(self_p, *a, **kw)
 
         real_refreeze_ul = turbo_pool._refreeze_resumed_pids_best_effort
@@ -6590,6 +6597,12 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
                 "_refreeze_resumed_pids_best_effort",
                 lambda *a, _rr=real_refreeze_ul, **kw: _rr(*a, wait_stopped_timeout=0.04, **kw),
             )
+            if unlink_mode == "interrupted_cleanup":
+                with pytest.raises(KeyboardInterrupt) as interrupted:
+                    ul_client.thaw_device("phone", proc_root=ul_proc)
+                assert getattr(interrupted.value, "thaw_left_running", None) is False
+                assert ul_client.last_thaw_left_running is False
+                continue
             with pytest.raises(IphoneBridgeError) as ul_err:
                 ul_client.thaw_device("phone", proc_root=ul_proc)
         intents_ul = [

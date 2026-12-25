@@ -12,41 +12,38 @@ import stat
 import struct
 import uuid
 import xml.parsers.expat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import simbox.turbo.freeze as _fz
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native.models import validate_bundle_id, validate_device_name, validate_path
 from simbox.paths import SimboxPaths, atomic_write_json
-from simbox.turbo.freeze import dir_advisory_lock, read_bounded_json_file
-
-_validate_device_name = validate_device_name
 
 _MAX_AOT_CACHE_INDEX_BYTES = 2 * 1024 * 1024
 _MAX_AOT_CACHE_ENTRIES = 128
 _MAX_BUNDLE_WALK_FILES = 4096
-_MAX_BUNDLE_HASH_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap
+_MAX_BUNDLE_HASH_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_MACHO_HEADER_BYTES = 256 * 1024
 _MAX_FAT_SLICES = 16
 _MAX_MACHO_LOAD_COMMANDS = 512
-
-_MH_MAGIC = 0xFEEDFACE
-_MH_CIGAM = 0xCEFAEDFE
-_MH_MAGIC_64 = 0xFEEDFACF
-_MH_CIGAM_64 = 0xCFFAEDFE
-_FAT_MAGIC = 0xCAFEBABE
-_FAT_CIGAM = 0xBEBAFECA
-_FAT_MAGIC_64 = 0xCAFEBABF
-_FAT_CIGAM_64 = 0xBFBAFECA
 _LC_UUID = 0x1B
 
-_validate_bundle_id = validate_bundle_id
-_validate_path = validate_path
-_dir_advisory_lock = dir_advisory_lock
-_read_bounded_json_file = read_bounded_json_file
+_THIN_MAGICS: dict[int, tuple[str, bool]] = {
+    0xFEEDFACE: (">", False),
+    0xCEFAEDFE: ("<", False),
+    0xFEEDFACF: (">", True),
+    0xCFFAEDFE: ("<", True),
+}
+_FAT_MAGICS: dict[int, tuple[str, bool]] = {
+    0xCAFEBABE: (">", False),
+    0xBEBAFECA: ("<", False),
+    0xCAFEBABF: (">", True),
+    0xBFBAFECA: ("<", True),
+}
 
 
 @dataclass(frozen=True)
@@ -60,13 +57,7 @@ class MachOBinarySlice:
     uuids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "rel_path": self.rel_path,
-            "kind": self.kind,
-            "size_bytes": self.size_bytes,
-            "sha256": self.sha256,
-            "uuids": list(self.uuids),
-        }
+        return {**vars(self), "uuids": list(self.uuids)}
 
 
 class _BundleScanLimitError(IphoneBridgeError):
@@ -125,22 +116,15 @@ class AppCacheDiff:
     @property
     def reuse_ratio(self) -> float:
         total = self.unchanged_bytes + self.changed_bytes
-        if total <= 0:
-            return 1.0 if self.identical else 0.0
-        return self.unchanged_bytes / total
+        return (1.0 if self.identical else 0.0) if total <= 0 else self.unchanged_bytes / total
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "device": self.device,
-            "bundle_name": self.bundle_name,
-            "identical": self.identical,
-            "previous_installed_at": self.previous_installed_at,
+            **vars(self),
             "unchanged_slices": list(self.unchanged_slices),
             "changed_slices": list(self.changed_slices),
             "added_slices": list(self.added_slices),
             "removed_slices": list(self.removed_slices),
-            "unchanged_bytes": self.unchanged_bytes,
-            "changed_bytes": self.changed_bytes,
             "reuse_ratio": round(self.reuse_ratio, 4),
         }
 
@@ -148,38 +132,23 @@ class AppCacheDiff:
 def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     """Short-read-safe positional read from ``fd`` at ``offset``."""
     out = bytearray()
-    pos = offset
-    remaining = size
-    while remaining > 0:
-        chunk = os.pread(fd, remaining, pos)
-        if not chunk:
-            break
+    pos, remaining = offset, size
+    while remaining > 0 and (chunk := os.pread(fd, remaining, pos)):
         out.extend(chunk)
         pos += len(chunk)
         remaining -= len(chunk)
     return bytes(out)
 
 
-def _parse_single_macho_uuids(buf: bytes, offset: int) -> tuple[bool, list[str]]:
-    if offset < 0 or offset + 28 > len(buf):
+def _parse_thin_uuids(buf: bytes) -> tuple[bool, list[str]]:
+    if len(buf) < 28 or (spec := _THIN_MAGICS.get(struct.unpack_from(">I", buf, 0)[0])) is None:
         return False, []
-    (magic,) = struct.unpack_from(">I", buf, offset)
-    if magic in {_MH_MAGIC_64, _MH_MAGIC}:
-        endian = ">"
-        is_64 = magic == _MH_MAGIC_64
-    elif magic in {_MH_CIGAM_64, _MH_CIGAM}:
-        endian = "<"
-        is_64 = magic == _MH_CIGAM_64
-    else:
-        return False, []
-
+    endian, is_64 = spec
     hdr_size = 32 if is_64 else 28
-    if offset + hdr_size > len(buf):
+    if len(buf) < hdr_size:
         return False, []
-    ncmds = struct.unpack_from(f"{endian}I", buf, offset + 16)[0]
-    sizeofcmds = struct.unpack_from(f"{endian}I", buf, offset + 20)[0]
-    cmd_off = offset + hdr_size
-    end_off = min(len(buf), cmd_off + sizeofcmds)
+    ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", buf, 16)
+    cmd_off, end_off = hdr_size, min(len(buf), hdr_size + sizeofcmds)
     uuids: list[str] = []
     for _ in range(min(ncmds, _MAX_MACHO_LOAD_COMMANDS)):
         if cmd_off + 8 > end_off:
@@ -188,8 +157,7 @@ def _parse_single_macho_uuids(buf: bytes, offset: int) -> tuple[bool, list[str]]
         if cmdsize < 8 or cmd_off + cmdsize > end_off:
             break
         if cmd == _LC_UUID and cmdsize >= 24:
-            raw_uuid = buf[cmd_off + 8 : cmd_off + 24]
-            uuids.append(str(uuid.UUID(bytes=raw_uuid)).upper())
+            uuids.append(str(uuid.UUID(bytes=buf[cmd_off + 8 : cmd_off + 24])).upper())
         cmd_off += cmdsize
     return True, uuids
 
@@ -202,142 +170,93 @@ def _parse_macho_uuids_fd(
         return False, ()
     try:
         hdr = (
-            header
-            if header is not None
-            else _pread_exact(fd, min(file_size, _MAX_MACHO_HEADER_BYTES), 0)
+            _pread_exact(fd, min(file_size, _MAX_MACHO_HEADER_BYTES), 0)
+            if header is None
+            else header
         )
     except OSError:
         return False, ()
     if len(hdr) < 28:
         return False, ()
-    (magic_be,) = struct.unpack_from(">I", hdr, 0)
-    if magic_be in {_MH_MAGIC, _MH_CIGAM, _MH_MAGIC_64, _MH_CIGAM_64}:
-        ok, found_uuids = _parse_single_macho_uuids(hdr, 0)
-        return ok, tuple(dict.fromkeys(found_uuids))
-
-    if magic_be in {_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64}:
-        is_fat64 = magic_be in {_FAT_MAGIC_64, _FAT_CIGAM_64}
-        endian = ">" if magic_be in {_FAT_MAGIC, _FAT_MAGIC_64} else "<"
-        nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
-        if nfat == 0 or nfat > _MAX_FAT_SLICES:
-            return False, ()
-        arch_entry_size = 32 if is_fat64 else 20
-        fat_header_end = 8 + nfat * arch_entry_size
-        if fat_header_end > len(hdr):
-            return False, ()
-        uuids: list[str] = []
-        any_valid_slice = False
-        for idx in range(nfat):
-            ent_off = 8 + idx * arch_entry_size
-            if is_fat64:
-                slice_off, slice_size = struct.unpack_from(f"{endian}QQ", hdr, ent_off + 8)
-            else:
-                slice_off, slice_size = struct.unpack_from(f"{endian}II", hdr, ent_off + 8)
-            if (
-                slice_off < fat_header_end
-                or slice_size < 28
-                or slice_off > file_size
-                or slice_size > file_size - slice_off
-            ):
-                continue
-            want = min(slice_size, _MAX_MACHO_HEADER_BYTES)
-            if slice_off + want <= len(hdr):
-                # Limit in-memory parser strictly to the declared slice bytes.
-                ok, slice_uuids = _parse_single_macho_uuids(hdr[slice_off : slice_off + want], 0)
-            else:
-                try:
-                    slice_buf = _pread_exact(fd, want, slice_off)
-                except OSError:
-                    continue
-                ok, slice_uuids = _parse_single_macho_uuids(slice_buf, 0)
-            if ok:
-                any_valid_slice = True
-                uuids.extend(slice_uuids)
-        if not any_valid_slice:
-            return False, ()
-        return True, tuple(dict.fromkeys(uuids))
-    return False, ()
+    magic_be = struct.unpack_from(">I", hdr, 0)[0]
+    if magic_be in _THIN_MAGICS:
+        ok, found = _parse_thin_uuids(hdr)
+        return ok, tuple(dict.fromkeys(found))
+    if (fat_spec := _FAT_MAGICS.get(magic_be)) is None:
+        return False, ()
+    endian, is_fat64 = fat_spec
+    nfat = struct.unpack_from(f"{endian}I", hdr, 4)[0]
+    ent_size = 32 if is_fat64 else 20
+    fat_end = 8 + nfat * ent_size
+    if nfat == 0 or nfat > _MAX_FAT_SLICES or fat_end > len(hdr):
+        return False, ()
+    uuids: list[str] = []
+    any_valid = False
+    slice_fmt = f"{endian}{'QQ' if is_fat64 else 'II'}"
+    for idx in range(nfat):
+        off, sz = struct.unpack_from(slice_fmt, hdr, 8 + idx * ent_size + 8)
+        if off < fat_end or sz < 28 or off > file_size or sz > file_size - off:
+            continue
+        want = min(sz, _MAX_MACHO_HEADER_BYTES)
+        try:
+            slice_buf = (
+                hdr[off : off + want] if off + want <= len(hdr) else _pread_exact(fd, want, off)
+            )
+        except OSError:
+            continue
+        ok, slice_uuids = _parse_thin_uuids(slice_buf)
+        if ok:
+            any_valid = True
+            uuids.extend(slice_uuids)
+    return (True, tuple(dict.fromkeys(uuids))) if any_valid else (False, ())
 
 
 def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
     """Inspect a regular file safely and return ``(is_macho, uuids)`` using stdlib struct."""
-    open_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     fd = -1
     try:
-        fd = os.open(file_path, open_flags)
+        fd = os.open(file_path, _fz.O_REG_RO)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return False, ()
-        return _parse_macho_uuids_fd(fd, st.st_size)
+        return _parse_macho_uuids_fd(fd, st.st_size) if stat.S_ISREG(st.st_mode) else (False, ())
     except OSError:
         return False, ()
     finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
-def _hash_fd_bounded(
-    fd: int, display_name: str, *, max_bytes: int, prefix: bytes = b""
-) -> tuple[int, str]:
-    """Hash an already-opened regular-file fd from offset 0 with a strict byte cap."""
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise IphoneBridgeError(f"Expected regular file inside app bundle: {display_name}")
-        if st.st_size > max_bytes:
-            raise _BundleScanLimitError(
-                f"App bundle file {display_name} exceeds scan cap ({max_bytes} bytes)"
-            )
-        hasher = hashlib.sha256(prefix)
-        total = pos = len(prefix)
-        while True:
-            chunk = os.pread(fd, 256 * 1024, pos)
-            if not chunk:
-                break
-            pos += len(chunk)
-            total += len(chunk)
-            if total > max_bytes:
-                raise _BundleScanLimitError(
-                    f"App bundle file {display_name} grew past scan cap ({max_bytes} bytes)"
-                )
-            hasher.update(chunk)
-        return total, hasher.hexdigest()
-    except IphoneBridgeError:
-        raise
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to hash {display_name}: {exc}") from exc
+        _fz.close_fds(fd)
 
 
 def _extract_bundle_id_from_plist(raw: bytes) -> str | None:
-    """Safely extract CFBundleIdentifier from an open Info.plist fd."""
     try:
         doc = plistlib.loads(raw)
+        raw_id = doc.get("CFBundleIdentifier") if isinstance(doc, dict) else None
+        return validate_bundle_id(raw_id.strip()) if isinstance(raw_id, str) else None
     except (
         OSError,
-        plistlib.InvalidFileException,
         ValueError,
         TypeError,
         AttributeError,
-        IndexError,
         LookupError,
         xml.parsers.expat.ExpatError,
+        SimboxError,
     ):
         return None
-    if not isinstance(doc, dict):
-        return None
-    raw_id = doc.get("CFBundleIdentifier")
-    if not isinstance(raw_id, str):
-        return None
+
+
+@contextlib.contextmanager
+def _open_at(
+    name: str, flags: int, dir_fd: int, ignore: tuple[int, ...], err_msg: str
+) -> Iterator[int | None]:
+    fd = -1
     try:
-        return _validate_bundle_id(raw_id.strip())
-    except SimboxError:
-        return None
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in ignore:
+                yield None
+                return
+            raise IphoneBridgeError(f"{err_msg}: {exc}") from exc
+        yield fd
+    finally:
+        _fz.close_fds(fd)
 
 
 def _classify_macho_slice(rel_path: str) -> str:
@@ -348,39 +267,18 @@ def _classify_macho_slice(rel_path: str) -> str:
         return "dylib"
     if any(p.endswith(".appex") for p in parts):
         return "extension"
-    if len(parts) == 1:
-        return "main"
-    return "other"
+    return "main" if len(parts) == 1 else "other"
 
 
 def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
-    """Fingerprint every Mach-O slice and regular resource inside an unpacked `.app` bundle.
-
-    Uses ``dir_fd``-anchored ``O_DIRECTORY | O_NOFOLLOW`` traversal and inspects each file
-    through a single verified file descriptor (zero TOCTOU between UUID parsing and hashing).
-    """
-    validated = _validate_path(app_path, "app bundle")
+    """Fingerprint every Mach-O slice and regular resource inside an unpacked `.app` bundle."""
+    validated = validate_path(app_path, "app bundle")
     try:
         resolved = validated.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise IphoneBridgeError(f"App bundle not found: {validated}") from exc
-
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    root_dir_flags = dir_flags
-    file_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-
     try:
-        root_fd = os.open(resolved, root_dir_flags)
+        root_fd = os.open(resolved, _fz.O_DIR_RO)
     except NotADirectoryError as exc:
         raise IphoneBridgeError(
             f"Incremental AOT fingerprinting requires an unpacked .app directory: {resolved}"
@@ -389,14 +287,11 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
         raise IphoneBridgeError(f"Failed to open app bundle directory {resolved}: {exc}") from exc
 
     slices: list[MachOBinarySlice] = []
-    resource_records: list[tuple[str, str]] = []
+    resources: list[tuple[str, str]] = []
     bundle_id: str | None = None
-    files_seen = 0
-    total_macho_bytes = 0
-    total_resource_bytes = 0
-    total_scanned_bytes = 0
+    files_seen = total_macho_bytes = total_resource_bytes = total_scanned_bytes = 0
 
-    def _walk_dir_fd(cur_fd: int, rel_prefix: str) -> None:
+    def _walk(cur_fd: int, prefix: str) -> None:
         nonlocal bundle_id, files_seen, total_macho_bytes, total_resource_bytes, total_scanned_bytes
         try:
             names = sorted(os.listdir(cur_fd))
@@ -421,11 +316,10 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
                     or total_scanned_bytes > _MAX_BUNDLE_HASH_BYTES
                 ):
                     raise _BundleScanLimitError("App bundle symlinks exceeded scan cap")
-                rel = f"{rel_prefix}/{name}" if rel_prefix else name
-                resource_records.append((rel, "link:" + hashlib.sha256(target).hexdigest()))
+                rel = f"{prefix}/{name}" if prefix else name
+                resources.append((rel, "link:" + hashlib.sha256(target).hexdigest()))
                 total_resource_bytes += len(target)
-                continue
-            if stat.S_ISDIR(st.st_mode):
+            elif stat.S_ISDIR(st.st_mode):
                 sub_dirs.append(name)
             elif stat.S_ISREG(st.st_mode):
                 reg_files.append(name)
@@ -441,87 +335,76 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
                 raise _BundleScanLimitError(
                     f"App bundle {resolved.name} exceeded {_MAX_BUNDLE_HASH_BYTES} byte scan cap"
                 )
-            rel_path = f"{rel_prefix}/{fname}" if rel_prefix else fname
-            ffd = -1
-            try:
-                try:
-                    ffd = os.open(fname, file_flags, dir_fd=cur_fd)
-                except OSError as exc:
-                    if exc.errno == errno.ELOOP:
-                        continue
-                    raise IphoneBridgeError(
-                        f"Failed to open {rel_path} inside app bundle: {exc}"
-                    ) from exc
-                fst = os.fstat(ffd)
-                if not stat.S_ISREG(fst.st_mode):
+            rel_path = f"{prefix}/{fname}" if prefix else fname
+            with _open_at(
+                fname,
+                _fz.O_REG_RO,
+                cur_fd,
+                (errno.ELOOP,),
+                f"Failed to open {rel_path} inside app bundle",
+            ) as ffd:
+                if ffd is None or not stat.S_ISREG((fst := os.fstat(ffd)).st_mode):
                     continue
                 plist = rel_path == "Info.plist" and 0 < fst.st_size <= 1024 * 1024
                 limit = fst.st_size if plist else min(fst.st_size, _MAX_MACHO_HEADER_BYTES)
                 try:
-                    prefix = _pread_exact(ffd, min(limit, remaining), 0)
+                    head = _pread_exact(ffd, min(limit, remaining), 0)
                 except OSError as exc:
                     raise IphoneBridgeError(f"Cannot read {rel_path}: {exc}") from exc
                 if plist:
-                    bundle_id = _extract_bundle_id_from_plist(prefix)
-                is_macho, uuids = _parse_macho_uuids_fd(ffd, fst.st_size, header=prefix)
-                size_bytes, digest = _hash_fd_bounded(
-                    ffd, rel_path, max_bytes=remaining, prefix=prefix
-                )
-            finally:
-                if ffd >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(ffd)
+                    bundle_id = _extract_bundle_id_from_plist(head)
+                is_macho, uuids = _parse_macho_uuids_fd(ffd, fst.st_size, header=head)
+                if fst.st_size > remaining:
+                    raise _BundleScanLimitError(
+                        f"App bundle file {rel_path} exceeds scan cap ({remaining} bytes)"
+                    )
+                hasher = hashlib.sha256(head)
+                size_bytes = len(head)
+                try:
+                    while chunk := os.pread(ffd, 256 * 1024, size_bytes):
+                        size_bytes += len(chunk)
+                        if size_bytes > remaining:
+                            raise _BundleScanLimitError(
+                                f"App bundle file {rel_path} grew past scan cap ({remaining} bytes)"
+                            )
+                        hasher.update(chunk)
+                except OSError as exc:
+                    raise IphoneBridgeError(f"Failed to hash {rel_path}: {exc}") from exc
+                digest = hasher.hexdigest()
 
             total_scanned_bytes += size_bytes
             if is_macho:
                 total_macho_bytes += size_bytes
                 slices.append(
                     MachOBinarySlice(
-                        rel_path=rel_path,
-                        kind=_classify_macho_slice(rel_path),
-                        size_bytes=size_bytes,
-                        sha256=digest,
-                        uuids=uuids,
+                        rel_path, _classify_macho_slice(rel_path), size_bytes, digest, uuids
                     )
                 )
             else:
                 total_resource_bytes += size_bytes
-                resource_records.append((rel_path, digest))
+                resources.append((rel_path, digest))
 
         for dname in sub_dirs:
-            sub_fd = -1
-            try:
-                try:
-                    sub_fd = os.open(dname, dir_flags, dir_fd=cur_fd)
-                except OSError as exc:
-                    if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                        continue
-                    raise IphoneBridgeError(
-                        f"Failed to descend into {dname!r} inside app bundle: {exc}"
-                    ) from exc
-                next_prefix = f"{rel_prefix}/{dname}" if rel_prefix else dname
-                _walk_dir_fd(sub_fd, next_prefix)
-            finally:
-                if sub_fd >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(sub_fd)
+            msg = f"Failed to descend into {dname!r} inside app bundle"
+            with _open_at(dname, _fz.O_DIR_RO, cur_fd, (errno.ELOOP, errno.ENOTDIR), msg) as sub_fd:
+                if sub_fd is not None:
+                    _walk(sub_fd, f"{prefix}/{dname}" if prefix else dname)
 
     try:
-        _walk_dir_fd(root_fd, "")
+        _walk(root_fd, "")
     finally:
-        with contextlib.suppress(OSError):
-            os.close(root_fd)
+        _fz.close_fds(root_fd)
 
     slices.sort(key=lambda item: item.rel_path)
-    resource_records.sort(key=lambda item: item[0])
+    resources.sort(key=lambda item: item[0])
     res_hasher = hashlib.sha256()
-    for rel, dig in resource_records:
+    for rel, dig in resources:
         res_hasher.update(os.fsencode(rel) + b"\0" + dig.encode("ascii") + b"\n")
     resources_sha256 = res_hasher.hexdigest()
 
     bundle_hasher = hashlib.sha256()
     for sl in slices:
-        bundle_hasher.update(
+        line = (
             os.fsencode(sl.rel_path)
             + b"\0"
             + sl.sha256.encode("ascii")
@@ -529,116 +412,114 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
             + ",".join(sl.uuids).encode("ascii")
             + b"\n"
         )
+        bundle_hasher.update(line)
     bundle_hasher.update(b"RESOURCES\0" + resources_sha256.encode("ascii") + b"\n")
     return AppBundleFingerprint(
-        app_path=str(resolved),
-        bundle_name=resolved.name,
-        bundle_sha256=bundle_hasher.hexdigest(),
-        total_macho_bytes=total_macho_bytes,
-        slices=tuple(slices),
-        resources_sha256=resources_sha256,
-        total_resource_bytes=total_resource_bytes,
-        resource_file_count=len(resource_records),
-        bundle_id=bundle_id,
+        str(resolved),
+        resolved.name,
+        bundle_hasher.hexdigest(),
+        total_macho_bytes,
+        tuple(slices),
+        resources_sha256,
+        total_resource_bytes,
+        len(resources),
+        bundle_id,
     )
 
 
+@contextlib.contextmanager
+def _locked_cache(paths: SimboxPaths, *, create: bool = False) -> Iterator[dict[str, Any] | None]:
+    if not create and not paths.app_aot_cache_dir.is_dir():
+        yield None
+        return
+    with _fz.dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
+        index = _fz.read_bounded_json_file(
+            paths.app_aot_cache_dir / "index.json", max_bytes=_MAX_AOT_CACHE_INDEX_BYTES
+        )
+        entries = index.get("entries")
+        yield entries if isinstance(entries, dict) else ({} if create else None)
+
+
+def _save_cache(paths: SimboxPaths, entries: Mapping[str, Any], action: str | None = None) -> None:
+    try:
+        atomic_write_json(paths.app_aot_cache_dir / "index.json", {"schema": 1, "entries": entries})
+    except OSError as exc:
+        if action is not None:
+            raise HostCheckError(f"Failed to {action} app AOT cache index: {exc}") from exc
+
+
+def _entry_lru_key(kv: tuple[str, Any]) -> str:
+    val = kv[1]
+    return (
+        str(val.get("last_used_at") or val.get("installed_at") or "")
+        if isinstance(val, dict)
+        else ""
+    )
+
+
+def _serialized_index_size(entries: Mapping[str, Any]) -> int:
+    raw = json.dumps({"schema": 1, "entries": entries}, indent=2, sort_keys=True, allow_nan=False)
+    return len(raw.encode("utf-8")) + 1
+
+
 def diff_app_bundle_cache(
-    paths: SimboxPaths,
-    device: str,
-    fingerprint: AppBundleFingerprint,
+    paths: SimboxPaths, device: str, fingerprint: AppBundleFingerprint
 ) -> AppCacheDiff:
     """Compare a newly fingerprinted `.app` bundle against the last cached install on `device`."""
-    clean_dev = _validate_device_name(device)
+    clean_dev = validate_device_name(device)
     cache_key = f"{clean_dev}:{fingerprint.cache_identity}"
-    index_path = paths.app_aot_cache_dir / "index.json"
-    if not paths.app_aot_cache_dir.is_dir():
-        index: dict[str, Any] = {}
-    else:
-        with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
-            index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-    entries = index.get("entries")
-    prev = entries.get(cache_key) if isinstance(entries, dict) else None
+    with _locked_cache(paths) as entries:
+        prev = entries.get(cache_key) if entries else None
     if not isinstance(prev, dict):
-        return AppCacheDiff(
-            device=clean_dev,
-            bundle_name=fingerprint.bundle_name,
-            identical=False,
-            previous_installed_at=None,
-            unchanged_slices=(),
-            changed_slices=(),
-            added_slices=tuple(s.rel_path for s in fingerprint.slices),
-            removed_slices=(),
-            unchanged_bytes=0,
-            changed_bytes=fingerprint.total_macho_bytes,
-        )
-
-    prev_slices_raw = prev.get("slices")
-    prev_map: dict[str, str] = {}
-    if isinstance(prev_slices_raw, dict):
-        for rel, digest in prev_slices_raw.items():
-            if isinstance(rel, str) and isinstance(digest, str):
-                prev_map[rel] = digest
-
+        prev = {}
+    raw_slices = prev.get("slices")
+    prev_map = (
+        {k: v for k, v in raw_slices.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_slices, dict)
+        else {}
+    )
     unchanged: list[str] = []
     changed: list[str] = []
     added: list[str] = []
-    unchanged_bytes = 0
-    changed_bytes = 0
-    cur_keys: set[str] = set()
+    unchanged_bytes = changed_bytes = 0
     for sl in fingerprint.slices:
-        cur_keys.add(sl.rel_path)
         prev_digest = prev_map.get(sl.rel_path)
-        if prev_digest is None:
-            added.append(sl.rel_path)
-            changed_bytes += sl.size_bytes
-        elif prev_digest == sl.sha256:
+        if prev_digest == sl.sha256:
             unchanged.append(sl.rel_path)
             unchanged_bytes += sl.size_bytes
         else:
-            changed.append(sl.rel_path)
+            (added if prev_digest is None else changed).append(sl.rel_path)
             changed_bytes += sl.size_bytes
+    cur_keys = {sl.rel_path for sl in fingerprint.slices}
     removed = sorted(k for k in prev_map if k not in cur_keys)
     has_content = bool(fingerprint.slices) or fingerprint.resource_file_count > 0
     identical = (
         has_content
         and prev.get("bundle_sha256") == fingerprint.bundle_sha256
         and prev.get("resources_sha256") == fingerprint.resources_sha256
-        and not changed
-        and not added
-        and not removed
+        and not (changed or added or removed)
     )
     prev_ts = prev.get("installed_at") if isinstance(prev.get("installed_at"), str) else None
     return AppCacheDiff(
-        device=clean_dev,
-        bundle_name=fingerprint.bundle_name,
-        identical=identical,
-        previous_installed_at=prev_ts,
-        unchanged_slices=tuple(unchanged),
-        changed_slices=tuple(changed),
-        added_slices=tuple(added),
-        removed_slices=tuple(removed),
-        unchanged_bytes=unchanged_bytes,
-        changed_bytes=changed_bytes,
+        clean_dev,
+        fingerprint.bundle_name,
+        identical,
+        prev_ts,
+        tuple(unchanged),
+        tuple(changed),
+        tuple(added),
+        tuple(removed),
+        unchanged_bytes,
+        changed_bytes,
     )
-
-
-def _serialized_index_size(entries: Mapping[str, Any]) -> int:
-    payload = json.dumps(
-        {"schema": 1, "entries": entries}, indent=2, sort_keys=True, allow_nan=False
-    )
-    return len(payload.encode("utf-8")) + 1
 
 
 def record_app_bundle_cache(
-    paths: SimboxPaths,
-    device: str,
-    fingerprint: AppBundleFingerprint,
+    paths: SimboxPaths, device: str, fingerprint: AppBundleFingerprint
 ) -> None:
     """Persist an installed `.app` bundle fingerprint with LRU count & serialized byte-size caps."""
-    clean_dev = _validate_device_name(device)
+    clean_dev = validate_device_name(device)
     cache_key = f"{clean_dev}:{fingerprint.cache_identity}"
-    index_path = paths.app_aot_cache_dir / "index.json"
     now_iso = datetime.now(UTC).isoformat()
     new_entry: dict[str, Any] = {
         "device": clean_dev,
@@ -651,106 +532,60 @@ def record_app_bundle_cache(
         "last_used_at": now_iso,
         "slices": {sl.rel_path: sl.sha256 for sl in fingerprint.slices},
     }
-    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
-        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-        raw_entries = index.get("entries")
-        existing_entries: dict[str, Any] = (
-            dict(raw_entries) if isinstance(raw_entries, dict) else {}
-        )
-
-        def _entry_lru_key(kv: tuple[str, Any]) -> str:
-            val = kv[1]
-            if not isinstance(val, dict):
-                return ""
-            return str(val.get("last_used_at") or val.get("installed_at") or "")
-
-        # If the single new entry alone exceeds the index reader cap, omit it without
-        # discarding existing valid entries (while still removing any stale entry for cache_key).
-        if _serialized_index_size({cache_key: new_entry}) > _MAX_AOT_CACHE_INDEX_BYTES:
-            entries = {k: v for k, v in existing_entries.items() if k != cache_key}
+    cap = _MAX_AOT_CACHE_INDEX_BYTES
+    with _locked_cache(paths, create=True) as existing:
+        base = dict(existing or {})
+        # If the single new entry alone exceeds the cap, drop stale cache_key without wiping others.
+        if _serialized_index_size({cache_key: new_entry}) > cap:
+            entries = {k: v for k, v in base.items() if k != cache_key}
         else:
-            entries = dict(existing_entries)
-            entries[cache_key] = new_entry
+            entries = {**base, cache_key: new_entry}
             if len(entries) > _MAX_AOT_CACHE_ENTRIES:
                 ordered = sorted(entries.items(), key=_entry_lru_key, reverse=True)
                 entries = dict(ordered[:_MAX_AOT_CACHE_ENTRIES])
-
-        # Enforce the serialized byte limit by evicting least-recently-used entries.
-        if _serialized_index_size(entries) > _MAX_AOT_CACHE_INDEX_BYTES:
-            evict_order = sorted(
-                (kv for kv in entries.items() if kv[0] != cache_key),
-                key=_entry_lru_key,
-            )
-            for old_key, _ in evict_order:
+        if _serialized_index_size(entries) > cap:
+            for old_key, _ in sorted(
+                (kv for kv in entries.items() if kv[0] != cache_key), key=_entry_lru_key
+            ):
                 entries.pop(old_key, None)
-                if _serialized_index_size(entries) <= _MAX_AOT_CACHE_INDEX_BYTES:
+                if _serialized_index_size(entries) <= cap:
                     break
-            if _serialized_index_size(entries) > _MAX_AOT_CACHE_INDEX_BYTES:
+            if _serialized_index_size(entries) > cap:
                 entries.pop(cache_key, None)
-
-        try:
-            atomic_write_json(index_path, {"schema": 1, "entries": entries})
-        except OSError as exc:
-            raise HostCheckError(f"Failed to save app AOT cache index: {exc}") from exc
+        _save_cache(paths, entries, "save")
 
 
-def _invalidate_app_bundle_cache_entry(paths: SimboxPaths, device: str, bundle_name: str) -> None:
+def invalidate_app_bundle_cache_entry(paths: SimboxPaths, device: str, bundle_name: str) -> None:
     """Best-effort removal of one cache entry after a cache-update failure."""
     cache_key = f"{device}:{bundle_name}"
-    index_path = paths.app_aot_cache_dir / "index.json"
-    if not paths.app_aot_cache_dir.is_dir():
-        return
-    with (
-        contextlib.suppress(SimboxError, OSError),
-        _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"),
-    ):
-        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-        entries = index.get("entries")
-        if isinstance(entries, dict) and cache_key in entries:
+    with contextlib.suppress(SimboxError, OSError), _locked_cache(paths) as entries:
+        if entries is not None and cache_key in entries:
             entries.pop(cache_key, None)
-            atomic_write_json(index_path, {"schema": 1, "entries": entries})
+            _save_cache(paths, entries)
 
 
-def _touch_app_bundle_cache_lru(paths: SimboxPaths, device: str, bundle_name: str) -> None:
+def touch_app_bundle_cache_lru(paths: SimboxPaths, device: str, bundle_name: str) -> None:
     cache_key = f"{device}:{bundle_name}"
-    index_path = paths.app_aot_cache_dir / "index.json"
-    if not paths.app_aot_cache_dir.is_dir():
-        return
-    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
-        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-        entries = index.get("entries")
-        if isinstance(entries, dict) and isinstance(entries.get(cache_key), dict):
+    with _locked_cache(paths) as entries:
+        if entries is not None and isinstance(entries.get(cache_key), dict):
             entries[cache_key]["last_used_at"] = datetime.now(UTC).isoformat()
-            with contextlib.suppress(OSError):
-                atomic_write_json(index_path, {"schema": 1, "entries": entries})
+            _save_cache(paths, entries)
 
 
 def clear_app_bundle_cache(paths: SimboxPaths, *, device: str | None = None) -> int:
     """Remove cached app bundle fingerprints (all or for a single device)."""
-    clean_dev = _validate_device_name(device) if device is not None else None
-    if not paths.app_aot_cache_dir.is_dir():
-        return 0
-    index_path = paths.app_aot_cache_dir / "index.json"
-    with _dir_advisory_lock(paths.app_aot_cache_dir, ".cache.lock"):
-        index = _read_bounded_json_file(index_path, max_bytes=_MAX_AOT_CACHE_INDEX_BYTES)
-        entries = index.get("entries")
-        if not isinstance(entries, dict):
+    clean_dev = validate_device_name(device) if device is not None else None
+    with _locked_cache(paths) as entries:
+        if entries is None:
             return 0
         if clean_dev is None:
-            removed = len(entries)
-            entries = {}
+            removed, kept = len(entries), {}
         else:
             prefix = f"{clean_dev}:"
             kept = {k: v for k, v in entries.items() if not str(k).startswith(prefix)}
             removed = len(entries) - len(kept)
-            entries = kept
-        try:
-            atomic_write_json(index_path, {"schema": 1, "entries": entries})
-        except OSError as exc:
-            raise HostCheckError(f"Failed to update app AOT cache index: {exc}") from exc
+        _save_cache(paths, kept, "update")
         return removed
 
 
 BundleScanLimitError = _BundleScanLimitError
-invalidate_app_bundle_cache_entry = _invalidate_app_bundle_cache_entry
-touch_app_bundle_cache_lru = _touch_app_bundle_cache_lru

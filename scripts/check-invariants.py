@@ -69,7 +69,7 @@ src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
 src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
-src/simbox/turbo/pool.py suppression 0774d94295
+src/simbox/turbo/pool.py suppression c7c38162bf
 src/simbox/turbo/pool.py unused-definition freeze_lock
 src/simbox/vm.py unused-definition set_extra_args
 tests/test_benchmark.py suppression 053934e145 a693fc2bdd d753c3f183

@@ -13,11 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from simbox.core.host import is_software_vulkan_gpu
+import simbox.turbo.freeze as _fz
+from simbox.core.host import is_software_vulkan_gpu, parse_mount_fstype
 from simbox.errors import HostCheckError
 from simbox.native.models import classify_gpu_vendor, has_usable_udmabuf
 from simbox.paths import SimboxPaths
-from simbox.turbo.freeze import parse_bounded_ascii_int, read_bounded_sysfs_text
 
 _PROC_CPUINFO = Path("/proc/cpuinfo")
 _PROC_SWAPS = Path("/proc/swaps")
@@ -29,9 +29,7 @@ _SYS_KVM_INTEL_APICV = Path("/sys/module/kvm_intel/parameters/enable_apicv")
 _PROC_IO_URING_DISABLED = Path("/proc/sys/kernel/io_uring_disabled")
 _DEV_KVM = Path("/dev/kvm")
 
-_parse_bounded_ascii_int = parse_bounded_ascii_int
-_read_bounded_sysfs_text = read_bounded_sysfs_text
-_is_software_vulkan_gpu = is_software_vulkan_gpu
+_CREATE_PRIVATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _fz.O_NOFOLLOW | _fz.O_CLOEXEC
 
 
 @dataclass(frozen=True)
@@ -75,9 +73,7 @@ class HostTurboReport:
 
     @property
     def score_pct(self) -> int:
-        if self.max_score <= 0:
-            return 100
-        return round((self.score / self.max_score) * 100)
+        return 100 if self.max_score <= 0 else round((self.score / self.max_score) * 100)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,41 +90,31 @@ class HostTurboReport:
 
 
 def _detect_cpu_vendor(cpuinfo_path: Path | None = None) -> str:
-    path = cpuinfo_path if cpuinfo_path is not None else _PROC_CPUINFO
-    txt = _read_bounded_sysfs_text(path, max_bytes=32768) or ""
-    low = txt.lower()
+    low = (
+        _fz.read_bounded_sysfs_text(cpuinfo_path or _PROC_CPUINFO, max_bytes=32768) or ""
+    ).lower()
     if "authenticamd" in low:
         return "amd"
     if "genuineintel" in low:
         return "intel"
-    arch = platform.machine().lower()
-    if arch in {"aarch64", "arm64"}:
-        return "arm64"
-    return "unknown"
+    return "arm64" if platform.machine().lower() in {"aarch64", "arm64"} else "unknown"
 
 
 def _detect_zram_and_disk_swap(swaps_path: Path | None = None) -> tuple[bool, bool]:
-    path = swaps_path if swaps_path is not None else _PROC_SWAPS
-    txt = _read_bounded_sysfs_text(path, max_bytes=16384) or ""
-    has_zram = False
-    has_disk_swap = False
+    txt = _fz.read_bounded_sysfs_text(swaps_path or _PROC_SWAPS, max_bytes=16384) or ""
+    has_zram = has_disk = False
     for line in txt.splitlines()[1:]:
         parts = line.split()
-        if not parts:
-            continue
-        dev = parts[0]
-        if dev.startswith("/dev/zram"):
-            has_zram = True
-        else:
-            has_disk_swap = True
-    return has_zram, has_disk_swap
+        if parts:
+            if parts[0].startswith("/dev/zram"):
+                has_zram = True
+            else:
+                has_disk = True
+    return has_zram, has_disk
 
 
 def _detect_reflink_fstype(target_dir: Path, mounts_path: Path | None = None) -> str | None:
-    from simbox.core.host import parse_mount_fstype
-
-    path = mounts_path if mounts_path is not None else _PROC_MOUNTS
-    txt = _read_bounded_sysfs_text(path, max_bytes=65536) or ""
+    txt = _fz.read_bounded_sysfs_text(mounts_path or _PROC_MOUNTS, max_bytes=65536) or ""
     try:
         resolved = target_dir.expanduser().resolve()
     except (OSError, RuntimeError):
@@ -137,35 +123,30 @@ def _detect_reflink_fstype(target_dir: Path, mounts_path: Path | None = None) ->
 
 
 def build_turbo_gpu_env(
-    paths: SimboxPaths,
-    gpu_vendor: str,
-    *,
-    driver_name: str = "",
+    paths: SimboxPaths, gpu_vendor: str, *, driver_name: str = ""
 ) -> dict[str, str]:
     """Build persistent Vulkan shader pipeline cache env vars for AMD, Intel, NVIDIA, or NVK."""
-    mesa_dir = paths.shader_cache_dir / "mesa"
-    nv_dir = paths.shader_cache_dir / "nvidia"
     use_mesa = gpu_vendor in {"amd", "intel", "cpu", "other", "virtual"} or (
         gpu_vendor == "nvidia" and "nvk" in driver_name.lower()
     )
-    env: dict[str, str] = {}
     if use_mesa:
-        env["MESA_SHADER_CACHE_DIR"] = str(mesa_dir)
-        env["MESA_SHADER_CACHE_MAX_SIZE"] = "2G"
-        env["MESA_SHADER_CACHE_DISABLE"] = "false"
-    if gpu_vendor == "nvidia" and not use_mesa:
-        env["__GL_SHADER_DISK_CACHE"] = "1"
-        env["__GL_SHADER_DISK_CACHE_PATH"] = str(nv_dir)
-        env["__GL_SHADER_DISK_CACHE_SIZE"] = str(2 * 1024 * 1024 * 1024)
-        env["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"] = "1"
-    return env
+        return {
+            "MESA_SHADER_CACHE_DIR": str(paths.shader_cache_dir / "mesa"),
+            "MESA_SHADER_CACHE_MAX_SIZE": "2G",
+            "MESA_SHADER_CACHE_DISABLE": "false",
+        }
+    if gpu_vendor == "nvidia":
+        return {
+            "__GL_SHADER_DISK_CACHE": "1",
+            "__GL_SHADER_DISK_CACHE_PATH": str(paths.shader_cache_dir / "nvidia"),
+            "__GL_SHADER_DISK_CACHE_SIZE": str(2 * 1024 * 1024 * 1024),
+            "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
+        }
+    return {}
 
 
 def _open_private_dir_no_follow(
-    target: Path | str,
-    *,
-    dir_fd: int | None = None,
-    display_path: Path | None = None,
+    target: Path | str, *, dir_fd: int | None = None, display_path: Path | None = None
 ) -> int:
     """Create or open a non-symlink directory owned by current UID, chmod 0o700, and return fd."""
     label = display_path if display_path is not None else Path(target)
@@ -178,29 +159,22 @@ def _open_private_dir_no_follow(
             os.mkdir(p, 0o700)
         open_target: str | Path = p
     else:
-        name = str(target)
+        open_target = str(target)
         try:
-            existing_st = os.lstat(name, dir_fd=dir_fd)
+            st0 = os.lstat(open_target, dir_fd=dir_fd)
         except FileNotFoundError:
-            existing_st = None
-        if existing_st is not None and stat.S_ISLNK(existing_st.st_mode):
+            st0 = None
+        if st0 is not None and stat.S_ISLNK(st0.st_mode):
             raise HostCheckError(f"Refusing symlinked shader cache directory: {label}")
         with contextlib.suppress(FileExistsError):
-            os.mkdir(name, 0o700, dir_fd=dir_fd)
-        open_target = name
+            os.mkdir(open_target, 0o700, dir_fd=dir_fd)
 
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     fd = -1
     try:
         fd = (
-            os.open(open_target, flags)
+            os.open(open_target, _fz.O_DIR_RO)
             if dir_fd is None
-            else os.open(open_target, flags, dir_fd=dir_fd)
+            else os.open(open_target, _fz.O_DIR_RO, dir_fd=dir_fd)
         )
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
@@ -211,16 +185,11 @@ def _open_private_dir_no_follow(
         out_fd, fd = fd, -1
         return out_fd
     finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        _fz.close_fds(fd)
 
 
 def apply_host_shader_cache(
-    paths: SimboxPaths,
-    gpu_vendor: str,
-    *,
-    driver_name: str = "",
+    paths: SimboxPaths, gpu_vendor: str, *, driver_name: str = ""
 ) -> tuple[dict[str, str], list[str]]:
     """Create persistent 0o700 GPU shader cache directories and write `env.sh` atomically."""
     env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
@@ -229,12 +198,9 @@ def apply_host_shader_cache(
     try:
         root_fd = _open_private_dir_no_follow(paths.shader_cache_dir)
         for key in ("MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH"):
-            raw_dir = env.get(key)
-            if raw_dir:
+            if raw_dir := env.get(key):
                 d = Path(raw_dir)
-                sub_fd = _open_private_dir_no_follow(d.name, dir_fd=root_fd, display_path=d)
-                with contextlib.suppress(OSError):
-                    os.close(sub_fd)
+                _fz.close_fds(_open_private_dir_no_follow(d.name, dir_fd=root_fd, display_path=d))
                 applied.append(f"Prepared persistent shader cache directory: {d}")
 
         lines = [
@@ -242,7 +208,7 @@ def apply_host_shader_cache(
             *[f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())],
             "",
         ]
-        payload = ("\n".join(lines)).encode("utf-8")
+        payload = "\n".join(lines).encode("utf-8")
         env_script = paths.shader_cache_dir / "env.sh"
         try:
             st = os.lstat("env.sh", dir_fd=root_fd)
@@ -253,17 +219,10 @@ def apply_host_shader_cache(
                 f"Refusing to overwrite symlink or non-regular file at {env_script}"
             )
         tmp_name = f".env-{secrets.token_hex(6)}.tmp"
-        create_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
         tmp_fd = -1
         published = False
         try:
-            tmp_fd = os.open(tmp_name, create_flags, 0o600, dir_fd=root_fd)
+            tmp_fd = os.open(tmp_name, _CREATE_PRIVATE_FLAGS, 0o600, dir_fd=root_fd)
             view = memoryview(payload)
             while view:
                 written = os.write(tmp_fd, view)
@@ -279,9 +238,7 @@ def apply_host_shader_cache(
             with contextlib.suppress(OSError):
                 os.fsync(root_fd)
         finally:
-            if tmp_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(tmp_fd)
+            _fz.close_fds(tmp_fd)
             if not published:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name, dir_fd=root_fd)
@@ -291,10 +248,159 @@ def apply_host_shader_cache(
     except (OSError, UnicodeEncodeError) as exc:
         raise HostCheckError(f"Failed to configure persistent GPU shader cache: {exc}") from exc
     finally:
-        if root_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(root_fd)
+        _fz.close_fds(root_fd)
     return env, applied
+
+
+def _primary_gpu_vendor(
+    gpus: Sequence[Mapping[str, str]], vulkan_probe_ok: bool
+) -> tuple[str, str]:
+    hw_gpus = [g for g in gpus if not is_software_vulkan_gpu(dict(g))]
+    if hw_gpus:
+        primary = hw_gpus[0]
+        vid = str(primary.get("vendor_id", "")).strip().lower().removeprefix("0x").lstrip("0")
+        driver = str(primary.get("driver_name", ""))
+        gpu_type = (
+            "virtual" if primary.get("device_type") == "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" else ""
+        )
+        vendor = classify_gpu_vendor(
+            pci=f"{vid}:0000" if vid else "",
+            name=str(primary.get("device_name", "")),
+            driver=driver,
+            gpu_type=gpu_type,
+        )
+        return vendor, driver
+    return ("unknown" if (not gpus and not vulkan_probe_ok) else "cpu"), ""
+
+
+def _shader_cache_item(
+    paths: SimboxPaths, gpu_vendor: str, shader_env: Mapping[str, str]
+) -> HostTuneItem:
+    title = f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})"
+    if gpu_vendor == "unknown":
+        return HostTuneItem(
+            "shader_cache",
+            title,
+            "tunable",
+            "Vulkan GPU probe unavailable; skipped shader cache configuration",
+            "Cannot configure vendor shader cache until Vulkan GPU detection succeeds",
+            "Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers, "
+            "then run 'simbox host tune --apply'.",
+            15,
+        )
+    env_script = paths.shader_cache_dir / "env.sh"
+    use_nv = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
+    vendor_dir = paths.shader_cache_dir / ("nvidia" if use_nv else "mesa")
+    vendor_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv else "MESA_SHADER_CACHE_DIR"
+    prepared = (
+        not paths.shader_cache_dir.is_symlink()
+        and env_script.is_file()
+        and not env_script.is_symlink()
+        and vendor_dir.is_dir()
+        and not vendor_dir.is_symlink()
+    )
+    host_ready = bool(os.environ.get(vendor_key, "").strip())
+    if use_nv:
+        disabled_var = (
+            "__GL_SHADER_DISK_CACHE=0"
+            if os.environ.get("__GL_SHADER_DISK_CACHE", "").strip() == "0"
+            else ""
+        )
+    else:
+        raw_dis = os.environ.get("MESA_SHADER_CACHE_DISABLE", "").strip()
+        disabled_var = (
+            f"MESA_SHADER_CACHE_DISABLE={raw_dis}"
+            if raw_dis.lower() in {"1", "true", "yes"}
+            else ""
+        )
+    enabled = (prepared or host_ready) and not disabled_var
+    if disabled_var:
+        summary = (
+            f"Shader cache prepared ({env_script}) but disabled by {disabled_var}"
+            if prepared
+            else f"Shader cache explicitly disabled by {disabled_var}"
+        )
+        fix = f"Unset {disabled_var.split('=', 1)[0]} to enable caching."
+    elif prepared:
+        summary, fix = f"Persistent shader cache enabled ({env_script})", ""
+    elif host_ready:
+        summary, fix = f"Host {vendor_key} configured", ""
+    else:
+        summary = (
+            f"Default ephemeral cache ({gpu_vendor.upper()}); first-launch Metal shaders recompile"
+        )
+        fix = "Run 'simbox host tune --apply' (no root required)."
+    return HostTuneItem(
+        "shader_cache",
+        title,
+        "optimal" if enabled else "tunable",
+        summary,
+        "Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
+        fix,
+        15,
+    )
+
+
+def _toggle(
+    key: str,
+    title: str,
+    ok: bool,
+    summary: str,
+    impact: str,
+    fix: str,
+    weight: int = 10,
+) -> HostTuneItem:
+    return HostTuneItem(
+        key, title, "optimal" if ok else "tunable", summary, impact, "" if ok else fix, weight
+    )
+
+
+def _gpu_zero_copy_item(gpu_vendor: str, driver_name: str, udmabuf_ok: bool) -> HostTuneItem:
+    if gpu_vendor == "nvidia":
+        return HostTuneItem(
+            "gpu_zero_copy",
+            "GPU Zero-Copy Transport (NVIDIA)",
+            "optimal",
+            "NVIDIA uses VK_EXT_external_memory_host direct zero-copy (/dev/udmabuf not needed)",
+            "Full 60fps Metal IOSurface zero-copy on NVIDIA Vulkan",
+            weight=20,
+        )
+    if gpu_vendor in {"amd", "intel"}:
+        return _toggle(
+            "gpu_zero_copy",
+            f"GPU Zero-Copy Transport ({gpu_vendor.upper()} /dev/udmabuf)",
+            udmabuf_ok,
+            "/dev/udmabuf is R/W (zero-copy DMA-BUF active)"
+            if udmabuf_ok
+            else "/dev/udmabuf not R/W — falling back to mirrored CPU copies",
+            "Eliminates per-frame IOSurface memcpy overhead (~60fps Metal)",
+            'Add udev rule: KERNEL=="udmabuf", GROUP="kvm", MODE="0660" and re-login.',
+            20,
+        )
+    if gpu_vendor in {"virtual", "other"}:
+        return HostTuneItem(
+            "gpu_zero_copy",
+            f"GPU Rendering Mode ({gpu_vendor.upper()} Vulkan)",
+            "info",
+            f"Hardware/virtualized Vulkan GPU detected ({driver_name or gpu_vendor})",
+            "Vulkan Metal acceleration active via host driver",
+        )
+    if gpu_vendor == "unknown":
+        return HostTuneItem(
+            "gpu_zero_copy",
+            "GPU Rendering Mode (Vulkan Probe Unavailable)",
+            "tunable",
+            "Vulkan GPU detection unavailable (install vulkan-tools / vulkaninfo)",
+            "Cannot verify hardware GPU zero-copy transport until Vulkan is detected",
+            "Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers.",
+        )
+    return HostTuneItem(
+        "gpu_zero_copy",
+        "GPU Rendering Mode (CPU / Lavapipe)",
+        "info",
+        "Software Vulkan (lavapipe) — portable headless/CI rendering",
+        "Functional without hardware GPU; attach AMD/Intel/NVIDIA GPU for 60fps Metal",
+    )
 
 
 def audit_host_turbo(
@@ -307,31 +413,7 @@ def audit_host_turbo(
     """Audit host performance across Intel, AMD, NVIDIA, x86_64, and ARM64 Linux."""
     arch = platform.machine().lower()
     cpu_vendor = _detect_cpu_vendor()
-    hw_gpus = [g for g in gpus if not _is_software_vulkan_gpu(dict(g))]
-    driver_name = ""
-    if hw_gpus:
-        primary = hw_gpus[0]
-        raw_vid = str(primary.get("vendor_id", "")).strip().lower()
-        if raw_vid.startswith("0x"):
-            raw_vid = raw_vid[2:]
-        vid = raw_vid.lstrip("0")
-        driver_name = str(primary.get("driver_name", ""))
-        gpu_type_arg = (
-            "virtual" if primary.get("device_type") == "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" else ""
-        )
-        gpu_vendor = classify_gpu_vendor(
-            pci=f"{vid}:0000" if vid else "",
-            name=str(primary.get("device_name", "")),
-            driver=driver_name,
-            gpu_type=gpu_type_arg,
-        )
-    elif gpus:
-        gpu_vendor = "cpu"
-    elif not vulkan_probe_ok:
-        gpu_vendor = "unknown"
-    else:
-        gpu_vendor = "cpu"
-
+    gpu_vendor, driver_name = _primary_gpu_vendor(gpus, vulkan_probe_ok)
     applied: list[str] = []
     if gpu_vendor == "unknown":
         shader_env: dict[str, str] = {}
@@ -340,360 +422,134 @@ def audit_host_turbo(
     else:
         shader_env = build_turbo_gpu_env(paths, gpu_vendor, driver_name=driver_name)
 
-    items: list[HostTuneItem] = []
+    page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    items: list[HostTuneItem] = [
+        _shader_cache_item(paths, gpu_vendor, shader_env),
+        _gpu_zero_copy_item(gpu_vendor, driver_name, has_usable_udmabuf()),
+    ]
 
-    # 1. Persistent Vulkan / Metal shader pipeline cache (vendor-matched + effective env check)
-    if gpu_vendor == "unknown":
+    kvm_irq_specs = {
+        "amd": (_SYS_KVM_AMD_AVIC, "AMD-V", "AVIC", "kvm_amd", "avic"),
+        "intel": (_SYS_KVM_INTEL_APICV, "Intel VT-x", "APICv", "kvm_intel", "enable_apicv"),
+    }
+    if cpu_vendor in kvm_irq_specs:
+        sysfs_path, brand, feat, mod, param = kvm_irq_specs[cpu_vendor]
+        val = (_fz.read_bounded_sysfs_text(sysfs_path) or "").lower()
         items.append(
-            HostTuneItem(
-                key="shader_cache",
-                title="Vulkan Shader Pipeline Cache (UNKNOWN)",
-                status="tunable",
-                summary="Vulkan GPU probe unavailable; skipped shader cache configuration",
-                impact="Cannot configure vendor shader cache until Vulkan GPU detection succeeds",
-                remediation=(
-                    "Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers, "
-                    "then run 'simbox host tune --apply'."
-                ),
-                weight=15,
-            )
-        )
-    else:
-        env_script = paths.shader_cache_dir / "env.sh"
-        use_nv_cache = "__GL_SHADER_DISK_CACHE_PATH" in shader_env
-        vendor_cache_dir = paths.shader_cache_dir / ("nvidia" if use_nv_cache else "mesa")
-        vendor_env_key = "__GL_SHADER_DISK_CACHE_PATH" if use_nv_cache else "MESA_SHADER_CACHE_DIR"
-        simbox_cache_prepared = (
-            not paths.shader_cache_dir.is_symlink()
-            and env_script.is_file()
-            and not env_script.is_symlink()
-            and vendor_cache_dir.is_dir()
-            and not vendor_cache_dir.is_symlink()
-        )
-        host_env_cache_ready = bool(os.environ.get(vendor_env_key, "").strip())
-        if use_nv_cache:
-            explicit_disable_var = (
-                "__GL_SHADER_DISK_CACHE=0"
-                if os.environ.get("__GL_SHADER_DISK_CACHE", "").strip() == "0"
-                else ""
-            )
-        else:
-            mesa_disable_val = os.environ.get("MESA_SHADER_CACHE_DISABLE", "").strip().lower()
-            explicit_disable_var = (
-                f"MESA_SHADER_CACHE_DISABLE="
-                f"{os.environ.get('MESA_SHADER_CACHE_DISABLE', '').strip()}"
-                if mesa_disable_val in {"1", "true", "yes"}
-                else ""
-            )
-
-        cache_enabled = (simbox_cache_prepared or host_env_cache_ready) and not explicit_disable_var
-        if explicit_disable_var:
-            cache_summary = (
-                f"Shader cache prepared ({env_script}) but disabled by {explicit_disable_var}"
-                if simbox_cache_prepared
-                else f"Shader cache explicitly disabled by {explicit_disable_var}"
-            )
-            cache_remediation = f"Unset {explicit_disable_var.split('=', 1)[0]} to enable caching."
-        elif simbox_cache_prepared:
-            cache_summary = f"Persistent shader cache enabled ({env_script})"
-            cache_remediation = ""
-        elif host_env_cache_ready:
-            cache_summary = f"Host {vendor_env_key} configured"
-            cache_remediation = ""
-        else:
-            cache_summary = (
-                f"Default ephemeral cache ({gpu_vendor.upper()}); "
-                "first-launch Metal shaders recompile"
-            )
-            cache_remediation = "Run 'simbox host tune --apply' (no root required)."
-
-        items.append(
-            HostTuneItem(
-                key="shader_cache",
-                title=f"Vulkan Shader Pipeline Cache ({gpu_vendor.upper()})",
-                status="optimal" if cache_enabled else "tunable",
-                summary=cache_summary,
-                impact="Eliminates Metal->SPIR-V pipeline compilation stutters across boots",
-                remediation=cache_remediation,
-                weight=15,
-            )
-        )
-
-    # 2. Zero-copy GPU buffer sharing (/dev/udmabuf vs NVIDIA direct)
-    udmabuf_ok = has_usable_udmabuf()
-    if gpu_vendor == "nvidia":
-        items.append(
-            HostTuneItem(
-                key="gpu_zero_copy",
-                title="GPU Zero-Copy Transport (NVIDIA)",
-                status="optimal",
-                summary=(
-                    "NVIDIA uses VK_EXT_external_memory_host direct zero-copy "
-                    "(/dev/udmabuf not needed)"
-                ),
-                impact="Full 60fps Metal IOSurface zero-copy on NVIDIA Vulkan",
-                weight=20,
-            )
-        )
-    elif gpu_vendor in {"amd", "intel"}:
-        items.append(
-            HostTuneItem(
-                key="gpu_zero_copy",
-                title=f"GPU Zero-Copy Transport ({gpu_vendor.upper()} /dev/udmabuf)",
-                status="optimal" if udmabuf_ok else "tunable",
-                summary=(
-                    "/dev/udmabuf is R/W (zero-copy DMA-BUF active)"
-                    if udmabuf_ok
-                    else "/dev/udmabuf not R/W — falling back to mirrored CPU copies"
-                ),
-                impact="Eliminates per-frame IOSurface memcpy overhead (~60fps Metal)",
-                remediation=(
-                    ""
-                    if udmabuf_ok
-                    else 'Add udev rule: KERNEL=="udmabuf", GROUP="kvm", MODE="0660" and re-login.'
-                ),
-                weight=20,
-            )
-        )
-    elif gpu_vendor in {"virtual", "other"}:
-        items.append(
-            HostTuneItem(
-                key="gpu_zero_copy",
-                title=f"GPU Rendering Mode ({gpu_vendor.upper()} Vulkan)",
-                status="info",
-                summary=f"Hardware/virtualized Vulkan GPU detected ({driver_name or gpu_vendor})",
-                impact="Vulkan Metal acceleration active via host driver",
-                weight=10,
-            )
-        )
-    elif gpu_vendor == "unknown":
-        items.append(
-            HostTuneItem(
-                key="gpu_zero_copy",
-                title="GPU Rendering Mode (Vulkan Probe Unavailable)",
-                status="tunable",
-                summary="Vulkan GPU detection unavailable (install vulkan-tools / vulkaninfo)",
-                impact="Cannot verify hardware GPU zero-copy transport until Vulkan is detected",
-                remediation="Install vulkan-tools (vulkaninfo) and GPU Vulkan ICD drivers.",
-                weight=10,
-            )
-        )
-    else:
-        items.append(
-            HostTuneItem(
-                key="gpu_zero_copy",
-                title="GPU Rendering Mode (CPU / Lavapipe)",
-                status="info",
-                summary="Software Vulkan (lavapipe) — portable headless/CI rendering",
-                impact=(
-                    "Functional without hardware GPU; attach AMD/Intel/NVIDIA GPU for 60fps Metal"
-                ),
-                weight=10,
-            )
-        )
-
-    # 3. KVM interrupt virtualization (AMD AVIC / Intel APICv / ARM64 native KVM)
-    if cpu_vendor == "amd":
-        avic_val = (_read_bounded_sysfs_text(_SYS_KVM_AMD_AVIC) or "").lower()
-        avic_on = avic_val in {"1", "y", "yes", "true"}
-        items.append(
-            HostTuneItem(
-                key="kvm_irq_accel",
-                title="AMD-V Hardware Interrupt Virtualization (AVIC)",
-                status="optimal" if avic_on else "tunable",
-                summary=f"kvm_amd.avic={avic_val or 'unknown'}",
-                impact="Reduces macOS KVM VM-exits by 10-20% under high I/O & UI frame rates",
-                remediation=(
-                    ""
-                    if avic_on
-                    else "Add 'options kvm_amd avic=1' to /etc/modprobe.d/kvm.conf and reboot."
-                ),
-                weight=15,
-            )
-        )
-    elif cpu_vendor == "intel":
-        apicv_val = (_read_bounded_sysfs_text(_SYS_KVM_INTEL_APICV) or "").lower()
-        apicv_on = apicv_val in {"1", "y", "yes", "true"}
-        items.append(
-            HostTuneItem(
-                key="kvm_irq_accel",
-                title="Intel VT-x Hardware Interrupt Virtualization (APICv)",
-                status="optimal" if apicv_on else "tunable",
-                summary=f"kvm_intel.enable_apicv={apicv_val or 'unknown'}",
-                impact="Reduces macOS KVM VM-exits by 10-20% under high I/O & UI frame rates",
-                remediation=(
-                    ""
-                    if apicv_on
-                    else (
-                        "Add 'options kvm_intel enable_apicv=1' to "
-                        "/etc/modprobe.d/kvm.conf and reboot."
-                    )
-                ),
-                weight=15,
+            _toggle(
+                "kvm_irq_accel",
+                f"{brand} Hardware Interrupt Virtualization ({feat})",
+                val in {"1", "y", "yes", "true"},
+                f"{mod}.{param}={val or 'unknown'}",
+                "Reduces macOS KVM VM-exits by 10-20% under high I/O & UI frame rates",
+                f"Add 'options {mod} {param}=1' to /etc/modprobe.d/kvm.conf and reboot.",
+                15,
             )
         )
     elif arch in {"aarch64", "arm64"}:
         try:
-            kvm_st = os.stat(_DEV_KVM)
-            kvm_ok = stat.S_ISCHR(kvm_st.st_mode) and os.access(_DEV_KVM, os.R_OK | os.W_OK)
+            kvm_ok = stat.S_ISCHR(os.stat(_DEV_KVM).st_mode) and os.access(
+                _DEV_KVM, os.R_OK | os.W_OK
+            )
         except OSError:
             kvm_ok = False
-        page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
         items.append(
-            HostTuneItem(
-                key="kvm_irq_accel",
-                title="ARM64 Native KVM Acceleration",
-                status="optimal" if kvm_ok else "tunable",
-                summary=(
-                    f"/dev/kvm {'R/W' if kvm_ok else 'unavailable'} "
-                    f"(host page size: {page_sz // 1024} KiB)"
-                ),
-                impact="Zero-translation native ARM64 KVM speed (98-100% native)",
-                remediation="" if kvm_ok else "Enable KVM and add user to the 'kvm' group.",
-                weight=20,
+            _toggle(
+                "kvm_irq_accel",
+                "ARM64 Native KVM Acceleration",
+                kvm_ok,
+                f"/dev/kvm {'R/W' if kvm_ok else 'unavailable'} "
+                f"(host page size: {page_sz // 1024} KiB)",
+                "Zero-translation native ARM64 KVM speed (98-100% native)",
+                "Enable KVM and add user to the 'kvm' group.",
+                20,
             )
         )
 
-    # 4. KSM (Kernel Same-page Merging) for multi-device warm pools
-    ksm_run = _read_bounded_sysfs_text(_SYS_KSM_DIR / "run")
-    ksm_sharing = _read_bounded_sysfs_text(_SYS_KSM_DIR / "pages_sharing") or ""
-    ksm_on = ksm_run == "1"
-    saved_mib = 0.0
-    ksm_pages = _parse_bounded_ascii_int(ksm_sharing)
-    if ksm_pages is not None:
-        page_sz = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
-        saved_mib = (ksm_pages * page_sz) / (1024 * 1024)
-    items.append(
-        HostTuneItem(
-            key="ksm",
-            title="Kernel Same-page Merging (KSM)",
-            status="optimal" if ksm_on else "tunable",
-            summary=(
-                f"Active (deduplicating ~{saved_mib:.0f} MiB across devices)"
-                if ksm_on
-                else "Inactive — multi-device pools won't deduplicate shared iOS runtime pages"
-            ),
-            impact="Cuts RAM usage by 30-45% when running multiple warm iOS/iPadOS/watchOS devices",
-            remediation=(
-                ""
-                if ksm_on
-                else (
-                    "Enable KSM: echo 1000 | sudo tee /sys/kernel/mm/ksm/pages_to_scan && "
-                    "echo 1 | sudo tee /sys/kernel/mm/ksm/run"
-                )
-            ),
-            weight=15,
-        )
+    ksm_on = _fz.read_bounded_sysfs_text(_SYS_KSM_DIR / "run") == "1"
+    ksm_pages = _fz.parse_bounded_ascii_int(
+        _fz.read_bounded_sysfs_text(_SYS_KSM_DIR / "pages_sharing") or ""
     )
-
-    # 5. zram compressed RAM swap (enables x86sim device swap without SSD wear)
+    saved_mib = ((ksm_pages * page_sz) / (1024 * 1024)) if ksm_pages is not None else 0.0
     has_zram, has_disk_swap = _detect_zram_and_disk_swap()
     zram_only = has_zram and not has_disk_swap
-    items.append(
+    thp_raw = _fz.read_bounded_sysfs_text(_SYS_THP_ENABLED) or ""
+    thp_ok = "[madvise]" in thp_raw or "[always]" in thp_raw
+    uring_raw = _fz.read_bounded_sysfs_text(_PROC_IO_URING_DISABLED)
+    uring_item = (
         HostTuneItem(
-            key="zram",
-            title="zram Compressed Memory Swap",
-            status="optimal" if zram_only else "tunable",
-            summary=(
+            "io_uring",
+            "Linux io_uring Async Disk I/O",
+            "info",
+            "kernel.io_uring_disabled sysctl unavailable on this kernel",
+            "Accelerates QEMU macOS NVMe/virtio-blk disk queues when supported",
+        )
+        if uring_raw is None
+        else _toggle(
+            "io_uring",
+            "Linux io_uring Async Disk I/O",
+            uring_raw == "0",
+            "Enabled (kernel.io_uring_disabled=0)"
+            if uring_raw == "0"
+            else f"Restricted (kernel.io_uring_disabled={uring_raw})",
+            "Accelerates QEMU macOS NVMe/virtio-blk disk queues",
+            "sudo sysctl -w kernel.io_uring_disabled=0",
+        )
+    )
+    fs_type = _detect_reflink_fstype(paths.home)
+    reflink_ok = fs_type in {"btrfs", "xfs", "bcachefs"}
+    items.extend(
+        [
+            _toggle(
+                "ksm",
+                "Kernel Same-page Merging (KSM)",
+                ksm_on,
+                f"Active (deduplicating ~{saved_mib:.0f} MiB across devices)"
+                if ksm_on
+                else "Inactive — multi-device pools won't deduplicate shared iOS runtime pages",
+                "Cuts RAM usage by 30-45% when running multiple warm iOS/iPadOS/watchOS devices",
+                "Enable KSM: echo 1000 | sudo tee /sys/kernel/mm/ksm/pages_to_scan && "
+                "echo 1 | sudo tee /sys/kernel/mm/ksm/run",
+                15,
+            ),
+            _toggle(
+                "zram",
+                "zram Compressed Memory Swap",
+                zram_only,
                 "zram-only swap active (fast compressed memory for paused/pooled devices)"
                 if zram_only
                 else (
                     "zram + disk swap active (x86sim auto mode avoids disk swap to prevent stalls)"
                     if has_zram
                     else "No zram swap detected"
-                )
-            ),
-            impact="Shrinks idle/frozen devices from ~2.5 GiB to ~600-900 MiB in RAM",
-            remediation=(
-                ""
-                if zram_only
-                else (
-                    "Configure systemd zram-generator (zstd) for instant compressed memory pooling."
-                )
-            ),
-            weight=10,
-        )
-    )
-
-    # 6. Transparent Huge Pages (madvise/always — zero static RAM reservation)
-    thp_raw = _read_bounded_sysfs_text(_SYS_THP_ENABLED) or ""
-    thp_ok = "[madvise]" in thp_raw or "[always]" in thp_raw
-    items.append(
-        HostTuneItem(
-            key="thp",
-            title="Transparent Huge Pages (THP)",
-            status="optimal" if thp_ok else "tunable",
-            summary=thp_raw or "unavailable",
-            impact=(
-                "Cuts TLB misses on 2-8 GiB VM & AOT code caches without statically reserving RAM"
-            ),
-            remediation=(
-                ""
-                if thp_ok
-                else "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"
-            ),
-            weight=10,
-        )
-    )
-
-    # 7. Linux io_uring asynchronous disk I/O
-    uring_raw = _read_bounded_sysfs_text(_PROC_IO_URING_DISABLED)
-    if uring_raw is None:
-        items.append(
-            HostTuneItem(
-                key="io_uring",
-                title="Linux io_uring Async Disk I/O",
-                status="info",
-                summary="kernel.io_uring_disabled sysctl unavailable on this kernel",
-                impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues when supported",
-                weight=10,
-            )
-        )
-    else:
-        uring_ok = uring_raw == "0"
-        items.append(
-            HostTuneItem(
-                key="io_uring",
-                title="Linux io_uring Async Disk I/O",
-                status="optimal" if uring_ok else "tunable",
-                summary=(
-                    "Enabled (kernel.io_uring_disabled=0)"
-                    if uring_ok
-                    else f"Restricted (kernel.io_uring_disabled={uring_raw})"
                 ),
-                impact="Accelerates QEMU macOS NVMe/virtio-blk disk queues",
-                remediation=("" if uring_ok else "sudo sysctl -w kernel.io_uring_disabled=0"),
-                weight=10,
-            )
-        )
-
-    # 8. Reflink / CoW filesystem for instant saved-state & pool device cloning
-    fs_type = _detect_reflink_fstype(paths.home)
-    reflink_ok = fs_type in {"btrfs", "xfs", "bcachefs"}
-    items.append(
-        HostTuneItem(
-            key="reflink_fs",
-            title="Copy-on-Write (Reflink) Filesystem",
-            status="optimal" if reflink_ok else "info",
-            summary=(
+                "Shrinks idle/frozen devices from ~2.5 GiB to ~600-900 MiB in RAM",
+                "Configure systemd zram-generator (zstd) for instant compressed memory pooling.",
+            ),
+            _toggle(
+                "thp",
+                "Transparent Huge Pages (THP)",
+                thp_ok,
+                thp_raw or "unavailable",
+                "Cuts TLB misses on 2-8 GiB VM & AOT code caches without statically reserving RAM",
+                "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled",
+            ),
+            uring_item,
+            HostTuneItem(
+                "reflink_fs",
+                "Copy-on-Write (Reflink) Filesystem",
+                "optimal" if reflink_ok else "info",
                 f"{fs_type} (instant zero-copy device cloning & saved states)"
                 if reflink_ok
-                else f"{fs_type or 'unknown'} (standard copies; btrfs/xfs enables instant clones)"
+                else f"{fs_type or 'unknown'} (standard copies; btrfs/xfs enables instant clones)",
+                "Instant sub-second saved-state restore & multi-device pool cloning",
+                weight=5,
             ),
-            impact="Instant sub-second saved-state restore & multi-device pool cloning",
-            weight=5,
-        )
+        ]
     )
 
     score = sum(it.weight for it in items if it.status == "optimal")
     max_score = sum(it.weight for it in items if it.status != "info")
     return HostTurboReport(
-        arch=arch,
-        cpu_vendor=cpu_vendor,
-        gpu_vendor=gpu_vendor,
-        score=score,
-        max_score=max_score,
-        items=tuple(items),
-        shader_cache_env=shader_env,
-        applied_actions=tuple(applied),
+        arch, cpu_vendor, gpu_vendor, score, max_score, tuple(items), shader_env, tuple(applied)
     )

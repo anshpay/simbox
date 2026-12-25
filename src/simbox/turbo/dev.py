@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import simbox.turbo.freeze as _fz
 from simbox.core.fs import ensure_free_disk_space
 from simbox.core.validate import has_control_chars
 from simbox.errors import HostCheckError
@@ -20,60 +22,12 @@ from simbox.native.models import (
     validate_bundle_id,
     validate_device_name,
     validate_model_name,
-    validate_non_neg_int,
     validate_path,
     validate_timeout,
-    validate_url,
 )
 from simbox.native.xcode import x86sim_data_dir
-from simbox.turbo.freeze import (
-    MAX_PASSTHROUGH_ARGS,
-    VALID_DEV_MODES,
-    VALID_DEV_NOSDK_COMMANDS,
-    VALID_DEV_PLATFORMS,
-    VALID_DEV_SETUP_STEPS,
-    validate_abs_path_arg,
-    validate_dart_define,
-    validate_device_host,
-    validate_filter_text,
-    validate_ipsw_build,
-    validate_non_flag_text,
-    validate_passthrough_args,
-    validate_safe_name,
-    validate_tcp_port,
-    validate_udid,
-    validate_value_text,
-    validate_xcode_target_name,
-)
 from simbox.turbo.maui import inspect_maui_project, install_maui_workload, managed_sdk
 from simbox.turbo.runtime import TurboRuntimeBase
-
-_MAX_PASSTHROUGH_ARGS = MAX_PASSTHROUGH_ARGS
-_run_x86sim = run_x86sim
-_validate_abs_path_arg = validate_abs_path_arg
-_validate_model_name = validate_model_name
-
-_VALID_DEV_MODES = VALID_DEV_MODES
-_VALID_DEV_NOSDK_COMMANDS = VALID_DEV_NOSDK_COMMANDS
-_VALID_DEV_PLATFORMS = VALID_DEV_PLATFORMS
-_VALID_DEV_SETUP_STEPS = VALID_DEV_SETUP_STEPS
-_validate_bundle_id = validate_bundle_id
-_validate_dart_define = validate_dart_define
-_validate_device_host = validate_device_host
-_validate_device_name = validate_device_name
-_validate_filter_text = validate_filter_text
-_validate_ipsw_build = validate_ipsw_build
-_validate_non_flag_text = validate_non_flag_text
-_validate_non_neg_int = validate_non_neg_int
-_validate_passthrough_args = validate_passthrough_args
-_validate_path = validate_path
-_validate_safe_name = validate_safe_name
-_validate_tcp_port = validate_tcp_port
-_validate_timeout = validate_timeout
-_validate_udid = validate_udid
-_validate_url = validate_url
-_validate_value_text = validate_value_text
-_validate_xcode_target_name = validate_xcode_target_name
 
 _XCTEST_PLATFORM_PIECE_ID = "xctest-platform"
 _XCTEST_PLATFORMS_ENV = "X86SIM_XCTEST_PLATFORMS"
@@ -100,183 +54,106 @@ class XctestPlatformProbe:
     suggested_xtool_platforms: Path | None = None
 
 
-def _merged_child_env(env_overrides: Mapping[str, str] | None) -> dict[str, str]:
-    """Return the child process environment (host env plus overrides)."""
-    merged = dict(os.environ)
-    if env_overrides:
-        merged.update(env_overrides)
-    return merged
+def _abs_env_path(merged: Mapping[str, str], key: str) -> Path | None:
+    raw = merged.get(key, "")
+    return Path(raw) if raw and not has_control_chars(raw) and Path(raw).is_absolute() else None
 
 
 def _resolve_child_home(merged: Mapping[str, str]) -> Path | None:
-    """Resolve HOME from the merged child environment without raising on missing passwd entry."""
-    raw_home = merged.get("HOME", "")
-    if raw_home:
-        if has_control_chars(raw_home):
-            return None
-        home_path = Path(raw_home)
-        return home_path if home_path.is_absolute() else None
-    try:
+    if merged.get("HOME", ""):
+        return _abs_env_path(merged, "HOME")
+    with contextlib.suppress(RuntimeError, OSError):
         return Path.home()
-    except (RuntimeError, OSError):
-        return None
+    return None
 
 
 def _has_xctest_framework(platform_dir: Path) -> bool:
-    try:
+    with contextlib.suppress(OSError, ValueError):
         return (platform_dir / _XCTEST_FRAMEWORK_REL).is_dir()
-    except (OSError, ValueError):
-        return False
+    return False
 
 
 def _detect_xtool_platforms_dir(merged: Mapping[str, str]) -> Path | None:
     """Locate an extracted xtool SDK Platforms dir containing iPhoneSimulator XCTest frameworks."""
-    raw_cache = merged.get("XDG_CACHE_HOME", "")
-    cache_root: Path | None = None
-    if raw_cache and not has_control_chars(raw_cache):
-        candidate_cache = Path(raw_cache)
-        if candidate_cache.is_absolute():
-            cache_root = candidate_cache
-    if cache_root is None:
-        home = _resolve_child_home(merged)
-        if home is not None:
-            cache_root = home / ".cache"
+    cache_root = _abs_env_path(merged, "XDG_CACHE_HOME")
+    if cache_root is None and (home := _resolve_child_home(merged)) is not None:
+        cache_root = home / ".cache"
     if cache_root is None:
         return None
-
     xtool_cache = cache_root / "xtool"
     try:
         if xtool_cache.is_symlink() or not xtool_cache.is_dir():
             return None
         entries = sorted(
             (
-                entry
-                for entry in xtool_cache.iterdir()
-                if entry.name.startswith("darwin-") and entry.name.endswith(".xtoolsdk")
+                e
+                for e in xtool_cache.iterdir()
+                if e.name.startswith("darwin-") and e.name.endswith(".xtoolsdk")
             ),
             key=lambda p: p.name,
             reverse=True,
         )[:_MAX_XTOOL_SDK_SCAN_ENTRIES]
     except (OSError, ValueError):
         return None
-
     for entry in entries:
-        try:
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-        except (OSError, ValueError):
-            continue
-        platforms_dir = entry / "Developer" / "Platforms"
-        if _has_xctest_framework(platforms_dir / "iPhoneSimulator.platform"):
-            return platforms_dir
+        with contextlib.suppress(OSError, ValueError):
+            if not entry.is_symlink() and entry.is_dir():
+                platforms_dir = entry / "Developer" / "Platforms"
+                if _has_xctest_framework(platforms_dir / "iPhoneSimulator.platform"):
+                    return platforms_dir
     return None
 
 
 def _build_xctest_fetch_hint(suggested_platforms: Path | None) -> str:
     if suggested_platforms is not None:
-        quoted = shlex.quote(str(suggested_platforms))
-        return (
-            f"Run `x86sim test fetch-platform ios --platform {quoted}` "
-            f"(or set {_XCTEST_PLATFORMS_ENV}={quoted}): "
-            "`simbox dev xctest` needs the iPhoneSimulator XCTest platform files."
+        q = shlex.quote(str(suggested_platforms))
+        cmd = f"--platform {q}` (or set {_XCTEST_PLATFORMS_ENV}={q})"
+    else:
+        cmd = (
+            "--platform <xtool SDK>/Developer/Platforms` "
+            f"(or point {_XCTEST_PLATFORMS_ENV} at a copy of Xcode's Platforms)"
         )
     return (
-        "Run `x86sim test fetch-platform ios --platform <xtool SDK>/Developer/Platforms` "
-        f"(or point {_XCTEST_PLATFORMS_ENV} at a copy of Xcode's Platforms): "
+        f"Run `x86sim test fetch-platform ios {cmd}: "
         "`simbox dev xctest` needs the iPhoneSimulator XCTest platform files."
     )
 
 
-def _xctest_platform_candidates(
-    env_overrides: Mapping[str, str] | None,
-    *,
-    binary_path: Path | None = None,
-) -> tuple[tuple[Path, ...], Path | None, dict[str, str]]:
-    """Mirror x86sim v0.12.9 find_platform() candidate order and mode semantics."""
-    merged = _merged_child_env(env_overrides)
-    candidates: list[Path] = []
-    seen: set[Path] = set()
-    override: Path | None = None
-
-    def _add(path: Path) -> None:
-        if path not in seen:
-            seen.add(path)
-            candidates.append(path)
-
-    # 1. Explicit override (verbatim — upstream does not strip whitespace).
-    raw_override = merged.get(_XCTEST_PLATFORMS_ENV, "")
-    if raw_override and "\x00" not in raw_override:
-        override = Path(raw_override)
-        _add(override / "iPhoneSimulator.platform")
-        _add(override)
-
-    # 2. Standalone binary X86SIM_ROOT/sdks (AppRun overwrites X86SIM_ROOT with data dir).
-    is_appimage = binary_path is not None and binary_path.name.lower().endswith(".appimage")
-    if not is_appimage:
-        raw_root = merged.get("X86SIM_ROOT", "")
-        if raw_root and "\x00" not in raw_root:
-            root_sdks = Path(raw_root) / "sdks"
-            _add(root_sdks / "iPhoneSimulator.platform")
-            _add(root_sdks)
-
-    # 3. Managed x86sim data dir sdks (AppImage default + X86SIM_DATA/XDG_DATA_HOME).
-    try:
-        sdks = x86sim_data_dir(env_overrides) / "sdks"
-    except (HostCheckError, OSError, ValueError):
-        sdks = None
-    if sdks is not None:
-        _add(sdks / "iPhoneSimulator.platform")
-        _add(sdks)
-
-    # 4. Upstream xtool SwiftPM SDK fallback under child HOME.
-    home = _resolve_child_home(merged)
-    if home is not None:
-        swiftpm_platform = (
-            home
-            / ".config"
-            / "swiftpm"
-            / "swift-sdks"
-            / "darwin.artifactbundle"
-            / "Developer"
-            / "Platforms"
-            / "iPhoneSimulator.platform"
-        )
-        _add(swiftpm_platform)
-
-    return tuple(candidates), override, merged
-
-
 def probe_xctest_platform(
-    env_overrides: Mapping[str, str] | None = None,
-    *,
-    binary_path: Path | None = None,
+    env_overrides: Mapping[str, str] | None = None, *, binary_path: Path | None = None
 ) -> XctestPlatformProbe:
     """Check whether ``x86sim test`` can load XCTest for the iOS Simulator."""
-    searched, override, merged = _xctest_platform_candidates(
-        env_overrides,
-        binary_path=binary_path,
-    )
-    for candidate in searched:
-        if _has_xctest_framework(candidate):
+    merged = {**os.environ, **(env_overrides or {})}
+    raw_override = merged.get(_XCTEST_PLATFORMS_ENV, "")
+    override = Path(raw_override) if raw_override and "\x00" not in raw_override else None
+    is_appimage = binary_path is not None and binary_path.name.lower().endswith(".appimage")
+    raw_root = "" if is_appimage else merged.get("X86SIM_ROOT", "")
+    root_sdks = Path(raw_root) / "sdks" if raw_root and "\x00" not in raw_root else None
+    try:
+        data_sdks: Path | None = x86sim_data_dir(env_overrides) / "sdks"
+    except (HostCheckError, OSError, ValueError):
+        data_sdks = None
+    raw_cands = [
+        p
+        for base in (override, root_sdks, data_sdks)
+        if base is not None
+        for p in (base / "iPhoneSimulator.platform", base)
+    ]
+    if (home := _resolve_child_home(merged)) is not None:
+        raw_cands.append(
+            home
+            / ".config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms"
+            / "iPhoneSimulator.platform"
+        )
+    searched = tuple(dict.fromkeys(raw_cands))
+    for cand in searched:
+        if _has_xctest_framework(cand):
             try:
-                resolved = candidate.resolve()
+                resolved = cand.resolve()
             except (OSError, RuntimeError):
-                resolved = candidate
-            return XctestPlatformProbe(
-                available=True,
-                platform_dir=resolved,
-                searched=searched,
-                override=override,
-                suggested_xtool_platforms=None,
-            )
-    suggested = _detect_xtool_platforms_dir(merged)
-    return XctestPlatformProbe(
-        available=False,
-        platform_dir=None,
-        searched=searched,
-        override=override,
-        suggested_xtool_platforms=suggested,
-    )
+                resolved = cand
+            return XctestPlatformProbe(True, resolved, searched, override, None)
+    return XctestPlatformProbe(False, None, searched, override, _detect_xtool_platforms_dir(merged))
 
 
 def annotate_dev_status(
@@ -285,13 +162,7 @@ def annotate_dev_status(
     env_overrides: Mapping[str, str] | None = None,
     binary_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Augment x86sim's ``dev status`` with XCTest platform readiness (``ready_xctest``).
-
-    Preserves upstream ``ready_sim`` so app build/run workflows remain accurately reported,
-    while surfacing ``ready_xctest``, an ``xctest-platform`` piece, and an auto-detected
-    ``fetch-platform`` hint when XCTest platform files are missing.
-    """
-    annotated = dict(doc)
+    """Augment x86sim's ``dev status`` with XCTest platform readiness (``ready_xctest``)."""
     probe = probe_xctest_platform(env_overrides, binary_path=binary_path)
     if probe.available:
         state, detail, fix = "ok", f"XCTest platform at {probe.platform_dir}", ""
@@ -303,11 +174,11 @@ def annotate_dev_status(
             else "no XCTest platform: x86sim's data directory could not be resolved"
         )
         fix = _build_xctest_fetch_hint(probe.suggested_xtool_platforms)
-
     raw_pieces = doc.get("pieces")
-    pieces = list(raw_pieces) if isinstance(raw_pieces, list) else []
     pieces = [
-        p for p in pieces if not (isinstance(p, dict) and p.get("id") == _XCTEST_PLATFORM_PIECE_ID)
+        p
+        for p in (raw_pieces if isinstance(raw_pieces, list) else [])
+        if not (isinstance(p, dict) and p.get("id") == _XCTEST_PLATFORM_PIECE_ID)
     ]
     pieces.append(
         {
@@ -318,24 +189,80 @@ def annotate_dev_status(
             "fix": fix,
         }
     )
-    annotated["pieces"] = pieces
-    annotated["ready_xctest"] = bool(doc.get("ready_sim") is True and probe.available)
-    if not probe.available:
-        annotated["xctest_hint"] = fix
-    else:
+    annotated = {
+        **doc,
+        "pieces": pieces,
+        "ready_xctest": bool(doc.get("ready_sim") is True and probe.available),
+    }
+    if probe.available:
         annotated.pop("xctest_hint", None)
+    else:
+        annotated["xctest_hint"] = fix
     return annotated
+
+
+def _check_seq(items: object, type_err: str, count_label: str) -> Sequence[Any]:
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        raise HostCheckError(type_err)
+    if len(items) > _fz.MAX_PASSTHROUGH_ARGS:
+        raise HostCheckError(f"Too many {count_label} (max {_fz.MAX_PASSTHROUGH_ARGS})")
+    return items
+
+
+def _flags(*pairs: tuple[bool, str]) -> list[str]:
+    return [flag for active, flag in pairs if active]
+
+
+def _opt_path(
+    value: Path | str | None, label: str = "project directory", flag: str | None = None
+) -> list[str]:
+    if value is None:
+        return []
+    clean = _fz.validate_abs_path_arg(value, label)
+    return [clean] if flag is None else [flag, clean]
 
 
 class TurboDevMixin(TurboRuntimeBase):
     """Mac-free Swift, xtool, XCTest, React Native, Flutter, CocoaPods, and device methods."""
 
+    def _run_cmd(
+        self,
+        args: Sequence[str],
+        *,
+        interactive: bool = False,
+        timeout: float,
+        cwd: Path | None = None,
+    ) -> str:
+        if interactive:
+            self._run_interactive(args, timeout=timeout, cwd=cwd)
+            return ""
+        return self._run(args, timeout=timeout, cwd=cwd).strip()
+
+    def _run_rc01_text(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[bool, str]:
+        env = self._effective_env() if env_overrides is None else env_overrides
+        proc = run_x86sim(
+            self.binary,
+            args,
+            timeout=timeout,
+            env_overrides=env,
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        out, err = proc.stdout.strip(), proc.stderr.strip()
+        combined = (
+            f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
+        )
+        return proc.returncode == 0, combined
+
     def dev_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
         doc = self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
         return annotate_dev_status(
-            doc,
-            env_overrides=self._effective_env(),
-            binary_path=self.binary,
+            doc, env_overrides=self._effective_env(), binary_path=self.binary
         )
 
     def dev_setup(
@@ -349,45 +276,37 @@ class TurboDevMixin(TurboRuntimeBase):
         background: bool = False,
         timeout: float = 1800.0,
     ) -> str:
-        if step not in _VALID_DEV_SETUP_STEPS:
-            valid = ", ".join(sorted(_VALID_DEV_SETUP_STEPS))
-            raise HostCheckError(f"Invalid dev setup step {step!r}; expected one of: {valid}")
-        if mode is not None and mode not in _VALID_DEV_MODES:
-            valid = ", ".join(sorted(_VALID_DEV_MODES))
-            raise HostCheckError(f"Invalid dev setup mode {mode!r}; expected one of: {valid}")
+        _fz.validate_choice(step, _fz.VALID_DEV_SETUP_STEPS, "Invalid dev setup step")
+        if mode is not None:
+            _fz.validate_choice(mode, _fz.VALID_DEV_MODES, "Invalid dev setup mode")
+        has_ipsw = ipsw is not None or device_model is not None
+        pre = "Conflicting dev setup options: "
         if xip_path is not None and mode == "no-xcode":
-            raise HostCheckError(
-                "Conflicting dev setup options: --xip cannot be used with --mode no-xcode"
-            )
-        if (ipsw is not None or device_model is not None) and mode == "full":
-            raise HostCheckError(
-                "Conflicting dev setup options: --ipsw/--device are only valid with --mode no-xcode"
-            )
-        if xip_path is not None and (ipsw is not None or device_model is not None):
-            raise HostCheckError(
-                "Conflicting dev setup options: --xip cannot be combined with --ipsw/--device"
-            )
+            raise HostCheckError(f"{pre}--xip cannot be used with --mode no-xcode")
+        if has_ipsw and mode == "full":
+            raise HostCheckError(f"{pre}--ipsw/--device are only valid with --mode no-xcode")
+        if xip_path is not None and has_ipsw:
+            raise HostCheckError(f"{pre}--xip cannot be combined with --ipsw/--device")
         if device_model is not None and ipsw is None:
             raise HostCheckError("--device requires --ipsw in --mode no-xcode")
-
-        args = ["dev", "setup", step]
-        if mode is not None:
-            args.extend(["--mode", mode])
-        if xip_path is not None:
-            args.extend(["--xip", _validate_abs_path_arg(xip_path, "Xcode.xip")])
+        args = [
+            "dev",
+            "setup",
+            step,
+            *(["--mode", mode] if mode is not None else []),
+            *_opt_path(xip_path, "Xcode.xip", "--xip"),
+        ]
         if ipsw is not None:
-            clean_ipsw = _validate_ipsw_build(ipsw)
+            clean_ipsw = _fz.validate_ipsw_build(ipsw)
             args.append(f"--ipsw={clean_ipsw}" if clean_ipsw else "--ipsw")
         if device_model is not None:
-            args.extend(["--device", _validate_model_name(device_model)])
-        if background:
-            args.append("--bg")
-        return self._run(args, timeout=timeout).strip()
+            args += ["--device", validate_model_name(device_model)]
+        return self._run([*args, *_flags((background, "--bg"))], timeout=timeout).strip()
 
     def dev_maui_setup(self, *, timeout: float = 1800.0) -> str:
         """Install the MAUI iOS workload into x86Sim's SDK under one deadline."""
-        deadline = time.monotonic() + _validate_timeout(timeout)
-        env = _merged_child_env(self._effective_env())
+        deadline = time.monotonic() + validate_timeout(timeout)
+        env = {**os.environ, **(self._effective_env() or {})}
         sdk = managed_sdk(env)
         try:
             ensure_free_disk_space(sdk, 2 * 1024**3)
@@ -420,34 +339,25 @@ class TurboDevMixin(TurboRuntimeBase):
         )
         directory = app.file.parent
         if action == "build":
+            plat = "ios" if device is None else None
             return True, client.dev_build(
-                directory,
-                device=device,
-                platform_name="ios" if device is None else None,
-                release=release,
-                timeout=timeout,
+                directory, device=device, platform_name=plat, release=release, timeout=timeout
             )
         if action == "run":
             return True, client.dev_run(
-                directory,
-                device=device,
-                start=start,
-                release=release,
-                timeout=timeout,
+                directory, device=device, start=start, release=release, timeout=timeout
             )
         return client.dev_test(directory, device=device, start=start, timeout=timeout)
 
     def dev_new(
-        self,
-        name: str,
-        *,
-        parent_dir: Path | str | None = None,
-        timeout: float = 60.0,
+        self, name: str, *, parent_dir: Path | str | None = None, timeout: float = 60.0
     ) -> str:
-        clean_name = _validate_safe_name(name, "project name")
-        args = ["dev", "new", clean_name]
-        if parent_dir is not None:
-            args.append(_validate_abs_path_arg(parent_dir, "parent directory"))
+        args = [
+            "dev",
+            "new",
+            _fz.validate_safe_name(name, "project name"),
+            *_opt_path(parent_dir, "parent directory"),
+        ]
         return self._run(args, timeout=timeout).strip()
 
     def dev_build(
@@ -463,22 +373,13 @@ class TurboDevMixin(TurboRuntimeBase):
             raise HostCheckError(
                 "Conflicting dev build options: specify either --device or --platform, not both"
             )
-        args = ["dev", "build"]
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "project directory"))
+        args = ["dev", "build", *_opt_path(project_dir)]
         if device is not None:
-            args.extend(["--phone", _validate_device_name(device)])
+            args += ["--phone", validate_device_name(device)]
         elif platform_name is not None:
-            if platform_name not in _VALID_DEV_PLATFORMS:
-                valid = ", ".join(sorted(_VALID_DEV_PLATFORMS))
-                raise HostCheckError(
-                    f"Invalid platform {platform_name!r}; expected one of: {valid}"
-                )
-            cli_plat = "xros" if platform_name == "visionos" else platform_name
-            args.extend(["--platform", cli_plat])
-        if release:
-            args.append("--release")
-        return self._run(args, timeout=timeout).strip()
+            _fz.validate_choice(platform_name, _fz.VALID_DEV_PLATFORMS, "Invalid platform")
+            args += ["--platform", "xros" if platform_name == "visionos" else platform_name]
+        return self._run([*args, *_flags((release, "--release"))], timeout=timeout).strip()
 
     def dev_run(
         self,
@@ -490,17 +391,10 @@ class TurboDevMixin(TurboRuntimeBase):
         no_build: bool = False,
         timeout: float = 1800.0,
     ) -> str:
-        args = ["dev", "run"]
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "project directory"))
+        args = ["dev", "run", *_opt_path(project_dir)]
         if device is not None:
-            args.extend(["--phone", _validate_device_name(device)])
-        if start:
-            args.append("--start")
-        if release:
-            args.append("--release")
-        if no_build:
-            args.append("--no-build")
+            args += ["--phone", validate_device_name(device)]
+        args += _flags((start, "--start"), (release, "--release"), (no_build, "--no-build"))
         return self._run(args, timeout=timeout).strip()
 
     def dev_test(
@@ -512,28 +406,10 @@ class TurboDevMixin(TurboRuntimeBase):
         xctest: bool = False,
         timeout: float = 1800.0,
     ) -> tuple[bool, str]:
-        args = ["dev", "test"]
-        if xctest:
-            args.append("--xctest")
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "project directory"))
+        args = ["dev", "test", *_flags((xctest, "--xctest")), *_opt_path(project_dir)]
         if device is not None:
-            args.extend(["--phone", _validate_device_name(device)])
-        if start:
-            args.append("--start")
-        proc = _run_x86sim(
-            self.binary,
-            args,
-            timeout=timeout,
-            env_overrides=self._effective_env(),
-            allowed_returncodes=frozenset({0, 1}),
-        )
-        out = proc.stdout.strip()
-        err = proc.stderr.strip()
-        combined = (
-            f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
-        )
-        return proc.returncode == 0, combined
+            args += ["--phone", validate_device_name(device)]
+        return self._run_rc01_text([*args, *_flags((start, "--start"))], timeout=timeout)
 
     def dev_convert(
         self,
@@ -544,27 +420,18 @@ class TurboDevMixin(TurboRuntimeBase):
         bundle_id: str | None = None,
         timeout: float = 120.0,
     ) -> str:
-        args = ["dev", "convert", _validate_abs_path_arg(xcodeproj, "xcodeproj")]
+        args = ["dev", "convert", _fz.validate_abs_path_arg(xcodeproj, "xcodeproj")]
         if target is not None:
-            args.extend(["--target", _validate_xcode_target_name(target, "target")])
-        if out_dir is not None:
-            args.extend(["--out", _validate_abs_path_arg(out_dir, "output directory")])
+            args += ["--target", _fz.validate_xcode_target_name(target, "target")]
+        args += _opt_path(out_dir, "output directory", "--out")
         if bundle_id is not None:
-            args.extend(["--bundle-id", _validate_bundle_id(bundle_id)])
+            args += ["--bundle-id", validate_bundle_id(bundle_id)]
         return self._run(args, timeout=timeout).strip()
 
     def dev_metro(
-        self,
-        project_dir: Path | str | None = None,
-        *,
-        stop: bool = False,
-        timeout: float = 30.0,
+        self, project_dir: Path | str | None = None, *, stop: bool = False, timeout: float = 30.0
     ) -> str:
-        args = ["dev", "metro"]
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "project directory"))
-        if stop:
-            args.append("--stop")
+        args = ["dev", "metro", *_opt_path(project_dir), *_flags((stop, "--stop"))]
         return self._run(args, timeout=timeout).strip()
 
     def dev_reload(self, *, timeout: float = 15.0) -> str:
@@ -580,36 +447,24 @@ class TurboDevMixin(TurboRuntimeBase):
         notarize: bool = False,
         timeout: float = 1800.0,
     ) -> str:
+        pre = "Conflicting dev ship options: "
         if mac and (upload or simulator):
-            raise HostCheckError(
-                "Conflicting dev ship options: --mac cannot be combined "
-                "with --upload or --simulator"
-            )
+            raise HostCheckError(f"{pre}--mac cannot be combined with --upload or --simulator")
         if notarize and not mac:
             raise HostCheckError("--notarize is only valid with --mac (macOS ship-mac)")
         if upload and simulator:
-            raise HostCheckError(
-                "Conflicting dev ship options: --upload cannot be combined with --simulator"
-            )
-        args = ["dev", "ship-mac" if mac else "ship"]
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "project directory"))
-        if mac:
-            if notarize:
-                args.append("--notarize")
-        else:
-            if upload:
-                args.append("--upload")
-            if simulator:
-                args.append("--simulator")
+            raise HostCheckError(f"{pre}--upload cannot be combined with --simulator")
+        tail = (
+            _flags((notarize, "--notarize"))
+            if mac
+            else _flags((upload, "--upload"), (simulator, "--simulator"))
+        )
+        args = ["dev", "ship-mac" if mac else "ship", *_opt_path(project_dir), *tail]
         return self._run(args, timeout=timeout).strip()
 
     def dev_auth(self, *, interactive: bool = True, timeout: float = 300.0) -> str:
         """Run interactive Apple ID sign-in (`xtool auth`) for real-iPhone signing."""
-        if interactive:
-            self._run_interactive(["dev", "auth"], timeout=timeout)
-            return ""
-        return self._run(["dev", "auth"], timeout=timeout).strip()
+        return self._run_cmd(["dev", "auth"], interactive=interactive, timeout=timeout)
 
     def dev_env(self, *, timeout: float = 15.0) -> str:
         """Return POSIX shell exports for using xtool / swift directly."""
@@ -627,27 +482,18 @@ class TurboDevMixin(TurboRuntimeBase):
         timeout: float = 600.0,
     ) -> str:
         """Run CocoaPods passthrough (`x86sim dev pod [DIR] ARGS`)."""
-        clean_args = _validate_passthrough_args(
+        clean = _fz.validate_passthrough_args(
             pod_args, label="pod arguments", require_non_empty=True
         )
-        args = ["dev", "pod"]
-        if project_dir is not None:
-            args.append(_validate_abs_path_arg(project_dir, "CocoaPods directory"))
-        args.extend(clean_args)
+        args = ["dev", "pod", *_opt_path(project_dir, "CocoaPods directory"), *clean]
         return self._run(args, timeout=timeout).strip()
 
     def dev_nosdk(
-        self,
-        command: str,
-        extra_args: Sequence[str] = (),
-        *,
-        timeout: float = 600.0,
+        self, command: str, extra_args: Sequence[str] = (), *, timeout: float = 600.0
     ) -> str:
         """Run a no-Xcode iOS toolchain subcommand (`x86sim dev nosdk <cmd> ...`)."""
-        if not isinstance(command, str) or command not in _VALID_DEV_NOSDK_COMMANDS:
-            valid = ", ".join(sorted(_VALID_DEV_NOSDK_COMMANDS))
-            raise HostCheckError(f"Invalid dev nosdk command {command!r}; expected one of: {valid}")
-        clean_args = _validate_passthrough_args(extra_args, label=f"dev nosdk {command}")
+        _fz.validate_choice(command, _fz.VALID_DEV_NOSDK_COMMANDS, "Invalid dev nosdk command")
+        clean_args = _fz.validate_passthrough_args(extra_args, label=f"dev nosdk {command}")
         return self._run(["dev", "nosdk", command, *clean_args], timeout=timeout).strip()
 
     def dev_flutter_build(
@@ -664,44 +510,41 @@ class TurboDevMixin(TurboRuntimeBase):
         """Build a Flutter iOS app on Linux (`x86sim dev flutter build`)."""
         if install and simulator:
             raise HostCheckError(
-                "Conflicting dev flutter build options: "
-                "--install cannot be combined with --simulator"
+                "Conflicting dev flutter build options: --install cannot be combined with "
+                "--simulator"
             )
         if mode is not None and (mode not in ("release", "profile") or not simulator):
             raise HostCheckError("Dart AOT modes require --simulator and --release or --profile")
         if engine_dir is not None and mode is None:
             raise HostCheckError("--engine-dir requires --simulator and --release or --profile")
-        if isinstance(dart_defines, (str, bytes)) or not isinstance(dart_defines, Sequence):
-            raise HostCheckError("dart_defines must be a sequence of KEY=VALUE strings")
-        if len(dart_defines) > _MAX_PASSTHROUGH_ARGS:
-            raise HostCheckError(f"Too many Flutter dart-defines (max {_MAX_PASSTHROUGH_ARGS})")
-        clean_defines = [_validate_dart_define(pair) for pair in dart_defines]
-        args = ["dev", "flutter", "build"]
-        if install:
-            args.append("--install")
-        if simulator:
-            args.append("--simulator")
-        positional: list[str] = []
-        if project_dir is not None:
-            positional.append(_validate_abs_path_arg(project_dir, "Flutter project directory"))
+        seq = _check_seq(
+            dart_defines,
+            "dart_defines must be a sequence of KEY=VALUE strings",
+            "Flutter dart-defines",
+        )
+        clean_defines = [_fz.validate_dart_define(pair) for pair in seq]
+        positional = _opt_path(project_dir, "Flutter project directory")
         if mode is not None:
             from simbox.turbo.flutter_aot import build_flutter_aot
 
-            project = Path(positional[0]) if positional else Path(".")
             return build_flutter_aot(
                 self.binary,
                 clean_defines,
-                project,
+                Path(positional[0]) if positional else Path("."),
                 mode=mode,
                 engine_dir=engine_dir,
                 home=self._paths.home,
                 overrides=self._effective_env() or {},
                 timeout=timeout,
             )
-        positional.extend(clean_defines)
-        if positional:
-            args.append("--")
-            args.extend(positional)
+        args = [
+            "dev",
+            "flutter",
+            "build",
+            *_flags((install, "--install"), (simulator, "--simulator")),
+        ]
+        if positional := [*positional, *clean_defines]:
+            args += ["--", *positional]
         return self._run(args, timeout=timeout).strip()
 
     def dev_flutter_ship(
@@ -712,11 +555,8 @@ class TurboDevMixin(TurboRuntimeBase):
         timeout: float = 1800.0,
     ) -> str:
         """Sign, validate, and optionally upload a Flutter iOS release."""
-        args = ["dev", "flutter", "ship"]
-        if upload:
-            args.append("--upload")
-        if project_dir is not None:
-            args.extend(["--", _validate_abs_path_arg(project_dir, "Flutter project directory")])
+        proj = _opt_path(project_dir, "Flutter project directory", "--")
+        args = ["dev", "flutter", "ship", *_flags((upload, "--upload")), *proj]
         return self._run(args, timeout=timeout).strip()
 
     def dev_device_deploy(
@@ -736,90 +576,68 @@ class TurboDevMixin(TurboRuntimeBase):
         timeout: float = 1800.0,
     ) -> str:
         """Deploy and optionally debug an app on a real iPhone over USB, RSD, or Tailscale."""
+        remote = rsd is not None or over_tailnet is not None
+        has_post = (console is not None and console is not False) or (
+            symbolicate is not None and symbolicate is not False
+        )
+        pre = "Conflicting dev device options: "
         if lldb and attach:
-            raise HostCheckError(
-                "Conflicting dev device options: specify either --lldb or --attach, not both"
-            )
+            raise HostCheckError(f"{pre}specify either --lldb or --attach, not both")
         if use_sudo and not (lldb or attach):
             raise HostCheckError("--sudo is only valid with --lldb or --attach")
         if rsd is not None and over_tailnet is not None:
+            raise HostCheckError(f"{pre}--rsd and --over-tailnet are mutually exclusive")
+        if remote and (lldb or attach or network):
             raise HostCheckError(
-                "Conflicting dev device options: --rsd and --over-tailnet are mutually exclusive"
+                f"{pre}--lldb/--attach/--network cannot be combined with --rsd or --over-tailnet"
             )
-        remote_mode = rsd is not None or over_tailnet is not None
-        if remote_mode and (lldb or attach or network):
-            raise HostCheckError(
-                "Conflicting dev device options: --lldb/--attach/--network cannot be combined "
-                "with --rsd or --over-tailnet"
-            )
-        console_active = console is not None and console is not False
-        symbolicate_active = symbolicate is not None and symbolicate is not False
-        if not remote_mode and (console_active or symbolicate_active):
+        if not remote and has_post:
             raise HostCheckError("--console and --symbolicate require --rsd or --over-tailnet")
-
-        args = ["dev", "device"]
-        if lldb:
-            args.append("--lldb")
-        if attach:
-            args.append("--attach")
-        if use_sudo:
-            args.append("--sudo")
-        if network:
-            args.append("--network")
+        args = [
+            "dev",
+            "device",
+            *_flags(
+                (lldb, "--lldb"),
+                (attach, "--attach"),
+                (use_sudo, "--sudo"),
+                (network, "--network"),
+            ),
+        ]
         if udid is not None:
-            args.extend(["--udid", _validate_udid(udid)])
+            args += ["--udid", _fz.validate_udid(udid)]
         if rsd is not None:
             if not isinstance(rsd, tuple) or len(rsd) != 3:
                 raise HostCheckError("--rsd requires (host, port, package_path)")
-            r_host, r_port, r_pkg = rsd
-            args.extend(
-                [
-                    "--rsd",
-                    _validate_device_host(r_host, "RSD host"),
-                    str(_validate_tcp_port(r_port, "RSD port")),
-                    _validate_abs_path_arg(r_pkg, "RSD package"),
-                ]
-            )
+            args += [
+                "--rsd",
+                _fz.validate_device_host(rsd[0], "RSD host"),
+                str(_fz.validate_tcp_port(rsd[1], "RSD port")),
+                _fz.validate_abs_path_arg(rsd[2], "RSD package"),
+            ]
         if over_tailnet is not None:
             if not isinstance(over_tailnet, tuple) or len(over_tailnet) != 2:
                 raise HostCheckError("--over-tailnet requires (host, package_path)")
-            t_host, t_pkg = over_tailnet
-            args.extend(
-                [
-                    "--over-tailnet",
-                    _validate_device_host(t_host, "tailnet host"),
-                    _validate_abs_path_arg(t_pkg, "tailnet package"),
-                ]
-            )
-        if console is not None:
-            if isinstance(console, bool):
-                if console:
-                    args.append("--console")
-            else:
-                clean_secs = _validate_non_neg_int(
-                    console, label="console seconds", max_value=86400
-                )
-                if clean_secs < 1:
-                    raise HostCheckError("console seconds must be between 1 and 86400")
-                args.append(f"--console={clean_secs}")
-        if symbolicate is not None:
-            if isinstance(symbolicate, bool):
-                if symbolicate:
-                    args.append("--symbolicate")
-            else:
-                args.append(
-                    f"--symbolicate={_validate_abs_path_arg(symbolicate, 'symbolicate directory')}"
-                )
-
+            args += [
+                "--over-tailnet",
+                _fz.validate_device_host(over_tailnet[0], "tailnet host"),
+                _fz.validate_abs_path_arg(over_tailnet[1], "tailnet package"),
+            ]
+        if console is True:
+            args.append("--console")
+        elif console is not None and console is not False:
+            secs = _fz.validate_int_range(console, label="console seconds", max_value=86400)
+            args.append(f"--console={secs}")
+        if symbolicate is True:
+            args.append("--symbolicate")
+        elif symbolicate is not None and symbolicate is not False:
+            sym_dir = _fz.validate_abs_path_arg(symbolicate, "symbolicate directory")
+            args.append(f"--symbolicate={sym_dir}")
         run_cwd = (
-            _validate_path(project_dir, "project directory").absolute()
+            validate_path(project_dir, "project directory").absolute()
             if project_dir is not None
             else None
         )
-        if interactive:
-            self._run_interactive(args, timeout=timeout, cwd=run_cwd)
-            return ""
-        return self._run(args, timeout=timeout, cwd=run_cwd).strip()
+        return self._run_cmd(args, interactive=interactive, timeout=timeout, cwd=run_cwd)
 
     def dev_device_symbolicate(
         self,
@@ -829,28 +647,21 @@ class TurboDevMixin(TurboRuntimeBase):
         timeout: float = 60.0,
     ) -> str:
         """Symbolicate an iOS .ips crash report against local Mach-O files."""
-        if isinstance(binaries, (str, bytes)) or not isinstance(binaries, Sequence):
-            raise HostCheckError("binaries must be a sequence of Mach-O paths")
-        if len(binaries) > _MAX_PASSTHROUGH_ARGS:
-            raise HostCheckError(f"Too many Mach-O binaries (max {_MAX_PASSTHROUGH_ARGS})")
-        clean_report = _validate_abs_path_arg(report_path, "crash report")
-        args = ["dev", "device", "symbolicate"]
-        for bin_path in binaries:
-            args.extend(["--binary", _validate_abs_path_arg(bin_path, "Mach-O binary")])
-        args.extend(["--", clean_report])
+        seq = _check_seq(binaries, "binaries must be a sequence of Mach-O paths", "Mach-O binaries")
+        clean_report = _fz.validate_abs_path_arg(report_path, "crash report")
+        bin_args = [
+            tok
+            for bin_path in seq
+            for tok in ("--binary", _fz.validate_abs_path_arg(bin_path, "Mach-O binary"))
+        ]
+        args = ["dev", "device", "symbolicate", *bin_args, "--", clean_report]
         return self._run(args, timeout=timeout).strip()
 
-    def dev_device_tailnet_pair(
-        self,
-        *,
-        interactive: bool = True,
-        timeout: float = 180.0,
-    ) -> str:
+    def dev_device_tailnet_pair(self, *, interactive: bool = True, timeout: float = 180.0) -> str:
         """Create a portable USB RemotePairing record for Tailscale deploys."""
-        if interactive:
-            self._run_interactive(["dev", "device", "tailnet-pair"], timeout=timeout)
-            return ""
-        return self._run(["dev", "device", "tailnet-pair"], timeout=timeout).strip()
+        return self._run_cmd(
+            ["dev", "device", "tailnet-pair"], interactive=interactive, timeout=timeout
+        )
 
     def dev_device_tailnet(
         self,
@@ -862,26 +673,19 @@ class TurboDevMixin(TurboRuntimeBase):
         timeout: float = 3660.0,
     ) -> str:
         """Hold a RemotePairing tunnel to an iPhone at HOST (`x86sim dev device tailnet`)."""
-        clean_host = _validate_device_host(host, "tailnet host")
+        clean_host = _fz.validate_device_host(host, "tailnet host")
         args = ["dev", "device", "tailnet"]
         if port is not None:
-            args.extend(["--port", str(_validate_tcp_port(port, "RemotePairing port"))])
+            args += ["--port", str(_fz.validate_tcp_port(port, "RemotePairing port"))]
         clean_hold: int | None = None
         if hold is not None:
-            clean_hold = _validate_non_neg_int(hold, label="hold seconds", max_value=86400)
-            if clean_hold < 1:
-                raise HostCheckError("hold seconds must be between 1 and 86400")
-            args.extend(["--hold", str(clean_hold)])
+            clean_hold = _fz.validate_int_range(hold, label="hold seconds", max_value=86400)
+            args += ["--hold", str(clean_hold)]
         if udid is not None:
-            args.extend(["--udid", _validate_udid(udid)])
-        args.extend(["--", clean_host])
-        clean_timeout = _validate_timeout(timeout)
-        effective_timeout = (
-            max(clean_timeout, float(clean_hold) + 60.0)
-            if clean_hold is not None
-            else clean_timeout
-        )
-        return self._run(args, timeout=effective_timeout).strip()
+            args += ["--udid", _fz.validate_udid(udid)]
+        clean_to = validate_timeout(timeout)
+        eff_to = max(clean_to, float(clean_hold) + 60.0) if clean_hold is not None else clean_to
+        return self._run([*args, "--", clean_host], timeout=eff_to).strip()
 
     def dev_device_lldb_shadow(self, *, timeout: float = 30.0) -> str:
         """Print the Swift-expression lldb and iPhoneOS SDK path for target.sdk-path."""
@@ -900,54 +704,41 @@ class TurboDevMixin(TurboRuntimeBase):
         junit_out: Path | str | None = None,
         timeout: float = 1800.0,
     ) -> tuple[bool, str]:
-        clean_dev = _validate_device_name(device)
+        clean_dev = validate_device_name(device)
         if spm_dir is None and xctestrun is None and app_path is None and test_bundle is None:
             raise HostCheckError(
                 "Specify at least one test source: --spm, --xctestrun, --app, or --test-bundle"
             )
-        args = ["test", clean_dev]
-        if spm_dir is not None:
-            args.extend(["--spm", _validate_abs_path_arg(spm_dir, "SwiftPM directory")])
-        if xctestrun is not None:
-            args.extend(["--xctestrun", _validate_abs_path_arg(xctestrun, "xctestrun file")])
-        if app_path is not None:
-            args.extend(["--app", _validate_abs_path_arg(app_path, "app bundle")])
-        if test_bundle is not None:
-            args.extend(["--test-bundle", _validate_abs_path_arg(test_bundle, "xctest bundle")])
+        args = [
+            "test",
+            clean_dev,
+            *_opt_path(spm_dir, "SwiftPM directory", "--spm"),
+            *_opt_path(xctestrun, "xctestrun file", "--xctestrun"),
+            *_opt_path(app_path, "app bundle", "--app"),
+            *_opt_path(test_bundle, "xctest bundle", "--test-bundle"),
+        ]
         if only_testing is not None:
-            args.extend(["--only-testing", _validate_non_flag_text(only_testing, "only_testing")])
-        if json_out is not None:
-            args.extend(["--json", _validate_abs_path_arg(json_out, "results JSON")])
-        if junit_out is not None:
-            args.extend(["--junit", _validate_abs_path_arg(junit_out, "junit XML")])
+            args += ["--only-testing", _fz.validate_non_flag_text(only_testing, "only_testing")]
+        args += [
+            *_opt_path(json_out, "results JSON", "--json"),
+            *_opt_path(junit_out, "junit XML", "--junit"),
+        ]
         env_overrides = self._effective_env()
         if spm_dir is not None and resolve_swift_binary(env_overrides) is None:
             raise HostCheckError(
-                "Swift toolchain not found; cannot build SwiftPM tests",
-                hint=_SWIFT_INSTALL_HINT,
+                "Swift toolchain not found; cannot build SwiftPM tests", hint=_SWIFT_INSTALL_HINT
             )
-        proc = _run_x86sim(
-            self.binary,
-            args,
-            timeout=timeout,
-            env_overrides=env_overrides,
-            allowed_returncodes=frozenset({0, 1}),
-        )
-        out = proc.stdout.strip()
-        err = proc.stderr.strip()
-        combined = (
-            f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
-        )
-        if proc.returncode != 0:
+        ok, combined = self._run_rc01_text(args, timeout=timeout, env_overrides=env_overrides)
+        if not ok:
             if _MISSING_SWIFT_RE.search(combined):
                 raise HostCheckError(
                     "x86sim could not execute the Swift toolchain while running XCTest",
                     hint=_SWIFT_INSTALL_HINT,
                 )
             if "no xctest frameworks for iphonesimulator" in combined.lower():
-                suggested = _detect_xtool_platforms_dir(_merged_child_env(env_overrides))
+                suggested = _detect_xtool_platforms_dir({**os.environ, **(env_overrides or {})})
                 raise HostCheckError(
                     "x86sim test could not find iPhoneSimulator XCTest frameworks",
                     hint=_build_xctest_fetch_hint(suggested),
                 )
-        return proc.returncode == 0, combined
+        return ok, combined
