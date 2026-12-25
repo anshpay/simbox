@@ -43,15 +43,13 @@ def prepare_engine_dir(paths: SimboxPaths) -> None:
         ) from exc
 
 
-def _open_lock_file(lock_dir: Path, lock_name: str, *, optional: bool, lock_label: str) -> int:
-    """Open ``lock_name`` through its directory, or return -1 when optional and unavailable.
+def _open_lock_dir(lock_dir: Path, *, optional: bool, lock_label: str) -> int:
+    """Open ``lock_dir``, or return -1 when it is optional and unavailable.
 
     Only an optional directory may be reached through a symlink.
     """
     try:
-        dir_fd = os.open(
-            lock_dir, os.O_RDONLY | os.O_DIRECTORY | (0 if optional else os.O_NOFOLLOW)
-        )
+        return os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | (0 if optional else os.O_NOFOLLOW))
     except OSError as exc:
         if optional:
             logger.debug("Skipping optional %s lock for %s: %s", lock_label, lock_dir, exc)
@@ -62,24 +60,6 @@ def _open_lock_file(lock_dir: Path, lock_name: str, *, optional: bool, lock_labe
             f"Failed to open engine directory {lock_dir} for lock: {exc}",
             hint="Verify permissions and ensure SIMBOX_HOME/engine is a regular directory.",
         ) from exc
-    try:
-        return os.open(
-            lock_name,
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-            dir_fd=dir_fd,
-        )
-    except OSError as exc:
-        lock_path = lock_dir / lock_name
-        if optional and exc.errno not in (errno.ELOOP, errno.EISDIR):
-            logger.debug("Skipping optional %s lock file %s: %s", lock_label, lock_path, exc)
-            return -1
-        raise EngineInstallError(
-            f"Failed to acquire {lock_label} lock {lock_path}: {exc}",
-            hint="Verify permissions and ensure the lock path is not a symlink or directory.",
-        ) from exc
-    finally:
-        os.close(dir_fd)
 
 
 @contextlib.contextmanager
@@ -92,8 +72,24 @@ def acquire_dir_lock(
 ) -> Iterator[None]:
     """Acquire an exclusive non-blocking advisory lock file inside ``lock_dir``."""
     lock_path = lock_dir / lock_name
-    fd = _open_lock_file(lock_dir, lock_name, optional=optional, lock_label=lock_label)
+    dir_fd = _open_lock_dir(lock_dir, optional=optional, lock_label=lock_label)
+    fd = -1
     try:
+        try:
+            if dir_fd >= 0:
+                flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            if not optional or exc.errno in (errno.ELOOP, errno.EISDIR):
+                raise EngineInstallError(
+                    f"Failed to acquire {lock_label} lock {lock_path}: {exc}",
+                    hint="Verify permissions and ensure the lock path is not a symlink "
+                    "or directory.",
+                ) from exc
+            logger.debug("Skipping optional %s lock file %s: %s", lock_label, lock_path, exc)
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
         if fd >= 0:
             try:
                 regular = stat.S_ISREG(os.fstat(fd).st_mode)
