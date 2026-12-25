@@ -359,9 +359,12 @@ def test_source_command_can_inherit_deleted_directory(
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "legacy", "wrong", "deep", "oversized", "symlink", "matching"]
+    "case",
+    ["missing", "legacy", "wrong", "deep", "oversized", "symlink", "denied_lookup", "matching"],
 )
-def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) -> None:
+def test_prebuilt_cache_requires_matching_manifest(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
     release_dir = paths.engine_releases_dir / "1.0.0"
     bin_dir = release_dir / "bin"
@@ -386,7 +389,22 @@ def test_prebuilt_cache_requires_matching_manifest(tmp_path: Path, case: str) ->
 
     manifest = release_dir / "engine-manifest.json"
     valid = json.dumps({"archive_name": release.archive_asset.name})
-    if case == "symlink":
+    if case == "denied_lookup":
+        manifest.write_text(valid)
+        target = ctl.rename(tmp_path / "executable")
+        ctl.symlink_to(target)
+        lstat = os.lstat
+        denied = False
+
+        def deny_once(path: str | Path, **kwargs: int) -> os.stat_result:
+            nonlocal denied
+            if path == ctl and not denied:
+                denied = True
+                raise PermissionError
+            return lstat(path, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", deny_once)
+    elif case == "symlink":
         target = tmp_path / "manifest"
         target.write_text(valid)
         manifest.symlink_to(target)

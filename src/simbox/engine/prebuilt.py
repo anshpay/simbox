@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import shutil
+import stat
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +35,7 @@ from simbox.core.net import (
     fetch_github_releases,
 )
 from simbox.core.validate import validate_safe_segment
-from simbox.engine.lock import engine_install_locks, prepare_engine_dir
+from simbox.engine.lock import engine_install_lock, prepare_engine_dir
 from simbox.engine.models import (
     BIN_COMPANION_TOOLS,
     MIN_INSTALL_FREE_BYTES,
@@ -313,16 +314,33 @@ def install_prebuilt_engine(
         arch=host_arch,
     )
 
-    with engine_install_locks(paths):
+    with engine_install_lock(paths):
+        releases_root = paths.engine_releases_dir.resolve()
         release_dir = paths.engine_releases_dir / release.version
+        if release_dir.parent.resolve() != releases_root or release_dir.name != release.version:
+            raise EngineInstallError(
+                f"Resolved release path {release_dir} escapes releases directory"
+            )
+        if (
+            not release_dir.is_symlink()
+            and release_dir.resolve(strict=False).parent != releases_root
+        ):
+            raise EngineInstallError(
+                f"Resolved release path {release_dir} escapes releases directory"
+            )
+
         if os.path.lexists(release_dir) and not force:
             reims_ctl = release_dir / "bin" / "reims-ctl"
-            links = (release_dir, reims_ctl.parent, reims_ctl)
-            if (
-                not any(path.is_symlink() for path in links)
-                and reims_ctl.is_file()
-                and os.access(reims_ctl, os.X_OK)
-            ):
+            try:
+                valid = (
+                    stat.S_ISDIR(os.lstat(release_dir).st_mode)
+                    and stat.S_ISDIR(os.lstat(reims_ctl.parent).st_mode)
+                    and stat.S_ISREG(os.lstat(reims_ctl).st_mode)
+                    and os.access(reims_ctl, os.X_OK)
+                )
+            except OSError:
+                valid = False
+            if valid:
                 _, cached_manifest = load_manifest(release_dir)
                 if cached_manifest.get("archive_name") == release.archive_asset.name:
                     atomic_update_symlink(

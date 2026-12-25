@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,9 @@ def derive_native_cpu(
     return None
 
 
+_derive_native_cpu = derive_native_cpu
+
+
 @dataclass(frozen=True)
 class ReleaseAsset:
     """Downloadable file asset attached to a GitHub release."""
@@ -84,7 +87,11 @@ class ReleaseAsset:
     size: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "name": self.name,
+            "download_url": self.download_url,
+            "size": self.size,
+        }
 
 
 @dataclass(frozen=True)
@@ -99,7 +106,14 @@ class ReleaseInfo:
     published_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "tag": self.tag,
+            "version": self.version,
+            "name": self.name,
+            "published_at": self.published_at,
+            "archive_asset": self.archive_asset.to_dict(),
+            "checksums_asset": self.checksums_asset.to_dict(),
+        }
 
 
 @dataclass(frozen=True)
@@ -132,12 +146,37 @@ class EngineStatus:
     warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        if self.qemu_native_march is not None or self.rust_native_cpu is not None:
-            data["native_cpu"] = derive_native_cpu(self.qemu_native_march, self.rust_native_cpu)
-        data["tools"] = {name: str(path) if path else None for name, path in self.tools.items()}
-        data["warnings"] = list(self.warnings)
-        return {key: str(val) if isinstance(val, Path) else val for key, val in data.items()}
+        effective_native_cpu = (
+            _derive_native_cpu(self.qemu_native_march, self.rust_native_cpu)
+            if (self.qemu_native_march is not None or self.rust_native_cpu is not None)
+            else self.native_cpu
+        )
+        return {
+            "installed": self.installed,
+            "version": self.version,
+            "tag": self.tag,
+            "source": self.source,
+            "engine_root": str(self.engine_root) if self.engine_root else None,
+            "reims_ctl": str(self.reims_ctl) if self.reims_ctl else None,
+            "qemu_x86_64": str(self.qemu_x86_64) if self.qemu_x86_64 else None,
+            "qemu_aarch64": str(self.qemu_aarch64) if self.qemu_aarch64 else None,
+            "tools": {name: str(path) if path else None for name, path in self.tools.items()},
+            "manifest_path": str(self.manifest_path) if self.manifest_path else None,
+            "sha256": self.sha256,
+            "installed_at": self.installed_at,
+            "tcg_tb_size_mb": self.tcg_tb_size_mb,
+            "native_cpu": effective_native_cpu,
+            "qemu_native_march": self.qemu_native_march,
+            "rust_native_cpu": self.rust_native_cpu,
+            "qom_cast_debug_disabled": self.qom_cast_debug_disabled,
+            "io_uring_enabled": self.io_uring_enabled,
+            "io_uring_state": self.io_uring_state,
+            "qemu_storage_tuned": self.qemu_storage_tuned,
+            "virtio_io_uring_patched": self.virtio_io_uring_patched,
+            "vmapple_iothread_patched": self.vmapple_iothread_patched,
+            "legacy_hda_gated": self.legacy_hda_gated,
+            "warnings": list(self.warnings),
+        }
 
 
 @dataclass(frozen=True)
@@ -156,10 +195,12 @@ class LibCheckResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            **asdict(self),
+            "binary_name": self.binary_name,
             "binary_path": str(self.binary_path) if self.binary_path else None,
+            "present": self.present,
             "ok": self.ok,
             "missing_libs": list(self.missing_libs),
+            "error": self.error,
         }
 
 
