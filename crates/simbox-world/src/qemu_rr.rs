@@ -1019,11 +1019,8 @@ fn stage(home: &File, deadline: Deadline) -> Result<(StageGuard, Stage)> {
         Err(e) => return Err(e.into()),
     }
     deadline.remaining()?;
-    let space = rustix::fs::fstatvfs(home).map_err(io::Error::from)?;
     // Check headroom for both the snapshot and the log, plus boot and ledger.
-    if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_ARTIFACT + MAX_BOOT + (1 << 20) {
-        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
-    }
+    cow::ensure_space(home, 2 * MAX_ARTIFACT + MAX_BOOT + (1 << 20))?;
     let (guard, stage) = Stage::for_store(home)?;
     Ok((StageGuard(guard), stage))
 }
