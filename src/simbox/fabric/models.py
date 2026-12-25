@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import MISSING, dataclass, field, fields, replace
 from enum import StrEnum
 from functools import partial
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 from simbox.core.validate import (
     has_control_chars,
@@ -483,7 +483,7 @@ def _model_rules(model: type[_Model]) -> tuple[tuple[str, str, _Rule, bool], ...
     """Return ``(name, error label, rule, required)`` for each field of ``model``."""
     rules = _MODEL_RULES.get(model)
     if rules is None:
-        rules = _MODEL_RULES[model] = tuple(
+        ordered = [
             (
                 f.name,
                 f"{model.__name__}.{f.name}",
@@ -491,13 +491,20 @@ def _model_rules(model: type[_Model]) -> tuple[tuple[str, str, _Rule, bool], ...
                 f.default is MISSING and f.default_factory is MISSING,
             )
             for f in fields(model)
-        )
+        ]
+        if model._last_field_saved_after is not None:
+            names = [f.name for f in fields(model)]
+            ordered.insert(names.index(model._last_field_saved_after) + 1, ordered.pop())
+        rules = _MODEL_RULES[model] = tuple(ordered)
     return rules
 
 
 @dataclass(frozen=True)
 class _Model:
     """Immutable record whose fields each carry their own ``_Rule``."""
+
+    # Set where the saved JSON has the last constructor argument earlier.
+    _last_field_saved_after: ClassVar[str | None] = None
 
     def __post_init__(self) -> None:
         for name, label, rule, _ in _model_rules(type(self)):
@@ -938,13 +945,11 @@ class ArtifactEntry(_Model):
 class ArtifactManifest(_Model):
     """Content-addressed manifest describing a packaged build or test artifact."""
 
+    _last_field_saved_after = "kind"
+
     schema_version: int = field(metadata=_POSITIVE_INT)
     artifact_id: str = field(metadata=_SHA256)
     kind: str = field(metadata=_one_of(VALID_ARTIFACT_KINDS))
-    # Keyword-only fields sit where the saved JSON has them without moving positional arguments.
-    root_type: str = field(
-        default="file", kw_only=True, metadata=_one_of(VALID_ARTIFACT_ROOT_TYPES)
-    )
     name: str = field(
         metadata=_rule(partial(_validate_safe_token, max_len=MAX_ARTIFACT_NAME_LENGTH))
     )
@@ -954,6 +959,7 @@ class ArtifactManifest(_Model):
     file_count: int = field(metadata=_NON_NEGATIVE_INT)
     entries: tuple[ArtifactEntry, ...] = field(metadata=_models(ArtifactEntry))
     created_at: str = field(metadata=_TIMESTAMP)
+    root_type: str = field(default="file", metadata=_one_of(VALID_ARTIFACT_ROOT_TYPES))
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -977,15 +983,17 @@ class ArtifactManifest(_Model):
 class RouteRequirements(_Model):
     """Constraints and preferences supplied to the fabric router."""
 
+    _last_field_saved_after = "preferred_backends"
+
     step: StepKind = field(metadata=_STEP)
     platform: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
     runtime: str | None = field(default=None, metadata=_OPTIONAL_TOKEN)
     required_arch: str | None = field(default=None, metadata=_OPTIONAL_SLUG)
     require_gpu: bool = field(default=False, metadata=_BOOL)
     preferred_backends: tuple[BackendKind, ...] = field(default=(), metadata=_BACKENDS)
-    required_backends: tuple[BackendKind, ...] = field(default=(), kw_only=True, metadata=_BACKENDS)
     required_labels: tuple[str, ...] = field(default=(), metadata=_LABELS)
     exclude_nodes: tuple[str, ...] = field(default=(), metadata=_SLUGS)
+    required_backends: tuple[BackendKind, ...] = field(default=(), metadata=_BACKENDS)
 
 
 @dataclass(frozen=True)
