@@ -2,8 +2,7 @@
 //!
 //! Enforces genuine Apple hardware provenance (`DarwinHardwareCheck`) fail-closed,
 //! UDID-bound `xcrun simctl` lifecycle operations, APFS copy-on-write container
-//! capture/restore via `WorldStore`, RFC 2083 PNG screenshot verification, and
-//! identity-safe teardown.
+//! capture/restore via `WorldStore`, and identity-safe teardown.
 
 #![forbid(unsafe_code)]
 
@@ -25,10 +24,7 @@ use serde::{
 };
 use simbox_kernel::{
     MonotonicGen, SafeSegment, Sha256Digest,
-    lease::{
-        Cooling, Evidence, FileJournal, LeaseFencingTable, LeaseGrant, Observation, Released,
-        SlotState,
-    },
+    lease::{Evidence, Observation},
     provenance::{BackendKind, StepKind},
 };
 
@@ -38,15 +34,13 @@ use super::{
     BootOutcome, BootRequest, CapabilityReport, CaptureOutcome, CaptureRequest, CommandOutput,
     CommandSpec, ConsistencyBoundary, CopyMode, CopyStats, DarwinHardwareCheck, DefaultToolRunner,
     DeviceIdentity, DeviceRecord, DeviceSelector, DriverCaptureManifest, DriverError,
-    DriverErrorCode, DriverReadiness, DriverResult, LeaseCoordinator, LifecycleTransition,
-    PermissionsReport, RestoreOutcome, RestoreRequest, SlotBinding, TeardownLeaseError,
-    TeardownMode, TeardownOutcome, TeardownRequest, ToolRunner, WorldDriver, restore_container,
-    stage_container,
+    DriverErrorCode, DriverReadiness, DriverResult, LifecycleTransition, PermissionsReport,
+    RestoreOutcome, RestoreRequest, TeardownMode, TeardownOutcome, TeardownRequest, ToolRunner,
+    WorldDriver, restore_container, stage_container,
 };
 
 const MAX_JSON_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SHORT_OUTPUT_BYTES: usize = 256 * 1024;
-const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BUNDLE_SCAN_ENTRIES: usize = 16_384;
 const DEFAULT_PROBE_CAP: Duration = Duration::from_secs(10);
 
@@ -95,54 +89,7 @@ pub struct MacNativeDriver {
     host_os: String,
     host_arch: String,
     staging_root: Option<PathBuf>,
-    screenshot_tmp_dir: Option<PathBuf>,
     lease_root: Option<PathBuf>,
-    // Only the private dispatch handle inside CloneLease can carry this directory.
-    cooling_binding: Option<File>,
-}
-
-/// The coordinator holds the exclusive lock on the clone's durable journal.
-/// Only its grant-consuming methods can reach the private destructive driver.
-pub struct CloneLease {
-    coordinator: LeaseCoordinator<FileJournal>,
-    dispatch: MacNativeDriver,
-}
-
-#[allow(
-    clippy::result_large_err,
-    reason = "Preserve the coordinator's move-only grants for retry"
-)]
-impl CloneLease {
-    pub fn coordinator(&self) -> &LeaseCoordinator<FileJournal> {
-        &self.coordinator
-    }
-
-    pub fn cool_and_teardown(
-        &self,
-        grant: LeaseGrant,
-        req: &TeardownRequest,
-    ) -> Result<TeardownOutcome, TeardownLeaseError> {
-        self.coordinator
-            .cool_and_teardown(&self.dispatch, grant, req)
-    }
-
-    pub fn cool_released_and_teardown(
-        &self,
-        grant: LeaseGrant<Released>,
-        req: &TeardownRequest,
-    ) -> Result<TeardownOutcome, TeardownLeaseError> {
-        self.coordinator
-            .cool_released_and_teardown(&self.dispatch, grant, req)
-    }
-
-    pub fn finish_cooling_teardown(
-        &self,
-        grant: LeaseGrant<Cooling>,
-        req: &TeardownRequest,
-    ) -> Result<TeardownOutcome, TeardownLeaseError> {
-        self.coordinator
-            .finish_cooling_teardown(&self.dispatch, grant, req)
-    }
 }
 
 impl MacNativeDriver {
@@ -167,9 +114,7 @@ impl MacNativeDriver {
             .to_owned(),
             host_arch: std::env::consts::ARCH.to_owned(),
             staging_root: None,
-            screenshot_tmp_dir: None,
             lease_root: None,
-            cooling_binding: None,
         }
     }
 
@@ -188,117 +133,6 @@ impl MacNativeDriver {
         self
     }
 
-    /// Override the temporary directory used for intermediate screenshot capture.
-    #[must_use]
-    pub fn with_screenshot_tmp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.screenshot_tmp_dir = Some(dir.into());
-        self
-    }
-
-    /// Launch an installed app on the resolved simulator UDID.
-    pub fn launch_app(
-        &self,
-        selector: &DeviceSelector,
-        bundle_id: &str,
-        args: &[String],
-        timeout: Duration,
-    ) -> DriverResult<DeviceIdentity> {
-        let deadline = start_deadline(timeout)?;
-        validate_ios_bundle_id(bundle_id)?;
-        for arg in args {
-            if arg.contains('\0') {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "launch argument contains NUL byte",
-                ));
-            }
-        }
-        let xcrun = self.require_ready_xcrun(deadline)?;
-        let resolved = self.resolve_device(&xcrun, selector, deadline)?;
-        let path = self.get_app_container(&xcrun, &resolved.udid, bundle_id, deadline)?;
-        let _container = self.lock_container(&path)?;
-        let mut argv = vec![
-            "simctl".to_owned(),
-            "launch".to_owned(),
-            resolved.udid.clone(),
-            bundle_id.to_owned(),
-        ];
-        argv.extend(args.iter().cloned());
-        let output = self.run_cmd(&xcrun, argv, deadline, MAX_SHORT_OUTPUT_BYTES)?;
-        require_success(&output, "simctl launch", false)?;
-        Ok(resolved.identity(selector))
-    }
-
-    /// Terminate an app on the resolved simulator UDID.
-    /// Treats already-stopped diagnostics as a clean no-op.
-    pub fn terminate_app(
-        &self,
-        selector: &DeviceSelector,
-        bundle_id: &str,
-        timeout: Duration,
-    ) -> DriverResult<DeviceIdentity> {
-        let deadline = start_deadline(timeout)?;
-        validate_ios_bundle_id(bundle_id)?;
-        let xcrun = self.require_ready_xcrun(deadline)?;
-        let resolved = self.resolve_device(&xcrun, selector, deadline)?;
-        self.terminate_udid(&xcrun, &resolved.udid, bundle_id, deadline)?;
-        Ok(resolved.identity(selector))
-    }
-
-    /// Capture a simulator screenshot to a unique temporary PNG file (never `-`),
-    /// validate it per RFC 2083, and publish it atomically to `dest_path`.
-    pub fn screenshot(
-        &self,
-        selector: &DeviceSelector,
-        dest_path: &Path,
-        timeout: Duration,
-    ) -> DriverResult<DeviceIdentity> {
-        let deadline = start_deadline(timeout)?;
-        validate_host_path(dest_path, "screenshot destination")?;
-        let dest_parent = dest_path.parent().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "screenshot destination has no parent directory",
-            )
-        })?;
-        let dest_name = dest_path.file_name().ok_or_else(|| {
-            DriverError::new(
-                DriverErrorCode::InvalidInput,
-                "screenshot destination has no file name",
-            )
-        })?;
-        let xcrun = self.require_ready_xcrun(deadline)?;
-        let resolved = self.resolve_device(&xcrun, selector, deadline)?;
-
-        let tmp_dir = self.screenshot_tmp_dir();
-        let tmp_root = cow::directory(&tmp_dir, true).map_err(|e| DriverError {
-            source: Some(Box::new(e)),
-            ..DriverError::new(
-                DriverErrorCode::IoError,
-                "could not open screenshot temp directory",
-            )
-        })?;
-        let tmp_name = format!("simbox-shot-{:032x}.png", rand::random::<u128>());
-        let tmp_path = tmp_dir.join(&tmp_name);
-        let _tmp_guard = TempFileGuard::new(tmp_path.clone());
-
-        let argv = vec![
-            "simctl".to_owned(),
-            "io".to_owned(),
-            resolved.udid.clone(),
-            "screenshot".to_owned(),
-            tmp_path.to_string_lossy().into_owned(),
-        ];
-        let output = self.run_cmd(&xcrun, argv, deadline, MAX_SHORT_OUTPUT_BYTES)?;
-        require_success(&output, "simctl io screenshot", false)?;
-
-        let png_bytes = read_bounded_regular(&tmp_root, OsStr::new(&tmp_name), MAX_PNG_BYTES)?;
-        validate_png_rfc2083(&png_bytes)?;
-
-        publish_atomic_file(dest_parent, dest_name, &png_bytes)?;
-        Ok(resolved.identity(selector))
-    }
-
     /// Override the private, persistent lease directory (independent of temporary staging).
     #[must_use]
     pub fn with_lease_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -306,7 +140,7 @@ impl MacNativeDriver {
         self
     }
 
-    fn lease_directory(&self, create: bool) -> DriverResult<File> {
+    fn lease_directory(&self) -> DriverResult<File> {
         let root = if let Some(root) = &self.lease_root {
             root.clone()
         } else {
@@ -325,245 +159,14 @@ impl MacNativeDriver {
                 })?
                 .join("leases/mac-native")
         };
-        let dir = cow::directory(&root.join(self.id.as_str()), create)?;
+        let dir = cow::directory(&root.join(self.id.as_str()), true)?;
         if dir.metadata()?.mode() & 0o077 != 0 {
             return Err(DriverError::new(
                 DriverErrorCode::LeaseFenced,
-                "clone journal directory must be private",
+                "restore journal directory must be private",
             ));
         }
         Ok(dir)
-    }
-
-    /// Verify freshness against both inventories before publishing an immutable
-    /// slot binding and its empty kernel log together, without replacing any journal.
-    pub fn clone_simulator(
-        &self,
-        selector: &DeviceSelector,
-        disposable_name: &SafeSegment,
-        timeout: Duration,
-    ) -> DriverResult<DeviceIdentity> {
-        let deadline = start_deadline(timeout)?;
-        let xcrun = self.require_ready_xcrun(deadline)?;
-        let leases = self.lease_directory(true)?;
-        let before = self.list_sim_devices(&xcrun, deadline)?;
-        let resolved = resolve_device_from_list(&before, selector)?;
-        if before.iter().any(|d| d.name == disposable_name.as_str()) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityAmbiguous,
-                "clone name already exists",
-            ));
-        }
-        let argv = vec![
-            "simctl".into(),
-            "clone".into(),
-            resolved.udid,
-            disposable_name.as_str().into(),
-        ];
-        let output = self
-            .run_cmd(&xcrun, argv, deadline, MAX_SHORT_OUTPUT_BYTES)
-            .map_err(unconfirmed)?;
-        require_success(&output, "simctl clone", true)?;
-        let udid = std::str::from_utf8(&output.stdout)
-            .unwrap_or_default()
-            .trim();
-        if output.stdout_truncated
-            || !is_canonical_uuid(udid)
-            || before.iter().any(|d| d.udid.eq_ignore_ascii_case(udid))
-        {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "simctl clone did not return a fresh canonical UDID",
-            )));
-        }
-        let after = self
-            .list_sim_devices(&xcrun, deadline)
-            .map_err(unconfirmed)?;
-        let mut named = after.iter().filter(|d| d.name == disposable_name.as_str());
-        let Some(clone) = named.next().filter(|d| {
-            d.udid.eq_ignore_ascii_case(udid)
-                && d.runtime == resolved.runtime
-                && d.is_available
-                && named.next().is_none()
-        }) else {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "inventory did not uniquely confirm the new clone",
-            )));
-        };
-        let identity = DeviceIdentity::CoreSimulator {
-            device_name: disposable_name.clone(),
-            udid: clone.udid.clone(),
-        };
-        let publish = || -> DriverResult<()> {
-            let mut stage = cow::Stage::new(&leases)?;
-            let mut binding = cow::create_file(&stage.dir, "binding.json".as_ref())?;
-            serde_json::to_writer(&mut binding, &(&self.id, &identity))
-                .map_err(io::Error::other)?;
-            binding.sync_all()?;
-            cow::create_file(&stage.dir, "transitions".as_ref())?.sync_all()?;
-            stage.publish(OsStr::new(&udid.to_ascii_uppercase()))?;
-            Ok(())
-        };
-        publish().map_err(unconfirmed)?;
-        Ok(identity)
-    }
-
-    fn verify_binding(
-        &self,
-        dir: &File,
-        name: &str,
-        identity: &DeviceIdentity,
-    ) -> DriverResult<()> {
-        let bytes = read_bounded_regular(dir, name.as_ref(), 4096)?;
-        let binding: (SafeSegment, DeviceIdentity) =
-            serde_json::from_slice(&bytes).map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::LeaseFenced,
-                    "invalid clone journal binding",
-                )
-            })?;
-        if binding.0 != self.id || &binding.1 != identity {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "clone journal binding mismatch",
-            ));
-        }
-        Ok(())
-    }
-
-    fn verify_clone_record(
-        &self,
-        dir: &File,
-        identity: &DeviceIdentity,
-    ) -> DriverResult<CloneRecord> {
-        let mut record = None;
-        for candidate in [
-            CloneRecord::Active,
-            CloneRecord::Deleting,
-            CloneRecord::Deleted,
-        ] {
-            match cow::kind(dir, candidate.name().as_ref()) {
-                Ok(_) if record.is_some() => {
-                    return Err(DriverError::new(
-                        DriverErrorCode::LeaseFenced,
-                        "conflicting clone bindings",
-                    ));
-                }
-                Ok(_) => record = Some(candidate),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let record = record.ok_or_else(|| {
-            DriverError::new(DriverErrorCode::LeaseFenced, "missing clone binding")
-        })?;
-        self.verify_binding(dir, record.name(), identity)?;
-        Ok(record)
-    }
-
-    // An interrupted delete may have succeeded. Never replay it against a
-    // possibly reused UDID, even if the name and Shutdown state still match.
-    fn confirm_deletion(
-        &self,
-        dir: &File,
-        record: CloneRecord,
-        xcrun: &Path,
-        udid: &str,
-        deadline: Instant,
-    ) -> DriverResult<Observation> {
-        let devices = self
-            .list_sim_devices(xcrun, deadline)
-            .map_err(unconfirmed)?;
-        if devices.iter().any(|d| d.udid.eq_ignore_ascii_case(udid)) {
-            return Err(unconfirmed(DriverError::new(
-                if record == CloneRecord::Deleted {
-                    DriverErrorCode::LeaseFenced
-                } else {
-                    DriverErrorCode::UnconfirmedEffect
-                },
-                "clone UDID present after deletion intent",
-            )));
-        }
-        if record == CloneRecord::Deleting {
-            record
-                .advance(dir, CloneRecord::Deleted)
-                .map_err(|e| unconfirmed(e.into()))?;
-        } else {
-            dir.sync_all().map_err(|e| unconfirmed(e.into()))?;
-        }
-        Ok(Observation::AllEffectsCleared)
-    }
-
-    /// Open the existing journal only. A missing, locked or damaged journal
-    /// never creates a fresh grant or resets the generation.
-    pub fn open_clone_lease(&self, identity: &DeviceIdentity) -> DriverResult<CloneLease> {
-        let DeviceIdentity::CoreSimulator { udid, .. } = identity else {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "expected CoreSimulator clone",
-            ));
-        };
-        if !is_canonical_uuid(udid) {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "invalid clone UDID",
-            ));
-        }
-        let slot = SafeSegment::new(udid.to_ascii_uppercase()).map_err(|_| {
-            DriverError::new(DriverErrorCode::IdentityMismatch, "invalid clone slot")
-        })?;
-        let dir = cow::subdir(&self.lease_directory(false)?, slot.as_str().as_ref())?;
-        let file: File = rfs::openat(
-            &dir,
-            "transitions",
-            rfs::OFlags::RDWR
-                | rfs::OFlags::NOFOLLOW
-                | rfs::OFlags::CLOEXEC
-                | rfs::OFlags::NONBLOCK,
-            rfs::Mode::empty(),
-        )
-        .map_err(io::Error::from)?
-        .into();
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "unsafe clone journal",
-            ));
-        }
-        let journal = FileJournal::lock(file, super::MAX_SIMSTATE_JSON_BYTES)
-            .map_err(|e| super::map_lease_err(&e))?;
-        let record = self.verify_clone_record(&dir, identity)?;
-        let table = LeaseFencingTable::open(slot, journal).map_err(|e| super::map_lease_err(&e))?;
-        // Replay converts interrupted Cooling to Recovering. Never reopen a
-        // completed deletion as an idle slot, even if its UDID reappears.
-        if record != CloneRecord::Active
-            && !matches!(
-                table
-                    .snapshot()
-                    .map_err(|e| super::map_lease_err(&e))?
-                    .state,
-                SlotState::Recovering(_)
-            )
-        {
-            return Err(DriverError::new(
-                DriverErrorCode::LeaseFenced,
-                "clone deletion has started",
-            ));
-        }
-        let binding = SlotBinding {
-            node_id: self.id.clone(),
-            backend: self.backend(),
-            device: identity.clone(),
-        };
-        let mut dispatch = Self::new(self.id.clone(), self.runner.clone())
-            .with_host(&self.host_os, &self.host_arch);
-        dispatch.cooling_binding = Some(dir);
-        Ok(CloneLease {
-            coordinator: LeaseCoordinator::new(binding, table),
-            dispatch,
-        })
     }
 
     fn require_darwin_provenance(&self, deadline: Instant) -> DriverResult<DarwinHardwareCheck> {
@@ -810,7 +413,7 @@ impl MacNativeDriver {
         deadline: Instant,
     ) -> DriverResult<(PathBuf, Container)> {
         let path = self.get_app_container(xcrun, udid, bundle_id, deadline)?;
-        // Exclude launch_app from termination through the caller's copy or swap.
+        // Exclude other Simbox operations from termination through the caller's copy or swap.
         let container = self.lock_container(&path)?;
         let quiesce_deadline = Instant::now()
             .checked_add(timeout)
@@ -828,7 +431,7 @@ impl MacNativeDriver {
         let meta = root.metadata()?;
         let container = Container {
             root,
-            journal: self.lease_directory(true)?,
+            journal: self.lease_directory()?,
             record: format!("restore-{}-{}.json", meta.dev(), meta.ino()),
         };
         container.recover().map_err(unconfirmed)?;
@@ -847,17 +450,6 @@ impl MacNativeDriver {
         };
         let _ = cow::directory(&base, true)?;
         Ok(base)
-    }
-
-    fn screenshot_tmp_dir(&self) -> PathBuf {
-        if let Some(dir) = &self.screenshot_tmp_dir {
-            return dir.clone();
-        }
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        }
     }
 }
 
@@ -1414,22 +1006,23 @@ impl WorldDriver for MacNativeDriver {
 
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome> {
         let deadline = start_deadline(req.timeout)?;
-        if req.mode == TeardownMode::Freeze {
+        let unsupported = match req.mode {
+            TeardownMode::Stop => None,
+            TeardownMode::Freeze => {
+                Some("mac-native CoreSimulator does not support cgroup/Quick Boot freeze")
+            }
+            TeardownMode::DestroyDisposable => Some("mac-native never deletes a simulator"),
+        };
+        if let Some(reason) = unsupported {
             return Err(DriverError::new(
                 DriverErrorCode::CapabilityUnsupported,
-                "mac-native CoreSimulator does not support cgroup/Quick Boot freeze",
+                reason,
             ));
         }
         let xcrun = self.require_ready_xcrun(deadline)?;
 
-        // Identity-safe teardown gate: never shut down or delete an unconfirmed simulator.
-        if req.require_confirmed_identity || req.mode == TeardownMode::DestroyDisposable {
-            if req.mode == TeardownMode::DestroyDisposable && !req.require_confirmed_identity {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "DestroyDisposable requires require_confirmed_identity == true",
-                ));
-            }
+        // Identity-safe teardown gate: never shut down an unconfirmed simulator.
+        if req.require_confirmed_identity {
             match &req.selector.expected_identity {
                 Some(DeviceIdentity::CoreSimulator { device_name, udid })
                     if device_name == &req.selector.name && is_canonical_uuid(udid) => {}
@@ -1447,41 +1040,8 @@ impl WorldDriver for MacNativeDriver {
             }
         }
 
-        let destroy = if req.mode == TeardownMode::DestroyDisposable {
-            let dir = self.cooling_binding.as_ref().ok_or_else(|| {
-                DriverError::new(
-                    DriverErrorCode::LeaseFenced,
-                    "destroy requires a registered clone and a cooling grant",
-                )
-            })?;
-            let Some(identity @ DeviceIdentity::CoreSimulator { udid, .. }) =
-                &req.selector.expected_identity
-            else {
-                return Err(DriverError::new(
-                    DriverErrorCode::IdentityMismatch,
-                    "missing clone identity",
-                ));
-            };
-            let record = self.verify_clone_record(dir, identity)?;
-            if record != CloneRecord::Active {
-                self.confirm_deletion(dir, record, &xcrun, udid, deadline)?;
-                return Ok(deleted_outcome(identity.clone()));
-            }
-            Some(dir)
-        } else {
-            None
-        };
         let resolved = self.resolve_device(&xcrun, &req.selector, deadline)?;
         let identity = resolved.identity(&req.selector);
-        if destroy.is_some()
-            && (resolved.name != req.selector.name.as_str()
-                || req.selector.expected_identity.as_ref() != Some(&identity))
-        {
-            return Err(DriverError::new(
-                DriverErrorCode::IdentityMismatch,
-                "clone identity changed",
-            ));
-        }
 
         // Shutdown step.
         let shutdown_out = self
@@ -1521,61 +1081,31 @@ impl WorldDriver for MacNativeDriver {
             }
         };
 
-        match destroy {
-            None => {
-                let post_devices = self
-                    .list_sim_devices(&xcrun, deadline)
-                    .map_err(unconfirmed)?;
-                if !post_devices.iter().any(|d| {
-                    d.udid.eq_ignore_ascii_case(&resolved.udid)
-                        && d.name == resolved.name
-                        && d.runtime == resolved.runtime
-                        && d.state.eq_ignore_ascii_case("Shutdown")
-                }) {
-                    return Err(unconfirmed(DriverError::new(
-                        DriverErrorCode::UnconfirmedEffect,
-                        "inventory did not confirm Shutdown for the selected simulator",
-                    )));
-                }
-                Ok(TeardownOutcome {
-                    transition: if was_already_stopped {
-                        LifecycleTransition::AlreadyStopped
-                    } else {
-                        LifecycleTransition::Stopped
-                    },
-                    identity: Some(identity),
-                    observation: Observation::AllEffectsCleared,
-                    ownership_unconfirmed: false,
-                    warnings: vec![],
-                })
-            }
-            Some(dir) => {
-                CloneRecord::Active
-                    .advance(dir, CloneRecord::Deleting)
-                    .map_err(|e| unconfirmed(e.into()))?;
-                let del_out = self
-                    .run_cmd(
-                        &xcrun,
-                        vec!["simctl".into(), "delete".into(), resolved.udid.clone()],
-                        deadline,
-                        MAX_SHORT_OUTPUT_BYTES,
-                    )
-                    .map_err(|e| DriverError {
-                        ownership_unconfirmed: true,
-                        ..e
-                    })?;
-                require_success(&del_out, "simctl delete", true)?;
-
-                self.confirm_deletion(
-                    dir,
-                    CloneRecord::Deleting,
-                    &xcrun,
-                    &resolved.udid,
-                    deadline,
-                )?;
-                Ok(deleted_outcome(identity))
-            }
+        let post_devices = self
+            .list_sim_devices(&xcrun, deadline)
+            .map_err(unconfirmed)?;
+        if !post_devices.iter().any(|d| {
+            d.udid.eq_ignore_ascii_case(&resolved.udid)
+                && d.name == resolved.name
+                && d.runtime == resolved.runtime
+                && d.state.eq_ignore_ascii_case("Shutdown")
+        }) {
+            return Err(unconfirmed(DriverError::new(
+                DriverErrorCode::UnconfirmedEffect,
+                "inventory did not confirm Shutdown for the selected simulator",
+            )));
         }
+        Ok(TeardownOutcome {
+            transition: if was_already_stopped {
+                LifecycleTransition::AlreadyStopped
+            } else {
+                LifecycleTransition::Stopped
+            },
+            identity: Some(identity),
+            observation: Observation::AllEffectsCleared,
+            ownership_unconfirmed: false,
+            warnings: vec![],
+        })
     }
 
     fn observe_lease_state(
@@ -1587,25 +1117,12 @@ impl WorldDriver for MacNativeDriver {
     ) -> DriverResult<Evidence> {
         let xcrun = self.require_ready_xcrun(deadline)?;
         let observation = match &selector.expected_identity {
-            Some(identity @ DeviceIdentity::CoreSimulator { device_name, udid }) => {
+            Some(DeviceIdentity::CoreSimulator { device_name, udid }) => {
                 if device_name != &selector.name || !is_canonical_uuid(udid) {
                     return Err(DriverError::new(
                         DriverErrorCode::IdentityMismatch,
                         "selector expected_identity does not match selector name or canonical UDID",
                     ));
-                }
-                if slot.as_str() == udid.to_ascii_uppercase() {
-                    let dir = cow::subdir(&self.lease_directory(false)?, slot.as_str().as_ref())?;
-                    let record = self.verify_clone_record(&dir, identity)?;
-                    if record != CloneRecord::Active {
-                        let observation =
-                            self.confirm_deletion(&dir, record, &xcrun, udid, deadline)?;
-                        return Ok(Evidence {
-                            slot: slot.clone(),
-                            revision,
-                            observation,
-                        });
-                    }
                 }
                 let devices = self.list_sim_devices(&xcrun, deadline)?;
                 match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid)) {
@@ -1918,44 +1435,6 @@ fn resolve_device_from_list(
                 ),
             )
         }),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CloneRecord {
-    Active,
-    Deleting,
-    Deleted,
-}
-
-impl CloneRecord {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Active => "binding.json",
-            Self::Deleting => "deleting.json",
-            Self::Deleted => "deleted.json",
-        }
-    }
-
-    fn advance(self, dir: &File, next: Self) -> io::Result<()> {
-        rfs::renameat_with(
-            dir,
-            self.name(),
-            dir,
-            next.name(),
-            rfs::RenameFlags::NOREPLACE,
-        )?;
-        dir.sync_all()
-    }
-}
-
-fn deleted_outcome(identity: DeviceIdentity) -> TeardownOutcome {
-    TeardownOutcome {
-        transition: LifecycleTransition::Deleted,
-        identity: Some(identity),
-        observation: Observation::AllEffectsCleared,
-        ownership_unconfirmed: false,
-        warnings: vec![],
     }
 }
 
@@ -2659,266 +2138,6 @@ fn read_bounded_regular(dir: &File, name: &OsStr, max_bytes: u64) -> DriverResul
     Ok(buf)
 }
 
-fn invalid_pixels() -> DriverError {
-    DriverError::new(
-        DriverErrorCode::InvalidArtifact,
-        "invalid or oversized PNG scanline data",
-    )
-}
-
-// (bytes per scanline including filter byte, scanline count) for each nonempty pass.
-fn png_passes(
-    width: u32,
-    height: u32,
-    depth: u8,
-    color: u8,
-    interlace: u8,
-) -> DriverResult<Vec<(usize, usize)>> {
-    const ADAM7: [(u32, u32, u32, u32); 7] = [
-        (0, 0, 8, 8),
-        (4, 0, 8, 8),
-        (0, 4, 4, 8),
-        (2, 0, 4, 4),
-        (0, 2, 2, 4),
-        (1, 0, 2, 2),
-        (0, 1, 1, 2),
-    ];
-    let channels = match color {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err(invalid_pixels()),
-    };
-    let layout = if interlace == 1 {
-        &ADAM7[..]
-    } else {
-        &[(0, 0, 1, 1)]
-    };
-    let mut passes = Vec::new();
-    let mut budget = 128 * 1024 * 1024_u64;
-    for &(x, y, dx, dy) in layout {
-        let columns = width.saturating_sub(x).div_ceil(dx);
-        let rows = height.saturating_sub(y).div_ceil(dy);
-        if columns == 0 || rows == 0 {
-            continue;
-        }
-        let stride = 1 + (u64::from(columns) * u64::from(depth) * channels).div_ceil(8);
-        let size = stride
-            .checked_mul(u64::from(rows))
-            .ok_or_else(invalid_pixels)?;
-        budget = budget.checked_sub(size).ok_or_else(invalid_pixels)?;
-        passes.push((stride as usize, rows as usize));
-    }
-    Ok(passes)
-}
-
-// Use the low-level decoder to distinguish a verified zlib stream end from
-// merely running out of input. Never allocate a full decoded screenshot.
-fn validate_scanlines(compressed: &[u8], passes: &[(usize, usize)]) -> DriverResult<()> {
-    let mut strides = passes
-        .iter()
-        .flat_map(|&(stride, rows)| std::iter::repeat_n(stride, rows));
-    let mut next_filter = 0;
-    let mut decoder = flate2::Decompress::new(true);
-    let mut buffer = [0; 16 * 1024];
-    loop {
-        let input = decoder.total_in() as usize;
-        let start = decoder.total_out() as usize;
-        let status = decoder
-            .decompress(
-                &compressed[input..],
-                &mut buffer,
-                flate2::FlushDecompress::None,
-            )
-            .map_err(|_| invalid_pixels())?;
-        let end = decoder.total_out() as usize;
-        while next_filter < end {
-            if buffer[next_filter - start] > 4 {
-                return Err(invalid_pixels());
-            }
-            next_filter += strides.next().ok_or_else(invalid_pixels)?;
-        }
-        if status == flate2::Status::StreamEnd {
-            if decoder.total_in() as usize != compressed.len()
-                || end != next_filter
-                || strides.next().is_some()
-            {
-                return Err(invalid_pixels());
-            }
-            return Ok(());
-        }
-        if start == end && decoder.total_in() as usize == input {
-            return Err(invalid_pixels());
-        }
-    }
-}
-
-/// Validate chunk framing, CRCs and the complete filtered pixel stream before publication.
-fn validate_png_rfc2083(data: &[u8]) -> DriverResult<()> {
-    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if data.len() < 8 + 12 + 13 + 12 || &data[..8] != SIG {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "screenshot is not a valid PNG (bad signature or truncated)",
-        ));
-    }
-    let mut pos = 8usize;
-    let mut passes = Vec::new();
-    let mut compressed = Vec::new();
-    let mut header = None;
-    let mut seen_plte = false;
-    let mut seen_idat = false;
-    let mut idat_finished = false;
-    let mut seen_iend = false;
-
-    while pos < data.len() {
-        if pos + 12 > data.len() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "truncated PNG chunk header",
-            ));
-        }
-        let len =
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        let chunk_type = &data[pos + 4..pos + 8];
-        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG contains non-ASCII chunk type",
-            ));
-        }
-        let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk length overflow",
-            ));
-        };
-        let Some(crc_end) = data_end.checked_add(4) else {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk CRC offset overflow",
-            ));
-        };
-        if crc_end > data.len() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "truncated PNG chunk payload",
-            ));
-        }
-        let mut crc = flate2::Crc::new();
-        crc.update(&data[pos + 4..data_end]);
-        if data[data_end..crc_end] != crc.sum().to_be_bytes() {
-            return Err(DriverError::new(
-                DriverErrorCode::InvalidArtifact,
-                "PNG chunk CRC mismatch",
-            ));
-        }
-        let payload = &data[data_start..data_end];
-
-        if header.is_none() {
-            if chunk_type != b"IHDR" || len != 13 {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG must begin with 13-byte IHDR chunk",
-                ));
-            }
-            let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            let height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-            let bit_depth = payload[8];
-            let color_type = payload[9];
-            let compression = payload[10];
-            let filter = payload[11];
-            let interlace = payload[12];
-            let valid_depth = match color_type {
-                0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
-                2 | 4 | 6 => matches!(bit_depth, 8 | 16),
-                3 => matches!(bit_depth, 1 | 2 | 4 | 8),
-                _ => false,
-            };
-            if width == 0
-                || height == 0
-                || !valid_depth
-                || compression != 0
-                || filter != 0
-                || interlace > 1
-            {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IHDR contains invalid image parameters",
-                ));
-            }
-            passes = png_passes(width, height, bit_depth, color_type, interlace)?;
-            header = Some((color_type, bit_depth));
-        } else if chunk_type == b"PLTE" {
-            if seen_plte
-                || seen_idat
-                || matches!(header, Some((0 | 4, _)))
-                || len == 0
-                || !len.is_multiple_of(3)
-                || len > 768
-                || matches!(header, Some((3, depth)) if len > 3 * (1usize << depth))
-            {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "invalid or misplaced PNG palette",
-                ));
-            }
-            seen_plte = true;
-        } else if chunk_type == b"IDAT" {
-            if matches!(header, Some((3, _))) && !seen_plte {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "indexed PNG requires a palette before IDAT",
-                ));
-            }
-            if idat_finished {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IDAT chunks must be consecutive",
-                ));
-            }
-            compressed.extend_from_slice(payload);
-            seen_idat = true;
-        } else if chunk_type == b"IEND" {
-            if len != 0 || crc_end != data.len() {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG IEND chunk must be empty and terminate the file",
-                ));
-            }
-            seen_iend = true;
-        } else {
-            if seen_idat {
-                idat_finished = true;
-            }
-            // Reject unknown critical chunks (uppercase first byte / bit 5 clear).
-            let is_critical = (chunk_type[0] & 0x20) == 0;
-            if is_critical {
-                return Err(DriverError::new(
-                    DriverErrorCode::InvalidArtifact,
-                    "PNG contains unknown critical chunk",
-                ));
-            }
-        }
-        pos = crc_end;
-    }
-
-    if header.is_none() || !seen_idat || !seen_iend {
-        return Err(DriverError::new(
-            DriverErrorCode::InvalidArtifact,
-            "PNG missing required IHDR, IDAT, or IEND chunk",
-        ));
-    }
-    validate_scanlines(&compressed, &passes)
-}
-
-fn publish_atomic_file(parent: &Path, name: &OsStr, bytes: &[u8]) -> DriverResult<()> {
-    let dir = cow::directory(parent, true)?;
-    publish_at(&dir, name, bytes)
-}
-
 fn publish_at(dir: &File, name: &OsStr, bytes: &[u8]) -> DriverResult<()> {
     let tmp_name = format!(".simbox-{:032x}.tmp", rand::random::<u128>());
     let mut file = cow::create_file(dir, OsStr::new(&tmp_name))?;
@@ -2934,22 +2153,6 @@ fn publish_at(dir: &File, name: &OsStr, bytes: &[u8]) -> DriverResult<()> {
         return Err(err.into());
     }
     Ok(())
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 struct TempDirGuard {

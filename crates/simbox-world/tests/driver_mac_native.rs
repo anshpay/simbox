@@ -20,7 +20,7 @@ use simbox_world::{
     drivers::{
         BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
         DeviceIdentity, DeviceSelector, DriverCaptureManifest, DriverErrorCode, DriverReadiness,
-        DriverRegistry, LifecycleTransition, RestoreRequest, TeardownLeaseError, TeardownMode,
+        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, TeardownMode,
         TeardownRequest, ToolRunner, WorldDriver, mac_native::MacNativeDriver, restore_container,
         stage_container,
     },
@@ -39,15 +39,6 @@ fn deadline() -> Instant {
 
 fn seg(s: &str) -> SafeSegment {
     SafeSegment::new(s).expect("valid SafeSegment")
-}
-
-/// Minimal valid 1x1 RGB RFC 2083 PNG (signature + IHDR + IDAT + IEND).
-fn valid_png_bytes() -> Vec<u8> {
-    vec![
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
-        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 96, 0, 0, 0,
-        4, 0, 1, 246, 23, 56, 85, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-    ]
 }
 
 // Binary plist containing only CFBundleIdentifier = com.example.my_app_v2.
@@ -83,14 +74,11 @@ struct MockState {
     runtimes_json: String,
     devices: Vec<FakeDevice>,
     inventory_override: Option<(&'static str, String, bool)>,
-    clone_name_override: Option<String>,
     truncate_plist: bool,
     container_path: Option<PathBuf>,
     terminate_not_running: bool,
-    screenshot_bytes: Option<Vec<u8>>,
     failing_privacy_services: BTreeSet<String>,
     unconfirmed_privacy_service: Option<String>,
-    clone_returns_udid: String,
     calls: Vec<(String, Vec<String>)>,
     which_calls: Vec<String>,
 }
@@ -113,7 +101,6 @@ impl MockState {
             xcodebuild_version: Some("Xcode 27.2\nBuild version 27B50\n".into()),
             runtimes_json: r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","platform":"iOS","isAvailable":true}]}"#.into(),
             inventory_override: None,
-            clone_name_override: None,
             truncate_plist: false,
             devices: vec![FakeDevice {
                 udid: UDID_PRIMARY.into(),
@@ -124,10 +111,8 @@ impl MockState {
             }],
             container_path: None,
             terminate_not_running: false,
-            screenshot_bytes: Some(valid_png_bytes()),
             failing_privacy_services: BTreeSet::new(),
             unconfirmed_privacy_service: None,
-            clone_returns_udid: UDID_CLONE.into(),
             calls: Vec::new(),
             which_calls: Vec::new(),
         }
@@ -315,9 +300,6 @@ impl ToolRunner for MockRunner {
                     }
                     ["simctl", "bootstatus", _udid, "-b"] => Ok(ok(String::new())),
                     ["simctl", "install", _udid, _app] => Ok(ok(String::new())),
-                    ["simctl", "launch", _udid, _bundle, ..] => {
-                        Ok(ok("com.example: 12345\n".into()))
-                    }
                     ["simctl", "terminate", _udid, _bundle] => {
                         if st.terminate_not_running {
                             Ok(fail(1, "found nothing to terminate"))
@@ -330,15 +312,6 @@ impl ToolRunner for MockRunner {
                             Ok(ok(format!("{}\n", path.display())))
                         } else {
                             Ok(fail(2, "No such container"))
-                        }
-                    }
-                    ["simctl", "io", _udid, "screenshot", dest] => {
-                        assert_ne!(*dest, "-", "must never pass '-' to simctl io screenshot");
-                        if let Some(bytes) = &st.screenshot_bytes {
-                            fs::write(dest, bytes).expect("write mock screenshot");
-                            Ok(ok(String::new()))
-                        } else {
-                            Ok(fail(1, "screenshot failed"))
                         }
                     }
                     ["simctl", "privacy", _udid, _action, service, _bundle] => {
@@ -354,21 +327,6 @@ impl ToolRunner for MockRunner {
                             Ok(ok(String::new()))
                         }
                     }
-                    ["simctl", "clone", _udid, new_name] => {
-                        let cloned_udid = st.clone_returns_udid.clone();
-                        let name = st
-                            .clone_name_override
-                            .clone()
-                            .unwrap_or_else(|| (*new_name).to_owned());
-                        st.devices.push(FakeDevice {
-                            udid: cloned_udid.clone(),
-                            name,
-                            state: "Shutdown".into(),
-                            runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-2".into(),
-                            is_available: true,
-                        });
-                        Ok(ok(format!("{cloned_udid}\n")))
-                    }
                     ["simctl", "shutdown", udid] => {
                         if let Some(dev) = st.devices.iter_mut().find(|d| d.udid == *udid) {
                             if dev.state == "Shutdown" {
@@ -383,10 +341,6 @@ impl ToolRunner for MockRunner {
                         } else {
                             Ok(fail(1, "Invalid device"))
                         }
-                    }
-                    ["simctl", "delete", udid] => {
-                        st.devices.retain(|d| d.udid != *udid);
-                        Ok(ok(String::new()))
                     }
                     _ => Ok(fail(1, &format!("unexpected xcrun args: {args:?}"))),
                 }
@@ -548,11 +502,10 @@ fn provenance_gating_allows_genuine_apple_and_refuses_virtualized_kvm() {
 }
 
 #[test]
-fn boot_install_launch_terminate_and_screenshot_lifecycle() {
+fn boot_and_install_lifecycle() {
     let tmp = TempDir::new().unwrap();
     let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver = darwin_driver(runner.clone(), tmp.path())
-        .with_screenshot_tmp_dir(tmp.path().join("shot-tmp"));
+    let driver = darwin_driver(runner, tmp.path());
 
     // Boot shutdown simulator -> Booted + bootstatus -b
     let outcome = driver
@@ -632,37 +585,6 @@ fn boot_install_launch_terminate_and_screenshot_lifecycle() {
         )
         .unwrap_err();
     assert_eq!(sym_err.code, DriverErrorCode::InvalidArtifact);
-
-    runner.state.lock().unwrap().container_path = Some(tmp.path().to_owned());
-    // Launch & terminate with underscore bundle ID
-    driver
-        .launch_app(
-            &primary_selector(),
-            BUNDLE_UNDERSCORE,
-            &["--demo".into()],
-            TIMEOUT,
-        )
-        .unwrap();
-    runner.state.lock().unwrap().terminate_not_running = true;
-    driver
-        .terminate_app(&primary_selector(), BUNDLE_UNDERSCORE, TIMEOUT)
-        .unwrap();
-
-    // Screenshot captures to unique temp PNG, validates RFC 2083, publishes atomically
-    let shot_dest = tmp.path().join("out/screen.png");
-    driver
-        .screenshot(&primary_selector(), &shot_dest, TIMEOUT)
-        .unwrap();
-    assert_eq!(fs::read(&shot_dest).unwrap(), valid_png_bytes());
-
-    // Invalid PNG bytes are rejected before publishing
-    runner.state.lock().unwrap().screenshot_bytes = Some(b"NOT_A_PNG".to_vec());
-    let bad_shot = tmp.path().join("out/bad.png");
-    let shot_err = driver
-        .screenshot(&primary_selector(), &bad_shot, TIMEOUT)
-        .unwrap_err();
-    assert_eq!(shot_err.code, DriverErrorCode::InvalidArtifact);
-    assert!(!bad_shot.exists());
 }
 
 #[test]
@@ -1050,110 +972,48 @@ fn identity_safe_teardown_and_lease_coordinator_cooling_grant() {
         .unwrap_err();
     assert_eq!(freeze_err.code, DriverErrorCode::CapabilityUnsupported);
 
-    // 3. Clone disposable simulator, acquire lease, boot, and destroy via LeaseCoordinator cooling grant!
-    let disposable_name = seg("simbox-disposable-1");
-    let cloned_id = driver
-        .clone_simulator(&primary_selector(), &disposable_name, TIMEOUT)
-        .unwrap();
-    assert_eq!(
-        cloned_id,
-        DeviceIdentity::CoreSimulator {
-            device_name: disposable_name.clone(),
-            udid: UDID_CLONE.into(),
-        }
-    );
-    let cloned_sel = DeviceSelector {
-        name: disposable_name,
-        expected_identity: Some(cloned_id.clone()),
+    // 3. Lease a running simulator, use it and stop it through the cooling grant.
+    let selector = primary_selector();
+    let boot = BootRequest {
+        selector: selector.clone(),
+        preset: None,
+        quick_boot: false,
+        gpu_mode: None,
+        timeout: TIMEOUT,
     };
-
-    // Boot the cloned simulator before acquiring the lease (kernel requires RunningAndUnfrozen).
-    let boot_out = driver
-        .boot(&BootRequest {
-            selector: cloned_sel.clone(),
-            preset: None,
-            quick_boot: false,
-            gpu_mode: None,
-            timeout: TIMEOUT,
-        })
-        .unwrap();
-    assert_eq!(boot_out.transition, LifecycleTransition::Booted);
-    assert!(boot_out.ownership_confirmed);
-
-    // Recreate the driver from disk. Neither its new instance nor a caller with
-    // the correct UDID may bypass the journal and cooling grant.
-    drop(driver);
-    let driver = darwin_driver(runner.clone(), tmp.path());
-    let lease = driver.open_clone_lease(&cloned_id).unwrap();
-    assert!(
-        driver.open_clone_lease(&cloned_id).is_err(),
-        "exclusive journal"
-    );
-    let coordinator = lease.coordinator();
-    let slot = seg(UDID_CLONE);
-    assert_eq!(coordinator.snapshot().unwrap().slot, slot);
-    let run_id = RunId::new("run-mac-native-test").unwrap();
+    driver.boot(&boot).unwrap();
+    let coordinator = LeaseCoordinator::open_local(
+        &tmp.path().join("device-leases"),
+        &driver,
+        selector.expected_identity.as_ref().unwrap(),
+    )
+    .unwrap();
     let grant = coordinator
-        .acquire_leased(&driver, &cloned_sel, run_id, deadline())
-        .unwrap();
-
-    // Run leased operation (idempotent boot returns AlreadyRunning)
-    let leased_boot = coordinator
-        .boot_leased(
+        .acquire_leased(
             &driver,
-            &grant,
-            &BootRequest {
-                selector: cloned_sel.clone(),
-                preset: None,
-                quick_boot: false,
-                gpu_mode: None,
-                timeout: TIMEOUT,
-            },
+            &selector,
+            RunId::new("run-mac-native-test").unwrap(),
+            deadline(),
         )
         .unwrap();
+    let leased_boot = coordinator.boot_leased(&driver, &grant, &boot).unwrap();
     assert_eq!(leased_boot.transition, LifecycleTransition::AlreadyRunning);
 
     // Verify observe_lease_state pins exact (slot, revision) and sees RunningAndUnfrozen
+    let slot = coordinator.snapshot().unwrap().slot;
     let ev = driver
-        .observe_lease_state(&cloned_sel, &slot, MonotonicGen::new(7), deadline())
+        .observe_lease_state(&selector, &slot, MonotonicGen::new(7), deadline())
         .unwrap();
     assert_eq!(ev.slot, slot);
     assert_eq!(ev.revision, MonotonicGen::new(7));
     assert_eq!(ev.observation, Observation::RunningAndUnfrozen);
 
-    let direct = driver
-        .teardown(&destroy_request(cloned_sel.clone()))
-        .unwrap_err();
-    assert_eq!(direct.code, DriverErrorCode::LeaseFenced);
-    assert_no_cleanup(&runner);
-    let td = lease
-        .cool_and_teardown(
-            grant,
-            &TeardownRequest {
-                selector: cloned_sel,
-                mode: TeardownMode::DestroyDisposable,
-                require_confirmed_identity: true,
-                timeout: TIMEOUT,
-            },
-        )
+    let td = coordinator
+        .cool_and_teardown(&driver, grant, &stop_request(selector))
         .unwrap();
-    assert_eq!(td.transition, LifecycleTransition::Deleted);
+    assert_eq!(td.transition, LifecycleTransition::Stopped);
     assert_eq!(td.observation, Observation::AllEffectsCleared);
     assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
-
-    drop(lease);
-    assert!(
-        driver.open_clone_lease(&cloned_id).is_err(),
-        "retired clone cannot be reclaimed"
-    );
-
-    // Pre-existing operator simulator UDID_PRIMARY MUST remain untouched!
-    let remaining = driver.list_devices(deadline()).unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert!(matches!(
-        &remaining[0].identity,
-        DeviceIdentity::CoreSimulator { udid, .. } if udid == UDID_PRIMARY
-    ));
 }
 
 #[test]
@@ -1270,28 +1130,6 @@ fn install_requires_a_verified_bundle_identifier() {
 }
 
 #[test]
-fn corrupt_chunk_crcs_preserve_the_previous_screenshot() {
-    let tmp = TempDir::new().unwrap();
-    let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver =
-        darwin_driver(runner.clone(), tmp.path()).with_screenshot_tmp_dir(tmp.path().join("shots"));
-    let dest = tmp.path().join("screen.png");
-    fs::write(&dest, b"previous").unwrap();
-    let png = valid_png_bytes();
-    // Last CRC byte of IHDR, IDAT and IEND respectively.
-    for index in [32, png.len() - 13, png.len() - 1] {
-        let mut corrupt = png.clone();
-        corrupt[index] ^= 1;
-        runner.state.lock().unwrap().screenshot_bytes = Some(corrupt);
-        let err = driver
-            .screenshot(&primary_selector(), &dest, TIMEOUT)
-            .unwrap_err();
-        assert_eq!(err.code, DriverErrorCode::InvalidArtifact);
-        assert_eq!(fs::read(&dest).unwrap(), b"previous");
-    }
-}
-
-#[test]
 fn confirmed_operator_device_cannot_be_destroyed() {
     let tmp = TempDir::new().unwrap();
     let runner = MockRunner::new(MockState::genuine_apple_silicon());
@@ -1304,25 +1142,15 @@ fn confirmed_operator_device_cannot_be_destroyed() {
             timeout: TIMEOUT,
         })
         .unwrap_err();
-    assert_eq!(err.code, DriverErrorCode::LeaseFenced);
-    assert!(
-        driver
-            .open_clone_lease(&primary_selector().expected_identity.unwrap())
-            .is_err()
-    );
+    assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported);
     assert!(!err.ownership_unconfirmed);
-    assert!(
-        !runner.calls().iter().any(|(_, args)| matches!(
-            args.get(1).map(String::as_str),
-            Some("shutdown" | "delete")
-        ))
-    );
+    assert_no_cleanup(&runner);
 }
 
-fn destroy_request(selector: DeviceSelector) -> TeardownRequest {
+fn stop_request(selector: DeviceSelector) -> TeardownRequest {
     TeardownRequest {
         selector,
-        mode: TeardownMode::DestroyDisposable,
+        mode: TeardownMode::Stop,
         require_confirmed_identity: true,
         timeout: TIMEOUT,
     }
@@ -1338,87 +1166,7 @@ fn assert_no_cleanup(runner: &MockRunner) {
 }
 
 #[test]
-fn clone_requires_fresh_udid_and_exact_post_clone_inventory() {
-    for (response, wrong_name, bad_inventory) in [
-        (UDID_PRIMARY, false, false),
-        (UDID_OTHER, false, false),
-        (UDID_CLONE, true, false),
-        (UDID_CLONE, false, true),
-    ] {
-        let tmp = TempDir::new().unwrap();
-        let mut state = MockState::genuine_apple_silicon();
-        state.devices.push(FakeDevice {
-            name: "operator".into(),
-            udid: UDID_OTHER.to_ascii_lowercase(),
-            ..state.devices[0].clone()
-        });
-        state.clone_returns_udid = response.into();
-        state.clone_name_override = wrong_name.then(|| "unrelated".into());
-        if bad_inventory {
-            state.inventory_override = Some(("clone", r#"{"devices":{}}"#.into(), false));
-        }
-        let runner = MockRunner::new(state);
-        let driver = darwin_driver(runner.clone(), tmp.path());
-        let err = driver
-            .clone_simulator(&primary_selector(), &seg("disposable"), TIMEOUT)
-            .unwrap_err();
-        assert!(err.ownership_unconfirmed);
-        assert!(
-            fs::read_dir(tmp.path().join("leases/local-mac-native"))
-                .unwrap()
-                .next()
-                .is_none()
-        );
-        assert_no_cleanup(&runner);
-    }
-}
-
-#[test]
-fn clone_journal_replays_active_lease_and_rejects_changed_binding() {
-    let tmp = TempDir::new().unwrap();
-    let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver = darwin_driver(runner.clone(), tmp.path());
-    let name = seg("disposable");
-    let identity = driver
-        .clone_simulator(&primary_selector(), &name, TIMEOUT)
-        .unwrap();
-    let selector = DeviceSelector {
-        name,
-        expected_identity: Some(identity.clone()),
-    };
-    runner.state.lock().unwrap().devices[1].state = "Booted".into();
-    let lease = driver.open_clone_lease(&identity).unwrap();
-    let owner = RunId::new("lost-owner").unwrap();
-    let grant = lease
-        .coordinator()
-        .acquire_leased(&driver, &selector, owner.clone(), deadline())
-        .unwrap();
-    drop(lease);
-    let restarted = darwin_driver(runner.clone(), tmp.path());
-    let reopened = restarted.open_clone_lease(&identity).unwrap();
-    assert_eq!(
-        reopened.coordinator().snapshot().unwrap().state,
-        SlotState::Recovering(owner)
-    );
-    assert!(matches!(
-        reopened.cool_and_teardown(grant, &destroy_request(selector)),
-        Err(TeardownLeaseError::RetainedActive { .. })
-    ));
-    drop(reopened);
-    fs::write(
-        tmp.path()
-            .join("leases/local-mac-native")
-            .join(UDID_CLONE)
-            .join("binding.json"),
-        b"{}",
-    )
-    .unwrap();
-    assert!(restarted.open_clone_lease(&identity).is_err());
-    assert_no_cleanup(&runner);
-}
-
-#[test]
-fn malformed_inventory_never_confirms_stop_or_delete() {
+fn malformed_inventory_never_confirms_stop() {
     let row = format!(
         r#"{{"udid":"{UDID_PRIMARY}","name":"iPhone-16-Pro","state":"Shutdown","isAvailable":true}}"#
     );
@@ -1433,48 +1181,18 @@ fn malformed_inventory_never_confirms_stop_or_delete() {
         (r#"{"devices":{}}"#.into(), true),
     ];
     for (data, truncated) in cases {
-        for after in ["list", "shutdown", "delete"] {
+        for after in ["list", "shutdown"] {
             let tmp = TempDir::new().unwrap();
             let mut state = MockState::genuine_apple_silicon();
             state.inventory_override = Some((after, data.clone(), truncated));
             let runner = MockRunner::new(state);
             let driver = darwin_driver(runner.clone(), tmp.path());
-            let error = if after == "delete" {
-                let name = seg("disposable");
-                let id = driver
-                    .clone_simulator(&primary_selector(), &name, TIMEOUT)
-                    .unwrap();
-                let lease = driver.open_clone_lease(&id).unwrap();
-                let selector = DeviceSelector {
-                    name,
-                    expected_identity: Some(id),
-                };
-                runner.state.lock().unwrap().devices[1].state = "Booted".into();
-                let grant = lease
-                    .coordinator()
-                    .acquire_leased(&driver, &selector, RunId::new("owner").unwrap(), deadline())
-                    .unwrap();
-                let result = lease.cool_and_teardown(grant, &destroy_request(selector));
-                assert!(matches!(
-                    lease.coordinator().snapshot().unwrap().state,
-                    SlotState::Cooling(_)
-                ));
-                let Err(TeardownLeaseError::Uncertain(error)) = result else {
-                    panic!("unconfirmed delete must fence the lease")
-                };
-                error
-            } else {
-                let error = driver
-                    .teardown(&TeardownRequest {
-                        mode: TeardownMode::Stop,
-                        ..destroy_request(primary_selector())
-                    })
-                    .unwrap_err();
-                if after == "list" {
-                    assert_no_cleanup(&runner);
-                }
-                error
-            };
+            let error = driver
+                .teardown(&stop_request(primary_selector()))
+                .unwrap_err();
+            if after == "list" {
+                assert_no_cleanup(&runner);
+            }
             assert_eq!(
                 error.code,
                 DriverErrorCode::CommandFailed,
@@ -1492,10 +1210,7 @@ fn stop_requires_an_explicit_matching_shutdown_row() {
         let mut state = MockState::genuine_apple_silicon();
         state.inventory_override = post.map(|data| ("shutdown", data.into(), false));
         let driver = darwin_driver(MockRunner::new(state), tmp.path());
-        let result = driver.teardown(&TeardownRequest {
-            mode: TeardownMode::Stop,
-            ..destroy_request(primary_selector())
-        });
+        let result = driver.teardown(&stop_request(primary_selector()));
         if post.is_some() {
             assert!(result.unwrap_err().ownership_unconfirmed);
             assert_eq!(
@@ -1541,14 +1256,17 @@ fn container_fixture(tmp: &TempDir) -> (PathBuf, WorldStore, MockRunner, MacNati
 }
 
 #[test]
-fn capture_and_restore_exclude_launch_at_termination() {
+fn capture_and_restore_hold_the_container_through_termination() {
     let tmp = TempDir::new().unwrap();
-    let (_, store, mut runner, launcher) = container_fixture(&tmp);
+    let (_, store, mut runner, _) = container_fixture(&tmp);
     let competing = darwin_driver(runner.clone(), tmp.path());
+    let competing_store =
+        WorldStore::open_with_copy_mode(tmp.path().join("other-store"), CopyMode::ForceCopy)
+            .unwrap();
     runner.before_command = Some(Arc::new(move |spec| {
         if spec.args.get(1).is_some_and(|arg| arg == "terminate") {
             let error = competing
-                .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
+                .capture(&competing_store, &capture_request())
                 .unwrap_err();
             assert_eq!(error.code, DriverErrorCode::IoError);
             assert_eq!(
@@ -1565,9 +1283,6 @@ fn capture_and_restore_exclude_launch_at_termination() {
     }));
     let driver = darwin_driver(runner.clone(), tmp.path());
     let cap = driver.capture(&store, &capture_request()).unwrap();
-    launcher
-        .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
-        .unwrap();
     driver
         .restore(
             &store,
@@ -1581,16 +1296,11 @@ fn capture_and_restore_exclude_launch_at_termination() {
             },
         )
         .unwrap();
-    launcher
-        .launch_app(&primary_selector(), BUNDLE_UNDERSCORE, &[], TIMEOUT)
-        .unwrap();
-    let calls = runner.calls();
-    let effects: Vec<_> = calls
-        .iter()
-        .filter_map(|(_, args)| args.get(1).map(String::as_str))
-        .filter(|arg| matches!(*arg, "terminate" | "launch"))
-        .collect();
-    assert_eq!(effects, ["terminate", "launch", "terminate", "launch"]);
+    let terminated = |args: &[String]| args.get(1).is_some_and(|arg| arg == "terminate");
+    assert_eq!(
+        runner.calls().iter().filter(|(_, a)| terminated(a)).count(),
+        2
+    );
 }
 
 #[test]
@@ -1844,9 +1554,18 @@ fn listed_fallback_and_clipped_names_resolve_without_weakening_identity() {
             name: device_name.clone(),
             expected_identity: Some(record.identity.clone()),
         };
-        let terminate =
-            |sel: &DeviceSelector| driver.terminate_app(sel, BUNDLE_UNDERSCORE, TIMEOUT);
-        assert_eq!(terminate(&selector).unwrap(), record.identity);
+        let boot = |selector: &DeviceSelector| {
+            driver
+                .boot(&BootRequest {
+                    selector: selector.clone(),
+                    preset: None,
+                    quick_boot: false,
+                    gpu_mode: None,
+                    timeout: TIMEOUT,
+                })
+                .map(|outcome| outcome.identity)
+        };
+        assert_eq!(boot(&selector).unwrap(), record.identity);
         if udid == UDID_PRIMARY {
             assert_eq!(device_name.as_str(), UDID_PRIMARY);
             selector.expected_identity = Some(DeviceIdentity::CoreSimulator {
@@ -1854,247 +1573,18 @@ fn listed_fallback_and_clipped_names_resolve_without_weakening_identity() {
                 udid: UDID_OTHER.into(),
             });
             assert_eq!(
-                terminate(&selector).unwrap_err().code,
+                boot(&selector).unwrap_err().code,
                 DriverErrorCode::IdentityMismatch
             );
         } else {
             assert_eq!(device_name.as_str(), "x".repeat(128));
             selector.expected_identity = None;
             assert_eq!(
-                terminate(&selector).unwrap_err().code,
+                boot(&selector).unwrap_err().code,
                 DriverErrorCode::IdentityAmbiguous
             );
         }
     }
-}
-
-fn zlib(raw: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(raw).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
-    let mut crc = flate2::Crc::new();
-    crc.update(kind);
-    crc.update(bytes);
-    png.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    png.extend_from_slice(kind);
-    png.extend_from_slice(bytes);
-    png.extend_from_slice(&crc.sum().to_be_bytes());
-}
-
-fn png_with_idat(width: u32, height: u32, adam7: bool, compressed: &[u8]) -> Vec<u8> {
-    let mut png = valid_png_bytes()[..8].to_vec();
-    let mut header = width.to_be_bytes().to_vec();
-    header.extend_from_slice(&height.to_be_bytes());
-    header.extend_from_slice(&[8, 2, 0, 0, u8::from(adam7)]);
-    chunk(&mut png, b"IHDR", &header);
-    let (a, b) = compressed.split_at(compressed.len() / 2);
-    chunk(&mut png, b"IDAT", a);
-    chunk(&mut png, b"IDAT", b);
-    chunk(&mut png, b"IEND", &[]);
-    png
-}
-
-#[test]
-fn screenshot_requires_exact_zlib_stream_and_valid_adam7_scanlines() {
-    let tmp = TempDir::new().unwrap();
-    let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver =
-        darwin_driver(runner.clone(), tmp.path()).with_screenshot_tmp_dir(tmp.path().join("shots"));
-    let dest = tmp.path().join("screen.png");
-    let publish = |png| {
-        runner.state.lock().unwrap().screenshot_bytes = Some(png);
-        driver.screenshot(&primary_selector(), &dest, TIMEOUT)
-    };
-    // All seven Adam7 passes are nonempty, with 1+1+1+2+2+4+4 filter bytes.
-    let mut raw = vec![0; 8 * 8 * 3 + 15];
-    let valid = zlib(&raw);
-    let previous = png_with_idat(8, 8, true, &valid);
-    publish(previous.clone()).unwrap();
-    raw[207 - 25] = 5; // invalid filter on final 8-pixel scanline
-    for bad in [
-        vec![],
-        valid[..valid.len() - 1].to_vec(),
-        [valid.as_slice(), &[0]].concat(),
-        zlib(&[0; 206]),
-        zlib(&[0; 208]),
-        zlib(&raw),
-    ] {
-        assert_eq!(
-            publish(png_with_idat(8, 8, true, &bad)).unwrap_err().code,
-            DriverErrorCode::InvalidArtifact
-        );
-        assert_eq!(fs::read(&dest).unwrap(), previous);
-    }
-    // Exercise an ordinary scanline spanning multiple decoder buffers.
-    publish(png_with_idat(6000, 2, false, &zlib(&vec![0; 36002]))).unwrap();
-    assert_eq!(
-        publish(png_with_idat(u32::MAX, u32::MAX, false, &valid))
-            .unwrap_err()
-            .code,
-        DriverErrorCode::InvalidArtifact
-    );
-}
-
-#[test]
-fn lost_delete_ack_retires_only_after_reopen_and_confirmed_absence() {
-    let tmp = TempDir::new().unwrap();
-    let dir = tmp.path().join("leases/local-mac-native").join(UDID_CLONE);
-    let intent = dir.join("deleting.json");
-    let mut runner = MockRunner::new(MockState::genuine_apple_silicon());
-    runner.before_command = Some(Arc::new(move |spec| {
-        if spec.args.get(1).is_some_and(|arg| arg == "delete") {
-            assert!(intent.is_file());
-        }
-    }));
-    let driver = darwin_driver(runner.clone(), tmp.path());
-    let name = seg("disposable");
-    let id = driver
-        .clone_simulator(&primary_selector(), &name, TIMEOUT)
-        .unwrap();
-    let selector = DeviceSelector {
-        name,
-        expected_identity: Some(id.clone()),
-    };
-    let clone = {
-        let mut state = runner.state.lock().unwrap();
-        state.inventory_override = Some(("delete", String::new(), true));
-        state.devices[1].state = "Booted".into();
-        state.devices[1].clone()
-    };
-    let lease = driver.open_clone_lease(&id).unwrap();
-    let owner = RunId::new("owner").unwrap();
-    let grant = lease
-        .coordinator()
-        .acquire_leased(&driver, &selector, owner.clone(), deadline())
-        .unwrap();
-    // Delete succeeds, but the first post-delete scan fails before retirement.
-    assert!(matches!(
-        lease.cool_and_teardown(grant, &destroy_request(selector.clone())),
-        Err(TeardownLeaseError::Uncertain(_))
-    ));
-    drop(lease);
-    assert!(dir.join("deleting.json").is_file());
-    assert!(!dir.join("deleted.json").exists());
-    let recovered = driver.open_clone_lease(&id).unwrap();
-    let coordinator = recovered.coordinator();
-    assert_eq!(
-        coordinator.snapshot().unwrap().state,
-        SlotState::Recovering(owner)
-    );
-    {
-        let mut state = runner.state.lock().unwrap();
-        state.inventory_override = None;
-        let mut reappeared = clone.clone();
-        reappeared.state = "Shutdown".into();
-        state.devices.push(reappeared);
-    }
-    assert!(
-        coordinator
-            .reconcile_recovering(&driver, &selector, deadline())
-            .is_err()
-    );
-    assert!(dir.join("deleting.json").is_file());
-    runner.state.lock().unwrap().devices.pop();
-    coordinator
-        .reconcile_recovering(&driver, &selector, deadline())
-        .unwrap();
-    assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
-    assert!(dir.join("deleted.json").is_file());
-    assert!(!dir.join("deleting.json").exists());
-    let observe = || {
-        driver.observe_lease_state(
-            &selector,
-            &seg(UDID_CLONE),
-            MonotonicGen::new(7),
-            deadline(),
-        )
-    };
-    assert_eq!(
-        observe().unwrap().observation,
-        Observation::AllEffectsCleared
-    );
-    runner.state.lock().unwrap().devices.push(clone);
-    assert_eq!(observe().unwrap_err().code, DriverErrorCode::LeaseFenced);
-    assert_eq!(
-        runner
-            .calls()
-            .iter()
-            .filter(|(_, args)| args.get(1).is_some_and(|arg| arg == "delete"))
-            .count(),
-        1
-    );
-    drop(recovered);
-    assert!(driver.open_clone_lease(&id).is_err());
-}
-
-#[test]
-fn interrupted_clone_deletion_reconciles_only_with_absent_retired_udid() {
-    let tmp = TempDir::new().unwrap();
-    let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver = darwin_driver(runner.clone(), tmp.path());
-    let name = seg("disposable");
-    let id = driver
-        .clone_simulator(&primary_selector(), &name, TIMEOUT)
-        .unwrap();
-    let selector = DeviceSelector {
-        name,
-        expected_identity: Some(id.clone()),
-    };
-    let clone = {
-        let mut state = runner.state.lock().unwrap();
-        state.devices[1].state = "Booted".into();
-        state.devices[1].clone()
-    };
-    let lease = driver.open_clone_lease(&id).unwrap();
-    let owner = RunId::new("owner").unwrap();
-    let grant = lease
-        .coordinator()
-        .acquire_leased(&driver, &selector, owner.clone(), deadline())
-        .unwrap();
-    lease
-        .cool_and_teardown(grant, &destroy_request(selector.clone()))
-        .unwrap();
-    drop(lease);
-
-    // Reconstruct the durable prefix immediately before FinishCool.
-    let dir = tmp.path().join("leases/local-mac-native").join(UDID_CLONE);
-    let log = dir.join("transitions");
-    let records = fs::read_to_string(&log).unwrap();
-    let (prefix, last) = records.trim_end().rsplit_once('\n').unwrap();
-    assert!(last.contains("finish_cool"));
-    fs::write(&log, format!("{prefix}\n")).unwrap();
-    let recovered = driver.open_clone_lease(&id).unwrap();
-    assert_eq!(
-        recovered.coordinator().snapshot().unwrap().state,
-        SlotState::Recovering(owner.clone())
-    );
-    drop(recovered);
-    let recovered = driver.open_clone_lease(&id).unwrap();
-    let coordinator = recovered.coordinator();
-    runner.state.lock().unwrap().devices.push(clone.clone());
-    assert!(
-        coordinator
-            .reconcile_recovering(&driver, &selector, deadline())
-            .is_err()
-    );
-    runner.state.lock().unwrap().devices.pop();
-    coordinator
-        .reconcile_recovering(&driver, &selector, deadline())
-        .unwrap();
-    assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
-    runner.state.lock().unwrap().devices.push(clone);
-    assert!(
-        coordinator
-            .acquire_leased(&driver, &selector, owner, deadline())
-            .is_err()
-    );
-    drop(recovered);
-    assert!(dir.join("deleted.json").exists());
-    assert!(driver.open_clone_lease(&id).is_err());
 }
 
 #[test]
@@ -2125,57 +1615,4 @@ fn restore_refuses_overdeep_displaced_tree_before_exchange_and_can_retry() {
     fs::remove_dir(deepest).unwrap();
     driver.restore(&store, &request).unwrap();
     assert_eq!(fs::read(docs.join("item")).unwrap(), b"old");
-}
-
-#[test]
-fn screenshot_enforces_palette_size_order_and_color_type_before_publication() {
-    let tmp = TempDir::new().unwrap();
-    let runner = MockRunner::new(MockState::genuine_apple_silicon());
-    let driver =
-        darwin_driver(runner.clone(), tmp.path()).with_screenshot_tmp_dir(tmp.path().join("shots"));
-    let dest = tmp.path().join("screen.png");
-    let publish = |color: u8, depth: u8, palettes: &[usize], late: bool| {
-        let mut png = valid_png_bytes()[..8].to_vec();
-        chunk(
-            &mut png,
-            b"IHDR",
-            &[0, 0, 0, 1, 0, 0, 0, 1, depth, color, 0, 0, 0],
-        );
-        for &size in palettes {
-            chunk(&mut png, b"PLTE", &vec![0; size]);
-        }
-        let bytes = match color {
-            2 => 3,
-            4 => 2,
-            6 => 4,
-            _ => 1,
-        };
-        chunk(&mut png, b"IDAT", &zlib(&vec![0; bytes + 1]));
-        if late {
-            chunk(&mut png, b"PLTE", &[0; 3]);
-        }
-        chunk(&mut png, b"IEND", &[]);
-        runner.state.lock().unwrap().screenshot_bytes = Some(png);
-        driver.screenshot(&primary_selector(), &dest, TIMEOUT)
-    };
-    publish(2, 8, &[768], false).unwrap();
-    publish(3, 1, &[6], false).unwrap();
-    let previous = fs::read(&dest).unwrap();
-    for (color, depth, sizes, late) in [
-        (3, 1, &[][..], false),
-        (3, 1, &[0], false),
-        (3, 1, &[4], false),
-        (3, 1, &[9], false),
-        (2, 8, &[771], false),
-        (3, 1, &[3, 3], false),
-        (2, 8, &[], true),
-        (0, 8, &[3], false),
-        (4, 8, &[3], false),
-    ] {
-        assert_eq!(
-            publish(color, depth, sizes, late).unwrap_err().code,
-            DriverErrorCode::InvalidArtifact
-        );
-        assert_eq!(fs::read(&dest).unwrap(), previous);
-    }
 }
