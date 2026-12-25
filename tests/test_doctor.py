@@ -1603,7 +1603,7 @@ class TestArm64TcgDoctorCheck:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from simbox.doctor import _check_arm64_tcg, _check_vm_storage
-        from simbox.engine.status import _hash_regular_file_sha256
+        from simbox.engine.status import hash_regular_file_sha256
         from simbox.paths import reims_config_dir, reims_data_dir
 
         paths = SimboxPaths(home=tmp_path / "simbox_r4")
@@ -1715,7 +1715,7 @@ class TestArm64TcgDoctorCheck:
         ctl_bin.parent.mkdir(parents=True, exist_ok=True)
         ctl_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         ctl_bin.chmod(0o755)
-        ctl_hash = _hash_regular_file_sha256(ctl_bin)
+        ctl_hash = hash_regular_file_sha256(ctl_bin)
         assert ctl_hash is not None
 
         qemu_arm = reims_data / "qemu" / "current" / "bin" / "qemu-system-aarch64"

@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from simbox.engine.models import LibCheckResult
@@ -43,24 +44,13 @@ _SPICE_LIB_CANDIDATES: tuple[Path, ...] = (
 
 def parse_ldd_missing(output: str) -> list[str]:
     """Extract missing shared library sonames (`libfoo.so.X => not found`) from `ldd` output."""
-    missing: list[str] = []
-    seen: set[str] = set()
-    for line in output.splitlines():
-        match = _LDD_MISSING_RE.match(line)
-        if match:
-            lib = match.group(1)
-            if lib not in seen:
-                seen.add(lib)
-                missing.append(lib)
-    return missing
+    matches = map(_LDD_MISSING_RE.match, output.splitlines())
+    return list(dict.fromkeys(match.group(1) for match in matches if match))
 
 
 def detect_spice_openssl_mismatch(ldd_output: str) -> bool:
     """Return True if `ldd` output for libspice-server reports missing OpenSSL/transitive libs."""
-    if not isinstance(ldd_output, str) or not ldd_output:
-        return False
-    missing = parse_ldd_missing(ldd_output)
-    return bool(missing)
+    return isinstance(ldd_output, str) and bool(parse_ldd_missing(ldd_output))
 
 
 def _parse_ldconfig_spice_path(output: str, *, machine: str | None = None) -> Path | None:
@@ -69,23 +59,16 @@ def _parse_ldconfig_spice_path(output: str, *, machine: str | None = None) -> Pa
     required_abi = _MACHINE_ABI_QUALIFIER.get(arch)
 
     for line in output.splitlines():
-        if "=>" not in line:
-            continue
-        left, right = line.split("=>", 1)
+        left, _, right = line.partition("=>")
         lib_path = right.strip()
-        if not lib_path or "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
-            continue
-
         match = _LDCONFIG_LEFT_RE.match(left)
-        if not match:
+        if not match or not lib_path or "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
             continue
-        soname = match.group(1)
-        if soname != "libspice-server.so" and not soname.startswith("libspice-server.so."):
+        if not f"{match.group(1)}.".startswith("libspice-server.so."):
             continue
         abi_tokens = {token.strip().lower() for token in match.group(2).split(",")}
-        if required_abi is not None and required_abi not in abi_tokens:
-            continue
-        return Path(lib_path)
+        if required_abi is None or required_abi in abi_tokens:
+            return Path(lib_path)
     return None
 
 
@@ -96,94 +79,79 @@ def _ordered_spice_lib_candidates(
 ) -> tuple[Path, ...]:
     """Order fallback SPICE library candidates so the host's native multiarch dir goes first."""
     arch = (machine if machine is not None else platform.machine()).strip().lower()
-    if arch in ("aarch64", "arm64"):
-        native_marker = "/aarch64-linux-gnu/"
-        foreign_marker = "/x86_64-linux-gnu/"
-    elif arch in ("x86_64", "amd64"):
-        native_marker = "/x86_64-linux-gnu/"
-        foreign_marker = "/aarch64-linux-gnu/"
-    else:
+    native = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    if native not in ("x86_64", "aarch64"):
         return candidates
 
     def _priority(candidate: Path) -> int:
         text = candidate.as_posix()
         if "/usr/lib64/" in text:
             return 0
-        if native_marker in text:
-            return 1
-        if foreign_marker in text:
-            return 3
-        return 2
+        if "-linux-gnu/" not in text:
+            return 2
+        return 1 if f"/{native}-linux-gnu/" in text else 3
 
     return tuple(sorted(candidates, key=_priority))
 
 
-def _find_spice_library() -> Path | None:
-    ldconfig_bin = shutil.which("ldconfig")
-    if ldconfig_bin is None:
-        for fallback in _LDCONFIG_FALLBACK_PATHS:
-            try:
-                if fallback.is_file():
-                    ldconfig_bin = str(fallback)
-                    break
-            except OSError:
-                continue
+def _run_probe(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+        timeout=15,
+        check=False,
+    )
 
+
+def _find_spice_library() -> Path | None:
+    ldconfig_bin = shutil.which("ldconfig") or next(
+        (str(path) for path in _LDCONFIG_FALLBACK_PATHS if os.path.isfile(path)), None
+    )
     if ldconfig_bin is not None:
         try:
-            proc = subprocess.run(
-                [ldconfig_bin, "-p"],
-                capture_output=True,
-                text=True,
-                env={**os.environ, "LC_ALL": "C"},
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode == 0:
-                resolved = _parse_ldconfig_spice_path(proc.stdout)
-                if resolved is not None:
-                    try:
-                        if resolved.is_file():
-                            return resolved
-                    except OSError:
-                        pass
+            proc = _run_probe([ldconfig_bin, "-p"])
         except (OSError, subprocess.TimeoutExpired):
             pass
-
-    for candidate in _ordered_spice_lib_candidates(_SPICE_LIB_CANDIDATES):
-        try:
-            if candidate.is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
+        else:
+            resolved = _parse_ldconfig_spice_path(proc.stdout) if proc.returncode == 0 else None
+            if resolved is not None and os.path.isfile(resolved):
+                return resolved
+    candidates = _ordered_spice_lib_candidates(_SPICE_LIB_CANDIDATES)
+    return next((path for path in candidates if os.path.isfile(path)), None)
 
 
 def should_disable_spice_for_source_build() -> bool:
     """Probe host libspice-server.so with `LC_ALL=C ldd` for missing transitive libraries."""
     ldd_bin = shutil.which("ldd")
-    if ldd_bin is None:
+    target = _find_spice_library() if ldd_bin is not None else None
+    if ldd_bin is None or target is None:
         return False
-
-    target = _find_spice_library()
-    if target is None:
-        return False
-
     try:
-        proc = subprocess.run(
-            [ldd_bin, "--", str(target)],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "LC_ALL": "C"},
-            timeout=15,
-            check=False,
-        )
+        proc = _run_probe([ldd_bin, "--", str(target)])
     except (OSError, subprocess.TimeoutExpired):
         return False
+    return proc.returncode == 0 and detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
 
-    if proc.returncode != 0:
-        return False
-    return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
+
+def _check_binary_libs(name: str, path: Path | None, ldd_bin: str | None) -> LibCheckResult:
+    result = LibCheckResult(binary_name=name, binary_path=path, present=path is not None)
+    if path is None:
+        return result
+    if ldd_bin is None:
+        return replace(result, error="ldd binary not found in PATH")
+    try:
+        proc = _run_probe([ldd_bin, "--", str(path)])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return replace(result, error=str(exc))
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    missing = tuple(parse_ldd_missing(combined))
+    # Static executables make ldd exit 1 with "not a dynamic executable" — treat as clean.
+    if missing or proc.returncode == 0 or "not a dynamic executable" in combined.lower():
+        return replace(result, missing_libs=missing)
+    detail = proc.stderr.strip() or proc.stdout.strip() or f"ldd exited with {proc.returncode}"
+    return replace(result, error=detail)
 
 
 def check_engine_libs(paths: SimboxPaths) -> list[LibCheckResult]:
@@ -194,72 +162,5 @@ def check_engine_libs(paths: SimboxPaths) -> list[LibCheckResult]:
         ("qemu-system-aarch64", find_qemu_binary("aarch64", paths)),
         ("reims-vgpu-compile", find_engine_tool("reims-vgpu-compile", paths)),
     ]
-
     ldd_bin = shutil.which("ldd")
-    ldd_env = {**os.environ, "LC_ALL": "C"}
-    results: list[LibCheckResult] = []
-    for name, binary_path in targets:
-        if binary_path is None:
-            results.append(LibCheckResult(binary_name=name, binary_path=None, present=False))
-            continue
-        if ldd_bin is None:
-            results.append(
-                LibCheckResult(
-                    binary_name=name,
-                    binary_path=binary_path,
-                    present=True,
-                    error="ldd binary not found in PATH",
-                )
-            )
-            continue
-
-        try:
-            proc = subprocess.run(
-                [ldd_bin, "--", str(binary_path)],
-                capture_output=True,
-                text=True,
-                env=ldd_env,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            results.append(
-                LibCheckResult(
-                    binary_name=name,
-                    binary_path=binary_path,
-                    present=True,
-                    error=str(exc),
-                )
-            )
-            continue
-
-        combined = f"{proc.stdout}\n{proc.stderr}"
-        missing = tuple(parse_ldd_missing(combined))
-        # Static executables make ldd exit 1 with "not a dynamic executable" — treat as clean.
-        if (
-            proc.returncode != 0
-            and "not a dynamic executable" not in combined.lower()
-            and not missing
-        ):
-            err_msg = (
-                proc.stderr.strip() or proc.stdout.strip() or f"ldd exited with {proc.returncode}"
-            )
-            results.append(
-                LibCheckResult(
-                    binary_name=name,
-                    binary_path=binary_path,
-                    present=True,
-                    missing_libs=missing,
-                    error=err_msg,
-                )
-            )
-        else:
-            results.append(
-                LibCheckResult(
-                    binary_name=name,
-                    binary_path=binary_path,
-                    present=True,
-                    missing_libs=missing,
-                )
-            )
-    return results
+    return [_check_binary_libs(name, path, ldd_bin) for name, path in targets]

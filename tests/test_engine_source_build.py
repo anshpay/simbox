@@ -21,24 +21,29 @@ from simbox.engine import (
     get_engine_status,
     install_engine_from_source,
 )
-from simbox.engine.patches import (
-    _append_native_encoded_rustflags,
-    _append_native_rustflags,
-    _configure_has_march,
-    _configure_tri_state_flag,
-    _detect_host_ram_bytes,
-    _detect_install_ctl_host_key,
-    _extract_target_cpu_from_tokens,
-    _find_qemu_configure_block,
-    _patch_install_ctl_disable_spice,
-    _patch_install_ctl_perf_flags,
-    _patch_reims_ctl_tcg_tb_size,
-    _pkg_config_exists,
-    _rust_env_targets_native_cpu,
-    _tokenize_configure_block,
+from simbox.engine.lock import (
+    ENGINE_INSTALL_LOCK_NAME,
+    SHARED_SOURCE_INSTALL_LOCK_NAME,
+    acquire_dir_lock,
+    engine_install_locks,
 )
-from simbox.engine.source_build import _source_install_lock
-from simbox.engine.status import _hash_regular_file_sha256
+from simbox.engine.patches import (
+    _extract_target_cpu_from_tokens,
+    append_native_encoded_rustflags,
+    append_native_rustflags,
+    configure_has_march,
+    configure_tri_state_flag,
+    detect_host_ram_bytes,
+    detect_install_ctl_host_key,
+    find_qemu_configure_block,
+    patch_install_ctl_disable_spice,
+    patch_install_ctl_perf_flags,
+    patch_reims_ctl_tcg_tb_size,
+    pkg_config_exists,
+    rust_env_targets_native_cpu,
+    tokenize_configure_block,
+)
+from simbox.engine.status import hash_regular_file_sha256
 from simbox.errors import (
     EngineInstallError,
     SubprocessError,
@@ -51,6 +56,10 @@ from simbox.paths import (
 )
 
 
+def _which_git_and_bash(name: str, path: str | None = None) -> str | None:
+    return f"/usr/bin/{name}" if name in ("git", "bash") else None
+
+
 class TestWave3SourceBuildOptimizations:
     def test_detect_host_ram_bytes_and_pkg_config_exists(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -58,21 +67,21 @@ class TestWave3SourceBuildOptimizations:
         meminfo = tmp_path / "meminfo"
         meminfo.write_text("MemTotal:       16777216 kB\nMemFree: 1000 kB\n", encoding="utf-8")
         monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
-        assert _detect_host_ram_bytes() == 16 * 1024**3
+        assert detect_host_ram_bytes() == 16 * 1024**3
 
         meminfo.write_text("MemFree: 1000 kB\n", encoding="utf-8")
-        assert _detect_host_ram_bytes() is None
+        assert detect_host_ram_bytes() is None
 
         monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", tmp_path / "missing")
-        assert _detect_host_ram_bytes() is None
+        assert detect_host_ram_bytes() is None
 
-        # _pkg_config_exists validates package name and runs pkg-config with -- and timeout=10
-        assert _pkg_config_exists("--version") is False
-        assert _pkg_config_exists("bad pkg") is False
+        # pkg_config_exists validates package name and runs pkg-config with -- and timeout=10
+        assert pkg_config_exists("--version") is False
+        assert pkg_config_exists("bad pkg") is False
 
         monkeypatch.setattr(
             "shutil.which",
-            lambda name: "/usr/bin/pkg-config" if name == "pkg-config" else None,
+            lambda name, path=None: "/usr/bin/pkg-config" if name == "pkg-config" else None,
         )
 
         def fake_pkg_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -83,13 +92,13 @@ class TestWave3SourceBuildOptimizations:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with patch("subprocess.run", side_effect=fake_pkg_ok):
-            assert _pkg_config_exists("liburing") is True
+            assert pkg_config_exists("liburing") is True
 
         with patch(
             "subprocess.run",
             side_effect=subprocess.TimeoutExpired(cmd=["pkg-config"], timeout=10),
         ):
-            assert _pkg_config_exists("liburing") is False
+            assert pkg_config_exists("liburing") is False
 
     def test_patch_install_ctl_perf_flags_idempotent_and_never_adds_o3_lto(self) -> None:
         script = """\
@@ -105,7 +114,7 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched, changed = _patch_install_ctl_perf_flags(
+        patched, changed = patch_install_ctl_perf_flags(
             script,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -121,7 +130,7 @@ esac
         assert "QEMU_CONFIGURE=(--enable-hvf)" in patched
 
         # Idempotent on second call
-        patched2, changed2 = _patch_install_ctl_perf_flags(
+        patched2, changed2 = patch_install_ctl_perf_flags(
             patched,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -138,19 +147,19 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        p_single, c_single = _patch_install_ctl_perf_flags(single, disable_qom_cast_debug=True)
+        p_single, c_single = patch_install_ctl_perf_flags(single, disable_qom_cast_debug=True)
         assert c_single is True
         assert "QEMU_CONFIGURE=(--enable-kvm --disable-qom-cast-debug)" in p_single
 
         # Missing block returns (text, False) without crashing
-        assert _patch_install_ctl_perf_flags("#!/bin/bash\nexit 0\n") == (
+        assert patch_install_ctl_perf_flags("#!/bin/bash\nexit 0\n") == (
             "#!/bin/bash\nexit 0\n",
             False,
         )
 
         # Rejects non-bool args
         with pytest.raises(EngineInstallError, match="disable_qom_cast_debug"):
-            _patch_install_ctl_perf_flags(script, disable_qom_cast_debug=1)  # type: ignore[arg-type]
+            patch_install_ctl_perf_flags(script, disable_qom_cast_debug=1)
 
     def test_patch_reims_ctl_tcg_tb_size_and_rustflags(self) -> None:
         host_rs = (
@@ -161,29 +170,29 @@ esac
             "    }\n"
             "}\n"
         )
-        patched, changed = _patch_reims_ctl_tcg_tb_size(host_rs)
+        patched, changed = patch_reims_ctl_tcg_tb_size(host_rs)
         assert changed is True
         assert '(Profile::VmappleArm64, "tcg") => "tcg,thread=multi,tb-size=2048",' in patched
 
         # Idempotent
-        patched2, changed2 = _patch_reims_ctl_tcg_tb_size(patched)
+        patched2, changed2 = patch_reims_ctl_tcg_tb_size(patched)
         assert changed2 is False
         assert patched2 == patched
 
         # Upstream drift returns cleanly without raising
-        assert _patch_reims_ctl_tcg_tb_size("fn other() {}\n") == ("fn other() {}\n", False)
+        assert patch_reims_ctl_tcg_tb_size("fn other() {}\n") == ("fn other() {}\n", False)
 
         # Invalid tb_size_mb rejected
         with pytest.raises(EngineInstallError, match="tb_size_mb"):
-            _patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=True)  # type: ignore[arg-type]
+            patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=True)
         with pytest.raises(EngineInstallError, match="tb_size_mb"):
-            _patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=16)
+            patch_reims_ctl_tcg_tb_size(host_rs, tb_size_mb=16)
 
         # RUSTFLAGS helper appends cleanly and avoids duplicating target-cpu
-        assert _append_native_rustflags(None) == "-C target-cpu=native"
-        assert _append_native_rustflags("-C opt-level=2") == "-C opt-level=2 -C target-cpu=native"
-        assert _append_native_rustflags("-C target-cpu=znver3") == "-C target-cpu=znver3"
-        assert _append_native_rustflags("-Ctarget-cpu=native") == "-Ctarget-cpu=native"
+        assert append_native_rustflags(None) == "-C target-cpu=native"
+        assert append_native_rustflags("-C opt-level=2") == "-C opt-level=2 -C target-cpu=native"
+        assert append_native_rustflags("-C target-cpu=znver3") == "-C target-cpu=znver3"
+        assert append_native_rustflags("-Ctarget-cpu=native") == "-Ctarget-cpu=native"
 
     def test_install_from_source_optimizations_ram_threshold_restore_and_backcompat(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -253,11 +262,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status = install_engine_from_source(
@@ -303,11 +309,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status_8g = install_engine_from_source(paths, ref="master", optimize_tcg=True)
@@ -346,11 +349,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build.atomic_write_text", side_effect=flaky_atomic_write),
             patch("simbox.engine.source_build._run_checked", side_effect=failing_build),
             pytest.raises(SubprocessError, match="compile failed"),
@@ -375,26 +375,26 @@ esac
     def test_rustflags_codegen_and_cargo_encoded_rustflags(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # 1. _append_native_rustflags recognizes --codegen target-cpu= and --codegen=target-cpu=
+        # 1. append_native_rustflags recognizes --codegen target-cpu= and --codegen=target-cpu=
         assert (
-            _append_native_rustflags("--codegen target-cpu=znver3") == "--codegen target-cpu=znver3"
+            append_native_rustflags("--codegen target-cpu=znver3") == "--codegen target-cpu=znver3"
         )
         assert (
-            _append_native_rustflags("--codegen=target-cpu=native") == "--codegen=target-cpu=native"
+            append_native_rustflags("--codegen=target-cpu=native") == "--codegen=target-cpu=native"
         )
         assert (
-            _append_native_rustflags("-C opt-level=2 --codegen target-cpu=x86-64-v3")
+            append_native_rustflags("-C opt-level=2 --codegen target-cpu=x86-64-v3")
             == "-C opt-level=2 --codegen target-cpu=x86-64-v3"
         )
         assert (
-            _append_native_rustflags("--codegen=opt-level=2")
+            append_native_rustflags("--codegen=opt-level=2")
             == "--codegen=opt-level=2 -C target-cpu=native"
         )
 
-        # 2. _append_native_encoded_rustflags parses \x1f-delimited tokens cleanly
-        assert _append_native_encoded_rustflags("") == "-C\x1ftarget-cpu=native"
+        # 2. append_native_encoded_rustflags parses \x1f-delimited tokens cleanly
+        assert append_native_encoded_rustflags("") == "-C\x1ftarget-cpu=native"
         assert (
-            _append_native_encoded_rustflags("-C\x1fopt-level=2")
+            append_native_encoded_rustflags("-C\x1fopt-level=2")
             == "-C\x1fopt-level=2\x1f-C\x1ftarget-cpu=native"
         )
         for existing in (
@@ -403,7 +403,7 @@ esac
             "--codegen\x1ftarget-cpu=znver3",
             "--codegen=target-cpu=znver3",
         ):
-            assert _append_native_encoded_rustflags(existing) == existing
+            assert append_native_encoded_rustflags(existing) == existing
 
         # 3. install_engine_from_source updates CARGO_ENCODED_RUSTFLAGS when present in env
         fake_home = tmp_path / "home_enc"
@@ -443,12 +443,9 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=None),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref="master", optimize_tcg=False, native_cpu=True)
@@ -473,7 +470,7 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        patched_q, changed_q = _patch_install_ctl_perf_flags(
+        patched_q, changed_q = patch_install_ctl_perf_flags(
             quoted_script,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -491,7 +488,7 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        patched_z, changed_z = _patch_install_ctl_perf_flags(
+        patched_z, changed_z = patch_install_ctl_perf_flags(
             znver3_script,
             disable_qom_cast_debug=False,
             enable_io_uring=False,
@@ -513,7 +510,7 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        patched_c, changed_c = _patch_install_ctl_perf_flags(
+        patched_c, changed_c = patch_install_ctl_perf_flags(
             commented_script,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -556,12 +553,9 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=None),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run_noblock),
         ):
             st = install_engine_from_source(
@@ -648,11 +642,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch(
                 "simbox.engine.source_build.atomic_write_text",
                 side_effect=interrupt_after_host_write,
@@ -674,10 +665,7 @@ esac
         script_path.symlink_to(outside_script)
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked source file"),
         ):
@@ -692,10 +680,7 @@ esac
         (src_dir / "scripts").symlink_to(outside_scripts_dir)
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked directory"),
         ):
@@ -716,11 +701,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_git),
             pytest.raises(EngineInstallError, match="symlinked directory"),
         ):
@@ -731,7 +713,7 @@ esac
     ) -> None:
         # 1. Huge tb_size_mb raises EngineInstallError without triggering int-to-str ValueError
         with pytest.raises(EngineInstallError, match="bits"):
-            _patch_reims_ctl_tcg_tb_size("fn a() {}", tb_size_mb=10**5000)
+            patch_reims_ctl_tcg_tb_size("fn a() {}", tb_size_mb=10**5000)
 
         # 2. Non-positive tcg_tb_size_mb in source-manifest.json is normalized to None
         fake_home = tmp_path / "home_tb"
@@ -750,13 +732,13 @@ esac
         meminfo = tmp_path / "huge_meminfo"
         meminfo.write_text(f"MemTotal: {'9' * 5000} kB\n", encoding="utf-8")
         monkeypatch.setattr("simbox.engine.patches._PROC_MEMINFO", meminfo)
-        assert _detect_host_ram_bytes() is None
+        assert detect_host_ram_bytes() is None
 
         meminfo.write_text(f"MemTotal: {'9' * 21} kB\n", encoding="utf-8")
-        assert _detect_host_ram_bytes() is None
+        assert detect_host_ram_bytes() is None
 
         meminfo.write_text("MemTotal: 0 kB\n", encoding="utf-8")
-        assert _detect_host_ram_bytes() is None
+        assert detect_host_ram_bytes() is None
 
     def test_source_install_io_uring_tri_state_and_separate_rust_qemu_native(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -806,10 +788,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_auto = install_engine_from_source(paths, ref="master", optimize_tcg=False)
@@ -832,10 +811,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_disabled = install_engine_from_source(paths, ref="master", optimize_tcg=False)
@@ -851,10 +827,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_custom_rust = install_engine_from_source(
@@ -875,10 +848,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=noop_run),
         ):
             st_custom_enc = install_engine_from_source(
@@ -898,12 +868,9 @@ esac
 
         # Holding the lock makes a concurrent source install fail fast without touching git
         with (
-            _source_install_lock(paths),
+            engine_install_locks(paths),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked") as mock_run,
             pytest.raises(EngineInstallError, match="already in progress"),
         ):
@@ -921,10 +888,7 @@ esac
         lock_file.symlink_to(outside_lock)
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             pytest.raises(EngineInstallError, match="Failed to acquire engine source install lock"),
         ):
             install_engine_from_source(paths, ref="master")
@@ -1003,11 +967,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_host_restore),
             patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
@@ -1040,11 +1001,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_host_restore),
             patch("simbox.engine.source_build._run_checked", side_effect=fail_build),
             pytest.raises(EngineInstallError, match="primary build failure"),
@@ -1069,11 +1027,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_script_restore),
             patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
@@ -1100,11 +1055,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build.atomic_write_text", side_effect=fail_both_restores),
             patch("simbox.engine.source_build._run_checked", side_effect=ok_run),
         ):
@@ -1184,15 +1136,15 @@ esac
 
         # 3. Important #4: Last-flag-wins -march= detection
         assert (
-            _configure_has_march(["--extra-cflags=-march=native -march=znver3"], native_only=True)
+            configure_has_march(["--extra-cflags=-march=native -march=znver3"], native_only=True)
             is False
         )
         assert (
-            _configure_has_march(["--extra-cflags=-march=native -march=znver3"], native_only=False)
+            configure_has_march(["--extra-cflags=-march=native -march=znver3"], native_only=False)
             is True
         )
         assert (
-            _configure_has_march(
+            configure_has_march(
                 ["--extra-cflags=-march=znver3", "--extra-cflags=-march=native"],
                 native_only=True,
             )
@@ -1201,7 +1153,7 @@ esac
 
         # 4. Important #5 & Minor #9: conflicting --enable/--disable-linux-io-uring & qom-cast-debug
         assert (
-            _configure_tri_state_flag(
+            configure_tri_state_flag(
                 ["--enable-linux-io-uring", "--disable-linux-io-uring"],
                 "--enable-linux-io-uring",
                 "--disable-linux-io-uring",
@@ -1209,7 +1161,7 @@ esac
             is False
         )
         assert (
-            _configure_tri_state_flag(
+            configure_tri_state_flag(
                 ["--disable-linux-io-uring", "--enable-linux-io-uring"],
                 "--enable-linux-io-uring",
                 "--disable-linux-io-uring",
@@ -1229,7 +1181,7 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        patched_conflict, changed_conflict = _patch_install_ctl_perf_flags(
+        patched_conflict, changed_conflict = patch_install_ctl_perf_flags(
             conflict_script,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -1241,7 +1193,7 @@ esac
         assert patched_conflict.rindex("--disable-qom-cast-debug") > patched_conflict.rindex(
             "--enable-qom-cast-debug"
         )
-        patched_conflict2, changed_conflict2 = _patch_install_ctl_perf_flags(
+        patched_conflict2, changed_conflict2 = patch_install_ctl_perf_flags(
             patched_conflict,
             disable_qom_cast_debug=True,
             enable_io_uring=True,
@@ -1249,7 +1201,7 @@ esac
         assert changed_conflict2 is False
         assert patched_conflict2 == patched_conflict
 
-        # 5. Minor #8 & #9: _extract_target_cpu_from_tokens & _rust_env_targets_native_cpu
+        # 5. Minor #8 & #9: _extract_target_cpu_from_tokens & rust_env_targets_native_cpu
         assert (
             _extract_target_cpu_from_tokens(["-C", "target-cpu=native", "-C", "target-cpu=znver3"])
             == "znver3"
@@ -1264,22 +1216,22 @@ esac
         assert _extract_target_cpu_from_tokens(["-C", "target_cpu=native"]) == "native"
         assert _extract_target_cpu_from_tokens(["-Ctarget_cpu=native"]) == "native"
         assert _extract_target_cpu_from_tokens(["--codegen=target_cpu=native"]) == "native"
-        assert _append_native_rustflags("-C target_cpu=znver3") == "-C target_cpu=znver3"
+        assert append_native_rustflags("-C target_cpu=znver3") == "-C target_cpu=znver3"
         assert (
-            _append_native_encoded_rustflags("-C\x1ftarget_cpu=znver3") == "-C\x1ftarget_cpu=znver3"
+            append_native_encoded_rustflags("-C\x1ftarget_cpu=znver3") == "-C\x1ftarget_cpu=znver3"
         )
-        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "-C target_cpu=native"}) is True
+        assert rust_env_targets_native_cpu({"RUSTFLAGS": "-C target_cpu=native"}) is True
         assert (
-            _rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=native -C target-cpu=znver3"})
+            rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=native -C target-cpu=znver3"})
             is False
         )
         assert (
-            _rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=znver3 -C target-cpu=native"})
+            rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=znver3 -C target-cpu=native"})
             is True
         )
         # Empty CARGO_ENCODED_RUSTFLAGS="" overrides RUSTFLAGS in Cargo
         assert (
-            _rust_env_targets_native_cpu(
+            rust_env_targets_native_cpu(
                 {"CARGO_ENCODED_RUSTFLAGS": "", "RUSTFLAGS": "-C target-cpu=native"}
             )
             is False
@@ -1292,7 +1244,7 @@ esac
         os.mkfifo(fifo_paths.engine_dir / ".install.lock")
         with (
             pytest.raises(EngineInstallError, match="non-regular engine source install lock"),
-            _source_install_lock(fifo_paths),
+            engine_install_locks(fifo_paths, lock_label="engine source install"),
         ):
             pass
 
@@ -1303,7 +1255,7 @@ esac
         sym_engine_paths.engine_dir.symlink_to(outside_eng)
         with (
             pytest.raises(EngineInstallError, match="symlinked engine directory"),
-            _source_install_lock(sym_engine_paths),
+            engine_install_locks(sym_engine_paths),
         ):
             pass
 
@@ -1314,10 +1266,7 @@ esac
         src_sym_paths.engine_source_dir.parent.symlink_to(outside_src)
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked") as mock_git_parent,
             pytest.raises(EngineInstallError, match="symlinked source parent directory"),
         ):
@@ -1329,10 +1278,7 @@ esac
         src_sym_paths.engine_source_dir.symlink_to(outside_src)
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked") as mock_git_leaf,
             pytest.raises(EngineInstallError, match="symlinked source checkout directory"),
         ):
@@ -1386,18 +1332,18 @@ esac
             )
             assert native_line.strip().endswith(exp_text)
 
-        # 2. Finding 4: _rust_env_targets_native_cpu returns None when Cargo can read config
-        assert _rust_env_targets_native_cpu({}) is None
-        assert _rust_env_targets_native_cpu({"RUSTFLAGS": ""}) is None
-        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "   "}) is None
-        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "-C opt-level=2"}) is False
-        assert _rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=native"}) is True
-        assert _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": ""}) is False
+        # 2. Finding 4: rust_env_targets_native_cpu returns None when Cargo can read config
+        assert rust_env_targets_native_cpu({}) is None
+        assert rust_env_targets_native_cpu({"RUSTFLAGS": ""}) is None
+        assert rust_env_targets_native_cpu({"RUSTFLAGS": "   "}) is None
+        assert rust_env_targets_native_cpu({"RUSTFLAGS": "-C opt-level=2"}) is False
+        assert rust_env_targets_native_cpu({"RUSTFLAGS": "-C target-cpu=native"}) is True
+        assert rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": ""}) is False
         assert (
-            _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=2"}) is False
+            rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=2"}) is False
         )
         assert (
-            _rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1ftarget-cpu=native"})
+            rust_env_targets_native_cpu({"CARGO_ENCODED_RUSTFLAGS": "-C\x1ftarget-cpu=native"})
             is True
         )
 
@@ -1421,15 +1367,15 @@ esac
         # 4. Finding 6: FIFO hash returns None without hanging; malformed binary_sha256 rejected
         fifo_bin = tmp_path / "fifo-bin"
         os.mkfifo(fifo_bin)
-        assert _hash_regular_file_sha256(fifo_bin) is None
+        assert hash_regular_file_sha256(fifo_bin) is None
 
-        # Oversized file returns None from _hash_regular_file_sha256
+        # Oversized file returns None from hash_regular_file_sha256
         oversized_bin = tmp_path / "oversized-bin"
         oversized_bin.write_bytes(b"0123456789")
-        assert _hash_regular_file_sha256(oversized_bin, max_bytes=4) is None
-        assert _hash_regular_file_sha256(oversized_bin, max_bytes=10) is not None
+        assert hash_regular_file_sha256(oversized_bin, max_bytes=4) is None
+        assert hash_regular_file_sha256(oversized_bin, max_bytes=10) is not None
 
-        reims_ctl_hash = _hash_regular_file_sha256(reims_ctl)
+        reims_ctl_hash = hash_regular_file_sha256(reims_ctl)
         assert reims_ctl_hash is not None
         for bad_hashes in (
             "not-a-dict",
@@ -1550,11 +1496,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_multi_run),
         ):
             st_1 = install_engine_from_source(
@@ -1610,21 +1553,18 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_arm_run),
         ):
-            assert _detect_install_ctl_host_key() == "Linux/aarch64"
+            assert detect_install_ctl_host_key() == "Linux/aarch64"
             st_arm = install_engine_from_source(
                 paths_arm, ref="master", optimize_tcg=True, native_cpu=True
             )
 
         assert len(observed_arm_script) == 1
-        x64_match = _find_qemu_configure_block(observed_arm_script[0], host_key="Linux/x86_64")
-        arm_match = _find_qemu_configure_block(observed_arm_script[0], host_key="Linux/aarch64")
+        x64_match = find_qemu_configure_block(observed_arm_script[0], host_key="Linux/x86_64")
+        arm_match = find_qemu_configure_block(observed_arm_script[0], host_key="Linux/aarch64")
         assert x64_match is not None and arm_match is not None
         assert "--disable-qom-cast-debug" not in x64_match.group(2)
         assert "-march=native" not in x64_match.group(2)
@@ -1673,14 +1613,11 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="riscv64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_rv_run),
         ):
-            assert _detect_install_ctl_host_key() is None
+            assert detect_install_ctl_host_key() is None
             st_rv = install_engine_from_source(
                 paths_rv, ref="master", optimize_tcg=True, native_cpu=False
             )
@@ -1715,8 +1652,8 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        assert _find_qemu_configure_block(script_esac_bleed, host_key="Linux/aarch64") is None
-        x64_only = _find_qemu_configure_block(script_esac_bleed, host_key="Linux/x86_64")
+        assert find_qemu_configure_block(script_esac_bleed, host_key="Linux/aarch64") is None
+        x64_only = find_qemu_configure_block(script_esac_bleed, host_key="Linux/x86_64")
         assert x64_only is not None
         assert "--enable-spice" in x64_only.group(2)
 
@@ -1731,11 +1668,11 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        assert _find_qemu_configure_block(script_fallthrough, host_key="Linux/x86_64") is None
-        arm_ft = _find_qemu_configure_block(script_fallthrough, host_key="Linux/aarch64")
+        assert find_qemu_configure_block(script_fallthrough, host_key="Linux/x86_64") is None
+        arm_ft = find_qemu_configure_block(script_fallthrough, host_key="Linux/aarch64")
         assert arm_ft is not None
 
-        # 2. _patch_install_ctl_disable_spice honors host_key (patches Linux/aarch64 without
+        # 2. patch_install_ctl_disable_spice honors host_key (patches Linux/aarch64 without
         #    touching Linux/x86_64, and includes host_key in drift errors).
         multi_arch_spice = """\
 #!/bin/bash
@@ -1748,19 +1685,19 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_arm, changed_arm = _patch_install_ctl_disable_spice(
+        patched_arm, changed_arm = patch_install_ctl_disable_spice(
             multi_arch_spice, host_key="Linux/aarch64"
         )
         assert changed_arm is True
-        x64_after = _find_qemu_configure_block(patched_arm, host_key="Linux/x86_64")
-        arm_after = _find_qemu_configure_block(patched_arm, host_key="Linux/aarch64")
+        x64_after = find_qemu_configure_block(patched_arm, host_key="Linux/x86_64")
+        arm_after = find_qemu_configure_block(patched_arm, host_key="Linux/aarch64")
         assert x64_after is not None and arm_after is not None
         assert "--enable-spice" in x64_after.group(2)
         assert "--disable-spice" not in x64_after.group(2)
         assert "--disable-spice --enable-spice-protocol" in arm_after.group(2)
 
         with pytest.raises(EngineInstallError, match=r"Could not locate Linux/aarch64"):
-            _patch_install_ctl_disable_spice(script_esac_bleed, host_key="Linux/aarch64")
+            patch_install_ctl_disable_spice(script_esac_bleed, host_key="Linux/aarch64")
 
         no_spice_arm = """\
 case "$OS/$ARCH" in
@@ -1770,17 +1707,15 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_no_spice_arm, changed_no_spice_arm = _patch_install_ctl_disable_spice(
+        patched_no_spice_arm, changed_no_spice_arm = patch_install_ctl_disable_spice(
             no_spice_arm, host_key="Linux/aarch64"
         )
         assert changed_no_spice_arm is True
-        arm_no_spice_blk = _find_qemu_configure_block(
-            patched_no_spice_arm, host_key="Linux/aarch64"
-        )
+        arm_no_spice_blk = find_qemu_configure_block(patched_no_spice_arm, host_key="Linux/aarch64")
         assert arm_no_spice_blk is not None
         assert "--disable-spice" in arm_no_spice_blk.group(2)
         assert "--enable-spice-protocol" not in arm_no_spice_blk.group(2)
-        assert _patch_install_ctl_disable_spice(patched_no_spice_arm, host_key="Linux/aarch64") == (
+        assert patch_install_ctl_disable_spice(patched_no_spice_arm, host_key="Linux/aarch64") == (
             patched_no_spice_arm,
             False,
         )
@@ -1813,12 +1748,9 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=None),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_arm_spice_run),
         ):
             install_engine_from_source(
@@ -1826,8 +1758,8 @@ esac
             )
 
         assert len(observed_scripts) == 1
-        x64_obs = _find_qemu_configure_block(observed_scripts[0], host_key="Linux/x86_64")
-        arm_obs = _find_qemu_configure_block(observed_scripts[0], host_key="Linux/aarch64")
+        x64_obs = find_qemu_configure_block(observed_scripts[0], host_key="Linux/x86_64")
+        arm_obs = find_qemu_configure_block(observed_scripts[0], host_key="Linux/aarch64")
         assert x64_obs is not None and arm_obs is not None
         assert "--enable-spice" in x64_obs.group(2)
         assert "--disable-spice" in arm_obs.group(2)
@@ -1870,14 +1802,11 @@ esac
             patch("platform.system", return_value="Darwin"),
             patch("platform.machine", return_value="arm64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch(
-                "simbox.engine.source_build._pkg_config_exists", return_value=True
+                "simbox.engine.source_build.pkg_config_exists", return_value=True
             ) as mock_pkg_cfg,
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=None),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_darwin_run),
         ):
             st_darwin = install_engine_from_source(
@@ -1911,23 +1840,23 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_x64, changed_x64 = _patch_install_ctl_disable_spice(
+        patched_x64, changed_x64 = patch_install_ctl_disable_spice(
             upstream_layout, host_key="Linux/x86_64"
         )
         assert changed_x64 is True
-        x64_blk = _find_qemu_configure_block(patched_x64, host_key="Linux/x86_64")
-        arm_untouched = _find_qemu_configure_block(patched_x64, host_key="Linux/aarch64")
+        x64_blk = find_qemu_configure_block(patched_x64, host_key="Linux/x86_64")
+        arm_untouched = find_qemu_configure_block(patched_x64, host_key="Linux/aarch64")
         assert x64_blk is not None and arm_untouched is not None
         assert "--disable-spice --enable-spice-protocol" in x64_blk.group(2)
         assert "--enable-spice " not in x64_blk.group(2)
         assert "--disable-spice" not in arm_untouched.group(2)
 
-        patched_arm, changed_arm = _patch_install_ctl_disable_spice(
+        patched_arm, changed_arm = patch_install_ctl_disable_spice(
             upstream_layout, host_key="Linux/aarch64"
         )
         assert changed_arm is True
-        arm_blk = _find_qemu_configure_block(patched_arm, host_key="Linux/aarch64")
-        x64_untouched = _find_qemu_configure_block(patched_arm, host_key="Linux/x86_64")
+        arm_blk = find_qemu_configure_block(patched_arm, host_key="Linux/aarch64")
+        x64_untouched = find_qemu_configure_block(patched_arm, host_key="Linux/x86_64")
         assert arm_blk is not None and x64_untouched is not None
         assert "--disable-spice" in arm_blk.group(2)
         assert "--enable-spice" in x64_untouched.group(2)
@@ -1984,11 +1913,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_custom_root_run),
         ):
             st_custom_root = install_engine_from_source(
@@ -1998,8 +1924,8 @@ esac
         manifest_root = json.loads(
             (paths_root.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
         )
-        expected_custom_hash = _hash_regular_file_sha256(custom_ctl)
-        stale_hash = _hash_regular_file_sha256(stale_cargo_ctl)
+        expected_custom_hash = hash_regular_file_sha256(custom_ctl)
+        stale_hash = hash_regular_file_sha256(stale_cargo_ctl)
         assert expected_custom_hash is not None and stale_hash is not None
         assert expected_custom_hash != stale_hash
         assert manifest_root["binary_sha256"]["reims_ctl"] == expected_custom_hash
@@ -2027,11 +1953,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_missing_custom_run),
         ):
             st_missing_root = install_engine_from_source(
@@ -2060,7 +1983,7 @@ esac
         (paths_qfail.engine_source_dir / "crates" / "reims-ctl" / "src" / "host.rs").write_text(
             host_rs_text, encoding="utf-8"
         )
-        real_hash = _hash_regular_file_sha256
+        real_hash = hash_regular_file_sha256
 
         def fail_qemu_hash(path: Path, **kwargs: object) -> str | None:
             if "qemu-system-" in path.name:
@@ -2086,14 +2009,11 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_std_run),
             patch(
-                "simbox.engine.source_build._hash_regular_file_sha256", side_effect=fail_qemu_hash
+                "simbox.engine.source_build.hash_regular_file_sha256", side_effect=fail_qemu_hash
             ),
         ):
             st_qfail = install_engine_from_source(
@@ -2139,11 +2059,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="aarch64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_std_run),
         ):
             st_arm_ok = install_engine_from_source(
@@ -2180,8 +2097,8 @@ esac
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from simbox.engine.status import (
-            _resolve_source_installed_qemu_binary,
-            _resolve_source_installed_reims_ctl,
+            resolve_source_installed_qemu_binary,
+            resolve_source_installed_reims_ctl,
         )
         from simbox.paths import find_qemu_binary
 
@@ -2228,7 +2145,7 @@ esac
         ctl_bin = fake_home / ".cargo" / "bin" / "reims-ctl"
         qemu_x64 = fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-x86_64"
         qemu_arm = fake_xdg / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-aarch64"
-        real_hash = _hash_regular_file_sha256
+        real_hash = hash_regular_file_sha256
 
         def fail_only_aarch64_hash(path: Path, **kwargs: object) -> str | None:
             if path.name == "qemu-system-aarch64":
@@ -2252,14 +2169,11 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_partial_run),
             patch(
-                "simbox.engine.source_build._hash_regular_file_sha256",
+                "simbox.engine.source_build.hash_regular_file_sha256",
                 side_effect=fail_only_aarch64_hash,
             ),
         ):
@@ -2292,18 +2206,18 @@ esac
 
         # 2. Bad ~nonexistent_user in CARGO_INSTALL_ROOT & REIMS_CTL_DATA_DIR must NOT raise
         #    RuntimeError, relative HOME/CARGO_INSTALL_ROOT anchor to src_dir, and
-        #    _resolve_source_installed_qemu_binary uses passed env (not global os.environ)
+        #    resolve_source_installed_qemu_binary uses passed env (not global os.environ)
         #    with the same REIMS_CTL_DATA_DIR -> XDG_DATA_HOME precedence as find_qemu_binary.
         src_dir = tmp_path / "src_anchor"
         src_dir.mkdir()
-        assert _resolve_source_installed_reims_ctl(
+        assert resolve_source_installed_reims_ctl(
             {"CARGO_INSTALL_ROOT": "~simbox_nonexistent_user_999999/root"}, src_dir
         ) == (src_dir / "~simbox_nonexistent_user_999999/root" / "bin" / "reims-ctl")
-        assert _resolve_source_installed_reims_ctl({"HOME": "rel_home"}, src_dir) == (
+        assert resolve_source_installed_reims_ctl({"HOME": "rel_home"}, src_dir) == (
             src_dir / "rel_home" / ".cargo" / "bin" / "reims-ctl"
         )
         with patch("pathlib.Path.home", side_effect=RuntimeError("no home")):
-            assert _resolve_source_installed_reims_ctl({}, src_dir) is None
+            assert resolve_source_installed_reims_ctl({}, src_dir) is None
 
         reims_env_dir = tmp_path / "reims_env_data"
         xdg_env_dir = tmp_path / "xdg_env_data"
@@ -2324,7 +2238,7 @@ esac
         # Passed env has exact XDG_DATA_HOME and NO REIMS_CTL_DATA_DIR ->
         # MUST ignore global os.environ REIMS_CTL_DATA_DIR and find xdg_qemu!
         assert (
-            _resolve_source_installed_qemu_binary(
+            resolve_source_installed_qemu_binary(
                 "aarch64",
                 {"XDG_DATA_HOME": str(xdg_env_dir), "HOME": str(fake_home)},
             )
@@ -2333,7 +2247,7 @@ esac
         # Leading whitespace in XDG_DATA_HOME does NOT match Bash [[ "$XDG_DATA_HOME" == /* ]],
         # so it must fall back to $HOME/.local/share rather than stripping whitespace.
         assert (
-            _resolve_source_installed_qemu_binary(
+            resolve_source_installed_qemu_binary(
                 "aarch64",
                 {"XDG_DATA_HOME": f"  {xdg_env_dir}  ", "HOME": str(fake_home)},
             )
@@ -2351,7 +2265,7 @@ esac
             content="#!/bin/sh\n# from-home-fallback\nexit 0\n",
         )
         assert (
-            _resolve_source_installed_qemu_binary(
+            resolve_source_installed_qemu_binary(
                 "aarch64",
                 {"XDG_DATA_HOME": f"  {xdg_env_dir}", "HOME": str(fake_home)},
             )
@@ -2364,7 +2278,7 @@ esac
         monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_env_dir))
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg_env_dir))
         assert (
-            _resolve_source_installed_qemu_binary(
+            resolve_source_installed_qemu_binary(
                 "aarch64",
                 {
                     "REIMS_CTL_DATA_DIR": str(reims_env_dir),
@@ -2391,11 +2305,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch(
                 "simbox.engine.source_build._run_checked",
                 return_value=subprocess.CompletedProcess(
@@ -2409,7 +2320,7 @@ esac
         # Invalid explicit REIMS_CTL_DATA_DIR must NOT silently fall back to XDG_DATA_HOME
         assert st_tilde.qemu_aarch64 is None
 
-        # 3. _patch_install_ctl_disable_spice edge cases:
+        # 3. patch_install_ctl_disable_spice edge cases:
         #    (a) (--enable-spice --disable-spice) already disables SPICE -> clean no-op!
         already_disabled_script = """\
 #!/bin/bash
@@ -2419,7 +2330,7 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_noop, changed_noop = _patch_install_ctl_disable_spice(
+        patched_noop, changed_noop = patch_install_ctl_disable_spice(
             already_disabled_script, host_key="Linux/x86_64"
         )
         assert changed_noop is False
@@ -2440,16 +2351,16 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_proto, changed_proto = _patch_install_ctl_disable_spice(
+        patched_proto, changed_proto = patch_install_ctl_disable_spice(
             commented_proto_script, host_key="Linux/x86_64"
         )
         assert changed_proto is True
-        proto_blk = _find_qemu_configure_block(patched_proto, host_key="Linux/x86_64")
+        proto_blk = find_qemu_configure_block(patched_proto, host_key="Linux/x86_64")
         assert proto_blk is not None
         assert "--disable-spice --enable-spice-protocol" in proto_blk.group(2)
 
         #    (c) REIMS_CTL_DATA_DIR with ~//foo resolves under HOME via paths._safe_expanduser
-        #        at runtime (NEVER /foo), while _resolve_source_installed_qemu_binary ignores
+        #        at runtime (NEVER /foo), while resolve_source_installed_qemu_binary ignores
         #        REIMS_CTL_DATA_DIR and falls back to $HOME/.local/share/reims-ctl on relative
         #        XDG_DATA_HOME (matching install-ctl.sh's `[[ $v == /* ]]`).
         tilde_dbl_home = tmp_path / "home_tilde_dbl"
@@ -2469,7 +2380,7 @@ esac
             content="#!/bin/sh\n# from-home-default\nexit 0\n",
         )
         assert (
-            _resolve_source_installed_qemu_binary(
+            resolve_source_installed_qemu_binary(
                 "aarch64",
                 {
                     "REIMS_CTL_DATA_DIR": "~//custom_reims",
@@ -2502,17 +2413,17 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_qc, changed_qc = _patch_install_ctl_disable_spice(
+        patched_qc, changed_qc = patch_install_ctl_disable_spice(
             quoted_and_commented_script, host_key="Linux/x86_64"
         )
         assert changed_qc is True
-        qc_blk = _find_qemu_configure_block(patched_qc, host_key="Linux/x86_64")
+        qc_blk = find_qemu_configure_block(patched_qc, host_key="Linux/x86_64")
         assert qc_blk is not None
-        qc_tokens = _tokenize_configure_block(qc_blk.group(2))
-        assert _configure_tri_state_flag(qc_tokens, "--disable-spice", "--enable-spice") is True
+        qc_tokens = tokenize_configure_block(qc_blk.group(2))
+        assert configure_tri_state_flag(qc_tokens, "--disable-spice", "--enable-spice") is True
         assert "--enable-spice-protocol" in qc_tokens
         assert "# --enable-spice" in qc_blk.group(2)
-        assert _patch_install_ctl_disable_spice(patched_qc, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_qc, host_key="Linux/x86_64") == (
             patched_qc,
             False,
         )
@@ -2531,16 +2442,16 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_qcp, changed_qcp = _patch_install_ctl_disable_spice(
+        patched_qcp, changed_qcp = patch_install_ctl_disable_spice(
             quoted_with_proto_script, host_key="Linux/x86_64"
         )
         assert changed_qcp is True
-        qcp_blk = _find_qemu_configure_block(patched_qcp, host_key="Linux/x86_64")
+        qcp_blk = find_qemu_configure_block(patched_qcp, host_key="Linux/x86_64")
         assert qcp_blk is not None
-        qcp_tokens = _tokenize_configure_block(qcp_blk.group(2))
-        assert _configure_tri_state_flag(qcp_tokens, "--disable-spice", "--enable-spice") is True
+        qcp_tokens = tokenize_configure_block(qcp_blk.group(2))
+        assert configure_tri_state_flag(qcp_tokens, "--disable-spice", "--enable-spice") is True
         assert qcp_tokens.count("--enable-spice-protocol") == 1
-        assert _patch_install_ctl_disable_spice(patched_qcp, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_qcp, host_key="Linux/x86_64") == (
             patched_qcp,
             False,
         )
@@ -2550,7 +2461,7 @@ esac
     ) -> None:
         from simbox.paths import find_qemu_binary
 
-        # 1. Finding 4: _patch_install_ctl_disable_spice replaces ONLY standalone
+        # 1. Finding 4: patch_install_ctl_disable_spice replaces ONLY standalone
         #    --enable-spice array elements and preserves --with-pkgversion='... --enable-spice ...'
         pkgver_script = """\
 #!/bin/bash
@@ -2565,18 +2476,18 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_pkg, changed_pkg = _patch_install_ctl_disable_spice(
+        patched_pkg, changed_pkg = patch_install_ctl_disable_spice(
             pkgver_script, host_key="Linux/x86_64"
         )
         assert changed_pkg is True
-        pkg_blk = _find_qemu_configure_block(patched_pkg, host_key="Linux/x86_64")
+        pkg_blk = find_qemu_configure_block(patched_pkg, host_key="Linux/x86_64")
         assert pkg_blk is not None
         assert "--with-pkgversion='custom --enable-spice build'" in pkg_blk.group(2)
-        pkg_tokens = _tokenize_configure_block(pkg_blk.group(2))
-        assert _configure_tri_state_flag(pkg_tokens, "--disable-spice", "--enable-spice") is True
+        pkg_tokens = tokenize_configure_block(pkg_blk.group(2))
+        assert configure_tri_state_flag(pkg_tokens, "--disable-spice", "--enable-spice") is True
         assert "--enable-spice-protocol" in pkg_tokens
         assert "--with-pkgversion=custom --enable-spice build" in pkg_tokens
-        assert _patch_install_ctl_disable_spice(patched_pkg, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_pkg, host_key="Linux/x86_64") == (
             patched_pkg,
             False,
         )
@@ -2597,18 +2508,18 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched_multi, changed_multi = _patch_install_ctl_disable_spice(
+        patched_multi, changed_multi = patch_install_ctl_disable_spice(
             multi_spice_script, host_key="Linux/x86_64"
         )
         assert changed_multi is True
-        multi_blk = _find_qemu_configure_block(patched_multi, host_key="Linux/x86_64")
+        multi_blk = find_qemu_configure_block(patched_multi, host_key="Linux/x86_64")
         assert multi_blk is not None
         assert "# --enable-spice" in multi_blk.group(2)
         assert '--with-pkgversion="keep --enable-spice here"' in multi_blk.group(2)
-        multi_tokens = _tokenize_configure_block(multi_blk.group(2))
-        assert _configure_tri_state_flag(multi_tokens, "--disable-spice", "--enable-spice") is True
+        multi_tokens = tokenize_configure_block(multi_blk.group(2))
+        assert configure_tri_state_flag(multi_tokens, "--disable-spice", "--enable-spice") is True
         assert multi_tokens.count("--enable-spice-protocol") == 1
-        assert _patch_install_ctl_disable_spice(patched_multi, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_multi, host_key="Linux/x86_64") == (
             patched_multi,
             False,
         )
@@ -2683,11 +2594,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
         ):
             install_engine_from_source(paths_cargo_home, ref="master", optimize_tcg=True)
@@ -2701,11 +2609,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
         ):
             install_engine_from_source(paths_home_pin, ref="master", optimize_tcg=True)
@@ -2721,11 +2626,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("pathlib.Path.home", side_effect=RuntimeError("no home")),
             patch("simbox.paths.Path.home", side_effect=RuntimeError("no home")),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_cargo_env_run),
@@ -2785,11 +2687,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_xdg_build_run),
         ):
             st_with_override = install_engine_from_source(
@@ -2803,8 +2702,8 @@ esac
         manifest_xvr = json.loads(
             (paths_xdg_vs_reims.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
         )
-        new_qemu_hash = _hash_regular_file_sha256(new_qemu_arm)
-        old_qemu_hash = _hash_regular_file_sha256(old_qemu_arm)
+        new_qemu_hash = hash_regular_file_sha256(new_qemu_arm)
+        old_qemu_hash = hash_regular_file_sha256(old_qemu_arm)
         assert new_qemu_hash is not None and old_qemu_hash is not None
         assert new_qemu_hash != old_qemu_hash
         assert manifest_xvr["binary_sha256"]["qemu_aarch64"] == new_qemu_hash
@@ -2858,11 +2757,11 @@ esac
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from simbox.engine.patches import _scan_configure_block_spans
-        from simbox.engine.status import _resolve_cargo_install_root
+        from simbox.engine.status import resolve_cargo_install_root
 
         # 1. Finding 1: standalone \<newline> before # comment, line-continued tokens, and
         #    mid-word # are handled identically by _scan_configure_block_spans and
-        #    _tokenize_configure_block.
+        #    tokenize_configure_block.
         cont_comment_script = (
             "#!/bin/bash\n"
             'case "$OS/$ARCH" in\n'
@@ -2875,26 +2774,26 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        blk_cc = _find_qemu_configure_block(cont_comment_script, host_key="Linux/x86_64")
+        blk_cc = find_qemu_configure_block(cont_comment_script, host_key="Linux/x86_64")
         assert blk_cc is not None
         spans_cc = _scan_configure_block_spans(blk_cc.group(2))
         assert spans_cc is not None
         assert [val for _, _, val in spans_cc] == ["--enable-kvm", "--enable-spice"]
-        assert _tokenize_configure_block(blk_cc.group(2)) == ["--enable-kvm", "--enable-spice"]
+        assert tokenize_configure_block(blk_cc.group(2)) == ["--enable-kvm", "--enable-spice"]
 
-        patched_cc, changed_cc = _patch_install_ctl_disable_spice(
+        patched_cc, changed_cc = patch_install_ctl_disable_spice(
             cont_comment_script, host_key="Linux/x86_64"
         )
         assert changed_cc is True
         assert "# --enable-spice\n" in patched_cc
-        blk_cc_after = _find_qemu_configure_block(patched_cc, host_key="Linux/x86_64")
+        blk_cc_after = find_qemu_configure_block(patched_cc, host_key="Linux/x86_64")
         assert blk_cc_after is not None
-        assert _tokenize_configure_block(blk_cc_after.group(2)) == [
+        assert tokenize_configure_block(blk_cc_after.group(2)) == [
             "--enable-kvm",
             "--disable-spice",
             "--enable-spice-protocol",
         ]
-        assert _patch_install_ctl_disable_spice(patched_cc, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_cc, host_key="Linux/x86_64") == (
             patched_cc,
             False,
         )
@@ -2915,23 +2814,23 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        blk_lc = _find_qemu_configure_block(line_cont_script, host_key="Linux/x86_64")
+        blk_lc = find_qemu_configure_block(line_cont_script, host_key="Linux/x86_64")
         assert blk_lc is not None
-        assert _tokenize_configure_block(blk_lc.group(2)) == [
+        assert tokenize_configure_block(blk_lc.group(2)) == [
             "--enable-kvm",
             "--enable-spice",
             "--enable-spice",
         ]
-        patched_lc, changed_lc = _patch_install_ctl_disable_spice(
+        patched_lc, changed_lc = patch_install_ctl_disable_spice(
             line_cont_script, host_key="Linux/x86_64"
         )
         assert changed_lc is True
-        blk_lc_after = _find_qemu_configure_block(patched_lc, host_key="Linux/x86_64")
+        blk_lc_after = find_qemu_configure_block(patched_lc, host_key="Linux/x86_64")
         assert blk_lc_after is not None
-        lc_tokens = _tokenize_configure_block(blk_lc_after.group(2))
-        assert _configure_tri_state_flag(lc_tokens, "--disable-spice", "--enable-spice") is True
+        lc_tokens = tokenize_configure_block(blk_lc_after.group(2))
+        assert configure_tri_state_flag(lc_tokens, "--disable-spice", "--enable-spice") is True
         assert lc_tokens.count("--enable-spice-protocol") == 1
-        assert _patch_install_ctl_disable_spice(patched_lc, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_lc, host_key="Linux/x86_64") == (
             patched_lc,
             False,
         )
@@ -2945,24 +2844,24 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        blk_mh = _find_qemu_configure_block(mid_hash_script, host_key="Linux/x86_64")
+        blk_mh = find_qemu_configure_block(mid_hash_script, host_key="Linux/x86_64")
         assert blk_mh is not None
-        assert _tokenize_configure_block(blk_mh.group(2)) == [
+        assert tokenize_configure_block(blk_mh.group(2)) == [
             "--with-pkgversion=foo#bar",
             "--enable-spice",
         ]
-        patched_mh, changed_mh = _patch_install_ctl_disable_spice(
+        patched_mh, changed_mh = patch_install_ctl_disable_spice(
             mid_hash_script, host_key="Linux/x86_64"
         )
         assert changed_mh is True
-        blk_mh_after = _find_qemu_configure_block(patched_mh, host_key="Linux/x86_64")
+        blk_mh_after = find_qemu_configure_block(patched_mh, host_key="Linux/x86_64")
         assert blk_mh_after is not None
-        assert _tokenize_configure_block(blk_mh_after.group(2)) == [
+        assert tokenize_configure_block(blk_mh_after.group(2)) == [
             "--with-pkgversion=foo#bar",
             "--disable-spice",
             "--enable-spice-protocol",
         ]
-        assert _patch_install_ctl_disable_spice(patched_mh, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_mh, host_key="Linux/x86_64") == (
             patched_mh,
             False,
         )
@@ -3025,11 +2924,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_x64_only_run),
         ):
             st_x64_only = install_engine_from_source(
@@ -3060,7 +2956,7 @@ esac
         rel_work.mkdir()
         monkeypatch.chdir(rel_work)
         rel_src_dir = Path("simbox_rel/engine/src/reims-vgpu")
-        resolved_root = _resolve_cargo_install_root({"CARGO_HOME": "cargo_rel"}, rel_src_dir)
+        resolved_root = resolve_cargo_install_root({"CARGO_HOME": "cargo_rel"}, rel_src_dir)
         assert resolved_root is not None
         assert resolved_root.is_absolute()
         assert resolved_root == (
@@ -3068,11 +2964,11 @@ esac
         )
         # Calling again with CARGO_INSTALL_ROOT set to the first result must be idempotent
         assert (
-            _resolve_cargo_install_root({"CARGO_INSTALL_ROOT": str(resolved_root)}, rel_src_dir)
+            resolve_cargo_install_root({"CARGO_INSTALL_ROOT": str(resolved_root)}, rel_src_dir)
             == resolved_root
         )
         # Same for relative HOME
-        resolved_home_root = _resolve_cargo_install_root({"HOME": "home_rel"}, rel_src_dir)
+        resolved_home_root = resolve_cargo_install_root({"HOME": "home_rel"}, rel_src_dir)
         assert resolved_home_root is not None
         assert resolved_home_root.is_absolute()
         assert (
@@ -3087,8 +2983,7 @@ esac
         import fcntl
 
         from simbox.engine.patches import _scan_configure_block_spans
-        from simbox.engine.source_build import _source_install_locks
-        from simbox.engine.status import _hash_regular_file_sha256
+        from simbox.engine.status import hash_regular_file_sha256
         from simbox.paths import find_qemu_binary, reims_data_dir
 
         # 1. Finding 6: _scan_configure_block_spans splits ONLY on exact Bash unquoted separators
@@ -3106,17 +3001,17 @@ esac
         assert spans is not None
         assert [val for _, _, val in spans] == ["--enable-spice", nbsp_arg]
 
-        patched_nbsp, changed_nbsp = _patch_install_ctl_disable_spice(
+        patched_nbsp, changed_nbsp = patch_install_ctl_disable_spice(
             nbsp_script, host_key="Linux/x86_64"
         )
         assert changed_nbsp is True
         assert f"--disable-spice --enable-spice-protocol {nbsp_arg}" in patched_nbsp
-        assert _patch_install_ctl_disable_spice(patched_nbsp, host_key="Linux/x86_64") == (
+        assert patch_install_ctl_disable_spice(patched_nbsp, host_key="Linux/x86_64") == (
             patched_nbsp,
             False,
         )
 
-        # 2. Finding 7: _source_install_locks locks engine_dir + shared Cargo root + shared XDG
+        # 2. Finding 7: engine_install_locks locks engine_dir + shared Cargo root + shared XDG
         #    QEMU data root in deterministic sorted order and holds all locks across both
         #    scripts/install-ctl.sh AND SHA-256 hashing + source-manifest.json publication.
         lock_root = tmp_path / "shared_locks_r5"
@@ -3126,19 +3021,17 @@ esac
         paths_m.ensure_dirs()
 
         acquired_order: list[tuple[Path, str]] = []
-        real_acquire = __import__(
-            "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
-        )._acquire_dir_lock
+        real_acquire = acquire_dir_lock
 
         @contextlib.contextmanager
-        def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: object):  # type: ignore[no-untyped-def]
+        def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: bool | str) -> Iterator[None]:
             acquired_order.append((lock_dir.resolve(), lock_name))
             with real_acquire(lock_dir, lock_name, **kwargs):
                 yield
 
         with (
-            patch("simbox.engine.source_build._acquire_dir_lock", side_effect=spy_acquire),
-            _source_install_locks(paths_m, [dir_z, dir_a, dir_z]),
+            patch("simbox.engine.lock.acquire_dir_lock", side_effect=spy_acquire),
+            engine_install_locks(paths_m, [dir_z, dir_a, dir_z]),
         ):
             pass
 
@@ -3221,7 +3114,7 @@ esac
 
         def spy_hash(path: Path, max_bytes: int = 512 * 1024 * 1024) -> str | None:
             phase_lock_states["hash"] = (_is_locked(cargo_lock), _is_locked(xdg_lock))
-            return _hash_regular_file_sha256(path, max_bytes=max_bytes)
+            return hash_regular_file_sha256(path, max_bytes=max_bytes)
 
         real_atomic_write_json = __import__(
             "simbox.core.fs", fromlist=["atomic_write_json"]
@@ -3235,13 +3128,10 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_locked_build),
-            patch("simbox.engine.source_build._hash_regular_file_sha256", side_effect=spy_hash),
+            patch("simbox.engine.source_build.hash_regular_file_sha256", side_effect=spy_hash),
             patch("simbox.engine.source_build.atomic_write_json", side_effect=spy_write_json),
         ):
             install_engine_from_source(paths_a, ref="master", optimize_tcg=False)
@@ -3254,8 +3144,8 @@ esac
 
         # 3. Finding 8: liburing probe passes --atleast-version=0.3; failure (< 0.3) leaves
         #    --enable-linux-io-uring omitted and records io_uring_state == "auto".
-        assert _pkg_config_exists("liburing", min_version="--version") is False
-        assert _pkg_config_exists("liburing", min_version="0.3;bad") is False
+        assert pkg_config_exists("liburing", min_version="--version") is False
+        assert pkg_config_exists("liburing", min_version="0.3;bad") is False
 
         seen_pkg_cmds: list[list[str]] = []
 
@@ -3269,13 +3159,13 @@ esac
         with (
             patch(
                 "shutil.which",
-                side_effect=lambda name: (
+                side_effect=lambda name, path=None: (
                     f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
                 ),
             ),
             patch("subprocess.run", side_effect=fake_pkg_old_liburing),
         ):
-            assert _pkg_config_exists("liburing", min_version="0.3") is False
+            assert pkg_config_exists("liburing", min_version="0.3") is False
         assert seen_pkg_cmds == [["/usr/bin/pkg-config", "--atleast-version=0.3", "--", "liburing"]]
 
         seen_pkg_cmds.clear()
@@ -3307,7 +3197,7 @@ esac
             patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
-                side_effect=lambda name: (
+                side_effect=lambda name, path=None: (
                     f"/usr/bin/{name}" if name in ("git", "bash", "pkg-config") else None
                 ),
             ),
@@ -3355,54 +3245,36 @@ esac
         import fcntl
 
         from simbox.engine.patches import _append_configure_flags
-        from simbox.engine.source_build import (
-            _SHARED_SOURCE_INSTALL_LOCK_NAME,
-            _SOURCE_INSTALL_LOCK_NAME,
-            _source_install_locks,
-        )
 
         # 1. Finding #3: CARGO_INSTALL_ROOT == engine_dir acquires BOTH locks in sorted order
         paths_same = SimboxPaths(home=tmp_path / "simbox_same_lock")
         paths_same.ensure_dirs()
         acquired_order: list[tuple[Path, str]] = []
-        real_acquire = __import__(
-            "simbox.engine.source_build", fromlist=["_acquire_dir_lock"]
-        )._acquire_dir_lock
+        real_acquire = acquire_dir_lock
 
         @contextlib.contextmanager
-        def spy_acquire(
-            lock_dir: Path,
-            lock_name: str,
-            *,
-            reject_dir_symlink: bool = False,
-            optional_dir: bool = False,
-        ):
+        def spy_acquire(lock_dir: Path, lock_name: str, **kwargs: bool | str) -> Iterator[None]:
             acquired_order.append((lock_dir.resolve(), lock_name))
-            with real_acquire(
-                lock_dir,
-                lock_name,
-                reject_dir_symlink=reject_dir_symlink,
-                optional_dir=optional_dir,
-            ):
+            with real_acquire(lock_dir, lock_name, **kwargs):
                 yield
 
         with (
-            patch("simbox.engine.source_build._acquire_dir_lock", side_effect=spy_acquire),
-            _source_install_locks(paths_same, [paths_same.engine_dir]),
+            patch("simbox.engine.lock.acquire_dir_lock", side_effect=spy_acquire),
+            engine_install_locks(paths_same, [paths_same.engine_dir]),
         ):
             pass
 
         resolved_eng = paths_same.engine_dir.resolve()
         assert acquired_order == sorted(
             [
-                (resolved_eng, _SHARED_SOURCE_INSTALL_LOCK_NAME),
-                (resolved_eng, _SOURCE_INSTALL_LOCK_NAME),
+                (resolved_eng, SHARED_SOURCE_INSTALL_LOCK_NAME),
+                (resolved_eng, ENGINE_INSTALL_LOCK_NAME),
                 (resolved_eng, ".source-install.lock"),
             ]
         )
 
         # Contending on .simbox-source-install.lock when CARGO_INSTALL_ROOT == engine_dir blocks
-        shared_lock_file = paths_same.engine_dir / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        shared_lock_file = paths_same.engine_dir / SHARED_SOURCE_INSTALL_LOCK_NAME
         shared_lock_file.touch()
         monkeypatch.setenv("CARGO_INSTALL_ROOT", str(paths_same.engine_dir))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_same_lock"))
@@ -3411,12 +3283,7 @@ esac
             try:
                 with (
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
-                    patch(
-                        "shutil.which",
-                        side_effect=lambda name: (
-                            f"/usr/bin/{name}" if name in ("git", "bash") else None
-                        ),
-                    ),
+                    patch("shutil.which", side_effect=_which_git_and_bash),
                     pytest.raises(
                         EngineInstallError, match="Another engine source install is already"
                     ),
@@ -3431,7 +3298,7 @@ esac
         paths_rel.ensure_dirs()
         rel_shared_cargo = paths_rel.engine_dir / "src" / "shared_cargo"
         rel_shared_cargo.mkdir(parents=True)
-        rel_lock_file = rel_shared_cargo / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        rel_lock_file = rel_shared_cargo / SHARED_SOURCE_INSTALL_LOCK_NAME
         rel_lock_file.touch()
         monkeypatch.setenv("CARGO_INSTALL_ROOT", "../shared_cargo")
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_rel_cargo"))
@@ -3440,12 +3307,7 @@ esac
             try:
                 with (
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
-                    patch(
-                        "shutil.which",
-                        side_effect=lambda name: (
-                            f"/usr/bin/{name}" if name in ("git", "bash") else None
-                        ),
-                    ),
+                    patch("shutil.which", side_effect=_which_git_and_bash),
                     pytest.raises(
                         EngineInstallError, match="Another engine source install is already"
                     ),
@@ -3468,10 +3330,7 @@ esac
         monkeypatch.setenv("XDG_DATA_HOME", str(never_created_xdg))
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             pytest.raises(EngineInstallError, match="Refusing symlinked source checkout directory"),
         ):
             install_engine_from_source(paths_sym_src, ref="master", optimize_tcg=False)
@@ -3495,12 +3354,12 @@ esac
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg_link_test))
 
         seen_lock_dirs: list[Path] = []
-        real_locks = _source_install_locks
+        real_locks = engine_install_locks
 
         @contextlib.contextmanager
-        def spy_locks(p: SimboxPaths, lock_dirs: tuple[Path, ...] | list[Path] = ()):
+        def spy_locks(p: SimboxPaths, lock_dirs: Sequence[Path] = (), *, lock_label: str):
             seen_lock_dirs.extend(lock_dirs)
-            with real_locks(p, lock_dirs):
+            with real_locks(p, lock_dirs, lock_label=lock_label):
                 yield
 
         def abort_on_clone(
@@ -3513,12 +3372,9 @@ esac
             raise EngineInstallError("stop-after-cleanup")
 
         with (
-            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
+            patch("simbox.engine.source_build.engine_install_locks", side_effect=spy_locks),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=abort_on_clone),
             pytest.raises(EngineInstallError, match="stop-after-cleanup"),
         ):
@@ -3529,12 +3385,12 @@ esac
 
         # 5. Finding #5: directory at optional .simbox-source-install.lock fails closed (EISDIR)
         eisdir_shared = tmp_path / "eisdir_shared_root"
-        (eisdir_shared / _SHARED_SOURCE_INSTALL_LOCK_NAME).mkdir(parents=True)
+        (eisdir_shared / SHARED_SOURCE_INSTALL_LOCK_NAME).mkdir(parents=True)
         paths_eisdir = SimboxPaths(home=tmp_path / "simbox_eisdir")
         paths_eisdir.ensure_dirs()
         with (
             pytest.raises(EngineInstallError, match="Failed to acquire engine source install lock"),
-            _source_install_locks(paths_eisdir, [eisdir_shared]),
+            engine_install_locks(paths_eisdir, [eisdir_shared], lock_label="engine source install"),
         ):
             pass
 
@@ -3570,11 +3426,10 @@ esac
         from simbox.engine.patches import (
             _append_configure_flags,
             _ends_with_unescaped_separator,
-            _normalize_pkg_config_env,
-            _tokenize_configure_block,
+            normalize_pkg_config_env,
+            tokenize_configure_block,
         )
-        from simbox.engine.source_build import _SHARED_SOURCE_INSTALL_LOCK_NAME
-        from simbox.engine.status import _resolve_source_installed_qemu_cache_root
+        from simbox.engine.status import resolve_source_installed_qemu_cache_root
 
         # 1. Finding 3: Escaped trailing space/tab in QEMU_CONFIGURE=(...) MUST get a real
         #    separator before appended flags, while even-backslash trailing space keeps one space.
@@ -3590,7 +3445,7 @@ esac
             ["--disable-qom-cast-debug"],
         )
         assert single_escaped == "(--with-pkgversion=custom\\  --disable-qom-cast-debug)"
-        assert _tokenize_configure_block(single_escaped) == [
+        assert tokenize_configure_block(single_escaped) == [
             "--with-pkgversion=custom ",
             "--disable-qom-cast-debug",
         ]
@@ -3602,7 +3457,7 @@ esac
         assert multi_escaped == (
             "(\n  --enable-kvm\n  --with-pkgversion=custom\\  --disable-qom-cast-debug)"
         )
-        assert _tokenize_configure_block(multi_escaped) == [
+        assert tokenize_configure_block(multi_escaped) == [
             "--enable-kvm",
             "--with-pkgversion=custom ",
             "--disable-qom-cast-debug",
@@ -3613,7 +3468,7 @@ esac
             ["--disable-qom-cast-debug"],
         )
         assert even_bs == "(--with-pkgversion=custom\\\\ --disable-qom-cast-debug)"
-        assert _tokenize_configure_block(even_bs) == [
+        assert tokenize_configure_block(even_bs) == [
             "--with-pkgversion=custom\\",
             "--disable-qom-cast-debug",
         ]
@@ -3624,7 +3479,7 @@ esac
         custom_xdg_cache = tmp_path / "custom_xdg_cache"
         custom_home_cache = tmp_path / "custom_home_cache"
         assert (
-            _resolve_source_installed_qemu_cache_root(
+            resolve_source_installed_qemu_cache_root(
                 {"XDG_CACHE_HOME": str(custom_xdg_cache), "HOME": str(custom_home_cache)},
                 src_dummy,
             )
@@ -3632,14 +3487,14 @@ esac
         )
         # Relative XDG_CACHE_HOME falls back to $HOME/.cache/reims-ctl (matching install-ctl.sh)
         assert (
-            _resolve_source_installed_qemu_cache_root(
+            resolve_source_installed_qemu_cache_root(
                 {"XDG_CACHE_HOME": "relative/cache", "HOME": str(custom_home_cache)},
                 src_dummy,
             )
             == custom_home_cache / ".cache" / "reims-ctl"
         )
         assert (
-            _resolve_source_installed_qemu_cache_root({"HOME": "rel_home"}, src_dummy)
+            resolve_source_installed_qemu_cache_root({"HOME": "rel_home"}, src_dummy)
             == src_dummy.absolute() / "rel_home" / ".cache" / "reims-ctl"
         )
 
@@ -3648,7 +3503,7 @@ esac
         paths_cache.ensure_dirs()
         xdg_cache_root = custom_xdg_cache / "reims-ctl"
         xdg_cache_root.mkdir(parents=True)
-        cache_lock_file = xdg_cache_root / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        cache_lock_file = xdg_cache_root / SHARED_SOURCE_INSTALL_LOCK_NAME
         cache_lock_file.touch()
         monkeypatch.setenv("XDG_CACHE_HOME", str(custom_xdg_cache))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data_cache_test"))
@@ -3658,12 +3513,7 @@ esac
             try:
                 with (
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
-                    patch(
-                        "shutil.which",
-                        side_effect=lambda name: (
-                            f"/usr/bin/{name}" if name in ("git", "bash") else None
-                        ),
-                    ),
+                    patch("shutil.which", side_effect=_which_git_and_bash),
                     patch(
                         "simbox.engine.source_build._run_checked",
                         side_effect=AssertionError(
@@ -3684,19 +3534,14 @@ esac
         monkeypatch.setenv("HOME", str(custom_home_cache))
         home_cache_root = custom_home_cache / ".cache" / "reims-ctl"
         home_cache_root.mkdir(parents=True)
-        home_cache_lock_file = home_cache_root / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        home_cache_lock_file = home_cache_root / SHARED_SOURCE_INSTALL_LOCK_NAME
         home_cache_lock_file.touch()
         with home_cache_lock_file.open("r+b") as held_home_cache_fh:
             fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 with (
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
-                    patch(
-                        "shutil.which",
-                        side_effect=lambda name: (
-                            f"/usr/bin/{name}" if name in ("git", "bash") else None
-                        ),
-                    ),
+                    patch("shutil.which", side_effect=_which_git_and_bash),
                     patch(
                         "simbox.engine.source_build._run_checked",
                         side_effect=AssertionError(
@@ -3713,14 +3558,14 @@ esac
                 fcntl.flock(held_home_cache_fh.fileno(), fcntl.LOCK_UN)
 
         # 3. Finding 5: Relative PKG_CONFIG_PATH and PKG_CONFIG_LIBDIR entries are normalized to
-        #    absolute paths once and shared identically by _pkg_config_exists and install-ctl.sh.
+        #    absolute paths once and shared identically by pkg_config_exists and install-ctl.sh.
         work_base = tmp_path / "pkg_work"
         work_base.mkdir()
         raw_env = {
             "PKG_CONFIG_PATH": os.pathsep.join(["", "rel/pc", "/abs/pc", ""]),
             "PKG_CONFIG_LIBDIR": os.pathsep.join(["lib/pkgconfig", "/usr/lib/pkgconfig"]),
         }
-        _normalize_pkg_config_env(raw_env, base_dir=work_base)
+        normalize_pkg_config_env(raw_env, base_dir=work_base)
         assert raw_env["PKG_CONFIG_PATH"] == os.pathsep.join(
             ["", str(work_base.absolute() / "rel/pc"), "/abs/pc", ""]
         )
@@ -3777,11 +3622,8 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
-            patch("simbox.engine.source_build._pkg_config_exists", side_effect=spy_pkg_config),
+            patch("shutil.which", side_effect=_which_git_and_bash),
+            patch("simbox.engine.source_build.pkg_config_exists", side_effect=spy_pkg_config),
             patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
         ):
             install_engine_from_source(
@@ -3800,7 +3642,7 @@ esac
         assert seen_script_envs[0]["PKG_CONFIG_LIBDIR"] == expected_pc_libdir
 
     def test_qemu_configure_append_bash_tokenization_parity(self) -> None:
-        from simbox.engine.patches import _append_configure_flags, _tokenize_configure_block
+        from simbox.engine.patches import _append_configure_flags, tokenize_configure_block
 
         # Locate real system bash directly via fixed controlled paths (never reading caller PATH
         # or shutil.which, which conftest autouse-patches to return None).
@@ -3842,7 +3684,7 @@ esac
         for original_block, expected_block, expected_tokens in cases:
             patched = _append_configure_flags(original_block, ["--disable-qom-cast-debug"])
             assert patched == expected_block
-            assert _tokenize_configure_block(patched) == expected_tokens
+            assert tokenize_configure_block(patched) == expected_tokens
             proc = subprocess.run(
                 [
                     bash_bin,
@@ -3910,7 +3752,7 @@ esac
         prefix = "case Linux/x86_64 in\n  Linux/x86_64)\n    QEMU_CONFIGURE="
         suffix = "\n    ;;\nesac\n# unrelated )\n"
         script = prefix + block + suffix
-        match = _find_qemu_configure_block(script)
+        match = find_qemu_configure_block(script)
         assert match is not None
         assert match.group(2) == block
         assert script[match.end() :] == suffix
@@ -3920,10 +3762,10 @@ esac
             == ["--enable-spice", *expected]
         )
         if "$(" not in block and "`" not in block:
-            assert _tokenize_configure_block(block) == ["--enable-spice", *expected]
-        patched, changed = _patch_install_ctl_disable_spice(script)
+            assert tokenize_configure_block(block) == ["--enable-spice", *expected]
+        patched, changed = patch_install_ctl_disable_spice(script)
         assert changed
-        patched, changed = _patch_install_ctl_perf_flags(patched)
+        patched, changed = patch_install_ctl_perf_flags(patched)
         assert changed
         assert bash_words(patched) == [
             "--disable-spice",
@@ -3939,19 +3781,19 @@ esac
 )"""
         prefix = "Linux/aarch64)\n  QEMU_CONFIGURE="
         script = prefix + block + "\n  ;;\n"
-        patched, changed = _patch_install_ctl_disable_spice(script, host_key="Linux/aarch64")
+        patched, changed = patch_install_ctl_disable_spice(script, host_key="Linux/aarch64")
         assert changed
         assert patched == script.replace(
             "\n  --enable-spice\n", "\n  --disable-spice --enable-spice-protocol\n"
         )
-        tuned, changed = _patch_install_ctl_perf_flags(
+        tuned, changed = patch_install_ctl_perf_flags(
             patched, enable_io_uring=True, host_key="Linux/aarch64"
         )
         assert changed
         assert tuned == patched.replace(
             "\n)", "\n  --disable-qom-cast-debug\n  --enable-linux-io-uring\n)"
         )
-        assert _patch_install_ctl_perf_flags(
+        assert patch_install_ctl_perf_flags(
             tuned, enable_io_uring=True, host_key="Linux/aarch64"
         ) == (tuned, False)
 
@@ -3961,19 +3803,19 @@ esac
             r"  QEMU_CONFIGURE=($'\x2d\x2denable-spice' $'--extra-cflags=\x2dmarch=znver3')"
             "\n  ;;\n"
         )
-        patched_spice, spice_changed = _patch_install_ctl_disable_spice(script)
+        patched_spice, spice_changed = patch_install_ctl_disable_spice(script)
         assert spice_changed is True
         assert "--disable-spice --enable-spice-protocol" in patched_spice
         assert r"$'\x2d\x2denable-spice'" not in patched_spice
 
-        patched_perf, perf_changed = _patch_install_ctl_perf_flags(patched_spice, native_march=True)
+        patched_perf, perf_changed = patch_install_ctl_perf_flags(patched_spice, native_march=True)
         assert perf_changed is True
         assert "--disable-qom-cast-debug" in patched_perf
         assert "-march=native" not in patched_perf
 
     def test_qemu_configure_ansi_c_control_escapes_non_ascii_safe(self) -> None:
         block = r"(--enable-spice $'\cA' $'\c?' $'\cß' $'\c\ß')"
-        tokens = _tokenize_configure_block(block)
+        tokens = tokenize_configure_block(block)
         assert tokens == ["--enable-spice", "\x01", "\x7f", r"\cß", r"\c\ß"]
 
     @pytest.mark.parametrize(
@@ -3997,7 +3839,7 @@ esac
             f"Linux/x86_64)\n  QEMU_CONFIGURE=({body}\n  ;;\n"
             "Linux/aarch64)\n  QEMU_CONFIGURE=()\n  ;;\nesac\n"
         )
-        for patcher in (_patch_install_ctl_disable_spice, _patch_install_ctl_perf_flags):
+        for patcher in (patch_install_ctl_disable_spice, patch_install_ctl_perf_flags):
             with pytest.raises(EngineInstallError, match="Unterminated QEMU_CONFIGURE") as exc:
                 patcher(script)
             assert exc.value.hint
@@ -4005,7 +3847,7 @@ esac
     def test_wave3_round7_pkg_config_override_and_no_optimize_tcg_scoping(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.engine.patches import _normalize_pkg_config_env
+        from simbox.engine.patches import normalize_pkg_config_env
 
         # Use a space-free temp dir for positive executable wrapper cases so tests stay
         # deterministic even when pytest runs with --basetemp="/tmp/pytest space;test".
@@ -4044,13 +3886,13 @@ esac
                 "./tools/pkg\nconfig",
             ):
                 env_unsafe = {"PKG_CONFIG": unsafe_cmd}
-                _normalize_pkg_config_env(env_unsafe, base_dir=work_base)
+                normalize_pkg_config_env(env_unsafe, base_dir=work_base)
                 assert env_unsafe["PKG_CONFIG"] == unsafe_cmd
-                assert _pkg_config_exists("liburing", min_version="0.3", env=env_unsafe) is False
+                assert pkg_config_exists("liburing", min_version="0.3", env=env_unsafe) is False
 
-            # Bare command name not found on PATH is left untouched by _normalize_pkg_config_env().
+            # Bare command name not found on PATH is left untouched by normalize_pkg_config_env().
             env_bare_missing = {"PKG_CONFIG": "custom-pkg-config", "PATH": ""}
-            _normalize_pkg_config_env(env_bare_missing, base_dir=work_base)
+            normalize_pkg_config_env(env_bare_missing, base_dir=work_base)
             assert env_bare_missing["PKG_CONFIG"] == "custom-pkg-config"
 
             custom_log = work_base / "custom_pkg_config.log"
@@ -4062,13 +3904,13 @@ esac
             custom_wrapper.chmod(0o755)
             looked_up_bare: list[str] = []
 
-            def fake_which_bare(name: str) -> str | None:
+            def fake_which_bare(name: str, path: str | None = None) -> str | None:
                 looked_up_bare.append(name)
                 return str(custom_wrapper) if name == "custom-pkg-config" else None
 
             with patch("shutil.which", side_effect=fake_which_bare):
                 assert (
-                    _pkg_config_exists(
+                    pkg_config_exists(
                         "liburing", min_version="0.3", env={"PKG_CONFIG": "custom-pkg-config"}
                     )
                     is True
@@ -4086,23 +3928,22 @@ esac
             fallback_wrapper.chmod(0o755)
             env_empty_missing = {"PKG_CONFIG": "", "PATH": ""}
             with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
-                _normalize_pkg_config_env(env_empty_missing, base_dir=work_base)
+                normalize_pkg_config_env(env_empty_missing, base_dir=work_base)
             assert env_empty_missing["PKG_CONFIG"] == ""
 
             looked_up_fallback: list[str] = []
 
-            def fake_which_fallback(name: str) -> str | None:
+            def fake_which_fallback(name: str, path: str | None = None) -> str | None:
                 looked_up_fallback.append(name)
                 return str(fallback_wrapper) if name == "pkg-config" else None
 
             env_empty_resolved = {"PKG_CONFIG": "", "PATH": str(tools_dir.absolute())}
             with patch("shutil.which", side_effect=fake_which_fallback):
-                _normalize_pkg_config_env(env_empty_resolved, base_dir=work_base)
+                normalize_pkg_config_env(env_empty_resolved, base_dir=work_base)
                 assert env_empty_resolved["PKG_CONFIG"] == str(fallback_wrapper)
-                assert _pkg_config_exists("liburing", min_version="0.3", env={}) is True
+                assert pkg_config_exists("liburing", min_version="0.3", env={}) is True
                 assert (
-                    _pkg_config_exists("liburing", min_version="0.3", env={"PKG_CONFIG": ""})
-                    is True
+                    pkg_config_exists("liburing", min_version="0.3", env={"PKG_CONFIG": ""}) is True
                 )
             assert looked_up_fallback == ["pkg-config", "pkg-config", "pkg-config"]
             assert fallback_log.read_text(encoding="utf-8").splitlines() == [
@@ -4166,7 +4007,7 @@ esac
                 patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch(
                     "shutil.which",
-                    side_effect=lambda name: (
+                    side_effect=lambda name, path=None: (
                         str(ok_wrapper)
                         if name == "pkg-config"
                         else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
@@ -4198,7 +4039,7 @@ esac
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch(
                         "shutil.which",
-                        side_effect=lambda name: (
+                        side_effect=lambda name, path=None: (
                             str(ok_wrapper)
                             if name == "pkg-config"
                             else (f"/usr/bin/{name}" if name in ("git", "bash") else None)
@@ -4218,7 +4059,7 @@ esac
                 assert not ok_log.exists()
 
             # 3. Space-free relative PKG_CONFIG wrapper script path is absolutized once and shared
-            #    identically by both _pkg_config_exists (real execution!) and install-ctl.sh.
+            #    identically by both pkg_config_exists (real execution!) and install-ctl.sh.
             seen_script_texts.clear()
             seen_script_envs.clear()
             monkeypatch.setenv("PKG_CONFIG", "tools/pkg-config-ok")
@@ -4229,12 +4070,7 @@ esac
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
                 patch("simbox.engine.source_build.ensure_free_disk_space"),
-                patch(
-                    "shutil.which",
-                    side_effect=lambda name: (
-                        f"/usr/bin/{name}" if name in ("git", "bash") else None
-                    ),
-                ),
+                patch("shutil.which", side_effect=_which_git_and_bash),
                 patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_ok = install_engine_from_source(
@@ -4343,12 +4179,7 @@ esac
                 patch("platform.system", return_value="Linux"),
                 patch("platform.machine", return_value="x86_64"),
                 patch("simbox.engine.source_build.ensure_free_disk_space"),
-                patch(
-                    "shutil.which",
-                    side_effect=lambda name: (
-                        f"/usr/bin/{name}" if name in ("git", "bash") else None
-                    ),
-                ),
+                patch("shutil.which", side_effect=_which_git_and_bash),
                 patch("simbox.engine.source_build._run_checked", side_effect=spy_run_checked),
             ):
                 status_spaced = install_engine_from_source(
@@ -4372,9 +4203,9 @@ esac
             )
             my_tools_wrapper.chmod(0o755)
             env_rel_spaced = {"PKG_CONFIG": "my tools/pkg-config-ok"}
-            _normalize_pkg_config_env(env_rel_spaced, base_dir=spaced_base)
+            normalize_pkg_config_env(env_rel_spaced, base_dir=spaced_base)
             assert env_rel_spaced["PKG_CONFIG"] == "my tools/pkg-config-ok"
-            assert _pkg_config_exists("liburing", min_version="0.3", env=env_rel_spaced) is False
+            assert pkg_config_exists("liburing", min_version="0.3", env=env_rel_spaced) is False
             assert not my_tools_log.exists()
 
             # Bare command resolved from a spaced relative PATH entry also fails closed.
@@ -4386,16 +4217,16 @@ esac
                 "PATH": os.pathsep.join(["tools", "/nonexistent-simbox-bin"]),
             }
             with patch("shutil.which", side_effect=fake_which_with_real_path):
-                _normalize_pkg_config_env(env_bare_spaced, base_dir=spaced_base)
+                normalize_pkg_config_env(env_bare_spaced, base_dir=spaced_base)
                 assert env_bare_spaced["PKG_CONFIG"] == "custom-pkg-config"
                 assert (
-                    _pkg_config_exists("liburing", min_version="0.3", env=env_bare_spaced) is False
+                    pkg_config_exists("liburing", min_version="0.3", env=env_bare_spaced) is False
                 )
 
             monkeypatch.chdir(work_base)
 
             # 4. Finding 6: optimize_tcg=False leaves relative/bare PKG_CONFIG, PKG_CONFIG_PATH,
-            #    and PKG_CONFIG_LIBDIR completely untouched and skips _pkg_config_exists.
+            #    and PKG_CONFIG_LIBDIR completely untouched and skips pkg_config_exists.
             for raw_pkg_cfg in ("tools/pkg-config-ok", "custom-pkg-config"):
                 seen_script_texts.clear()
                 seen_script_envs.clear()
@@ -4410,7 +4241,7 @@ esac
                     patch("simbox.engine.source_build.ensure_free_disk_space"),
                     patch("shutil.which", side_effect=fake_which_with_real_path),
                     patch(
-                        "simbox.engine.source_build._pkg_config_exists",
+                        "simbox.engine.source_build.pkg_config_exists",
                         side_effect=AssertionError(
                             "must not probe pkg-config when optimize_tcg=False"
                         ),
@@ -4432,11 +4263,10 @@ esac
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from simbox.engine.patches import (
-            _normalize_pkg_config_env,
-            _pkg_config_exists,
             _resolve_effective_pkg_config,
+            normalize_pkg_config_env,
+            pkg_config_exists,
         )
-        from simbox.engine.source_build import _SHARED_SOURCE_INSTALL_LOCK_NAME
 
         # Use an explicit space-free temp root so positive pkg-config lookup tests stay
         # deterministic even when caller TMPDIR or pytest --basetemp contains whitespace.
@@ -4468,9 +4298,9 @@ esac
                 "PATH": os.pathsep.join(["shadow_bin", "real_bin"]),
             }
             with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
-                _normalize_pkg_config_env(env_empty_override, base_dir=edge_base)
+                normalize_pkg_config_env(env_empty_override, base_dir=edge_base)
                 assert env_empty_override["PKG_CONFIG"] == str(real_exec.absolute())
-                assert _pkg_config_exists("liburing", min_version="0.3", env=env_empty_override)
+                assert pkg_config_exists("liburing", min_version="0.3", env=env_empty_override)
             assert real_log.exists()
 
             # 2. PATH="" returns (None, False) with BOTH real shutil.which AND a 1-arg test stub!
@@ -4482,7 +4312,7 @@ esac
                 )
             with patch(
                 "shutil.which",
-                side_effect=lambda name: str(real_exec.absolute()),
+                side_effect=lambda name, path=None: str(real_exec.absolute()),
             ):
                 assert _resolve_effective_pkg_config(env_empty_path, base_dir=edge_base) == (
                     None,
@@ -4509,7 +4339,7 @@ esac
             #     Cargo's bin directory cannot shadow it during QEMU configure.
             env_abs_path = {"PATH": str(real_dir.absolute())}
             with patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH):
-                _normalize_pkg_config_env(env_abs_path, base_dir=edge_base)
+                normalize_pkg_config_env(env_abs_path, base_dir=edge_base)
             assert env_abs_path["PKG_CONFIG"] == str(real_exec.absolute())
 
             # 4. Path.cwd() raising OSError fails closed cleanly without mutating env.
@@ -4526,7 +4356,7 @@ esac
                     patch("pathlib.Path.cwd", side_effect=fail_cwd),
                     patch("shutil.which", side_effect=_REAL_SHUTIL_WHICH),
                 ):
-                    _normalize_pkg_config_env(env_copy)
+                    normalize_pkg_config_env(env_copy)
                     assert _resolve_effective_pkg_config(env_copy) == (None, False)
                 assert env_copy == raw_env
 
@@ -4537,7 +4367,7 @@ esac
         shared_target_dir = tmp_path / "shared_cargo_target"
         shared_target_dir.mkdir()
         monkeypatch.setenv("CARGO_TARGET_DIR", str(shared_target_dir))
-        lock_file = shared_target_dir / _SHARED_SOURCE_INSTALL_LOCK_NAME
+        lock_file = shared_target_dir / SHARED_SOURCE_INSTALL_LOCK_NAME
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             import fcntl
@@ -4546,7 +4376,7 @@ esac
             with (
                 patch("simbox.engine.source_build.ensure_free_disk_space"),
                 patch("simbox.engine.source_build._run_checked"),
-                patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
                 pytest.raises(EngineInstallError, match="already in progress"),
             ):
                 install_engine_from_source(paths_target, optimize_tcg=False)
@@ -4562,7 +4392,9 @@ esac
         seen_lock_dirs: list[Path] = []
 
         @contextlib.contextmanager
-        def spy_locks(_paths: SimboxPaths, lock_dirs: Sequence[Path] = ()) -> Iterator[None]:
+        def spy_locks(
+            _paths: SimboxPaths, lock_dirs: Sequence[Path] = (), *, lock_label: str
+        ) -> Iterator[None]:
             seen_lock_dirs.extend(lock_dirs)
             raise EngineInstallError("stop-after-lock-check")
             yield  # pragma: no cover
@@ -4570,8 +4402,8 @@ esac
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("simbox.engine.source_build._run_checked"),
-            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
+            patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
+            patch("simbox.engine.source_build.engine_install_locks", side_effect=spy_locks),
             pytest.raises(EngineInstallError, match="stop-after-lock-check"),
         ):
             install_engine_from_source(paths_uncloned, optimize_tcg=False)
@@ -4585,8 +4417,8 @@ esac
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch("simbox.engine.source_build._run_checked"),
-            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("simbox.engine.source_build._source_install_locks", side_effect=spy_locks),
+            patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
+            patch("simbox.engine.source_build.engine_install_locks", side_effect=spy_locks),
             pytest.raises(EngineInstallError, match="stop-after-lock-check"),
         ):
             install_engine_from_source(paths_uncloned, optimize_tcg=False)
@@ -4637,9 +4469,9 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 """
 
     def test_patch_qemu_rs_with_and_without_io_uring_and_strict_anchors(self) -> None:
-        from simbox.engine.patches import _patch_reims_ctl_qemu_rs
+        from simbox.engine.patches import patch_reims_ctl_qemu_rs
 
-        res_uring = _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=True)
+        res_uring = patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=True)
         assert res_uring.changed is True
         assert res_uring.qemu_storage_tuned is True
         assert res_uring.virtio_io_uring_patched is True
@@ -4666,12 +4498,12 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         assert 'let sound = virtio_sound(vm, ctx, Some(("0x7", "0x8")));' in res_uring.patched_text
 
         # Idempotent on already-patched text.
-        res_again = _patch_reims_ctl_qemu_rs(res_uring.patched_text, io_uring_enabled=True)
+        res_again = patch_reims_ctl_qemu_rs(res_uring.patched_text, io_uring_enabled=True)
         assert res_again.changed is False
         assert res_again.patched_text == res_uring.patched_text
 
         # Without io_uring: never injects aio=io_uring, still upgrades num-queues=4 & vmapple.
-        res_no_uring = _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=False)
+        res_no_uring = patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=False)
         assert res_no_uring.changed is True
         assert res_no_uring.virtio_io_uring_patched is False
         assert res_no_uring.qemu_storage_tuned is True
@@ -4686,15 +4518,15 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 
         # Missing anchor raises strictly instead of silently no-oping.
         with pytest.raises(EngineInstallError, match="DiskController::Virtio"):
-            _patch_reims_ctl_qemu_rs("fn main() {}\n", io_uring_enabled=True)
+            patch_reims_ctl_qemu_rs("fn main() {}\n", io_uring_enabled=True)
 
         # Duplicate anchor raises strictly.
         with pytest.raises(EngineInstallError, match="found 2 match"):
-            _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS + self.SAMPLE_QEMU_RS)
+            patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS + self.SAMPLE_QEMU_RS)
 
         # Non-bool io_uring_enabled rejected.
         with pytest.raises(EngineInstallError, match="io_uring_enabled must be a bool"):
-            _patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=1)  # type: ignore[arg-type]
+            patch_reims_ctl_qemu_rs(self.SAMPLE_QEMU_RS, io_uring_enabled=1)
 
     def test_source_install_patches_and_restores_qemu_rs_and_exports_abs_cargo_target_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4759,11 +4591,11 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=True),
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=16 * 1024**3),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=True),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=16 * 1024**3),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
             patch(
                 "simbox.engine.status.find_reims_ctl", return_value=fake_cargo / "bin" / "reims-ctl"
@@ -4847,11 +4679,11 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.source_build._pkg_config_exists", return_value=False),
-            patch("simbox.engine.source_build._detect_host_ram_bytes", return_value=None),
+            patch("simbox.engine.source_build.pkg_config_exists", return_value=False),
+            patch("simbox.engine.source_build.detect_host_ram_bytes", return_value=None),
             patch("simbox.engine.source_build._run_checked", side_effect=failing_run),
             pytest.raises(SubprocessError, match="build boom"),
         ):
@@ -4874,7 +4706,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 
         with (
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("shutil.which", side_effect=lambda name, path=None: f"/usr/bin/{name}"),
             patch("simbox.engine.source_build._run_checked", side_effect=no_opt_run),
         ):
             install_engine_from_source(paths, optimize_tcg=False)

@@ -32,12 +32,9 @@ from simbox.core.net import (
     build_url_opener,
     download_https_file,
     fetch_github_releases,
-    get_redirect_handler_class,
-    read_bounded_stream,
-    validate_https_url,
 )
 from simbox.core.validate import validate_safe_segment
-from simbox.engine.lock import engine_install_lock
+from simbox.engine.lock import engine_install_locks, prepare_engine_dir
 from simbox.engine.models import (
     BIN_COMPANION_TOOLS,
     MIN_INSTALL_FREE_BYTES,
@@ -52,23 +49,6 @@ from simbox.paths import SimboxPaths
 
 logger = logging.getLogger("simbox.engine")
 
-_source_manifest_path = source_manifest_path
-
-_ALLOWED_API_HOSTS = ALLOWED_API_HOSTS
-_ALLOWED_DOWNLOAD_HOSTS = ALLOWED_DOWNLOAD_HOSTS
-_BIN_COMPANION_TOOLS = BIN_COMPANION_TOOLS
-_validate_safe_segment = validate_safe_segment
-_validate_https_url = validate_https_url
-_get_redirect_handler_class = get_redirect_handler_class
-_build_url_opener = build_url_opener
-_read_bounded_stream = read_bounded_stream
-_atomic_update_symlink = atomic_update_symlink
-_remove_path_force = remove_path_force
-
-
-def _ensure_free_disk_space(target_dir: Path, min_bytes: int) -> None:
-    ensure_free_disk_space(target_dir, min_bytes)
-
 
 def _fetch_releases(
     api_url: str = REIMS_RELEASES_API,
@@ -81,8 +61,8 @@ def _fetch_releases(
         tag=tag,
         timeout=timeout,
         product_name="reims-vgpu",
-        allowed_hosts=_ALLOWED_API_HOSTS,
-        opener_factory=_build_url_opener,
+        allowed_hosts=ALLOWED_API_HOSTS,
+        opener_factory=build_url_opener,
         json_loader=json.loads,
     )
 
@@ -99,8 +79,8 @@ def _download_to_file(
         dest_path,
         timeout=timeout,
         max_bytes=max_bytes,
-        allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS,
-        opener_factory=_build_url_opener,
+        allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+        opener_factory=build_url_opener,
     )
 
 
@@ -113,8 +93,17 @@ def _normalize_host_arch(machine: str | None = None) -> str:
     return raw
 
 
+def _require_published_arch(arch: str) -> None:
+    if arch not in ("x86_64", "aarch64"):
+        raise EngineInstallError(
+            f"No prebuilt reims-vgpu release is available for host architecture {arch!r}. "
+            "Build from source with 'simbox engine install --from-source'.",
+            hint="Run 'simbox engine install --from-source' to build natively.",
+        )
+
+
 def _unlink_source_manifest(paths: SimboxPaths) -> None:
-    manifest = _source_manifest_path(paths)
+    manifest = source_manifest_path(paths)
     try:
         manifest.unlink(missing_ok=True)
     except OSError as exc:
@@ -130,8 +119,6 @@ def _extract_release_assets(
     *,
     arch: str = "x86_64",
 ) -> tuple[ReleaseAsset | None, ReleaseAsset | None]:
-    if not isinstance(release, dict):
-        raise EngineInstallError("Malformed GitHub release record (expected JSON object)")
     raw_assets = release.get("assets")
     if raw_assets is None:
         return None, None
@@ -170,8 +157,8 @@ def _build_release_info(
     checksums_asset: ReleaseAsset,
 ) -> ReleaseInfo:
     version = release_tag.lstrip("v") or release_tag
-    _validate_safe_segment(version, label="release version")
-    _validate_safe_segment(archive_asset.name, label="archive asset name")
+    validate_safe_segment(version, label="release version")
+    validate_safe_segment(archive_asset.name, label="archive asset name")
     return ReleaseInfo(
         tag=release_tag,
         version=version,
@@ -191,20 +178,14 @@ def select_prebuilt_release(
 ) -> ReleaseInfo:
     """Select the requested tag or newest release matching host arch and SHA256SUMS."""
     target_arch = _normalize_host_arch(arch)
-    if target_arch not in ("x86_64", "aarch64"):
-        raise EngineInstallError(
-            f"No prebuilt reims-vgpu release is available for host architecture {target_arch!r}. "
-            "Build from source with 'simbox engine install --from-source'.",
-            hint="Run 'simbox engine install --from-source' to build natively.",
-        )
+    _require_published_arch(target_arch)
     if not isinstance(releases, list):
         raise EngineInstallError("Malformed GitHub releases payload (expected JSON list)")
     if not releases:
         raise EngineInstallError("No releases returned from GitHub API")
 
-    for release in releases:
-        if not isinstance(release, dict):
-            raise EngineInstallError("Malformed GitHub release record (expected JSON object)")
+    if not all(isinstance(release, dict) for release in releases):
+        raise EngineInstallError("Malformed GitHub release record (expected JSON object)")
 
     asset_pattern = f"reims-vgpu-*-linux-{target_arch}.tar.gz"
 
@@ -240,7 +221,7 @@ def select_prebuilt_release(
         candidates.append(_build_release_info(release, release_tag, archive_asset, checksums_asset))
 
     if not candidates:
-        if skipped_prerelease and not include_prerelease:
+        if skipped_prerelease:
             raise EngineInstallError(
                 "No stable reims-vgpu release found (only pre-releases matched). "
                 "Re-run with --prerelease or specify --tag <TAG>.",
@@ -252,8 +233,7 @@ def select_prebuilt_release(
             hint="Run 'simbox engine install --from-source' to build natively.",
         )
 
-    candidates.sort(key=lambda item: item.published_at or "", reverse=True)
-    return candidates[0]
+    return max(candidates, key=lambda item: item.published_at)
 
 
 def select_linux_x86_64_release(
@@ -273,11 +253,10 @@ def select_linux_x86_64_release(
 
 def _normalize_extracted_release(staging_dir: Path) -> Path:
     """Unwrap single top-level directory and ensure <release>/bin/reims-ctl is an executable."""
+    root = staging_dir
     entries = list(staging_dir.iterdir())
     if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
         root = entries[0]
-    else:
-        root = staging_dir
 
     bin_dir = root / "bin"
     if os.path.lexists(bin_dir) and (bin_dir.is_symlink() or not bin_dir.is_dir()):
@@ -285,31 +264,24 @@ def _normalize_extracted_release(staging_dir: Path) -> Path:
             "Extracted reims-vgpu archive has a symlink or non-directory at bin/"
         )
 
-    reims_ctl = bin_dir / "reims-ctl"
-    if os.path.lexists(reims_ctl):
+    for label in ("bin/reims-ctl", "reims-ctl"):
+        reims_ctl = root / label
+        if not os.path.lexists(reims_ctl):
+            continue
         if reims_ctl.is_symlink() or not reims_ctl.is_file():
             raise EngineInstallError(
-                "Extracted bin/reims-ctl must be a regular executable file, not a symlink"
+                f"Extracted {label} must be a regular executable file, not a symlink"
             )
         if not os.access(reims_ctl, os.X_OK):
-            raise EngineInstallError("Extracted bin/reims-ctl is not executable")
-        return root
-
-    top_ctl = root / "reims-ctl"
-    if os.path.lexists(top_ctl):
-        if top_ctl.is_symlink() or not top_ctl.is_file():
-            raise EngineInstallError(
-                "Extracted reims-ctl must be a regular executable file, not a symlink"
-            )
-        if not os.access(top_ctl, os.X_OK):
-            raise EngineInstallError("Extracted reims-ctl is not executable")
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(top_ctl), str(reims_ctl))
-        # Only relocate bin/ companions; never relocate reims-vgpu-compile out of qemu/bin/.
-        for tool in _BIN_COMPANION_TOOLS:
-            top_tool = root / tool
-            if top_tool.is_file() and not top_tool.is_symlink():
-                shutil.move(str(top_tool), str(bin_dir / tool))
+            raise EngineInstallError(f"Extracted {label} is not executable")
+        if reims_ctl.parent != bin_dir:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(reims_ctl), str(bin_dir / "reims-ctl"))
+            # Only relocate bin/ companions; never relocate reims-vgpu-compile out of qemu/bin/.
+            for tool in BIN_COMPANION_TOOLS:
+                top_tool = root / tool
+                if top_tool.is_file() and not top_tool.is_symlink():
+                    shutil.move(str(top_tool), str(bin_dir / tool))
         return root
 
     raise EngineInstallError(
@@ -330,26 +302,9 @@ def install_prebuilt_engine(
             hint="Run 'simbox engine install --from-source' to build natively.",
         )
     host_arch = _normalize_host_arch()
-    if host_arch not in ("x86_64", "aarch64"):
-        raise EngineInstallError(
-            f"No prebuilt reims-vgpu release is available for host architecture {host_arch!r}. "
-            "Build from source with 'simbox engine install --from-source'.",
-            hint="Run 'simbox engine install --from-source' to build natively.",
-        )
-    _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
-    if os.path.lexists(paths.engine_dir) and paths.engine_dir.is_symlink():
-        raise EngineInstallError(
-            f"Refusing symlinked engine directory: {paths.engine_dir}",
-            hint="Use a regular directory for SIMBOX_HOME/engine.",
-        )
-    try:
-        paths.ensure_dirs()
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to prepare simbox directories under {paths.home}: {exc}",
-            hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
-        ) from exc
-
+    _require_published_arch(host_arch)
+    ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
+    prepare_engine_dir(paths)
     releases = _fetch_releases(tag=tag)
     release = select_prebuilt_release(
         releases,
@@ -358,37 +313,19 @@ def install_prebuilt_engine(
         arch=host_arch,
     )
 
-    _validate_safe_segment(release.version, label="release version")
-    _validate_safe_segment(release.archive_asset.name, label="archive asset name")
-
-    with engine_install_lock(paths):
-        releases_root = paths.engine_releases_dir.resolve()
+    with engine_install_locks(paths):
         release_dir = paths.engine_releases_dir / release.version
-        if release_dir.parent.resolve() != releases_root or release_dir.name != release.version:
-            raise EngineInstallError(
-                f"Resolved release path {release_dir} escapes releases directory"
-            )
-        if (
-            not release_dir.is_symlink()
-            and release_dir.resolve(strict=False).parent != releases_root
-        ):
-            raise EngineInstallError(
-                f"Resolved release path {release_dir} escapes releases directory"
-            )
-
         if os.path.lexists(release_dir) and not force:
+            reims_ctl = release_dir / "bin" / "reims-ctl"
+            links = (release_dir, reims_ctl.parent, reims_ctl)
             if (
-                release_dir.is_dir()
-                and not release_dir.is_symlink()
-                and (release_dir / "bin").is_dir()
-                and not (release_dir / "bin").is_symlink()
-                and (release_dir / "bin" / "reims-ctl").is_file()
-                and not (release_dir / "bin" / "reims-ctl").is_symlink()
-                and os.access(release_dir / "bin" / "reims-ctl", os.X_OK)
+                not any(path.is_symlink() for path in links)
+                and reims_ctl.is_file()
+                and os.access(reims_ctl, os.X_OK)
             ):
                 _, cached_manifest = load_manifest(release_dir)
                 if cached_manifest.get("archive_name") == release.archive_asset.name:
-                    _atomic_update_symlink(
+                    atomic_update_symlink(
                         paths.engine_current_link, Path("releases") / release.version
                     )
                     _unlink_source_manifest(paths)
@@ -456,6 +393,6 @@ def install_prebuilt_engine(
 
             _unlink_source_manifest(paths)
         finally:
-            _remove_path_force(download_tmp_dir)
+            remove_path_force(download_tmp_dir)
 
         return get_engine_status(paths)

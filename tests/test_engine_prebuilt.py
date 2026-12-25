@@ -18,6 +18,7 @@ from _engine_helpers import (
     _sha256_bytes,
 )
 
+from simbox.core.net import validate_https_url
 from simbox.engine import (
     _AllowlistedRedirectHandler,
     check_engine_libs,
@@ -34,16 +35,15 @@ from simbox.engine import (
 )
 from simbox.engine.libs import _parse_ldconfig_spice_path
 from simbox.engine.patches import (
-    _patch_install_ctl_disable_spice,
+    patch_install_ctl_disable_spice,
 )
 from simbox.engine.prebuilt import (
-    _ALLOWED_API_HOSTS,
-    _ALLOWED_DOWNLOAD_HOSTS,
-    _atomic_update_symlink,
+    ALLOWED_API_HOSTS,
+    ALLOWED_DOWNLOAD_HOSTS,
     _download_to_file,
     _fetch_releases,
     _normalize_extracted_release,
-    _validate_https_url,
+    atomic_update_symlink,
 )
 from simbox.engine.source_build import _validate_git_ref
 from simbox.errors import (
@@ -62,6 +62,10 @@ from simbox.paths import (
     find_reims_ctl,
     xdg_data_home,
 )
+
+
+def _which_git_and_bash(name: str, path: str | None = None) -> str | None:
+    return f"/usr/bin/{name}" if name in ("git", "bash") else None
 
 
 class TestPathsAndAtomicWrites:
@@ -101,7 +105,7 @@ class TestPathsAndAtomicWrites:
         _make_exec(release_dir / "qemu" / "bin" / "qemu-system-x86_64")
         _make_exec(release_dir / "qemu" / "bin" / "reims-vgpu-compile")
         _make_exec(release_dir / "qemu" / "qemu-system-aarch64")
-        _atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.2.3")
+        atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.2.3")
 
         assert find_reims_ctl(paths) == paths.engine_current_link / "bin" / "reims-ctl"
         assert (
@@ -138,7 +142,9 @@ class TestPathsAndAtomicWrites:
         _make_exec(fake_home / ".cargo" / "bin" / "qemu-system-x86_64")
         monkeypatch.setattr(
             "simbox.paths.shutil.which",
-            lambda name: "/usr/bin/qemu-system-x86_64" if name == "qemu-system-x86_64" else None,
+            lambda name, path=None: (
+                "/usr/bin/qemu-system-x86_64" if name == "qemu-system-x86_64" else None
+            ),
         )
 
         assert find_qemu_binary("x86_64", paths) == xdg_qemu
@@ -158,7 +164,7 @@ class TestPathsAndAtomicWrites:
             broken_rel / "engine-manifest.json",
             {"version": "0.9.0", "source": "prebuilt"},
         )
-        _atomic_update_symlink(paths.engine_current_link, Path("releases") / "0.9.0")
+        atomic_update_symlink(paths.engine_current_link, Path("releases") / "0.9.0")
         cargo_ctl = _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
 
         status = get_engine_status(paths)
@@ -336,10 +342,10 @@ class TestReleaseSelectionAndNetworkHardening:
     )
     def test_validate_https_url_rejects_untrusted_or_insecure_urls(self, bad_url: str) -> None:
         with pytest.raises(EngineInstallError):
-            _validate_https_url(bad_url, allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS)
+            validate_https_url(bad_url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS)
 
     def test_redirect_handler_enforces_allowlist_and_hop_limit(self) -> None:
-        handler = _AllowlistedRedirectHandler(_ALLOWED_DOWNLOAD_HOSTS, max_redirects=2)
+        handler = _AllowlistedRedirectHandler(ALLOWED_DOWNLOAD_HOSTS, max_redirects=2)
         req = urllib.request.Request("https://github.com/a")
 
         # Allowed redirect to objects.githubusercontent.com
@@ -374,7 +380,7 @@ class TestReleaseSelectionAndNetworkHardening:
                     return _FakeHttpResponse([b'{"tag_name": "v1.0.0+rc1"}'])
                 return _FakeHttpResponse([b'[{"tag_name": "v1.0.0"}]'])
 
-        with patch("simbox.engine.prebuilt._build_url_opener", return_value=FakeOpener()):
+        with patch("simbox.engine.prebuilt.build_url_opener", return_value=FakeOpener()):
             listed = _fetch_releases()
             tagged = _fetch_releases(tag="v1.0.0+rc1")
 
@@ -395,7 +401,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"a" * 64, b"b" * 64])
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=OversizeOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=OversizeOpener()),
             pytest.raises(EngineInstallError, match="size limit"),
         ):
             _download_to_file(url, dest, max_bytes=100)
@@ -407,7 +413,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"partial", b"more"], interrupt_after=1)
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=InterruptOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=InterruptOpener()),
             pytest.raises(KeyboardInterrupt),
         ):
             _download_to_file(url, dest, max_bytes=1024)
@@ -415,7 +421,7 @@ class TestReleaseSelectionAndNetworkHardening:
 
         # Wall-clock deadline exceeded -> raises EngineInstallError and cleans up
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=OversizeOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=OversizeOpener()),
             patch("time.monotonic", side_effect=[100.0, 200.0]),
             pytest.raises(EngineInstallError, match="wall-clock deadline"),
         ):
@@ -433,7 +439,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"short"], content_length=64)
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=TruncatedOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=TruncatedOpener()),
             pytest.raises(EngineInstallError, match="truncated"),
         ):
             _download_to_file(url, dest, max_bytes=1024)
@@ -444,7 +450,7 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b'[{"tag_name": "v1.0.0"}]'], content_length=4096)
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=TruncatedJsonOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=TruncatedJsonOpener()),
             pytest.raises(EngineInstallError, match="truncated"),
         ):
             _fetch_releases()
@@ -453,7 +459,7 @@ class TestReleaseSelectionAndNetworkHardening:
             def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHttpResponse:
                 return _FakeHttpResponse([b"full-body"], content_length=9)
 
-        with patch("simbox.engine.prebuilt._build_url_opener", return_value=CompleteOpener()):
+        with patch("simbox.engine.prebuilt.build_url_opener", return_value=CompleteOpener()):
             _download_to_file(url, dest, max_bytes=1024)
         assert dest.read_bytes() == b"full-body"
 
@@ -463,11 +469,11 @@ class TestReleaseSelectionAndNetworkHardening:
                 return _FakeHttpResponse([b"\xff\xfe\xfd"])
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadUtf8Opener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=BadUtf8Opener()),
             pytest.raises(EngineInstallError),
         ):
             _fetch_releases()
-        assert "api.github.com" in _ALLOWED_API_HOSTS
+        assert "api.github.com" in ALLOWED_API_HOSTS
 
 
 class TestSafeExtractTarGz:
@@ -695,11 +701,11 @@ class TestLddParsingAndChecks:
     ) -> None:
         paths = SimboxPaths(home=tmp_path)
         ctl = _make_exec(paths.engine_releases_dir / "1.0.0" / "bin" / "reims-ctl")
-        _atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.0.0")
+        atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.0.0")
 
         monkeypatch.setattr(
             "shutil.which",
-            lambda name: "/usr/bin/ldd" if name == "ldd" else None,
+            lambda name, path=None: "/usr/bin/ldd" if name == "ldd" else None,
         )
         fake_proc = subprocess.CompletedProcess(
             args=["/usr/bin/ldd", str(ctl)],
@@ -941,7 +947,7 @@ class TestEngineInstallLifecycle:
             patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
-                side_effect=lambda name: "/usr/bin/git" if name == "git" else None,
+                side_effect=lambda name, path=None: "/usr/bin/git" if name == "git" else None,
             ),
             pytest.raises(EngineInstallError, match="bash is required"),
         ):
@@ -957,7 +963,7 @@ class TestEngineInstallLifecycle:
         # Pre-existing prebuilt symlink that must be removed on source install
         old_rel = paths.engine_releases_dir / "1.0.0"
         _make_exec(old_rel / "bin" / "reims-ctl")
-        _atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.0.0")
+        atomic_update_symlink(paths.engine_current_link, Path("releases") / "1.0.0")
 
         calls: list[tuple[list[str], dict[str, str] | None]] = []
 
@@ -981,10 +987,7 @@ class TestEngineInstallLifecycle:
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             status = install_engine_from_source(paths, ref="master")
@@ -1031,10 +1034,7 @@ class TestEngineInstallLifecycle:
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref=sha)
@@ -1052,10 +1052,7 @@ class TestEngineInstallLifecycle:
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
         ):
             install_engine_from_source(paths, ref="v0.5.0")
@@ -1074,14 +1071,14 @@ class TestEngineInstallLifecycle:
                 raise http.client.BadStatusLine("HTTP/1.1 garbage")
 
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=BadOpener()),
             pytest.raises(EngineInstallError, match="Failed to fetch"),
         ):
             _fetch_releases()
 
         dest = tmp_path / "partial.tar.gz"
         with (
-            patch("simbox.engine.prebuilt._build_url_opener", return_value=BadOpener()),
+            patch("simbox.engine.prebuilt.build_url_opener", return_value=BadOpener()),
             pytest.raises(EngineInstallError, match="Failed to download"),
         ):
             _download_to_file(
@@ -1226,7 +1223,7 @@ class TestSpiceOpensslCompatibility:
         fake_multiarch.write_bytes(b"ELF")
         monkeypatch.setattr(
             "shutil.which",
-            lambda name: f"/usr/bin/{name}" if name in ("ldd", "ldconfig") else None,
+            lambda name, path=None: f"/usr/bin/{name}" if name in ("ldd", "ldconfig") else None,
         )
 
         def fake_subproc(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1259,7 +1256,7 @@ class TestSpiceOpensslCompatibility:
         monkeypatch.setattr("simbox.engine.libs._SPICE_LIB_CANDIDATES", (fake_lib,))
         monkeypatch.setattr(
             "shutil.which",
-            lambda name: "/usr/bin/ldd" if name == "ldd" else None,
+            lambda name, path=None: "/usr/bin/ldd" if name == "ldd" else None,
         )
         fail_proc = subprocess.CompletedProcess(
             args=["/usr/bin/ldd", "--", str(fake_lib)],
@@ -1285,7 +1282,7 @@ case "$OS/$ARCH" in
     ;;
 esac
 """
-        patched, changed = _patch_install_ctl_disable_spice(sample_script)
+        patched, changed = patch_install_ctl_disable_spice(sample_script)
         assert changed is True
         # Comment outside QEMU_CONFIGURE=(...) must remain untouched
         assert "# Note: upstream uses --enable-spice here" in patched
@@ -1295,13 +1292,13 @@ esac
         assert "QEMU_CONFIGURE=(--enable-hvf --enable-spice)" in patched
 
         # Re-running patch is idempotent
-        patched2, changed2 = _patch_install_ctl_disable_spice(patched)
+        patched2, changed2 = patch_install_ctl_disable_spice(patched)
         assert changed2 is False
         assert patched2 == patched
 
         # Upstream drift: missing Linux/x86_64 QEMU_CONFIGURE block must raise EngineInstallError
         with pytest.raises(EngineInstallError, match="Could not locate"):
-            _patch_install_ctl_disable_spice("#!/bin/bash\necho changed\n")
+            patch_install_ctl_disable_spice("#!/bin/bash\necho changed\n")
 
         # Block with neither --enable-spice nor --disable-spice appends --disable-spice cleanly
         # (matches upstream Linux/aarch64 and avoids aborting when upstream omits SPICE flags).
@@ -1312,13 +1309,13 @@ esac
             "    ;;\n"
             "esac\n"
         )
-        patched_no_spice, changed_no_spice = _patch_install_ctl_disable_spice(no_spice)
+        patched_no_spice, changed_no_spice = patch_install_ctl_disable_spice(no_spice)
         assert changed_no_spice is True
         assert (
             "QEMU_CONFIGURE=(--enable-kvm --enable-spice-protocol --disable-spice)"
             in patched_no_spice
         )
-        assert _patch_install_ctl_disable_spice(patched_no_spice) == (patched_no_spice, False)
+        assert patch_install_ctl_disable_spice(patched_no_spice) == (patched_no_spice, False)
 
     def test_install_from_source_patches_during_build_and_restores_on_success_and_failure(
         self, tmp_path: Path
@@ -1362,10 +1359,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run),
             patch(
                 "simbox.engine.source_build.should_disable_spice_for_source_build",
@@ -1404,10 +1398,7 @@ esac
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
             patch("simbox.engine.source_build.ensure_free_disk_space"),
-            patch(
-                "shutil.which",
-                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
-            ),
+            patch("shutil.which", side_effect=_which_git_and_bash),
             patch("simbox.engine.source_build._run_checked", side_effect=fake_run_fail),
             patch(
                 "simbox.engine.source_build.should_disable_spice_for_source_build",
