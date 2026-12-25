@@ -532,11 +532,10 @@ parse_minimal_ui_state_file() {
       *) return 1 ;;
     esac
     # Every key appears exactly once.
-    case "${line%%=*}:${PARSED_UI_MOTION:+M}${PARSED_UI_TRANS:+T}${PARSED_UI_ANIM:+A}" in
-      reduceMotion:*M*|reduceTransparency:*T*|NSAutomaticWindowAnimationsEnabled:*A*) return 1 ;;
-      reduceMotion:*) PARSED_UI_MOTION="$val" ;;
-      reduceTransparency:*) PARSED_UI_TRANS="$val" ;;
-      NSAutomaticWindowAnimationsEnabled:*) PARSED_UI_ANIM="$val" ;;
+    case "${line%%=*}" in
+      reduceMotion) [[ -z "$PARSED_UI_MOTION" ]] || return 1; PARSED_UI_MOTION="$val" ;;
+      reduceTransparency) [[ -z "$PARSED_UI_TRANS" ]] || return 1; PARSED_UI_TRANS="$val" ;;
+      NSAutomaticWindowAnimationsEnabled) [[ -z "$PARSED_UI_ANIM" ]] || return 1; PARSED_UI_ANIM="$val" ;;
       *) return 1 ;;
     esac
   done <<< "$state_content"
