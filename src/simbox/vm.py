@@ -106,33 +106,27 @@ def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
 
 def _reap_proc(proc: subprocess.Popen[str], *, force_kill: bool = False) -> None:
     """Terminate/kill and reap a spawned child process without raising OSError."""
-    if force_kill:
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait()
-        return
-    try:
-        if proc.poll() is not None:
+    if not force_kill:
+        try:
+            if proc.poll() is not None:
+                return
+        except OSError:
             return
-    except OSError:
-        return
-    with contextlib.suppress(OSError):
-        proc.terminate()
-    try:
-        proc.wait(timeout=0.2)
-    except subprocess.TimeoutExpired:
         with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait()
-    except OSError:
-        pass
+            proc.terminate()
+        try:
+            proc.wait(timeout=0.2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait()
 
 
-_VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
-_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _SNAPSHOT_HEADER_RE = re.compile(r"^name\s{2,}taken\s{2,}space\Z")
@@ -163,14 +157,6 @@ _has_control_chars = has_control_chars
 _validate_port = validate_port
 _validate_bounded_int = validate_bounded_int
 _validate_positive_timeout = validate_positive_timeout
-
-
-def _validate_positive_int(value: int, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise VmError(f"{field_name} must be an integer >= 1, got {type(value).__name__}")
-    if value < 1:
-        raise VmError(f"{field_name} must be an integer >= 1")
-    return value
 
 
 def _validate_non_negative_int(value: int, field_name: str) -> int:
@@ -225,15 +211,18 @@ def _validate_ssh_identity(identity: str | None) -> str | None:
     """Validate (and anchor non-tilde relative) optional SSH private key path for VmRecord."""
     if identity is None:
         return None
-    if (
-        not isinstance(identity, str)
-        or not identity.strip()
-        or identity.startswith("-")
-        or _has_control_chars(identity)
-        or '"' in identity
-        or "%" in identity
-        or "${" in identity
-    ):
+
+    def unsafe(path: str) -> bool:
+        return (
+            not path
+            or path.startswith("-")
+            or _has_control_chars(path)
+            or '"' in path
+            or "%" in path
+            or "${" in path
+        )
+
+    if not isinstance(identity, str) or not identity.strip() or unsafe(identity):
         raise VmError(
             f"Invalid ssh_identity path {identity!r}",
             hint=(
@@ -247,14 +236,7 @@ def _validate_ssh_identity(identity: str | None) -> str | None:
     except (RuntimeError, OSError) as exc:
         raise VmError(f"Failed to normalize ssh_identity path {identity!r}: {exc}") from exc
     for candidate in (str(expanded_path), str(anchored_path)):
-        if (
-            not candidate
-            or candidate.startswith("-")
-            or _has_control_chars(candidate)
-            or '"' in candidate
-            or "%" in candidate
-            or "${" in candidate
-        ):
+        if unsafe(candidate):
             raise VmError(f"Invalid expanded ssh_identity path {candidate!r}")
     # Preserve portable ~/... notation; anchor relative paths to CWD once so other CWDs work.
     if identity.startswith("~") or Path(identity).is_absolute():
@@ -309,20 +291,18 @@ class VmRecord:
         except KeyError as exc:
             raise VmError(f"Malformed VM record in state file: missing key {exc}") from exc
 
-        if not isinstance(name, str):
-            raise VmError(f"Malformed VM record: 'name' must be a string, got {name!r}")
-        if not isinstance(profile, str):
-            raise VmError(f"Malformed VM record: 'profile' must be a string, got {profile!r}")
-        if not isinstance(arch, str):
-            raise VmError(f"Malformed VM record: 'arch' must be a string, got {arch!r}")
+        def text(field: str, value: object) -> str:
+            if not isinstance(value, str):
+                raise VmError(f"Malformed VM record: {field!r} must be a string, got {value!r}")
+            return value
 
+        name = text("name", name)
+        profile = text("profile", profile)
+        arch = text("arch", arch)
         if isinstance(raw_port, bool) or not isinstance(raw_port, int):
             raise VmError(f"Malformed VM record: 'ssh_port' must be an integer, got {raw_port!r}")
 
-        raw_user = data.get("ssh_user", "simbox")
-        if not isinstance(raw_user, str):
-            raise VmError(f"Malformed VM record: 'ssh_user' must be a string, got {raw_user!r}")
-
+        raw_user = text("ssh_user", data.get("ssh_user", "simbox"))
         raw_identity = data.get("ssh_identity")
         if raw_identity is not None and not isinstance(raw_identity, str):
             raise VmError(
@@ -343,11 +323,6 @@ class VmRecord:
 
         created_at = data.get("created_at", "")
         notes = data.get("notes", "")
-        if not isinstance(created_at, str):
-            raise VmError(f"Malformed VM record: 'created_at' must be a string, got {created_at!r}")
-        if not isinstance(notes, str):
-            raise VmError(f"Malformed VM record: 'notes' must be a string, got {notes!r}")
-
         return cls(
             name=name,
             profile=profile,
@@ -356,8 +331,8 @@ class VmRecord:
             ssh_user=raw_user,
             ssh_identity=raw_identity,
             forwards=tuple(forwards),
-            created_at=created_at,
-            notes=notes,
+            created_at=text("created_at", created_at),
+            notes=text("notes", notes),
         )
 
 
@@ -480,56 +455,39 @@ def _read_bounded_proc_file(path: Path, max_bytes: int = 65536) -> bytes | None:
         os.close(fd)
 
 
+def _proc_counter(token: str) -> int | None:
+    if len(token) <= 20 and token.isascii() and token.isdigit():
+        try:
+            return int(token)
+        except ValueError:
+            return None
+    return None
+
+
 def _read_proc_rss_mib(pid: int, *, proc_root: Path = Path("/proc")) -> float | None:
     """Read best-effort process VmRSS in MiB from /proc/<pid>/status."""
-    status_path = proc_root / str(pid) / "status"
-    raw_bytes = _read_bounded_proc_file(status_path, 65536)
-    if raw_bytes is None:
-        return None
-    raw = raw_bytes.decode("utf-8", errors="replace")
-    for line in raw.splitlines():
-        if line.startswith("VmRSS:"):
-            parts = line.split()
-            if (
-                len(parts) >= 2
-                and len(parts[1]) <= 20
-                and parts[1].isascii()
-                and parts[1].isdigit()
-            ):
-                try:
-                    return round(int(parts[1]) / 1024.0, 1)
-                except ValueError:
-                    return None
+    raw = _read_bounded_proc_file(proc_root / str(pid) / "status", 65536)
+    if raw is not None:
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and (rss := _proc_counter(parts[1])) is not None:
+                    return round(rss / 1024.0, 1)
     return None
 
 
 def _read_proc_cpu_ticks(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
     """Read utime + stime clock ticks from /proc/<pid>/stat."""
-    stat_path = proc_root / str(pid) / "stat"
-    raw_bytes = _read_bounded_proc_file(stat_path, 65536)
-    if raw_bytes is None:
+    raw = _read_bounded_proc_file(proc_root / str(pid) / "stat", 65536)
+    if raw is None:
         return None
-    raw = raw_bytes.decode("utf-8", errors="replace")
-    rparen = raw.rfind(")")
-    if rparen == -1:
-        return None
-    fields = raw[rparen + 2 :].split()
+    _, separator, tail = raw.decode("utf-8", errors="replace").rpartition(")")
     # After comm: state(0), ppid(1), ..., utime(11), stime(12).
-    if len(fields) <= 12:
-        return None
-    u_tok, s_tok = fields[11], fields[12]
-    if (
-        len(u_tok) <= 20
-        and len(s_tok) <= 20
-        and u_tok.isascii()
-        and u_tok.isdigit()
-        and s_tok.isascii()
-        and s_tok.isdigit()
-    ):
-        try:
-            return int(u_tok) + int(s_tok)
-        except ValueError:
-            return None
+    fields = tail[1:].split() if separator else []
+    if len(fields) > 12:
+        user, system = _proc_counter(fields[11]), _proc_counter(fields[12])
+        if user is not None and system is not None:
+            return user + system
     return None
 
 
@@ -737,17 +695,15 @@ def build_create_argv(
                     ),
                 )
             argv.extend(["--disk", _validate_cli_path(disk, "disk")])
-            if opencore is not None:
-                argv.extend(["--opencore", _validate_cli_path(opencore, "opencore")])
         else:
             macos_val = "tahoe" if macos is None else _validate_cli_value(macos, "macos")
             argv.extend(["--macos", macos_val, "--disk-size", f"{profile.disk_gb}G"])
-            if opencore is not None:
-                argv.extend(["--opencore", _validate_cli_path(opencore, "opencore")])
-            else:
-                argv.extend(["--prev-lang", "en-US:0"])
-            if offline:
-                argv.append("--offline")
+        if opencore is not None:
+            argv.extend(["--opencore", _validate_cli_path(opencore, "opencore")])
+        elif disk is None:
+            argv.extend(["--prev-lang", "en-US:0"])
+        if disk is None and offline:
+            argv.append("--offline")
 
     argv.extend(
         [
@@ -806,23 +762,31 @@ _REIMS_TO_SIMBOX_PROFILE: dict[str, str] = {
 }
 
 
-def _read_vm_toml_metadata(vm_dir: Path, *, strict: bool = False) -> dict[str, Any]:
-    """Read profile, arch, ssh_port, and forwards from <vm_dir>/vm.toml via bounded O_NOFOLLOW."""
+def _read_vm_toml(vm_dir: Path, *, strict: bool = False) -> dict[str, Any]:
     toml_path = vm_dir / "vm.toml"
     try:
         raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
-        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (
-        OSError,
-        tomllib.TOMLDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ) as exc:
+        return tomllib.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         if strict:
             raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
         return {}
 
+
+def _valid_port(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= 65535
+
+
+def _network_settings(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    network = parsed.get("network")
+    if isinstance(network, dict) and isinstance(network.get("enabled", True), bool):
+        return network
+    return None
+
+
+def _read_vm_toml_metadata(vm_dir: Path, *, strict: bool = False) -> dict[str, Any]:
+    """Read profile, arch, ssh_port, and forwards from <vm_dir>/vm.toml via bounded O_NOFOLLOW."""
+    parsed = _read_vm_toml(vm_dir, strict=strict)
     meta: dict[str, Any] = {}
     raw_profile = parsed.get("profile")
     if isinstance(raw_profile, str) and raw_profile.strip():
@@ -832,43 +796,34 @@ def _read_vm_toml_metadata(vm_dir: Path, *, strict: bool = False) -> dict[str, A
         if inferred_arch is not None:
             meta["arch"] = inferred_arch
 
-    network = parsed.get("network")
-    if isinstance(network, dict):
-        enabled = network.get("enabled", True)
-        if isinstance(enabled, bool):
-            meta["network_enabled"] = enabled
-            if enabled:
-                raw_port = network.get("ssh_port")
-                if (
-                    not isinstance(raw_port, bool)
-                    and isinstance(raw_port, int)
-                    and (1 <= raw_port <= 65535)
-                ):
-                    meta["ssh_port"] = raw_port
-                raw_fwds = network.get("forwards")
-                if isinstance(raw_fwds, list):
-                    specs: list[str] = []
-                    for fwd in raw_fwds:
-                        if not isinstance(fwd, dict):
-                            continue
-                        proto = fwd.get("protocol", "tcp")
-                        bind_raw = fwd.get("bind", "loopback")
-                        bind = "127.0.0.1" if bind_raw == "loopback" else str(bind_raw)
-                        hport = fwd.get("host_port")
-                        gport = fwd.get("guest_port")
-                        if (
-                            isinstance(proto, str)
-                            and proto in ("tcp", "udp")
-                            and bind in ("127.0.0.1", "0.0.0.0")  # noqa: S104  # allowed QEMU hostfwd bind values
-                            and not isinstance(hport, bool)
-                            and isinstance(hport, int)
-                            and 1 <= hport <= 65535
-                            and not isinstance(gport, bool)
-                            and isinstance(gport, int)
-                            and 1 <= gport <= 65535
-                        ):
-                            specs.append(f"{proto}:{bind}:{hport}-:{gport}")
-                    meta["forwards"] = specs
+    network = _network_settings(parsed)
+    if network is None:
+        return meta
+    meta["network_enabled"] = network.get("enabled", True)
+    if not meta["network_enabled"]:
+        return meta
+    if _valid_port(network.get("ssh_port")):
+        meta["ssh_port"] = network["ssh_port"]
+    forwards = network.get("forwards")
+    if isinstance(forwards, list):
+        specs: list[str] = []
+        for fwd in forwards:
+            if not isinstance(fwd, dict):
+                continue
+            proto = fwd.get("protocol", "tcp")
+            bind_raw = fwd.get("bind", "loopback")
+            bind = "127.0.0.1" if bind_raw == "loopback" else str(bind_raw)
+            hport = fwd.get("host_port")
+            gport = fwd.get("guest_port")
+            if (
+                isinstance(proto, str)
+                and proto in ("tcp", "udp")
+                and bind in ("127.0.0.1", "0.0.0.0")  # noqa: S104  # allowed QEMU hostfwd bind values
+                and _valid_port(hport)
+                and _valid_port(gport)
+            ):
+                specs.append(f"{proto}:{bind}:{hport}-:{gport}")
+        meta["forwards"] = specs
     return meta
 
 
@@ -1023,89 +978,52 @@ class VmManager:
         self._active_spawn_box = None
         self._last_subproc_spawned = False
         env = {**os.environ, "LC_ALL": "C"}
-        if subprocess.run is _ORIG_SUBPROCESS_RUN:
-            child: subprocess.Popen[str] | None = None
-            try:
-                try:
-                    child = subprocess.Popen(
-                        argv,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        env=env,
-                    )
-                except OSError as exc:
-                    self._last_subproc_spawned = False
-                    raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
-                self._last_subproc_spawned = True
-                if spawn_box is not None:
-                    spawn_box[0] = True
+        direct = subprocess.run is _ORIG_SUBPROCESS_RUN
+        child: subprocess.Popen[str] | None = None
+        try:
+            if direct:
+                child = subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+                )
+            else:
+                proc = subprocess.run(
+                    argv, capture_output=True, text=True, env=env, timeout=timeout, check=False
+                )
+            self._last_subproc_spawned = True
+            if spawn_box is not None:
+                spawn_box[0] = True
+            if child is not None:
                 stdout, stderr = child.communicate(timeout=timeout)
                 returncode = child.returncode if child.returncode is not None else child.wait()
-            except subprocess.TimeoutExpired as exc:
-                if child is not None:
-                    self._last_subproc_spawned = True
-                    if spawn_box is not None:
-                        spawn_box[0] = True
-                    _reap_proc(child, force_kill=True)
+        except BaseException as exc:
+            # A signal can land after Popen returns but before the spawn receipt above.
+            if child is not None or (not direct and not isinstance(exc, OSError)):
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+            if child is not None:
+                _reap_proc(child, force_kill=not isinstance(exc, OSError))
+            if isinstance(exc, subprocess.TimeoutExpired):
                 limit_desc = f" after {timeout:.0f}s" if timeout is not None else ""
                 raise VmError(
                     f"{action} timed out{limit_desc}",
                     hint="Check host load or inspect the VM logs with reims-ctl.",
                 ) from exc
-            except OSError as exc:
-                if child is not None:
-                    self._last_subproc_spawned = True
-                    if spawn_box is not None:
-                        spawn_box[0] = True
-                    _reap_proc(child, force_kill=False)
+            if isinstance(exc, OSError):
+                if child is None:
+                    self._last_subproc_spawned = False
+                    raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
                 raise VmError(f"Failed while running {argv[0]} for {action}: {exc}") from exc
-            except BaseException:
-                if child is not None:
-                    self._last_subproc_spawned = True
-                    if spawn_box is not None:
-                        spawn_box[0] = True
-                    _reap_proc(child, force_kill=True)
-                raise
-            finally:
-                if child is not None:
-                    self._last_subproc_spawned = True
-                    if spawn_box is not None:
-                        spawn_box[0] = True
-                    _close_proc_pipes(child)
+            raise
+        finally:
+            if child is not None:
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+                _close_proc_pipes(child)
 
+        if child is not None:
             proc = subprocess.CompletedProcess(argv, returncode, stdout or "", stderr or "")
-        else:
-            try:
-                proc = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=timeout,
-                    check=False,
-                )
-                self._last_subproc_spawned = True
-                if spawn_box is not None:
-                    spawn_box[0] = True
-            except subprocess.TimeoutExpired as exc:
-                self._last_subproc_spawned = True
-                if spawn_box is not None:
-                    spawn_box[0] = True
-                limit_desc = f" after {timeout:.0f}s" if timeout is not None else ""
-                raise VmError(
-                    f"{action} timed out{limit_desc}",
-                    hint="Check host load or inspect the VM logs with reims-ctl.",
-                ) from exc
-            except OSError as exc:
-                self._last_subproc_spawned = False
-                raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
-            except BaseException:
-                self._last_subproc_spawned = True
-                if spawn_box is not None:
-                    spawn_box[0] = True
-                raise
-
         if check and proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise VmError(
@@ -1127,16 +1045,14 @@ class VmManager:
         combined: list[dict[str, Any]] = []
         seen: set[str] = set()
 
-        for entry in reims_entries:
-            vm_name = str(entry.get("name", "")).strip()
-            if not vm_name:
-                continue
-            seen.add(vm_name)
-            reg_raw = state_vms.get(vm_name)
-            record = VmRecord.from_dict(reg_raw) if isinstance(reg_raw, dict) else None
-
+        def row(
+            vm_name: str, record: VmRecord | None, reims: dict[str, Any] | None
+        ) -> dict[str, Any]:
+            entry = reims if reims is not None else {}
             raw_state = entry.get("state")
-            if isinstance(raw_state, str) and raw_state.strip():
+            if reims is None:
+                vm_state, running = "missing", False
+            elif isinstance(raw_state, str) and raw_state.strip():
                 vm_state = raw_state.strip().lower()
                 running = vm_state == "running"
             else:
@@ -1161,64 +1077,51 @@ class VmManager:
             else:
                 resolved_ssh_port = entry.get("ssh_port") or toml_meta.get("ssh_port")
 
-            combined.append(
-                {
-                    "name": vm_name,
-                    "state": vm_state,
-                    "running": running,
-                    "dir": str(vm_dir) if vm_dir is not None else None,
-                    "pid": entry.get("pid"),
-                    "present_in_reims": True,
-                    "registered": record is not None,
-                    "profile": record.profile if record else toml_meta.get("profile"),
-                    "arch": record.arch if record else (entry.get("arch") or toml_meta.get("arch")),
-                    "ssh_port": resolved_ssh_port,
-                    "ssh_user": record.ssh_user if record else None,
-                    "ssh_identity": record.ssh_identity if record else None,
-                    "forwards": (
-                        list(record.forwards) if record else list(toml_meta.get("forwards", []))
-                    ),
-                    "created_at": record.created_at if record else None,
-                    "reims": entry,
-                }
-            )
+            return {
+                "name": vm_name,
+                "state": vm_state,
+                "running": running,
+                "dir": str(vm_dir) if vm_dir is not None else None,
+                "pid": entry.get("pid"),
+                "present_in_reims": reims is not None,
+                "registered": record is not None,
+                "profile": record.profile if record else toml_meta.get("profile"),
+                "arch": record.arch if record else (entry.get("arch") or toml_meta.get("arch")),
+                "ssh_port": resolved_ssh_port,
+                "ssh_user": record.ssh_user if record else None,
+                "ssh_identity": record.ssh_identity if record else None,
+                "forwards": list(record.forwards if record else toml_meta.get("forwards", [])),
+                "created_at": record.created_at if record else None,
+                "reims": reims,
+            }
+
+        for entry in reims_entries:
+            vm_name = str(entry.get("name", "")).strip()
+            if not vm_name:
+                continue
+            seen.add(vm_name)
+            reg_raw = state_vms.get(vm_name)
+            record = VmRecord.from_dict(reg_raw) if isinstance(reg_raw, dict) else None
+            combined.append(row(vm_name, record, entry))
 
         for vm_name, reg_raw in sorted(state_vms.items()):
-            if vm_name in seen or not isinstance(reg_raw, dict):
-                continue
-            record = VmRecord.from_dict(reg_raw)
-            combined.append(
-                {
-                    "name": record.name,
-                    "state": "missing",
-                    "running": False,
-                    "dir": None,
-                    "pid": None,
-                    "present_in_reims": False,
-                    "registered": True,
-                    "profile": record.profile,
-                    "arch": record.arch,
-                    "ssh_port": record.ssh_port,
-                    "ssh_user": record.ssh_user,
-                    "ssh_identity": record.ssh_identity,
-                    "forwards": list(record.forwards),
-                    "created_at": record.created_at,
-                    "reims": None,
-                }
-            )
-
+            if vm_name not in seen and isinstance(reg_raw, dict):
+                record = VmRecord.from_dict(reg_raw)
+                combined.append(row(record.name, record, None))
         return combined
+
+    def _vm_command(self, name: str, *command: str, timeout: float = 60.0) -> str:
+        clean_name = validate_vm_name(name)
+        reims_ctl = self._require_reims_ctl()
+        return self._run_cmd(
+            [str(reims_ctl), *command, clean_name],
+            timeout=timeout,
+            action=f"reims-ctl {' '.join(command)} {clean_name}",
+        ).stdout
 
     def show_vm(self, name: str) -> str:
         """Show detailed settings and runtime state for a VM."""
-        clean_name = validate_vm_name(name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "show", clean_name],
-            timeout=30.0,
-            action=f"reims-ctl show {clean_name}",
-        )
-        return proc.stdout
+        return self._vm_command(name, "show", timeout=30.0)
 
     def create_vm(
         self,
@@ -1341,84 +1244,60 @@ class VmManager:
             raw_existing = state["vms"].get(clean_name)
             existing = VmRecord.from_dict(raw_existing) if isinstance(raw_existing, dict) else None
 
-            if validated_prof is not None:
-                eff_profile = validated_prof.name
-                eff_arch = validated_prof.arch.value
-                default_port = validated_prof.ssh_port
-            else:
-                reims_prof = str(toml_meta.get("profile") or "")
-                toml_arch = str(toml_meta.get("arch") or "")
+            reims_prof = str(toml_meta.get("profile") or "")
+            toml_arch = str(toml_meta.get("arch") or "")
+            if validated_prof is None:
                 mapped = _REIMS_TO_SIMBOX_PROFILE.get(reims_prof)
-                keep_existing_profile = (
+                keep_existing = (
                     existing is not None
-                    and bool(existing.profile)
-                    and existing.profile != "unknown"
+                    and existing.profile not in ("", "unknown")
                     and (not toml_arch or existing.arch == toml_arch)
                 )
-                if keep_existing_profile and existing is not None:
-                    eff_profile = existing.profile
-                    eff_arch = existing.arch
-                    default_port = existing.ssh_port
-                elif mapped is not None:
-                    prof = get_profile(mapped)
-                    eff_profile = prof.name
-                    eff_arch = prof.arch.value
-                    default_port = prof.ssh_port
-                elif existing is not None:
-                    eff_profile = existing.profile
-                    eff_arch = existing.arch
-                    default_port = existing.ssh_port
-                else:
-                    eff_profile = reims_prof or "unknown"
-                    eff_arch = toml_arch or "unknown"
-                    default_port = 2222
+                if mapped is not None and not keep_existing:
+                    validated_prof = get_profile(mapped)
+            if validated_prof is not None:
+                profile = validated_prof.name
+                arch = validated_prof.arch.value
+                default_port = validated_prof.ssh_port
+            elif existing is not None:
+                profile, arch, default_port = existing.profile, existing.arch, existing.ssh_port
+            else:
+                profile, arch = reims_prof or "unknown", toml_arch or "unknown"
+                default_port = 2222
 
-            if validated_port is not None:
-                eff_port = validated_port
-            elif existing is not None:
-                eff_port = existing.ssh_port
-            elif isinstance(toml_meta.get("ssh_port"), int):
-                eff_port = int(toml_meta["ssh_port"])
-            else:
-                eff_port = default_port
+            port = validated_port
+            if port is None:
+                port = existing.ssh_port if existing else toml_meta.get("ssh_port")
+                if not isinstance(port, int):
+                    port = default_port
 
-            if validated_user is not None:
-                eff_user = validated_user
-            elif existing is not None:
-                eff_user = existing.ssh_user
-            elif default_ssh_user is not None:
-                eff_user = validate_ssh_user(default_ssh_user)
-            else:
-                eff_user = "simbox"
-            eff_identity = (
-                validated_identity
-                if validated_identity is not None
-                else (existing.ssh_identity if existing is not None else None)
-            )
-            eff_notes = (
-                notes if notes is not None else (existing.notes if existing is not None else "")
-            )
-            if "forwards" in toml_meta:
-                eff_forwards = tuple(toml_meta["forwards"])
-            elif existing is not None:
-                eff_forwards = existing.forwards
-            else:
-                eff_forwards = ()
-            eff_created = (
-                existing.created_at
-                if existing is not None and existing.created_at
-                else datetime.now(UTC).isoformat()
-            )
+            user = validated_user
+            if user is None and existing is not None:
+                user = existing.ssh_user
+            if user is None:
+                user = (
+                    validate_ssh_user(default_ssh_user)
+                    if default_ssh_user is not None
+                    else "simbox"
+                )
+
+            if existing is not None:
+                if validated_identity is None:
+                    validated_identity = existing.ssh_identity
+                if notes is None:
+                    notes = existing.notes
+            forwards = toml_meta.get("forwards", existing.forwards if existing else ())
+            created = existing.created_at if existing else ""
             record = VmRecord(
                 name=clean_name,
-                profile=eff_profile,
-                arch=eff_arch,
-                ssh_port=eff_port,
-                ssh_user=eff_user,
-                ssh_identity=eff_identity,
-                forwards=eff_forwards,
-                created_at=eff_created,
-                notes=eff_notes,
+                profile=profile,
+                arch=arch,
+                ssh_port=port,
+                ssh_user=user,
+                ssh_identity=validated_identity,
+                forwards=tuple(forwards),
+                created_at=created or datetime.now(UTC).isoformat(),
+                notes=notes if notes is not None else "",
             )
             state["vms"][record.name] = record.to_dict()
             save_state(self.paths, state)
@@ -1450,19 +1329,22 @@ class VmManager:
         clean_name = validate_vm_name(name)
         if not isinstance(enabled, bool):
             raise VmError(f"enabled must be a boolean, got {enabled!r}")
+        flag = "true" if enabled else "false"
+        return self._set_config(clean_name, ["--logs", flag], action_suffix=f" --logs {flag}")
+
+    def _set_config(self, name: str, args: list[str], *, action_suffix: str = "") -> str:
         reims_ctl = self._require_reims_ctl()
-        flag_val = "true" if enabled else "false"
-        vm_dir = self.vm_dir(clean_name)
+        vm_dir = self.vm_dir(name)
         lock = (
-            vm_config_lock(vm_dir, action=f"update VM {clean_name!r}")
+            vm_config_lock(vm_dir, action=f"update VM {name!r}")
             if vm_dir.is_dir()
             else contextlib.nullcontext()
         )
         with lock:
             proc = self._run_cmd(
-                [str(reims_ctl), "set", clean_name, "--logs", flag_val],
+                [str(reims_ctl), "set", name, *args],
                 timeout=60.0,
-                action=f"reims-ctl set {clean_name} --logs {flag_val}",
+                action=f"reims-ctl set {name}{action_suffix}",
             )
         return proc.stdout
 
@@ -1526,20 +1408,7 @@ class VmManager:
         if not opt_args:
             raise VmError("At least one VM option must be provided to set_vm_options")
 
-        reims_ctl = self._require_reims_ctl()
-        vm_dir = self.vm_dir(clean_name)
-        lock = (
-            vm_config_lock(vm_dir, action=f"update VM {clean_name!r}")
-            if vm_dir.is_dir()
-            else contextlib.nullcontext()
-        )
-        with lock:
-            proc = self._run_cmd(
-                [str(reims_ctl), "set", clean_name, *opt_args],
-                timeout=60.0,
-                action=f"reims-ctl set {clean_name}",
-            )
-        return proc.stdout
+        return self._set_config(clean_name, opt_args)
 
     def _wait_and_pin_vm(self, clean_name: str, *, max_wait: float = 10.0) -> PinResult:
         """Wait briefly for QMP/PID readiness after VM start, then pin vCPU & helper threads."""
@@ -1562,6 +1431,24 @@ class VmManager:
                 if remaining <= 0.0:
                     raise last_exc from None
                 time.sleep(min(0.25, remaining))
+
+    def _pin_after_start(
+        self, name: str, deadline: float, timeout: float, *, waking: bool = False
+    ) -> PinResult:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            error = VmError(
+                f"VM {name!r} started, but vCPU pinning failed: timed out after {timeout:g}s"
+            )
+            if waking:
+                raise error from None
+            raise error
+        try:
+            return self._wait_and_pin_vm(name, max_wait=min(10.0, remaining))
+        except (VmError, QmpError) as exc:
+            raise VmError(
+                f"VM {name!r} started, but vCPU pinning failed: {exc}", hint=exc.hint
+            ) from exc
 
     def start_vm(
         self,
@@ -1602,81 +1489,41 @@ class VmManager:
                 "_run_cmd" not in self.__dict__
                 and getattr(type(self), "_run_cmd", None) is _ORIG_VM_RUN_CMD
             )
-            if is_real_run_cmd:
-                self._last_subproc_spawned = False
-                self._active_spawn_box = spawn_box
-                try:
-                    proc = self._run_cmd(
-                        argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}"
-                    )
-                finally:
-                    self._active_spawn_box = None
-            else:
-                self._last_subproc_spawned = None
-                self._active_spawn_box = spawn_box
-                completed = False
-                caught_exc: BaseException | None = None
-                try:
-                    proc = self._run_cmd(
-                        argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}"
-                    )
-                    completed = True
-                except BaseException as exc:
-                    caught_exc = exc
-                    raise
-                finally:
-                    self._active_spawn_box = None
-                    if self._last_subproc_spawned is not None:
-                        spawn_box[0] = spawn_box[0] or (self._last_subproc_spawned is True)
-                    elif completed:
-                        spawn_box[0] = True
-                    elif isinstance(caught_exc, OSError) or not isinstance(caught_exc, Exception):
-                        spawn_box[0] = spawn_box[0] or False
-                    else:
-                        spawn_box[0] = True
-        if pin:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise VmError(
-                    f"VM {clean_name!r} started, but vCPU pinning failed: "
-                    f"timed out after {clean_timeout:g}s"
-                )
+            self._last_subproc_spawned = False if is_real_run_cmd else None
+            dispatched = False
+            self._active_spawn_box = spawn_box
             try:
-                self._wait_and_pin_vm(clean_name, max_wait=min(10.0, remaining))
-            except (VmError, QmpError) as exc:
-                raise VmError(
-                    f"VM {clean_name!r} started, but vCPU pinning failed: {exc}",
-                    hint=exc.hint,
-                ) from exc
+                proc = self._run_cmd(
+                    argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}"
+                )
+                dispatched = True
+            except Exception as exc:
+                dispatched = not isinstance(exc, OSError)
+                raise
+            finally:
+                self._active_spawn_box = None
+                if not is_real_run_cmd:
+                    spawned = self._last_subproc_spawned
+                    spawn_box[0] = spawn_box[0] or (
+                        dispatched if spawned is None else spawned is True
+                    )
+        if pin:
+            self._pin_after_start(clean_name, deadline, clean_timeout)
         return proc.stdout
 
     def resolve_vm_toml_ssh_port(self, clean_name: str) -> VmTomlSshResolution:
         """Resolve a VM's SSH port strictly from `<vm_dir>/vm.toml` via bounded O_NOFOLLOW I/O."""
         try:
-            toml_path = self.vm_dir(clean_name) / "vm.toml"
+            vm_dir = self.vm_dir(clean_name)
         except VmError:
             return VmTomlSshResolution(port=None)
-
-        try:
-            raw_bytes = _read_bounded_regular_bytes(toml_path, _MAX_TOML_BYTES)
-            parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        network = _network_settings(_read_vm_toml(vm_dir))
+        if network is None:
             return VmTomlSshResolution(port=None)
-
-        network = parsed.get("network")
-        if not isinstance(network, dict):
-            return VmTomlSshResolution(port=None)
-        enabled = network.get("enabled", True)
-        if not isinstance(enabled, bool):
-            return VmTomlSshResolution(port=None)
-        if not enabled:
+        if not network.get("enabled", True):
             return VmTomlSshResolution(port=None, network_disabled=True)
-        raw_port = network.get("ssh_port")
-        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
-            return VmTomlSshResolution(port=None)
-        if not (1 <= raw_port <= 65535):
-            return VmTomlSshResolution(port=None)
-        return VmTomlSshResolution(port=raw_port)
+        port = network.get("ssh_port")
+        return VmTomlSshResolution(port=port if _valid_port(port) else None)
 
     _resolve_vm_toml_ssh_port = resolve_vm_toml_ssh_port
 
@@ -1771,14 +1618,7 @@ class VmManager:
 
     def resume_vm(self, name: str) -> str:
         """Resume a VM via reims-ctl."""
-        clean_name = validate_vm_name(name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "resume", clean_name],
-            timeout=60.0,
-            action=f"reims-ctl resume {clean_name}",
-        )
-        return proc.stdout
+        return self._vm_command(name, "resume")
 
     def query_vm_status_qmp(self, name: str) -> dict[str, Any]:
         """Query a live VM's QMP run status without altering its state."""
@@ -2080,56 +1920,31 @@ class VmManager:
                 "start_vm" not in self.__dict__
                 and getattr(type(self), "start_vm", None) is _ORIG_VM_START_VM
             )
-            if is_real_start_vm:
-                self._pending_start_spawn_box = wake_spawn_box
-                self._last_start_spawn_box = wake_spawn_box
-                self._last_start_invoked_override = None
-                try:
-                    self.start_vm(clean_name, headless=headless, timeout=rem_start)
-                finally:
-                    self._pending_start_spawn_box = None
-                    if self._last_start_invoked_override is True:
-                        attempt["started"] = True
-            else:
-                self._pending_start_spawn_box = wake_spawn_box
-                self._last_start_spawn_box = None
-                self._last_start_invoked_override = None
-                completed = False
-                caught_exc: BaseException | None = None
-                try:
-                    self.start_vm(clean_name, headless=headless, timeout=rem_start)
-                    completed = True
-                except BaseException as exc:
-                    caught_exc = exc
-                    raise
-                finally:
-                    self._pending_start_spawn_box = None
+            dispatched = False
+            self._pending_start_spawn_box = wake_spawn_box
+            self._last_start_spawn_box = wake_spawn_box if is_real_start_vm else None
+            self._last_start_invoked_override = None
+            try:
+                self.start_vm(clean_name, headless=headless, timeout=rem_start)
+                dispatched = True
+            except Exception as exc:
+                dispatched = not isinstance(exc, OSError)
+                raise
+            finally:
+                self._pending_start_spawn_box = None
+                if self._last_start_invoked_override is True:
+                    attempt["started"] = True
+                elif not is_real_start_vm:
                     if self._last_start_invoked_override is not None:
-                        attempt["started"] = self._last_start_invoked_override is True
+                        attempt["started"] = False
                     elif self._last_start_spawn_box is wake_spawn_box:
                         attempt["started"] = wake_spawn_box[0]
-                    elif completed:
-                        attempt["started"] = True
-                    elif isinstance(caught_exc, OSError) or not isinstance(caught_exc, Exception):
-                        attempt["started"] = False
                     else:
-                        attempt["started"] = True
+                        attempt["started"] = dispatched
             action = "started"
             status = {"running": True, "status": "running"}
             if pin:
-                rem_pin = deadline - time.monotonic()
-                if rem_pin <= 0.0:
-                    raise VmError(
-                        f"VM {clean_name!r} started, but vCPU pinning failed: "
-                        f"timed out after {clean_timeout:g}s"
-                    ) from None
-                try:
-                    pin_res = self._wait_and_pin_vm(clean_name, max_wait=min(10.0, rem_pin))
-                except (VmError, QmpError) as exc:
-                    raise VmError(
-                        f"VM {clean_name!r} started, but vCPU pinning failed: {exc}",
-                        hint=exc.hint,
-                    ) from exc
+                pin_res = self._pin_after_start(clean_name, deadline, clean_timeout, waking=True)
                 pinned = True
                 pin_result_dict = pin_res.to_dict()
 
@@ -2182,15 +1997,19 @@ class VmManager:
         with self.qmp_session(clean_name) as qmp:
             return qmp.screendump(out_path, fmt=fmt, device=device, head=head)
 
+    def _prior_ssh_port(self, name: str) -> int | None:
+        """Capture the ControlMaster port before delete or restore replaces vm.toml."""
+        try:
+            return self._resolve_vm_ssh_port(name)
+        except Exception as exc:
+            logger.debug("Best-effort SSH port resolution for %s failed: %s", name, exc)
+            return None
+
     def delete_vm(self, name: str, *, keep_files: bool = False) -> str:
         """Delete a VM via `reims-ctl delete --yes` and unregister it from state.json."""
         clean_name = validate_vm_name(name)
         reims_ctl = self._require_reims_ctl()
-        try:
-            ssh_port = self._resolve_vm_ssh_port(clean_name)
-        except Exception as exc:
-            logger.debug("Best-effort SSH port resolution for %s failed: %s", clean_name, exc)
-            ssh_port = None
+        ssh_port = self._prior_ssh_port(clean_name)
         argv = [str(reims_ctl), "delete", "--yes"]
         if keep_files:
             argv.append("--keep-files")
@@ -2202,14 +2021,7 @@ class VmManager:
 
     def eject_installer(self, name: str) -> str:
         """Eject the attached installer image from a VM."""
-        clean_name = validate_vm_name(name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "eject", clean_name],
-            timeout=60.0,
-            action=f"reims-ctl eject {clean_name}",
-        )
-        return proc.stdout
+        return self._vm_command(name, "eject")
 
     def dump_command(self, name: str, output: Path | None = None) -> str:
         """Print or export the generated QEMU command script for a VM."""
@@ -2276,62 +2088,39 @@ class VmManager:
             f"reims-restore finish-eacs {clean_name} failed (exit {proc.returncode}): {detail}",
         )
 
+    def _snapshot(self, action: str, name: str, snap_name: str, timeout: float) -> str:
+        clean_name = validate_vm_name(name)
+        snap = validate_snapshot_name(snap_name)
+        reims_ctl = self._require_reims_ctl()
+        port = self._prior_ssh_port(clean_name) if action == "restore" else None
+        argv = [str(reims_ctl), "snapshot", action]
+        if action in ("restore", "delete"):
+            argv.append("--yes")
+        argv.extend([clean_name, snap])
+        proc = self._run_cmd(
+            argv, timeout=timeout, action=f"reims-ctl snapshot {action} {clean_name} {snap!r}"
+        )
+        if action == "take":
+            self._close_vm_ssh_masters(clean_name)
+        elif port is not None:
+            self._close_vm_ssh_masters(clean_name, ssh_port=port)
+        return proc.stdout
+
     def snapshot_list(self, name: str) -> str:
         """List snapshots for a VM."""
-        clean_name = validate_vm_name(name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "snapshot", "list", clean_name],
-            timeout=60.0,
-            action=f"reims-ctl snapshot list {clean_name}",
-        )
-        return proc.stdout
+        return self._vm_command(name, "snapshot", "list")
 
     def snapshot_take(self, name: str, snap_name: str) -> str:
         """Take a named snapshot of a shut-down VM."""
-        clean_name = validate_vm_name(name)
-        clean_snap = validate_snapshot_name(snap_name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "snapshot", "take", clean_name, clean_snap],
-            timeout=600.0,
-            action=f"reims-ctl snapshot take {clean_name} {clean_snap!r}",
-        )
-        self._close_vm_ssh_masters(clean_name)
-        return proc.stdout
+        return self._snapshot("take", name, snap_name, timeout=600.0)
 
     def snapshot_restore(self, name: str, snap_name: str) -> str:
         """Restore a shut-down VM to a named snapshot."""
-        clean_name = validate_vm_name(name)
-        clean_snap = validate_snapshot_name(snap_name)
-        reims_ctl = self._require_reims_ctl()
-        # Restoring puts back the VM's settings, possibly an older vm.toml with a
-        # different ssh_port: resolve the port in use now so its ControlMaster is closed.
-        try:
-            ssh_port = self._resolve_vm_ssh_port(clean_name)
-        except Exception as exc:
-            logger.debug("Best-effort SSH port resolution for %s failed: %s", clean_name, exc)
-            ssh_port = None
-        proc = self._run_cmd(
-            [str(reims_ctl), "snapshot", "restore", "--yes", clean_name, clean_snap],
-            timeout=600.0,
-            action=f"reims-ctl snapshot restore {clean_name} {clean_snap!r}",
-        )
-        if ssh_port is not None:
-            self._close_vm_ssh_masters(clean_name, ssh_port=ssh_port)
-        return proc.stdout
+        return self._snapshot("restore", name, snap_name, timeout=600.0)
 
     def snapshot_delete(self, name: str, snap_name: str) -> str:
         """Delete a named snapshot of a VM."""
-        clean_name = validate_vm_name(name)
-        clean_snap = validate_snapshot_name(snap_name)
-        reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "snapshot", "delete", "--yes", clean_name, clean_snap],
-            timeout=120.0,
-            action=f"reims-ctl snapshot delete {clean_name} {clean_snap!r}",
-        )
-        return proc.stdout
+        return self._snapshot("delete", name, snap_name, timeout=120.0)
 
 
 _ORIG_VM_RUN_CMD = VmManager._run_cmd
