@@ -87,8 +87,6 @@ def find_matching_slots(
         }
 
     wanted = keys(aliases)
-    if not wanted:
-        return []
     by_name: list[WarmPoolSlot] = []
     by_alias: list[WarmPoolSlot] = []
     for slot in snapshot.slots:
@@ -424,7 +422,7 @@ def select_slot_for_release(
         s
         for s in idle
         if s.cooling_pending
-        and (lease_id is None or s.last_released_lease_id == lease_id)
+        and lease_id is None
         and owner_matches_released_slot(s, owner=owner, force=force)
     ]
     if len(pending) == 1 or (retry and pending):
