@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,36 +51,30 @@ def _safe_reims_data_dir() -> Path | None:
         return None
 
 
+def _resolved(path: Path) -> Path:
+    """Return path.resolve(), or path itself when it cannot be resolved."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def _xdg_home(env_name: str, *default: str) -> Path:
+    raw = os.environ.get(env_name, "")
+    if has_control_chars(raw):
+        raise ValueError(f"Invalid {env_name}: {raw!r} contains control characters")
+    candidate = Path(raw.strip())
+    return candidate if candidate.is_absolute() else Path.home().joinpath(*default)
+
+
 def xdg_data_home() -> Path:
     """Return $XDG_DATA_HOME if absolute and non-empty, otherwise ~/.local/share."""
-    raw_xdg = os.environ.get(XDG_DATA_HOME_ENV)
-    if raw_xdg is not None:
-        if has_control_chars(raw_xdg):
-            raise ValueError(
-                f"Invalid {XDG_DATA_HOME_ENV}: {raw_xdg!r} contains control characters"
-            )
-        env_xdg = raw_xdg.strip()
-        if env_xdg:
-            candidate = Path(env_xdg)
-            if candidate.is_absolute():
-                return candidate
-    return Path.home() / ".local" / "share"
+    return _xdg_home(XDG_DATA_HOME_ENV, ".local", "share")
 
 
 def xdg_config_home() -> Path:
     """Return $XDG_CONFIG_HOME if absolute and non-empty, otherwise ~/.config."""
-    raw_xdg = os.environ.get(XDG_CONFIG_HOME_ENV)
-    if raw_xdg is not None:
-        if has_control_chars(raw_xdg):
-            raise ValueError(
-                f"Invalid {XDG_CONFIG_HOME_ENV}: {raw_xdg!r} contains control characters"
-            )
-        env_xdg = raw_xdg.strip()
-        if env_xdg:
-            candidate = Path(env_xdg)
-            if candidate.is_absolute():
-                return candidate
-    return Path.home() / ".config"
+    return _xdg_home(XDG_CONFIG_HOME_ENV, ".config")
 
 
 def _safe_expanduser(raw: str) -> Path | None:
@@ -94,45 +89,37 @@ def _safe_expanduser(raw: str) -> Path | None:
     return expanded
 
 
+def _reims_override(env_name: str) -> Path | None:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    expanded = _safe_expanduser(raw)
+    if expanded is None:
+        raise ValueError(f"Invalid {env_name} override: {raw!r}")
+    return expanded
+
+
 def reims_data_dir() -> Path:
     """Return reims-ctl's data directory (REIMS_CTL_DATA_DIR, else $XDG_DATA_HOME/reims-ctl)."""
-    env_dir = os.environ.get(REIMS_CTL_DATA_DIR_ENV, "").strip()
-    if env_dir:
-        expanded = _safe_expanduser(env_dir)
-        if expanded is None:
-            raise ValueError(f"Invalid {REIMS_CTL_DATA_DIR_ENV} override: {env_dir!r}")
-        return expanded
-    return xdg_data_home() / "reims-ctl"
+    return _reims_override(REIMS_CTL_DATA_DIR_ENV) or xdg_data_home() / "reims-ctl"
 
 
 def reims_config_dir() -> Path:
     """Return reims-ctl's config directory (REIMS_CTL_CONFIG_DIR -> XDG_CONFIG_HOME/reims-ctl)."""
-    env_dir = os.environ.get(REIMS_CTL_CONFIG_DIR_ENV, "").strip()
-    if env_dir:
-        expanded = _safe_expanduser(env_dir)
-        if expanded is None:
-            raise ValueError(f"Invalid {REIMS_CTL_CONFIG_DIR_ENV} override: {env_dir!r}")
-        return expanded
-    return xdg_config_home() / "reims-ctl"
+    return _reims_override(REIMS_CTL_CONFIG_DIR_ENV) or xdg_config_home() / "reims-ctl"
 
 
 def reims_runtime_dirs() -> list[Path]:
     """Return ordered deduplicated runtime directories reims-ctl uses for QMP sockets."""
     dirs: list[Path] = []
     uid = os.getuid()
-
-    env_runtime = os.environ.get(XDG_RUNTIME_DIR_ENV, "").strip()
-    if env_runtime:
-        rt_path = Path(env_runtime)
-        if rt_path.is_absolute():
-            _append_unique(dirs, rt_path / "reims-ctl")
-
-    env_tmp = os.environ.get("TMPDIR", "").strip()
-    if env_tmp:
-        _append_unique(dirs, Path(env_tmp) / f"reims-ctl-{uid}")
-
-    _append_unique(dirs, Path(f"/tmp/reims-ctl-{uid}"))  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
-    return dirs
+    runtime_dir = Path(os.environ.get(XDG_RUNTIME_DIR_ENV, "").strip())
+    if runtime_dir.is_absolute():
+        dirs.append(runtime_dir / "reims-ctl")
+    if env_tmp := os.environ.get("TMPDIR", "").strip():
+        dirs.append(Path(env_tmp) / f"reims-ctl-{uid}")
+    dirs.append(Path(f"/tmp/reims-ctl-{uid}"))  # noqa: S108  # short Unix socket fallback dir (0o700, UID-scoped)
+    return list(dict.fromkeys(dirs))
 
 
 def lookup_reims_vm_dir(
@@ -153,7 +140,7 @@ def lookup_reims_vm_dir(
                 if not isinstance(entry, dict) or entry.get("name") != vm_name:
                     continue
                 raw_dir = entry.get("dir")
-                if isinstance(raw_dir, str) and bool(raw_dir.strip()):
+                if isinstance(raw_dir, str) and raw_dir.strip():
                     if has_control_chars(raw_dir):
                         raise ValueError(
                             f"VM directory path for {vm_name!r} contains control characters"
@@ -174,78 +161,46 @@ _XDG_DATA_HOME_HINT = (
 )
 
 
-def _normalize_simbox_home(
-    raw: str | Path,
-    *,
-    source: str,
-    hint: str = _SIMBOX_HOME_HINT,
-) -> Path:
+def _require_home_text(text: str, source: str, kind: str = "") -> None:
+    if has_control_chars(text):
+        raise SimboxError(
+            f"Invalid {source}: {kind}{text!r} contains control characters",
+            hint=_SIMBOX_HOME_HINT,
+        )
+    if not text.strip():
+        raise SimboxError(f"Invalid {source}: path must not be empty", hint=_SIMBOX_HOME_HINT)
+
+
+def _normalize_simbox_home(raw: str | Path, *, source: str) -> Path:
     """Validate and expand a SIMBOX_HOME path, raising SimboxError on invalid input."""
     raw_str = os.fspath(raw)
-    if has_control_chars(raw_str):
-        raise SimboxError(
-            f"Invalid {source}: {raw_str!r} contains control characters",
-            hint=hint,
-        )
-    if not raw_str.strip():
-        raise SimboxError(
-            f"Invalid {source}: path must not be empty",
-            hint=hint,
-        )
+    _require_home_text(raw_str, source)
     expanded = _safe_expanduser(raw_str)
     if expanded is None:
-        raise SimboxError(
-            f"Invalid {source}: {raw_str!r}",
-            hint=hint,
-        )
-    expanded_str = str(expanded)
-    if has_control_chars(expanded_str):
-        raise SimboxError(
-            f"Invalid {source}: expanded path {expanded_str!r} contains control characters",
-            hint=hint,
-        )
-    if not expanded_str.strip():
-        raise SimboxError(
-            f"Invalid {source}: expanded path must not be empty",
-            hint=hint,
-        )
+        raise SimboxError(f"Invalid {source}: {raw_str!r}", hint=_SIMBOX_HOME_HINT)
+    _require_home_text(str(expanded), source, "expanded path ")
     return expanded
 
 
 def _default_simbox_home() -> Path:
-    raw_env_home = os.environ.get(SIMBOX_HOME_ENV)
-    if raw_env_home is not None:
-        if has_control_chars(raw_env_home):
-            raise SimboxError(
-                f"Invalid {SIMBOX_HOME_ENV} override: {raw_env_home!r} contains control characters",
-                hint=_SIMBOX_HOME_HINT,
-            )
-        env_home = raw_env_home.strip()
-        if env_home:
-            return _normalize_simbox_home(env_home, source=f"{SIMBOX_HOME_ENV} override")
-
-    raw_xdg = os.environ.get(XDG_DATA_HOME_ENV)
-    if raw_xdg is not None and has_control_chars(raw_xdg):
-        raise SimboxError(
-            f"Invalid {XDG_DATA_HOME_ENV}: {raw_xdg!r} contains control characters",
-            hint=_XDG_DATA_HOME_HINT,
-        )
+    raw_home = os.environ.get(SIMBOX_HOME_ENV, "")
+    if raw_home.strip() or has_control_chars(raw_home):
+        source = f"{SIMBOX_HOME_ENV} override"
+        _require_home_text(raw_home, source)
+        return _normalize_simbox_home(raw_home.strip(), source=source)
 
     try:
         base_dir = xdg_data_home()
-    except (RuntimeError, OSError, ValueError) as exc:
+    except ValueError as exc:
+        raise SimboxError(str(exc), hint=_XDG_DATA_HOME_HINT) from exc
+    except (RuntimeError, OSError) as exc:
         raise SimboxError(
             f"Could not determine default {SIMBOX_HOME_ENV} directory: {exc}",
             hint=_SIMBOX_HOME_HINT,
         ) from exc
 
     base_str = str(base_dir)
-    if has_control_chars(base_str):
-        raise SimboxError(
-            f"Invalid default {SIMBOX_HOME_ENV} directory: "
-            f"{base_str!r} contains control characters",
-            hint=_SIMBOX_HOME_HINT,
-        )
+    _require_home_text(base_str, f"default {SIMBOX_HOME_ENV} directory")
     if base_str.startswith("~") or not base_dir.is_absolute():
         raise SimboxError(
             f"Invalid default {SIMBOX_HOME_ENV} directory derived from HOME: {base_str!r}",
@@ -256,23 +211,11 @@ def _default_simbox_home() -> Path:
 
 def is_generic_system_root(root: Path) -> bool:
     """Return True for shared system/toolchain prefixes (/, /usr, /usr/local, ~/.cargo)."""
-    try:
-        resolved = root.resolve()
-    except (OSError, RuntimeError):
-        resolved = root
-    generic_roots = {
-        Path("/"),
-        Path("/usr"),
-        Path("/usr/local"),
-    }
+    generic_roots = {Path("/"), Path("/usr"), Path("/usr/local")}
     home = _safe_home()
     if home is not None:
-        cargo_root = home / ".cargo"
-        try:
-            generic_roots.add(cargo_root.resolve())
-        except (OSError, RuntimeError):
-            generic_roots.add(cargo_root)
-    return resolved in generic_roots
+        generic_roots.add(_resolved(home / ".cargo"))
+    return _resolved(root) in generic_roots
 
 
 @dataclass(frozen=True)
@@ -369,56 +312,53 @@ class SimboxPaths:
             directory.mkdir(parents=True, exist_ok=True)
 
 
-_is_executable_file = is_executable_file
-_fsync_dir = fsync_dir
+def _find_program(name: str, candidates: Iterable[Path]) -> Path | None:
+    """Return the first executable candidate, else name's location on PATH."""
+    for candidate in candidates:
+        if is_executable_file(candidate):
+            return candidate
+    which_hit = shutil.which(name)
+    return Path(which_hit) if which_hit else None
 
 
-def _append_unique(items: list[Path], candidate: Path) -> None:
-    if candidate not in items:
-        items.append(candidate)
+def _cargo_bin(name: str) -> list[Path]:
+    home = _safe_home()
+    return [] if home is None else [home / ".cargo" / "bin" / name]
 
 
-def _reims_ctl_qemu_current_dir() -> Path | None:
+def _qemu_candidates(qemu_roots: Iterable[Path], name: str) -> list[Path]:
+    """Look for name in each QEMU root's bin/, then in the root itself (legacy layout)."""
+    return [folder / name for root in qemu_roots for folder in (root / "bin", root)]
+
+
+def _reims_ctl_qemu_roots() -> list[Path]:
     reims_data = _safe_reims_data_dir()
-    if reims_data is None:
-        return None
-    return reims_data / "qemu" / "current"
+    return [] if reims_data is None else [reims_data / "qemu" / "current"]
+
+
+def _install_root(ctl_path: Path) -> list[Path]:
+    """Return the engine root holding bin/reims-ctl, or nothing for a shared system prefix."""
+    root = ctl_path.parent.parent
+    return [] if is_generic_system_root(root) else [root]
 
 
 def find_reims_ctl(paths: SimboxPaths | None = None) -> Path | None:
     """Locate the reims-ctl binary across managed, cargo, system, and PATH locations."""
-    resolved_paths = paths or SimboxPaths()
-    candidates = [
-        resolved_paths.engine_current_link / "bin" / "reims-ctl",
-    ]
-    home = _safe_home()
-    if home is not None:
-        candidates.append(home / ".cargo" / "bin" / "reims-ctl")
-    candidates.append(_OPT_REIMS_DIR / "bin" / "reims-ctl")
-    for candidate in candidates:
-        if _is_executable_file(candidate):
-            return candidate
-
-    which_hit = shutil.which("reims-ctl")
-    if which_hit:
-        return Path(which_hit)
-    return None
+    engine = (paths or SimboxPaths()).engine_current_link
+    return _find_program(
+        "reims-ctl",
+        [
+            engine / "bin" / "reims-ctl",
+            *_cargo_bin("reims-ctl"),
+            _OPT_REIMS_DIR / "bin" / "reims-ctl",
+        ],
+    )
 
 
-def _non_generic_reims_ctl_roots(resolved_paths: SimboxPaths) -> list[Path]:
-    roots: list[Path] = []
-    reims_ctl = find_reims_ctl(resolved_paths)
-    if reims_ctl is None:
-        return roots
-    try:
-        resolved_ctl = reims_ctl.resolve()
-    except (OSError, RuntimeError):
-        resolved_ctl = reims_ctl
-    for ctl_path in (reims_ctl, resolved_ctl):
-        root = ctl_path.parent.parent
-        if not is_generic_system_root(root):
-            _append_unique(roots, root)
-    return roots
+def _reims_ctl_locations(paths: SimboxPaths) -> list[Path]:
+    """Return the discovered reims-ctl as found and with symlinks resolved."""
+    reims_ctl = find_reims_ctl(paths)
+    return [] if reims_ctl is None else [reims_ctl, _resolved(reims_ctl)]
 
 
 def find_qemu_binary(arch: str, paths: SimboxPaths | None = None) -> Path | None:
@@ -429,96 +369,47 @@ def find_qemu_binary(arch: str, paths: SimboxPaths | None = None) -> Path | None
 
     binary_name = f"qemu-system-{normalized_arch}"
     resolved_paths = paths or SimboxPaths()
-    ctl_roots = _non_generic_reims_ctl_roots(resolved_paths)
-    reims_qemu_current = _reims_ctl_qemu_current_dir()
-
-    candidates: list[Path] = []
-
-    # 1. Managed engine_current_link/qemu/bin (and legacy qemu/)
-    _append_unique(candidates, resolved_paths.engine_current_link / "qemu" / "bin" / binary_name)
-    _append_unique(candidates, resolved_paths.engine_current_link / "qemu" / binary_name)
-
-    # 2. Sibling qemu/bin of discovered reims-ctl (skipping generic system roots)
-    for root in ctl_roots:
-        _append_unique(candidates, root / "qemu" / "bin" / binary_name)
-        _append_unique(candidates, root / "qemu" / binary_name)
-
-    # 3. Source-built / reims-ctl managed QEMU under $REIMS_CTL_DATA_DIR or $XDG_DATA_HOME/reims-ctl
-    if reims_qemu_current is not None:
-        _append_unique(candidates, reims_qemu_current / "bin" / binary_name)
-        _append_unique(candidates, reims_qemu_current / binary_name)
-
-    # 4. System /opt/reims-vgpu/qemu/bin
-    _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / binary_name)
-    _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / binary_name)
-
-    # 5. Fallback generic root/bin under managed / non-generic engine roots
-    _append_unique(candidates, resolved_paths.engine_current_link / "bin" / binary_name)
-    for root in ctl_roots:
-        _append_unique(candidates, root / "bin" / binary_name)
-
-    for candidate in candidates:
-        if _is_executable_file(candidate):
-            return candidate
-
-    which_hit = shutil.which(binary_name)
-    if which_hit:
-        return Path(which_hit)
-    return None
+    engine_roots = [resolved_paths.engine_current_link]
+    for ctl_path in _reims_ctl_locations(resolved_paths):
+        engine_roots += _install_root(ctl_path)
+    qemu_roots = [
+        *(root / "qemu" for root in engine_roots),
+        *_reims_ctl_qemu_roots(),
+        _OPT_REIMS_DIR / "qemu",
+    ]
+    return _find_program(
+        binary_name,
+        [
+            *_qemu_candidates(qemu_roots, binary_name),
+            *(root / "bin" / binary_name for root in engine_roots),
+        ],
+    )
 
 
 def find_engine_tool(tool_name: str, paths: SimboxPaths | None = None) -> Path | None:
     """Locate a companion reims-vgpu executable (e.g. reims-vgpu-compile, reims-restore)."""
     resolved_paths = paths or SimboxPaths()
-    candidates: list[Path] = [
-        resolved_paths.engine_current_link / "bin" / tool_name,
-        resolved_paths.engine_current_link / "qemu" / "bin" / tool_name,
-        resolved_paths.engine_current_link / "qemu" / tool_name,
-    ]
-
-    reims_ctl = find_reims_ctl(resolved_paths)
-    if reims_ctl is not None:
-        try:
-            resolved_ctl = reims_ctl.resolve()
-        except (OSError, RuntimeError):
-            resolved_ctl = reims_ctl
-        for ctl_path in (reims_ctl, resolved_ctl):
-            _append_unique(candidates, ctl_path.parent / tool_name)
-            root = ctl_path.parent.parent
-            if not is_generic_system_root(root):
-                _append_unique(candidates, root / "qemu" / "bin" / tool_name)
-                _append_unique(candidates, root / "qemu" / tool_name)
-
-    reims_qemu_current = _reims_ctl_qemu_current_dir()
-    if reims_qemu_current is not None:
-        _append_unique(candidates, reims_qemu_current / "bin" / tool_name)
-        _append_unique(candidates, reims_qemu_current / tool_name)
-
-    # Check parent directories of discovered QEMU binaries (where reims-vgpu-compile lives).
+    engine = resolved_paths.engine_current_link
+    candidates = [engine / "bin" / tool_name, *_qemu_candidates([engine / "qemu"], tool_name)]
+    for ctl_path in _reims_ctl_locations(resolved_paths):
+        candidates.append(ctl_path.parent / tool_name)
+        qemu_roots = [root / "qemu" for root in _install_root(ctl_path)]
+        candidates += _qemu_candidates(qemu_roots, tool_name)
+    candidates += _qemu_candidates(_reims_ctl_qemu_roots(), tool_name)
+    # Parent directories of discovered QEMU binaries (where reims-vgpu-compile lives).
     for arch in ("x86_64", "aarch64"):
         qemu_bin = find_qemu_binary(arch, resolved_paths)
         if qemu_bin is not None:
-            _append_unique(candidates, qemu_bin.parent / tool_name)
-            try:
-                resolved_qemu = qemu_bin.resolve()
-            except (OSError, RuntimeError):
-                resolved_qemu = qemu_bin
-            _append_unique(candidates, resolved_qemu.parent / tool_name)
-
-    home = _safe_home()
-    if home is not None:
-        _append_unique(candidates, home / ".cargo" / "bin" / tool_name)
-    _append_unique(candidates, _OPT_REIMS_DIR / "bin" / tool_name)
-    _append_unique(candidates, _OPT_REIMS_DIR / "qemu" / "bin" / tool_name)
-
-    for candidate in candidates:
-        if _is_executable_file(candidate):
-            return candidate
-
-    which_hit = shutil.which(tool_name)
-    if which_hit:
-        return Path(which_hit)
-    return None
+            candidates += [
+                qemu_bin.parent / tool_name,
+                _resolved(qemu_bin).parent / tool_name,
+            ]
+    candidates += [
+        *_cargo_bin(tool_name),
+        _OPT_REIMS_DIR / "bin" / tool_name,
+        _OPT_REIMS_DIR / "qemu" / "bin" / tool_name,
+    ]
+    return _find_program(tool_name, candidates)
 
 
 def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
@@ -528,39 +419,20 @@ def find_x86sim_binary(paths: SimboxPaths | None = None) -> Path | None:
     authoritatively (never silently falling back to another binary if the configured
     path is invalid, missing, or non-executable).
     """
-    raw_env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV)
-    if raw_env_bin is not None:
-        env_bin = raw_env_bin.strip()
-        if env_bin:
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in env_bin):
-                return None
-            expanded = _safe_expanduser(env_bin)
-            if expanded is not None and _is_executable_file(expanded):
-                return expanded
-            return None
+    env_bin = os.environ.get(SIMBOX_X86SIM_BIN_ENV, "").strip()
+    if env_bin:
+        expanded = None if has_control_chars(env_bin) else _safe_expanduser(env_bin)
+        return expanded if expanded is not None and is_executable_file(expanded) else None
 
-    resolved_paths = paths or SimboxPaths()
-    candidates: list[Path] = [
-        resolved_paths.x86sim_current_link / "x86sim.AppImage",
-        resolved_paths.x86sim_current_link / "x86sim",
-    ]
-    for candidate in candidates:
-        if _is_executable_file(candidate):
-            return candidate
-
-    which_hit = shutil.which("x86sim")
-    if which_hit:
-        candidate = Path(which_hit)
-        if _is_executable_file(candidate):
-            return candidate
-
+    current = (paths or SimboxPaths()).x86sim_current_link
+    found = _find_program("x86sim", [current / "x86sim.AppImage", current / "x86sim"])
+    if found is not None and is_executable_file(found):
+        return found
     try:
         xdg_candidate = xdg_data_home() / "x86sim" / "x86sim.AppImage"
     except (RuntimeError, OSError, ValueError):
-        xdg_candidate = None
-    if xdg_candidate is not None and _is_executable_file(xdg_candidate):
-        return xdg_candidate
-    return None
+        return None
+    return xdg_candidate if is_executable_file(xdg_candidate) else None
 
 
 __all__ = [

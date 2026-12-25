@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import platform
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -30,14 +30,6 @@ def _validate_port(port: int, field_name: str) -> None:
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ProfileError(
             f"{field_name} must be an integer between 1 and 65535, got {safe_num_repr(port)}"
-        )
-
-
-def _validate_positive_int(value: int, field_name: str, profile_name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ProfileError(
-            f"Profile {profile_name!r} {field_name} must be an integer >= 1, "
-            f"got {safe_num_repr(value)}"
         )
 
 
@@ -72,11 +64,7 @@ class PortForward:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "protocol": self.protocol,
-            "bind": self.bind,
-            "host_port": self.host_port,
-            "guest_port": self.guest_port,
-            "label": self.label,
+            **asdict(self),
             "reims_spec": self.to_reims_spec(),
             "qemu_hostfwd": self.to_qemu_hostfwd(),
         }
@@ -107,10 +95,13 @@ class VmProfile:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ProfileError("Profile name must be non-empty")
-        _validate_positive_int(self.cpus, "cpus", self.name)
-        _validate_positive_int(self.memory_gb, "memory_gb", self.name)
-        _validate_positive_int(self.disk_gb, "disk_gb", self.name)
-        _validate_positive_int(self.min_free_gb, "min_free_gb", self.name)
+        for field_name in ("cpus", "memory_gb", "disk_gb", "min_free_gb"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ProfileError(
+                    f"Profile {self.name!r} {field_name} must be an integer >= 1, "
+                    f"got {safe_num_repr(value)}"
+                )
         if not _RESOLUTION_RE.match(self.resolution):
             raise ProfileError(
                 f"Profile {self.name!r} resolution must match WxH (e.g. 1280x800), "
@@ -120,23 +111,10 @@ class VmProfile:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "name": self.name,
-            "title": self.title,
-            "macos_version": self.macos_version,
-            "macos_build": self.macos_build,
-            "ios_sdk_target": self.ios_sdk_target,
+            **asdict(self),
             "arch": self.arch.value,
             "accelerator": self.accelerator.value,
-            "vgpu_driver": self.vgpu_driver,
-            "cpus": self.cpus,
-            "memory_gb": self.memory_gb,
-            "disk_gb": self.disk_gb,
-            "resolution": self.resolution,
-            "min_free_gb": self.min_free_gb,
-            "ssh_port": self.ssh_port,
             "forwards": [fwd.to_dict() for fwd in self.forwards],
-            "experimental": self.experimental,
-            "notes": self.notes,
         }
 
 
@@ -152,14 +130,7 @@ class MacDisplayPreset:
     notes: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "title": self.title,
-            "resolution": self.resolution,
-            "recommended_cpus": self.recommended_cpus,
-            "recommended_memory_gb": self.recommended_memory_gb,
-            "notes": self.notes,
-        }
+        return asdict(self)
 
 
 MAC_DISPLAY_PRESETS: tuple[MacDisplayPreset, ...] = (
@@ -307,11 +278,8 @@ def resolve_mac_display_preset(value: str) -> tuple[str, MacDisplayPreset | None
         )
     raw = value.strip()
     norm = raw.lower().replace("_", "-")
-    preset = _MAC_DISPLAY_PRESETS_BY_NAME.get(norm)
-    if preset is None:
-        mapped = _MAC_DISPLAY_ALIASES.get(norm) or _MAC_DISPLAY_ALIASES.get(norm.replace("-", ""))
-        if mapped is not None:
-            preset = _MAC_DISPLAY_PRESETS_BY_NAME.get(mapped)
+    alias = _MAC_DISPLAY_ALIASES.get(norm) or _MAC_DISPLAY_ALIASES.get(norm.replace("-", ""))
+    preset = _MAC_DISPLAY_PRESETS_BY_NAME.get(alias or norm)
     if preset is not None:
         return preset.resolution, preset
     if not _RESOLUTION_RE.match(raw):
@@ -320,6 +288,12 @@ def resolve_mac_display_preset(value: str) -> tuple[str, MacDisplayPreset | None
             f"Invalid resolution {value!r}; expected WIDTHxHEIGHT or preset ({valid})"
         )
     return raw, None
+
+
+_NATIVE_MACHINES = {
+    Architecture.ARM64: ("arm64", "aarch64"),
+    Architecture.X86_64: ("x86_64", "amd64"),
+}
 
 
 def effective_accelerator(
@@ -332,21 +306,14 @@ def effective_accelerator(
 
     This is a host-architecture prediction (not a runtime KVM/HVF availability probe).
     """
-    arch = (host_arch if host_arch is not None else platform.machine()).lower()
-    sys_name = host_os if host_os is not None else platform.system()
-    if profile.arch is Architecture.ARM64:
-        if sys_name == "Darwin" and arch in {"arm64", "aarch64"}:
+    machine = (host_arch if host_arch is not None else platform.machine()).lower()
+    system = host_os if host_os is not None else platform.system()
+    if machine in _NATIVE_MACHINES[profile.arch]:
+        if system == "Darwin":
             return Accelerator.HVF
-        if sys_name == "Linux" and arch in {"arm64", "aarch64"}:
+        if system == "Linux":
             return Accelerator.KVM
-        return Accelerator.TCG
-    if profile.arch is Architecture.X86_64:
-        if sys_name == "Linux" and arch in {"x86_64", "amd64"}:
-            return Accelerator.KVM
-        if sys_name == "Darwin" and arch in {"x86_64", "amd64"}:
-            return Accelerator.HVF
-        return Accelerator.TCG
-    return profile.accelerator
+    return Accelerator.TCG
 
 
 @dataclass(frozen=True)
@@ -359,12 +326,7 @@ class ResourceRecommendation:
     notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "cpus": self.cpus,
-            "memory_gb": self.memory_gb,
-            "clamped": self.clamped,
-            "notes": list(self.notes),
-        }
+        return {**asdict(self), "notes": list(self.notes)}
 
 
 _EXPO_METRO_FORWARDS: tuple[PortForward, ...] = (
@@ -468,18 +430,16 @@ def get_profile(name: str) -> VmProfile:
 
 def validate_profile_ports(profile: VmProfile) -> None:
     """Validate that no duplicate (protocol, host_port) bindings exist, including ssh_port."""
-    _validate_port(profile.ssh_port, "ssh_port")
     seen: dict[tuple[str, int], str] = {("tcp", profile.ssh_port): "ssh_port"}
     for fwd in profile.forwards:
+        label = fwd.label or f"{fwd.protocol}:{fwd.host_port}->{fwd.guest_port}"
         key = (fwd.protocol, fwd.host_port)
-        existing = seen.get(key)
-        if existing is not None:
-            label = fwd.label or f"{fwd.protocol}:{fwd.host_port}->{fwd.guest_port}"
+        if key in seen:
             raise ProfileError(
                 f"Profile {profile.name!r} has duplicate host port binding "
-                f"{fwd.protocol}/{fwd.host_port} ({existing} vs {label})"
+                f"{fwd.protocol}/{fwd.host_port} ({seen[key]} vs {label})"
             )
-        seen[key] = fwd.label or f"{fwd.protocol}:{fwd.host_port}->{fwd.guest_port}"
+        seen[key] = label
 
 
 def recommend_resources(
@@ -490,26 +450,23 @@ def recommend_resources(
     """Clamp profile vCPUs and RAM so the Linux host always retains safe headroom."""
     if isinstance(host_cpus, bool) or not isinstance(host_cpus, int) or host_cpus < 1:
         raise ProfileError(f"host_cpus must be an integer >= 1, got {safe_num_repr(host_cpus)}")
-    is_finite_ram = False
-    if not isinstance(host_ram_gb, bool) and isinstance(host_ram_gb, (int, float)):
-        try:
-            is_finite_ram = math.isfinite(host_ram_gb)
-        except OverflowError:
-            is_finite_ram = False
-    if not is_finite_ram or host_ram_gb <= 0:
+    try:
+        valid_ram = (
+            isinstance(host_ram_gb, (int, float))
+            and not isinstance(host_ram_gb, bool)
+            and math.isfinite(host_ram_gb)
+            and host_ram_gb > 0
+        )
+    except OverflowError:
+        valid_ram = False
+    if not valid_ram:
         raise ProfileError(
             f"host_ram_gb must be a finite number > 0, got {safe_num_repr(host_ram_gb)}"
         )
 
     notes: list[str] = []
 
-    if host_cpus >= 4:
-        max_guest_cpus = host_cpus - 2
-    elif host_cpus >= 2:
-        max_guest_cpus = host_cpus - 1
-    else:
-        max_guest_cpus = 1
-
+    max_guest_cpus = host_cpus - 2 if host_cpus >= 4 else max(1, host_cpus - 1)
     cpus = min(profile.cpus, max_guest_cpus)
     if cpus < profile.cpus:
         notes.append(
@@ -521,12 +478,8 @@ def recommend_resources(
             "Host has only 1 CPU; running a macOS VM leaves no dedicated host CPU headroom."
         )
 
-    if host_ram_gb >= 6.0:
-        max_guest_ram = max(1, int(host_ram_gb - 4.0))
-    else:
-        max_guest_ram = max(1, int(host_ram_gb // 2))
-
-    memory_gb = min(profile.memory_gb, max_guest_ram)
+    max_guest_ram = int(host_ram_gb - 4.0 if host_ram_gb >= 6.0 else host_ram_gb // 2)
+    memory_gb = min(profile.memory_gb, max(1, max_guest_ram))
     if memory_gb < profile.memory_gb:
         notes.append(
             f"Clamped RAM from {profile.memory_gb} GiB to {memory_gb} GiB to preserve host "
@@ -538,11 +491,10 @@ def recommend_resources(
             "minimal headroom."
         )
 
-    clamped = (cpus < profile.cpus) or (memory_gb < profile.memory_gb)
     return ResourceRecommendation(
         cpus=cpus,
         memory_gb=memory_gb,
-        clamped=clamped,
+        clamped=cpus < profile.cpus or memory_gb < profile.memory_gb,
         notes=tuple(notes),
     )
 
