@@ -150,6 +150,21 @@ def extract_x86sim_uuid(raw: object) -> str | None:
     return cleaned.lower() if _CANONICAL_UUID_RE.fullmatch(cleaned) else None
 
 
+def _device_dir_has_valid_markers(dir_fd: int) -> bool:
+    found = 0
+    for marker_name, expect_dir in _DEVICE_DIR_MARKERS:
+        try:
+            mode = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not (stat.S_ISDIR if expect_dir else stat.S_ISREG)(mode):
+            return False
+        found += 1
+    return found > 0
+
+
 def _open_device_dir(
     raw_path: object, *, expected_id: str | None = None, require_all_markers_valid: bool = True
 ) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
@@ -185,26 +200,11 @@ def _open_device_dir(
     except OSError as exc:
         return ("absent" if exc.errno == errno.ENOENT else "invalid"), None, None
     try:
-        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode) or (
+            require_all_markers_valid and not _device_dir_has_valid_markers(dir_fd)
+        ):
             os.close(dir_fd)
             return "invalid", None, None
-        if require_all_markers_valid:
-            found = 0
-            for marker_name, expect_dir in _DEVICE_DIR_MARKERS:
-                try:
-                    mode = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    os.close(dir_fd)
-                    return "invalid", None, None
-                if not (stat.S_ISDIR if expect_dir else stat.S_ISREG)(mode):
-                    os.close(dir_fd)
-                    return "invalid", None, None
-                found += 1
-            if not found:
-                os.close(dir_fd)
-                return "invalid", None, None
     except BaseException:
         os.close(dir_fd)
         raise
@@ -350,6 +350,30 @@ def validate_timeout(
 validate_non_neg_int = validate_non_negative_int
 validate_int_range_native = validate_int_range
 validate_finite_float_native = validate_finite_float
+
+
+def validate_choice(
+    value: object,
+    valid: frozenset[str] | Mapping[str, Any],
+    label: str,
+    *,
+    normalize: Literal["lower", "strip", "none"] = "lower",
+    prefix: str = "Invalid",
+    strict_str: bool = False,
+    non_str_sep: str = " ",
+    error_cls: type[SimboxError] = IphoneBridgeError,
+) -> str:
+    if not isinstance(value, str):
+        if strict_str:
+            raise error_cls(f"{prefix} {label}{non_str_sep}{value!r}")
+        cleaned = ""
+    elif normalize == "lower":
+        cleaned = value.strip().lower()
+    else:
+        cleaned = value.strip() if normalize == "strip" else value
+    if cleaned not in valid:
+        raise error_cls(f"{prefix} {label} {value!r}; expected one of: {', '.join(sorted(valid))}")
+    return cleaned
 
 
 def _check_stripped(
@@ -1101,11 +1125,11 @@ def _run_x86sim_impl(
         60 if not interactive and list(args[:3]) == ["dev", "device", "tailnet"] else 0
     )
     clean_timeout = validate_timeout(timeout, max_value=limit)
+    deadline = 0.0 if interactive else time.monotonic() + clean_timeout
     clean_cwd = str(validate_path(cwd, "working directory").absolute()) if cwd is not None else None
     argv = build_x86sim_argv(binary_path, args)
     is_appimage = binary_path.name.lower().endswith(".appimage")
     explicit_extract = _has_explicit_extract_env(env_overrides)
-    deadline = time.monotonic() + clean_timeout
 
     if interactive:
         env = build_x86sim_env(binary_path, env_overrides)
