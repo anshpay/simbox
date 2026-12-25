@@ -316,11 +316,10 @@ def encode_rgba8_png(width: int, height: int, rgba8: bytes | bytearray) -> bytes
     view = memoryview(rgba8)
     row_bytes = width * 4
     # Every row starts with filter type 0 (None).
-    raw = b"".join(
-        part
-        for at in range(0, expected_len, row_bytes)
-        for part in (b"\0", view[at : at + row_bytes])
-    )
+    raw = bytearray()
+    for at in range(0, expected_len, row_bytes):
+        raw += b"\0"
+        raw += view[at : at + row_bytes]
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     compressed = zlib.compress(raw, level=6)
     return (
