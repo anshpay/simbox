@@ -39,14 +39,13 @@ MACOS_BUILD="$(sw_vers -buildVersion </dev/null 2>/dev/null || echo "")"
 ARCH="$(uname -m </dev/null 2>/dev/null || echo "")"
 XCODE_PATH="$(xcode-select -p </dev/null 2>/dev/null || echo "")"
 XCODE_VERSION=""
-if [ -n "$XCODE_PATH" ] && [ -f "$XCODE_PATH/../Info.plist" ]; then
-  _XCODE_BUNDLE_ID="$(defaults read "$XCODE_PATH/../Info" CFBundleIdentifier </dev/null 2>/dev/null || echo "")"
-  if [ "$_XCODE_BUNDLE_ID" = "com.apple.dt.Xcode" ]; then
-    _XCODE_SHORT_VER="$(defaults read "$XCODE_PATH/../Info" CFBundleShortVersionString </dev/null 2>/dev/null || echo "")"
-    if [ -n "$_XCODE_SHORT_VER" ]; then
-      XCODE_VERSION="Xcode $_XCODE_SHORT_VER"
-    fi
-  fi
+xcode_info() {
+  defaults read "$XCODE_PATH/../Info" "$1" </dev/null 2>/dev/null || true
+}
+if [ -n "$XCODE_PATH" ] && [ -f "$XCODE_PATH/../Info.plist" ] \
+  && [ "$(xcode_info CFBundleIdentifier)" = "com.apple.dt.Xcode" ]; then
+  XCODE_VERSION="$(xcode_info CFBundleShortVersionString)"
+  XCODE_VERSION="${XCODE_VERSION:+Xcode $XCODE_VERSION}"
 fi
 if [ -z "$XCODE_VERSION" ]; then
   XCODE_VERSION="$(xcodebuild -version </dev/null 2>/dev/null | head -n 1 || echo "")"
@@ -78,36 +77,36 @@ def ver_key(text: str) -> tuple[int, ...]:
 
 
 def _is_exec_file(path: str) -> bool:
-    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def resolve_simctl_argv() -> list[str] | None:
     override = os.environ.get("SIMBOX_SIMCTL_BIN", "").strip()
-    if override == "xcrun":
-        return ["xcrun", "simctl"] if shutil.which("xcrun") else None
-    if override and ("/" in override) and _is_exec_file(override):
+    if "/" in override and _is_exec_file(override):
         return [override]
-    if os.environ.get("SIMBOX_DISABLE_DIRECT_SIMCTL", "") != "1":
-        direct = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
-        if _is_exec_file(direct):
-            return [direct]
-        xdp = os.environ.get("XCODE_PATH", "").strip()
-        if xdp:
-            xcode_simctl = os.path.join(xdp, "usr", "bin", "simctl")
-            if _is_exec_file(xcode_simctl):
-                return [xcode_simctl]
-    if shutil.which("xcrun"):
-        return ["xcrun", "simctl"]
-    return None
+    if override != "xcrun" and os.environ.get("SIMBOX_DISABLE_DIRECT_SIMCTL", "") != "1":
+        candidates = [
+            "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+        ]
+        xcode_path = os.environ["XCODE_PATH"].strip()
+        if xcode_path:
+            candidates.append(os.path.join(xcode_path, "usr", "bin", "simctl"))
+        for candidate in candidates:
+            if _is_exec_file(candidate):
+                return [candidate]
+    return ["xcrun", "simctl"] if shutil.which("xcrun") else None
 
 
-def run_simctl(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str] | None:
-    prefix = resolve_simctl_argv()
-    if prefix is None:
+SIMCTL = resolve_simctl_argv()
+
+
+def run_simctl(args: list[str], timeout: float = 120.0) -> str | None:
+    """Return what simctl printed, or None if it is missing, failed or took too long."""
+    if SIMCTL is None:
         return None
     try:
-        return subprocess.run(
-            [*prefix, *args],
+        proc = subprocess.run(
+            [*SIMCTL, *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -116,183 +115,114 @@ def run_simctl(args: list[str], timeout: float = 120.0) -> subprocess.CompletedP
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    return proc.stdout if proc.returncode == 0 else None
 
 
-def parse_json_dict(text: str) -> dict | None:
+def simctl_list(kind: str) -> dict | None:
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(run_simctl(["list", kind, "--json"]) or "")
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None
 
 
-target_name = os.environ["SIM_NAME"]
-do_boot = os.environ["DO_BOOT"] == "1"
+def label(item: dict) -> str:
+    return str(item.get("name") or item.get("identifier") or "")
 
-simctl_available = False
+
+def newest_iphone_type(runtime: dict) -> str:
+    types = runtime.get("supportedDeviceTypes")
+    if not isinstance(types, list):
+        types = (simctl_list("devicetypes") or {}).get("devicetypes")
+    if not isinstance(types, list):
+        return ""
+    iphones = [
+        dt
+        for dt in types
+        if isinstance(dt, dict) and "iphone" in label(dt).lower() and dt.get("identifier")
+    ]
+    newest = max(iphones, key=lambda dt: ver_key(label(dt)), default={})
+    return str(newest.get("identifier", ""))
+
+
+def boot(sim_udid: str, already_booted: bool) -> str:
+    # Cold boots can spend several minutes preparing the shared cache.
+    timeout = 360.0
+    try:
+        requested = float(os.environ.get("SIMBOX_BOOTSTATUS_TIMEOUT", "").strip())
+        if 1.0 <= requested <= 600.0:
+            timeout = requested
+    except ValueError:
+        pass
+    if not already_booted and run_simctl(["boot", sim_udid]) is None:
+        return "boot_failed"
+    if run_simctl(["bootstatus", sim_udid, "-b"], timeout=timeout) is None:
+        return "bootstatus_failed"
+    return "already_booted" if already_booted else "booted"
+
+
+def ensure_simulator(target_name: str, available_runtimes: list[dict]) -> dict:
+    ios_runtimes = [r for r in available_runtimes if "ios" in str(r.get("identifier", "")).lower()]
+    newest = max(
+        ios_runtimes,
+        key=lambda r: ver_key(str(r.get("version") or r.get("name") or "")),
+        default={},
+    )
+    runtime = str(newest.get("identifier", ""))
+    available_ios_runtime_ids = {str(r["identifier"]) for r in ios_runtimes}
+    info = {
+        "name": target_name,
+        "udid": None,
+        "runtime": runtime or None,
+        "created": False,
+        "booted": False,
+        "boot_status": "skipped",
+    }
+    devices = (simctl_list("devices") or {}).get("devices")
+    if not isinstance(devices, dict):
+        return {**info, "boot_status": "device_discovery_failed"}
+
+    for rt, devs in devices.items():
+        if rt not in available_ios_runtime_ids or not isinstance(devs, list):
+            continue
+        for d in devs:
+            if (
+                info["udid"] is None
+                and isinstance(d, dict)
+                and d.get("name") == target_name
+                and d.get("isAvailable", False)
+                and d.get("udid")
+            ):
+                info.update(udid=str(d["udid"]), runtime=rt, booted=d.get("state") == "Booted")
+
+    if info["udid"] is None and runtime:
+        device_type = newest_iphone_type(newest)
+        if not device_type:
+            return {**info, "boot_status": "no_supported_iphone_devicetype"}
+        created = run_simctl(["create", target_name, device_type, runtime])
+        if created is None:
+            return {**info, "boot_status": "create_failed"}
+        info["udid"] = created.strip() or None
+        info["created"] = info["udid"] is not None
+
+    if os.environ["DO_BOOT"] == "1" and info["udid"]:
+        info["boot_status"] = boot(info["udid"], info["booted"])
+        info["booted"] = info["boot_status"] in ("already_booted", "booted")
+    return info
+
+
 runtimes: list[str] = []
 simulator_info: dict | None = None
-
-rt_proc = run_simctl(["list", "runtimes", "--json"])
-rt_doc = parse_json_dict(rt_proc.stdout) if (rt_proc is not None and rt_proc.returncode == 0) else None
-
+rt_doc = simctl_list("runtimes")
 if rt_doc is not None:
-    simctl_available = True
-    raw_runtimes = rt_doc.get("runtimes", [])
-    if not isinstance(raw_runtimes, list):
-        raw_runtimes = []
-
+    listed = rt_doc.get("runtimes")
     available_runtimes = [
-        r for r in raw_runtimes if isinstance(r, dict) and r.get("isAvailable", False)
+        r
+        for r in (listed if isinstance(listed, list) else [])
+        if isinstance(r, dict) and r.get("isAvailable", False)
     ]
-    runtimes = [
-        str(r.get("name") or r.get("identifier"))
-        for r in available_runtimes
-        if r.get("name") or r.get("identifier")
-    ]
-
-    ios_runtimes = [
-        r for r in available_runtimes if "ios" in str(r.get("identifier", "")).lower()
-    ]
-    ios_runtimes.sort(
-        key=lambda r: ver_key(str(r.get("version") or r.get("name") or "")),
-        reverse=True,
-    )
-    selected_rt_obj = ios_runtimes[0] if ios_runtimes else None
-    selected_runtime = str(selected_rt_obj.get("identifier", "")) if selected_rt_obj else ""
-    available_ios_runtime_ids = {
-        str(r.get("identifier", "")) for r in ios_runtimes if r.get("identifier")
-    }
-
-    existing_udid = ""
-    existing_state = ""
-    existing_runtime = ""
-    dev_proc = run_simctl(["list", "devices", "--json"])
-    dev_doc = (
-        parse_json_dict(dev_proc.stdout)
-        if (dev_proc is not None and dev_proc.returncode == 0)
-        else None
-    )
-    devices_discovered = dev_doc is not None and isinstance(dev_doc.get("devices"), dict)
-    if devices_discovered and dev_doc is not None:
-        for _rt, devs in dev_doc["devices"].items():
-            if str(_rt) not in available_ios_runtime_ids or not isinstance(devs, list):
-                continue
-            for d in devs:
-                if (
-                    isinstance(d, dict)
-                    and d.get("name") == target_name
-                    and d.get("isAvailable", False)
-                    and d.get("udid")
-                ):
-                    existing_udid = str(d.get("udid", ""))
-                    existing_state = str(d.get("state", ""))
-                    existing_runtime = str(_rt)
-                    break
-            if existing_udid:
-                break
-
-    selected_devicetype = ""
-    no_supported_iphone = False
-    if devices_discovered and not existing_udid and selected_rt_obj is not None:
-        supported = selected_rt_obj.get("supportedDeviceTypes")
-        has_supported_list = isinstance(supported, list)
-        if has_supported_list:
-            candidate_types = [
-                dt
-                for dt in supported
-                if isinstance(dt, dict)
-                and "iphone" in str(dt.get("name") or dt.get("identifier") or "").lower()
-                and dt.get("identifier")
-            ]
-        else:
-            candidate_types = []
-            dt_proc = run_simctl(["list", "devicetypes", "--json"])
-            dt_doc = (
-                parse_json_dict(dt_proc.stdout)
-                if (dt_proc is not None and dt_proc.returncode == 0)
-                else None
-            )
-            raw_types = dt_doc.get("devicetypes", []) if dt_doc is not None else []
-            if isinstance(raw_types, list):
-                candidate_types = [
-                    dt
-                    for dt in raw_types
-                    if isinstance(dt, dict)
-                    and "iphone" in str(dt.get("name") or dt.get("identifier") or "").lower()
-                    and dt.get("identifier")
-                ]
-        candidate_types.sort(
-            key=lambda dt: ver_key(str(dt.get("name") or dt.get("identifier") or "")),
-            reverse=True,
-        )
-        if candidate_types:
-            selected_devicetype = str(candidate_types[0].get("identifier", ""))
-        else:
-            no_supported_iphone = True
-
-    sim_udid = existing_udid
-    sim_runtime = existing_runtime if existing_udid else selected_runtime
-    sim_created = False
-    sim_booted = existing_state == "Booted"
-    boot_status = "skipped"
-
-    if not devices_discovered:
-        boot_status = "device_discovery_failed"
-    elif not sim_udid:
-        if selected_runtime and selected_devicetype:
-            create_proc = run_simctl(["create", target_name, selected_devicetype, selected_runtime])
-            if create_proc is not None and create_proc.returncode == 0:
-                sim_udid = create_proc.stdout.strip()
-                sim_created = bool(sim_udid)
-                existing_state = "Shutdown"
-                sim_runtime = selected_runtime
-            else:
-                boot_status = "create_failed"
-        elif no_supported_iphone:
-            boot_status = "no_supported_iphone_devicetype"
-
-    if do_boot and sim_udid:
-        # Cold boots can spend several minutes preparing the shared cache.
-        bootstatus_timeout = 360.0
-        raw_bs_timeout = os.environ.get("SIMBOX_BOOTSTATUS_TIMEOUT", "").strip()
-        if raw_bs_timeout:
-            try:
-                parsed_bs = float(raw_bs_timeout)
-                if 1.0 <= parsed_bs <= 600.0:
-                    bootstatus_timeout = parsed_bs
-            except ValueError:
-                pass
-        if existing_state == "Booted":
-            bs_proc = run_simctl(["bootstatus", sim_udid, "-b"], timeout=bootstatus_timeout)
-            if bs_proc is not None and bs_proc.returncode == 0:
-                sim_booted = True
-                boot_status = "already_booted"
-            else:
-                sim_booted = False
-                boot_status = "bootstatus_failed"
-        else:
-            boot_proc = run_simctl(["boot", sim_udid])
-            if boot_proc is not None and boot_proc.returncode == 0:
-                bs_proc = run_simctl(["bootstatus", sim_udid, "-b"], timeout=bootstatus_timeout)
-                if bs_proc is not None and bs_proc.returncode == 0:
-                    sim_booted = True
-                    boot_status = "booted"
-                else:
-                    sim_booted = False
-                    boot_status = "bootstatus_failed"
-            else:
-                sim_booted = False
-                boot_status = "boot_failed"
-
-    simulator_info = {
-        "name": target_name,
-        "udid": sim_udid or None,
-        "runtime": sim_runtime or None,
-        "created": sim_created,
-        "booted": sim_booted,
-        "boot_status": boot_status,
-    }
+    runtimes = [label(r) for r in available_runtimes if label(r)]
+    simulator_info = ensure_simulator(os.environ["SIM_NAME"], available_runtimes)
 
 summary = {
     "macos_version": os.environ["MACOS_VERSION"],
@@ -300,7 +230,7 @@ summary = {
     "arch": os.environ["ARCH"],
     "xcode_path": os.environ["XCODE_PATH"] or None,
     "xcode_version": os.environ["XCODE_VERSION"] or None,
-    "simctl_available": simctl_available,
+    "simctl_available": rt_doc is not None,
     "runtimes": runtimes,
     "simulator": simulator_info,
 }
@@ -308,56 +238,37 @@ print(json.dumps(summary, indent=2, sort_keys=True))
 PY
 else
   # Minimal POSIX / macOS Bash 3.2 fallback JSON when working python3 is absent.
-  SIMCTL_AVAILABLE=0
-  _direct_simctl="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
-  _simctl_override="${SIMBOX_SIMCTL_BIN:-}"
-  if [[ "$_simctl_override" == "xcrun" ]]; then
-    if command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
-      SIMCTL_AVAILABLE=1
+  direct_simctl="/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+  xcode_simctl="${XCODE_PATH:+$XCODE_PATH/usr/bin/simctl}"
+  simctl=(xcrun simctl)
+  if [[ "${SIMBOX_SIMCTL_BIN:-}" == */* && -f "$SIMBOX_SIMCTL_BIN" && -x "$SIMBOX_SIMCTL_BIN" ]]; then
+    simctl=("$SIMBOX_SIMCTL_BIN")
+  elif [[ "${SIMBOX_SIMCTL_BIN:-}" != "xcrun" && "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" ]]; then
+    if [[ -f "$direct_simctl" && -x "$direct_simctl" ]]; then
+      simctl=("$direct_simctl")
+    elif [[ -f "$xcode_simctl" && -x "$xcode_simctl" ]]; then
+      simctl=("$xcode_simctl")
     fi
-  elif [[ -n "$_simctl_override" && "$_simctl_override" == */* && -f "$_simctl_override" && -x "$_simctl_override" ]]; then
-    if "$_simctl_override" list runtimes --json </dev/null >/dev/null 2>&1; then
-      SIMCTL_AVAILABLE=1
-    fi
-  elif [[ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" && -f "$_direct_simctl" && -x "$_direct_simctl" ]]; then
-    if "$_direct_simctl" list runtimes --json </dev/null >/dev/null 2>&1; then
-      SIMCTL_AVAILABLE=1
-    fi
-  elif [[ "${SIMBOX_DISABLE_DIRECT_SIMCTL:-0}" != "1" && -n "$XCODE_PATH" && -f "${XCODE_PATH}/usr/bin/simctl" && -x "${XCODE_PATH}/usr/bin/simctl" ]]; then
-    if "${XCODE_PATH}/usr/bin/simctl" list runtimes --json </dev/null >/dev/null 2>&1; then
-      SIMCTL_AVAILABLE=1
-    fi
-  elif command -v xcrun >/dev/null 2>&1 && xcrun simctl list runtimes --json </dev/null >/dev/null 2>&1; then
-    SIMCTL_AVAILABLE=1
+  fi
+  simctl_bool="false"
+  if "${simctl[@]}" list runtimes --json </dev/null >/dev/null 2>&1; then
+    simctl_bool="true"
   fi
 
   json_escape() {
-    # Sentinel 'x' preserves trailing newlines; char-by-char awk avoids BSD/GNU gsub differences
-    # and works identically under macOS Bash 3.2 (compat32).
-    printf '%sx' "$1" | awk '
-      BEGIN { ORS=""; line_no=0 }
-      {
-        line_no++
-        lines[line_no] = $0
-      }
-      END {
-        if (line_no == 0) exit
-        lines[line_no] = substr(lines[line_no], 1, length(lines[line_no]) - 1)
-        for (i = 1; i <= line_no; i++) {
-          if (i > 1) printf "\\n"
-          s = lines[i]
-          n = length(s)
-          for (j = 1; j <= n; j++) {
-            c = substr(s, j, 1)
-            if (c == "\\") printf "\\\\"
-            else if (c == "\"") printf "\\\""
-            else if (c == "\t") printf "\\t"
-            else if (c == "\r") printf "\\r"
-            else printf "%s", c
-          }
-        }
-      }
-    '
+    # One character at a time: Bash versions disagree on backslashes inside ${s//old/new}.
+    local s=$1 out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+      c=${s:i:1}
+      case "$c" in
+        \" | \\) out+="\\$c" ;;
+        $'\n') out+='\n' ;;
+        $'\t') out+='\t' ;;
+        $'\r') out+='\r' ;;
+        *) out+=$c ;;
+      esac
+    done
+    printf '%s' "$out"
   }
 
   json_str_or_null() {
@@ -368,8 +279,6 @@ else
     fi
   }
 
-  simctl_bool="false"
-  [[ "$SIMCTL_AVAILABLE" -eq 1 ]] && simctl_bool="true"
   printf '{\n'
   printf '  "arch": "%s",\n' "$(json_escape "$ARCH")"
   printf '  "macos_build": "%s",\n' "$(json_escape "$MACOS_BUILD")"
