@@ -20,11 +20,11 @@ import tempfile
 import threading
 import time
 import xml.parsers.expat
-from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from simbox.core.fs import (
     atomic_write_bytes,
@@ -57,6 +57,11 @@ _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _LOCALE_RE = re.compile(r"^[A-Za-z]{2,3}(?:[_-][A-Za-z0-9]{2,8}){0,3}\Z", re.ASCII)
 _DEFAULT_FALLBACK_MEMORY_GB = 1.0
+# Control characters and lone surrogates are dropped; tabs and line breaks stay or become spaces.
+_MULTILINE_CHARS = dict.fromkeys(
+    code for code in (*range(0x20), 0x7F, *range(0xD800, 0xE000)) if code not in (0x09, 0x0A, 0x0D)
+)
+_SINGLE_LINE_CHARS = {**_MULTILINE_CHARS, 0x09: " ", 0x0A: " ", 0x0D: " "}
 
 VALID_UI_APPEARANCES: frozenset[str] = frozenset({"light", "dark", "liquid-glass"})
 VALID_UI_POSTURES: frozenset[str] = frozenset(
@@ -68,6 +73,7 @@ POSTURE_ANGLE_ALIASES: dict[str, str] = {
     "180": "unfolded",
 }
 _PLIST_TYPE_MARKER = "__simbox_plist_type__"
+_PLIST_MARKER_FIELDS = (("data", "base64"), ("date", "iso"), ("dict", "entries"))
 DYNAMIC_TYPE_TO_SIMCTL: dict[str, str] = {
     "XS": "extra-small",
     "S": "small",
@@ -128,59 +134,32 @@ def host_cpu_cores() -> int:
         count = os.cpu_count()
     except OSError:
         count = None
-    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-        return count
-    return 1
+    return count if type(count) is int and count > 0 else 1
+
+
+def _rounded_gb(gb: float) -> float | None:
+    return max(0.01, round(gb, 2)) if math.isfinite(gb) and gb > 0.0 else None
 
 
 def _parse_meminfo_gb(meminfo_path: Path) -> float | None:
     try:
-        raw = read_bounded_proc_bytes(meminfo_path, _MAX_MEMINFO_BYTES).decode(
-            "utf-8", errors="replace"
-        )
+        raw = read_bounded_proc_bytes(meminfo_path, _MAX_MEMINFO_BYTES)
     except OSError:
         return None
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("MemTotal:"):
-            continue
-        match = _MEMTOTAL_RE.match(stripped)
-        if not match:
-            continue
-        try:
-            kb = int(match.group(1))
-        except ValueError:
-            return None
-        if kb <= 0:
-            return None
-        gb = kb / (1024.0 * 1024.0)
-        if not math.isfinite(gb) or gb <= 0.0:
-            return None
-        return max(0.01, round(gb, 2))
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if match := _MEMTOTAL_RE.match(line.strip()):
+            return _rounded_gb(int(match[1]) / 1024.0**2)
     return None
 
 
 def _sysconf_memory_gb() -> float | None:
-    if not hasattr(os, "sysconf"):
-        return None
     try:
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        page_size, pages = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_PHYS_PAGES")
     except (AttributeError, ValueError, OSError):
         return None
-    if (
-        isinstance(page_size, bool)
-        or isinstance(phys_pages, bool)
-        or not isinstance(page_size, int)
-        or not isinstance(phys_pages, int)
-        or page_size <= 0
-        or phys_pages <= 0
-    ):
+    if type(page_size) is not int or type(pages) is not int or page_size <= 0 or pages <= 0:
         return None
-    gb = (page_size * phys_pages) / (1024.0**3)
-    if not math.isfinite(gb) or gb <= 0.0:
-        return None
-    return max(0.01, round(gb, 2))
+    return _rounded_gb((page_size * pages) / 1024.0**3)
 
 
 def host_memory_gb(*, meminfo_path: Path | None = None) -> float:
@@ -190,19 +169,10 @@ def host_memory_gb(*, meminfo_path: Path | None = None) -> float:
     ``os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")``, and finally returns a safe
     positive default (``1.0``) if host memory cannot be determined.
     """
-    if meminfo_path is not None:
-        parsed = _parse_meminfo_gb(meminfo_path)
-        if parsed is not None:
-            return parsed
-    elif sys.platform.startswith("linux"):
-        parsed = _parse_meminfo_gb(_PROC_MEMINFO)
-        if parsed is not None:
-            return parsed
-
-    sysconf_gb = _sysconf_memory_gb()
-    if sysconf_gb is not None:
-        return sysconf_gb
-    return _DEFAULT_FALLBACK_MEMORY_GB
+    if meminfo_path is None and sys.platform.startswith("linux"):
+        meminfo_path = _PROC_MEMINFO
+    parsed = _parse_meminfo_gb(meminfo_path) if meminfo_path is not None else None
+    return parsed or _sysconf_memory_gb() or _DEFAULT_FALLBACK_MEMORY_GB
 
 
 def normalize_host_os() -> str:
@@ -232,38 +202,17 @@ def normalize_host_arch() -> str:
         return "unknown"
 
 
+def _shorten(text: str, max_len: int) -> str:
+    return text if len(text) <= max_len else text[: max_len - 3].rstrip() + "..."
+
+
 def sanitize_single_line(text: str, *, max_len: int = 1024) -> str:
     """Strip disallowed control characters and lone surrogates for single-line metadata fields."""
-    chars: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF:
-            continue
-        if code in (0x09, 0x0A, 0x0D):
-            chars.append(" ")
-            continue
-        if code < 0x20 or code == 0x7F:
-            continue
-        chars.append(ch)
-    cleaned = " ".join("".join(chars).split())
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 3].rstrip() + "..."
-    return cleaned
+    return _shorten(" ".join(text.translate(_SINGLE_LINE_CHARS).split()), max_len)
 
 
 def _sanitize_multiline_unbounded(text: str) -> str:
-    chars: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF:
-            continue
-        if code in (0x09, 0x0A, 0x0D):
-            chars.append(ch)
-            continue
-        if code < 0x20 or code == 0x7F:
-            continue
-        chars.append(ch)
-    return redact_sensitive_text("".join(chars))
+    return redact_sensitive_text(text.translate(_MULTILINE_CHARS))
 
 
 def sanitize_warning(text: str, *, max_len: int = 1024) -> str:
@@ -274,37 +223,28 @@ def sanitize_warning(text: str, *, max_len: int = 1024) -> str:
 
 def sanitize_detail(text: str, *, max_len: int = MAX_DETAIL_LENGTH) -> str:
     """Sanitize multiline action details for ``DriverActionResult.detail``."""
-    cleaned = _sanitize_multiline_unbounded(text)
-    if len(cleaned) > max_len:
-        return cleaned[: max_len - 3].rstrip() + "..."
-    return cleaned
+    return _shorten(_sanitize_multiline_unbounded(text), max_len)
 
 
 def validate_driver_label(label: object, field_name: str = "label") -> str:
     """Validate a node/driver capability label."""
     if not isinstance(label, str) or not label:
         raise FabricError(f"{field_name} must be a non-empty string")
-    if "\x00" in label or has_control_chars(label) or has_surrogates(label):
+    if has_control_chars(label) or has_surrogates(label):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
-    if label.startswith("-") or ".." in label or "//" in label or "\\" in label:
-        raise FabricError(f"Invalid {field_name} {label!r}")
-    if not _FABRIC_LABEL_RE.match(label):
+    if ".." in label or "//" in label or not _FABRIC_LABEL_RE.match(label):
         raise FabricError(f"Invalid {field_name} {label!r}")
     return label
 
 
 def merge_labels(*groups: Iterable[str]) -> tuple[str, ...]:
     """Validate and deduplicate label groups while preserving order."""
-    merged: list[str] = []
-    seen: set[str] = set()
+    merged: dict[str, None] = {}
     for group in groups:
         if isinstance(group, (str, bytes)):
             raise FabricError(f"labels must be a tuple of strings, got {type(group).__name__}")
         for idx, item in enumerate(group):
-            clean = validate_driver_label(item, f"labels[{idx}]")
-            if clean not in seen:
-                seen.add(clean)
-                merged.append(clean)
+            merged[validate_driver_label(item, f"labels[{idx}]")] = None
     return tuple(merged)
 
 
@@ -317,11 +257,15 @@ def validate_driver_preset(preset: object) -> str:
     """Validate an optional device preset / model token."""
     if not isinstance(preset, str):
         raise FabricError(f"preset must be a string, got {type(preset).__name__}")
-    if not preset or "\x00" in preset or has_control_chars(preset) or has_surrogates(preset):
-        raise FabricError(f"Invalid preset {preset!r}")
-    if preset != preset.strip() or preset.startswith("-"):
-        raise FabricError(f"Invalid preset {preset!r}")
-    if ".." in preset or "/" in preset or "\\" in preset or len(preset) > 128:
+    if (
+        not preset
+        or len(preset) > 128
+        or has_control_chars(preset)
+        or has_surrogates(preset)
+        or preset != preset.strip()
+        or preset.startswith("-")
+        or any(part in preset for part in ("..", "/", "\\"))
+    ):
         raise FabricError(f"Invalid preset {preset!r}")
     return preset
 
@@ -331,26 +275,14 @@ def validate_driver_path(path: object, field_name: str) -> Path:
     if not isinstance(path, (Path, str)):
         raise FabricError(f"{field_name} must be a Path or str, got {type(path).__name__}")
     raw = os.fspath(path)
-    if (
-        not raw
-        or "\x00" in raw
-        or "\r" in raw
-        or "\n" in raw
-        or has_control_chars(raw)
-        or has_surrogates(raw)
-    ):
+    if not raw or has_control_chars(raw) or has_surrogates(raw):
         raise FabricError(f"Invalid {field_name}: {raw!r}")
     try:
         expanded = Path(raw).expanduser()
     except (RuntimeError, OSError, ValueError) as exc:
         raise FabricError(f"Failed to expand {field_name} {raw!r}: {exc}") from exc
     expanded_str = str(expanded)
-    if (
-        not expanded_str
-        or "\x00" in expanded_str
-        or has_control_chars(expanded_str)
-        or has_surrogates(expanded_str)
-    ):
+    if has_control_chars(expanded_str) or has_surrogates(expanded_str):
         raise FabricError(f"Invalid expanded {field_name}: {expanded_str!r}")
     return expanded
 
@@ -369,7 +301,6 @@ def validate_driver_launch_args(args: object) -> tuple[str, ...]:
     """Validate app launch arguments tuple."""
     if not isinstance(args, tuple):
         raise FabricError(f"args must be a tuple of strings, got {type(args).__name__}")
-    validated: list[str] = []
     for idx, item in enumerate(args):
         if not isinstance(item, str):
             raise FabricError(f"args[{idx}] must be a string, got {type(item).__name__}")
@@ -377,51 +308,48 @@ def validate_driver_launch_args(args: object) -> tuple[str, ...]:
             raise FabricError(f"args[{idx}] must not contain NUL or surrogate characters")
         if len(item) > MAX_DETAIL_LENGTH:
             raise FabricError(f"args[{idx}] exceeds maximum length of {MAX_DETAIL_LENGTH}")
-        validated.append(item)
-    return tuple(validated)
+    return args
+
+
+def _reject_ui_token(
+    value: object, field: str, allowed: Iterable[str], angles: tuple[str, str] = ("", "")
+) -> FabricError:
+    names = ", ".join(allowed)
+    return FabricError(
+        f"Invalid {field} {value!r}; expected one of: {names}{angles[0]}",
+        hint=f"Choose one of: {names}{angles[1]}.",
+    )
+
+
+def _ui_token(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise FabricError(f"{field} must be a string, got {type(value).__name__}")
+    return value.strip().lower()
 
 
 def validate_ui_appearance(appearance: object) -> str:
     """Validate a UI appearance token (``light``, ``dark``, or ``liquid-glass``)."""
-    if not isinstance(appearance, str):
-        raise FabricError(f"appearance must be a string, got {type(appearance).__name__}")
-    norm = appearance.strip().lower()
+    norm = _ui_token(appearance, "appearance")
     if norm not in VALID_UI_APPEARANCES:
-        allowed = ", ".join(sorted(VALID_UI_APPEARANCES))
-        raise FabricError(
-            f"Invalid appearance {appearance!r}; expected one of: {allowed}",
-            hint=f"Choose one of: {allowed}.",
-        )
+        raise _reject_ui_token(appearance, "appearance", sorted(VALID_UI_APPEARANCES))
     return norm
 
 
 def validate_ui_posture(posture: object) -> str:
     """Validate and normalize a device foldable posture token (including 0/90/180 angles)."""
-    if not isinstance(posture, str):
-        raise FabricError(f"posture must be a string, got {type(posture).__name__}")
-    norm = posture.strip().lower()
-    if norm in POSTURE_ANGLE_ALIASES:
-        return POSTURE_ANGLE_ALIASES[norm]
+    norm = _ui_token(posture, "posture")
+    norm = POSTURE_ANGLE_ALIASES.get(norm, norm)
     if norm not in VALID_UI_POSTURES:
-        allowed = ", ".join(sorted(VALID_UI_POSTURES))
-        raise FabricError(
-            f"Invalid posture {posture!r}; expected one of: {allowed} (or angles 0, 90, 180)",
-            hint=f"Choose one of: {allowed}, or degree angles 0, 90, 180.",
-        )
+        angles = (" (or angles 0, 90, 180)", ", or degree angles 0, 90, 180")
+        raise _reject_ui_token(posture, "posture", sorted(VALID_UI_POSTURES), angles)
     return norm
 
 
 def validate_dynamic_type(dynamic_type: object) -> str:
     """Validate a Dynamic Type scale token (``XS``..``XXXL``, ``AX1``..``AX5``)."""
-    if not isinstance(dynamic_type, str):
-        raise FabricError(f"dynamic_type must be a string, got {type(dynamic_type).__name__}")
-    norm = dynamic_type.strip().upper()
+    norm = _ui_token(dynamic_type, "dynamic_type").upper()
     if norm not in DYNAMIC_TYPE_TO_SIMCTL:
-        allowed = ", ".join(DYNAMIC_TYPE_TO_SIMCTL)
-        raise FabricError(
-            f"Invalid dynamic_type {dynamic_type!r}; expected one of: {allowed}",
-            hint=f"Choose one of: {allowed}.",
-        )
+        raise _reject_ui_token(dynamic_type, "dynamic_type", DYNAMIC_TYPE_TO_SIMCTL)
     return norm
 
 
@@ -509,47 +437,38 @@ def capture_app_preferences_defaults(
     """
     clean_bundle = validate_driver_bundle_id(bundle_id)
     resolved_container = container_root.resolve(strict=True)
-    lib_dir = resolved_container / "Library"
-    if not os.path.lexists(lib_dir):
-        return {}, frozenset()
-    if lib_dir.is_symlink():
-        raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
-    if not lib_dir.is_dir():
-        raise FabricError(f"Expected directory at {lib_dir}, found non-directory")
-    prefs_dir = lib_dir / "Preferences"
-    if not os.path.lexists(prefs_dir):
-        return {}, frozenset()
-    if prefs_dir.is_symlink():
-        raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
-    if not prefs_dir.is_dir():
-        raise FabricError(f"Expected directory at {prefs_dir}, found non-directory")
+    prefs_dir = resolved_container
+    for name in ("Library", "Preferences"):
+        prefs_dir = prefs_dir / name
+        if not os.path.lexists(prefs_dir):
+            return {}, frozenset()
+        if prefs_dir.is_symlink():
+            raise FabricError(f"Refusing symlinked {name} directory in app state: {prefs_dir}")
+        if not prefs_dir.is_dir():
+            raise FabricError(f"Expected directory at {prefs_dir}, found non-directory")
     if not prefs_dir.resolve(strict=True).is_relative_to(resolved_container):
         raise FabricError(f"Preferences directory escapes app container: {prefs_dir}")
 
     target_cf = f"{clean_bundle}.plist".casefold()
-    matches: list[tuple[Path, str]] = []
     try:
         with os.scandir(prefs_dir) as entries:
-            for entry in entries:
-                if entry.name.casefold() == target_cf:
-                    matches.append((Path(entry.path), entry.name))
+            matches = sorted(entry.name for entry in entries if entry.name.casefold() == target_cf)
     except OSError as exc:
         raise FabricError(f"Failed to scan preferences directory {prefs_dir}: {exc}") from exc
 
     if not matches:
         return {}, frozenset()
-    matches.sort(key=lambda item: item[1])
     if len(matches) > 1:
-        names = ", ".join(name for _, name in matches)
         raise FabricError(
-            f"Ambiguous preferences plist for {clean_bundle!r} in {prefs_dir}: {names}",
+            f"Ambiguous preferences plist for {clean_bundle!r} in {prefs_dir}: "
+            f"{', '.join(matches)}",
             hint=(
                 "Remove duplicate case-conflicting preferences plist files before capturing state."
             ),
         )
 
-    prefs_plist, actual_name = matches[0]
-    actual_rel = f"Library/Preferences/{actual_name}"
+    actual_name = matches[0]
+    prefs_plist = prefs_dir / actual_name
     if prefs_plist.is_symlink() or not prefs_plist.is_file():
         raise FabricError(f"Refusing symlinked or non-regular preferences plist: {prefs_plist}")
     try:
@@ -564,11 +483,9 @@ def capture_app_preferences_defaults(
             hint="Reduce nesting depth in the app preferences plist before capturing state.",
         ) from exc
     except (
-        plistlib.InvalidFileException,
         ValueError,
         TypeError,
         AttributeError,
-        IndexError,
         LookupError,
         xml.parsers.expat.ExpatError,
     ) as exc:
@@ -576,8 +493,9 @@ def capture_app_preferences_defaults(
     if not isinstance(parsed_plist, Mapping):
         return {}, frozenset()
     defaults_map = encode_plist_defaults(dict(parsed_plist))
-    exclude_paths = frozenset({actual_rel}) if defaults_map else frozenset()
-    return defaults_map, exclude_paths
+    if not defaults_map:
+        return {}, frozenset()
+    return defaults_map, frozenset({f"Library/Preferences/{actual_name}"})
 
 
 def is_keychain_artifact(name: str) -> bool:
@@ -587,17 +505,81 @@ def is_keychain_artifact(name: str) -> bool:
         if folded.endswith(suffix):
             folded = folded.removesuffix(suffix)
             break
-    if folded in {"keychains", "keychain"}:
+    if folded in {"keychains", "keychain"} or folded.endswith((".keychain", ".keychain-db")):
         return True
-    if ".keychain" in folded and (
-        folded.endswith((".keychain", ".keychain-db"))
-        or ".keychain." in folded
-        or ".keychain-db." in folded
-    ):
+    if ".keychain." in folded or ".keychain-db." in folded:
         return True
     return folded.startswith("keychain") and (
         folded.endswith(".db") or ".db." in folded or ".db-" in folded
     )
+
+
+@dataclass
+class _StateBudget:
+    """Files and bytes of app state taken so far, checked before each one is read."""
+
+    max_files: int
+    max_bytes: int
+    files: int = 0
+    used_bytes: int = 0
+
+    def add_file(self) -> None:
+        if self.files >= self.max_files:
+            raise FabricError(f"App state exceeds maximum file limit ({self.max_files})")
+        self.files += 1
+
+    def add_bytes(self, size: int) -> None:
+        if size > self.max_bytes - self.used_bytes:
+            raise FabricError(f"App state exceeds maximum byte limit ({self.max_bytes} bytes)")
+        self.used_bytes += size
+
+    def read(self, path: Path, size: int) -> bytes:
+        self.add_file()
+        self.add_bytes(size)
+        room = self.max_bytes - self.used_bytes + size
+        payload = read_bounded_regular_bytes(path, room)
+        self.used_bytes += len(payload) - size
+        return payload
+
+
+def _walk_state_dirs(
+    root: Path,
+    *,
+    enter: Callable[[Path], None] | None = None,
+    skip_keychains: bool = False,
+) -> Iterator[tuple[Path, list[str]]]:
+    """Yield every directory with its sorted file names, refusing symlinked directories."""
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        dirnames.sort()
+        cur_dir = Path(dirpath)
+        if enter is not None:
+            enter(cur_dir)
+        for name in dirnames:
+            if (cur_dir / name).is_symlink():
+                raise FabricError(f"Refusing symlinked directory in app state: {cur_dir / name}")
+        if skip_keychains:
+            dirnames[:] = [name for name in dirnames if not is_keychain_artifact(name)]
+        yield cur_dir, sorted(filenames)
+
+
+def _walk_state_files(root: Path, *, skip_keychains: bool = False) -> Iterator[tuple[Path, int]]:
+    """Yield every file with its size, refusing symlinks and special files."""
+    for cur_dir, filenames in _walk_state_dirs(root, skip_keychains=skip_keychains):
+        for name in filenames:
+            path = cur_dir / name
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                raise FabricError(f"Refusing symlinked file in app state: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(f"Refusing non-regular file in app state: {path}")
+            yield path, st.st_size
+
+
+def _write_state_file(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_bytes(path, payload, mode=0o600)
 
 
 def copy_contained_regular_files(
@@ -621,51 +603,136 @@ def copy_contained_regular_files(
     resolved_dst = dst_root.resolve(strict=True)
 
     copied: list[str] = []
-    total_bytes = 0
+    budget = _StateBudget(max_files, max_bytes)
     for rel_sub in subdirs:
         sub_src = _resolve_contained_subdir(resolved_src, rel_sub)
         if sub_src is None:
             continue
-        for dirpath, dirnames, filenames in os.walk(
-            sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
-        ):
-            dirnames.sort()
-            filenames.sort()
-            cur_dir = Path(dirpath)
-            safe_dirs: list[str] = []
-            for dname in dirnames:
-                dpath = cur_dir / dname
-                if dpath.is_symlink():
-                    raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
-                if not is_keychain_artifact(dname):
-                    safe_dirs.append(dname)
-            dirnames[:] = safe_dirs
-            for fname in filenames:
-                fpath = cur_dir / fname
-                st = os.lstat(fpath)
-                if stat.S_ISLNK(st.st_mode):
-                    raise FabricError(f"Refusing symlinked file in app state: {fpath}")
-                if not stat.S_ISREG(st.st_mode):
-                    raise FabricError(f"Refusing non-regular file in app state: {fpath}")
-                rel = fpath.relative_to(resolved_src).as_posix()
-                if rel in exclude_rel_paths or is_keychain_artifact(fname):
-                    continue
-                if len(copied) >= max_files:
-                    raise FabricError(f"App state exceeds maximum file limit ({max_files})")
-                rem = max_bytes - total_bytes
-                if st.st_size > rem:
-                    raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
-                payload = read_bounded_regular_bytes(fpath, rem)
-                total_bytes += len(payload)
-                target = resolved_dst / rel
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                if not target.parent.resolve(strict=True).is_relative_to(resolved_dst):
-                    raise FabricError(f"State target escapes destination root: {target}")
-                if os.path.lexists(target) and target.is_symlink():
-                    raise FabricError(f"Refusing symlinked state target: {target}")
-                atomic_write_bytes(target, payload, mode=0o600)
-                copied.append(rel)
-    return copied, total_bytes
+        for path, size in _walk_state_files(sub_src, skip_keychains=True):
+            rel = path.relative_to(resolved_src).as_posix()
+            if rel in exclude_rel_paths or is_keychain_artifact(path.name):
+                continue
+            payload = budget.read(path, size)
+            target = resolved_dst / rel
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not target.parent.resolve(strict=True).is_relative_to(resolved_dst):
+                raise FabricError(f"State target escapes destination root: {target}")
+            if target.is_symlink():
+                raise FabricError(f"Refusing symlinked state target: {target}")
+            atomic_write_bytes(target, payload, mode=0o600)
+            copied.append(rel)
+    return copied, budget.used_bytes
+
+
+@dataclass(frozen=True)
+class _PlistWalk:
+    """Checks a preferences tree while turning it into JSON, back into a plist, or leaving it."""
+
+    mode: Literal["encode", "validate", "decode"]
+    max_depth: int
+
+    def root(self, value: object) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
+        result = self.convert(value, 0)
+        if not isinstance(result, dict):
+            raise FabricError("Decoded plist defaults root must be a dictionary")
+        return result
+
+    def check_depth(self, depth: int) -> None:
+        if depth > self.max_depth:
+            raise FabricError(
+                f"Defaults structure exceeds maximum nesting depth of {self.max_depth}"
+            )
+
+    def convert(self, item: Any, depth: int) -> Any:
+        self.check_depth(depth)
+        if item is None:
+            step = "restoring" if self.mode == "decode" else "packing or restoring"
+            raise FabricError(
+                "Apple property-list defaults cannot contain null/None values",
+                hint=f"Remove null keys from defaults before {step} .simstate.",
+            )
+        if isinstance(item, (bool, int)):
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                suffix = "" if self.mode == "decode" else " (no NaN or Infinity)"
+                raise FabricError(f"Defaults float values must be finite{suffix}")
+            return item
+        if isinstance(item, str):
+            if "\x00" in item or has_surrogates(item):
+                raise FabricError("Defaults string values must not contain NUL or surrogates")
+            return item
+        if self.mode != "validate" and isinstance(item, (bytes, bytearray, datetime)):
+            return self.native(item)
+        if isinstance(item, list) or (self.mode == "encode" and isinstance(item, tuple)):
+            return [self.convert(el, depth + 1) for el in item]
+        if isinstance(item, Mapping):
+            if _PLIST_TYPE_MARKER not in item:
+                return self.entries(item, depth + 1)
+            if self.mode != "encode":
+                return self.marked(item, depth)
+            self.check_depth(depth + 1)
+            return {_PLIST_TYPE_MARKER: "dict", "entries": self.entries(item, depth + 2)}
+        raise FabricError(
+            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
+        )
+
+    def entries(self, item: Mapping[Any, Any], depth: int) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in item.items():
+            if not isinstance(key, str) or "\x00" in key or has_surrogates(key):
+                raise FabricError(f"Defaults keys must be valid strings, got {type(key).__name__}")
+            out[key] = self.convert(value, depth)
+        return out
+
+    def native(self, item: bytes | bytearray | datetime) -> Any:
+        if isinstance(item, datetime):
+            if self.mode == "decode":
+                return item
+            utc = item.replace(tzinfo=UTC) if item.tzinfo is None else item.astimezone(UTC)
+            return {_PLIST_TYPE_MARKER: "date", "iso": utc.isoformat().replace("+00:00", "Z")}
+        if self.mode == "decode":
+            return bytes(item)
+        return {_PLIST_TYPE_MARKER: "data", "base64": base64.b64encode(item).decode("ascii")}
+
+    def marked(self, item: Mapping[str, Any], depth: int) -> Any:
+        """Handle ``{marker: "data" | "date" | "dict", <field>: ...}``."""
+        marker = item[_PLIST_TYPE_MARKER]
+        decoding = self.mode == "decode"
+        field = next((f for m, f in _PLIST_MARKER_FIELDS if m == marker), None)
+        if field is None or set(item) != {_PLIST_TYPE_MARKER, field}:
+            raise FabricError(
+                f"Invalid plist type marker payload: {marker!r}"
+                if decoding
+                else f"Reserved plist type marker {_PLIST_TYPE_MARKER!r} is invalid"
+            )
+        raw = item[field]
+        if marker == "dict":
+            self.check_depth(depth + 1)
+            if not isinstance(raw, Mapping):
+                raise FabricError("Encoded plist dict 'entries' field must be a mapping")
+            entries = self.entries(raw, depth + 2)
+            return entries if decoding else {_PLIST_TYPE_MARKER: "dict", "entries": entries}
+        if depth == 0 and not decoding:
+            raise FabricError("Decoded plist defaults root must be a dictionary")
+        if not isinstance(raw, str):
+            raise FabricError(f"Encoded plist {marker} {field!r} field must be a string")
+        value: bytes | datetime
+        if marker == "data":
+            try:
+                value = base64.b64decode(raw.encode("ascii"), validate=True)
+            except (binascii.Error, UnicodeEncodeError) as exc:
+                raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
+        else:
+            try:
+                value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
+            if decoding and value.tzinfo is not None:
+                value = value.astimezone(UTC)
+        return value if decoding else {_PLIST_TYPE_MARKER: marker, field: raw}
 
 
 def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
@@ -676,243 +743,19 @@ def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> d
     ``{"__simbox_plist_type__": "dict", "entries": {...}}`` so it round-trips as a plain dict
     without colliding with encoded ``data`` or ``date`` markers.
     """
-
-    def _encode(item: Any, depth: int) -> Any:
-        if depth > max_depth:
-            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
-        if item is None:
-            raise FabricError(
-                "Apple property-list defaults cannot contain null/None values",
-                hint="Remove null keys from defaults before packing or restoring .simstate.",
-            )
-        if isinstance(item, bool):
-            return item
-        if isinstance(item, int):
-            return item
-        if isinstance(item, float):
-            if not math.isfinite(item):
-                raise FabricError("Defaults float values must be finite (no NaN or Infinity)")
-            return item
-        if isinstance(item, str):
-            if "\x00" in item or has_surrogates(item):
-                raise FabricError("Defaults string values must not contain NUL or surrogates")
-            return item
-        if isinstance(item, (bytes, bytearray)):
-            return {
-                _PLIST_TYPE_MARKER: "data",
-                "base64": base64.b64encode(bytes(item)).decode("ascii"),
-            }
-        if isinstance(item, datetime):
-            dt_utc = item.replace(tzinfo=UTC) if item.tzinfo is None else item.astimezone(UTC)
-            return {
-                _PLIST_TYPE_MARKER: "date",
-                "iso": dt_utc.isoformat().replace("+00:00", "Z"),
-            }
-        if isinstance(item, (list, tuple)):
-            return [_encode(el, depth + 1) for el in item]
-        if isinstance(item, Mapping):
-            if _PLIST_TYPE_MARKER in item:
-                if depth + 1 > max_depth:
-                    raise FabricError(
-                        f"Defaults structure exceeds maximum nesting depth of {max_depth}"
-                    )
-                escaped: dict[str, Any] = {}
-                for k, v in item.items():
-                    if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                        raise FabricError(
-                            f"Defaults keys must be valid strings, got {type(k).__name__}"
-                        )
-                    escaped[k] = _encode(v, depth + 2)
-                return {_PLIST_TYPE_MARKER: "dict", "entries": escaped}
-            out: dict[str, Any] = {}
-            for k, v in item.items():
-                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                    raise FabricError(
-                        f"Defaults keys must be valid strings, got {type(k).__name__}"
-                    )
-                out[k] = _encode(v, depth + 1)
-            return out
-        raise FabricError(
-            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
-        )
-
-    if not isinstance(value, Mapping):
-        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
-    encoded = _encode(value, 0)
-    if not isinstance(encoded, dict):
-        raise FabricError("Encoded plist defaults root must be a dictionary")
-    return encoded
+    return _PlistWalk("encode", max_depth).root(value)
 
 
 def validate_encoded_plist_defaults(
     value: Mapping[str, Any], *, max_depth: int = 32
 ) -> dict[str, Any]:
     """Validate an already-encoded JSON plist defaults mapping, rejecting non-dict roots."""
-
-    def _validate(item: Any, depth: int) -> Any:
-        if depth > max_depth:
-            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
-        if item is None:
-            raise FabricError(
-                "Apple property-list defaults cannot contain null/None values",
-                hint="Remove null keys from defaults before packing or restoring .simstate.",
-            )
-        if isinstance(item, (bool, int)):
-            return item
-        if isinstance(item, float):
-            if not math.isfinite(item):
-                raise FabricError("Defaults float values must be finite (no NaN or Infinity)")
-            return item
-        if isinstance(item, str):
-            if "\x00" in item or has_surrogates(item):
-                raise FabricError("Defaults string values must not contain NUL or surrogates")
-            return item
-        if isinstance(item, list):
-            return [_validate(el, depth + 1) for el in item]
-        if isinstance(item, Mapping):
-            if _PLIST_TYPE_MARKER in item:
-                marker = item.get(_PLIST_TYPE_MARKER)
-                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
-                    if depth == 0:
-                        raise FabricError("Decoded plist defaults root must be a dictionary")
-                    b64 = item.get("base64")
-                    if not isinstance(b64, str):
-                        raise FabricError("Encoded plist data 'base64' field must be a string")
-                    try:
-                        base64.b64decode(b64.encode("ascii"), validate=True)
-                    except (binascii.Error, UnicodeEncodeError) as exc:
-                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
-                    return {_PLIST_TYPE_MARKER: "data", "base64": b64}
-                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
-                    if depth == 0:
-                        raise FabricError("Decoded plist defaults root must be a dictionary")
-                    iso = item.get("iso")
-                    if not isinstance(iso, str):
-                        raise FabricError("Encoded plist date 'iso' field must be a string")
-                    try:
-                        datetime.fromisoformat(iso.replace("Z", "+00:00"))
-                    except ValueError as exc:
-                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
-                    return {_PLIST_TYPE_MARKER: "date", "iso": iso}
-                if marker == "dict" and set(item.keys()) == {_PLIST_TYPE_MARKER, "entries"}:
-                    if depth + 1 > max_depth:
-                        raise FabricError(
-                            f"Defaults structure exceeds maximum nesting depth of {max_depth}"
-                        )
-                    entries = item.get("entries")
-                    if not isinstance(entries, Mapping):
-                        raise FabricError("Encoded plist dict 'entries' field must be a mapping")
-                    clean_entries: dict[str, Any] = {}
-                    for k, v in entries.items():
-                        if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                            raise FabricError(
-                                f"Defaults keys must be valid strings, got {type(k).__name__}"
-                            )
-                        clean_entries[k] = _validate(v, depth + 2)
-                    return {_PLIST_TYPE_MARKER: "dict", "entries": clean_entries}
-                raise FabricError(f"Reserved plist type marker {_PLIST_TYPE_MARKER!r} is invalid")
-            out: dict[str, Any] = {}
-            for k, v in item.items():
-                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                    raise FabricError(
-                        f"Defaults keys must be valid strings, got {type(k).__name__}"
-                    )
-                out[k] = _validate(v, depth + 1)
-            return out
-        raise FabricError(
-            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
-        )
-
-    if not isinstance(value, Mapping):
-        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
-    validated = _validate(value, 0)
-    if not isinstance(validated, dict):
-        raise FabricError("Decoded plist defaults root must be a dictionary")
-    return validated
+    return _PlistWalk("validate", max_depth).root(value)
 
 
 def decode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
     """Decode lossless JSON-encoded plist defaults back into native Python plist types."""
-
-    def _decode(item: Any, depth: int) -> Any:
-        if depth > max_depth:
-            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
-        if item is None:
-            raise FabricError(
-                "Apple property-list defaults cannot contain null/None values",
-                hint="Remove null keys from defaults before restoring .simstate.",
-            )
-        if isinstance(item, (bool, int)):
-            return item
-        if isinstance(item, float):
-            if not math.isfinite(item):
-                raise FabricError("Defaults float values must be finite")
-            return item
-        if isinstance(item, str):
-            if "\x00" in item or has_surrogates(item):
-                raise FabricError("Defaults string values must not contain NUL or surrogates")
-            return item
-        if isinstance(item, (bytes, bytearray)):
-            return bytes(item)
-        if isinstance(item, datetime):
-            return item
-        if isinstance(item, list):
-            return [_decode(el, depth + 1) for el in item]
-        if isinstance(item, Mapping):
-            if _PLIST_TYPE_MARKER in item:
-                marker = item.get(_PLIST_TYPE_MARKER)
-                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
-                    b64 = item.get("base64")
-                    if not isinstance(b64, str):
-                        raise FabricError("Encoded plist data 'base64' field must be a string")
-                    try:
-                        return base64.b64decode(b64.encode("ascii"), validate=True)
-                    except (binascii.Error, UnicodeEncodeError) as exc:
-                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
-                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
-                    iso = item.get("iso")
-                    if not isinstance(iso, str):
-                        raise FabricError("Encoded plist date 'iso' field must be a string")
-                    try:
-                        parsed = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-                    except ValueError as exc:
-                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
-                    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed
-                if marker == "dict" and set(item.keys()) == {_PLIST_TYPE_MARKER, "entries"}:
-                    if depth + 1 > max_depth:
-                        raise FabricError(
-                            f"Defaults structure exceeds maximum nesting depth of {max_depth}"
-                        )
-                    entries = item.get("entries")
-                    if not isinstance(entries, Mapping):
-                        raise FabricError("Encoded plist dict 'entries' field must be a mapping")
-                    decoded_entries: dict[str, Any] = {}
-                    for k, v in entries.items():
-                        if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                            raise FabricError(
-                                f"Defaults keys must be valid strings, got {type(k).__name__}"
-                            )
-                        decoded_entries[k] = _decode(v, depth + 2)
-                    return decoded_entries
-                raise FabricError(f"Invalid plist type marker payload: {marker!r}")
-            out: dict[str, Any] = {}
-            for k, v in item.items():
-                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
-                    raise FabricError(
-                        f"Defaults keys must be valid strings, got {type(k).__name__}"
-                    )
-                out[k] = _decode(v, depth + 1)
-            return out
-        raise FabricError(
-            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
-        )
-
-    if not isinstance(value, Mapping):
-        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
-    decoded = _decode(value, 0)
-    if not isinstance(decoded, dict):
-        raise FabricError("Decoded plist defaults root must be a dictionary")
-    return decoded
+    return _PlistWalk("decode", max_depth).root(value)
 
 
 def _normalize_plist_datetimes_utc_naive(item: Any) -> Any:
@@ -946,14 +789,9 @@ def _validate_extra_write_relpath(
     """Validate an ``extra_writes`` key as a canonical relative POSIX path under ``subdirs``."""
     if not isinstance(rel_path, str) or not rel_path:
         raise FabricError(f"extra_writes path must be a non-empty string, got {rel_path!r}")
-    if (
-        "\x00" in rel_path
-        or "\\" in rel_path
-        or has_control_chars(rel_path)
-        or has_surrogates(rel_path)
-    ):
+    if "\\" in rel_path or has_control_chars(rel_path) or has_surrogates(rel_path):
         raise FabricError(f"extra_writes path contains disallowed characters: {rel_path!r}")
-    if rel_path.startswith("/") or rel_path.endswith("/") or Path(rel_path).is_absolute():
+    if rel_path.startswith("/") or rel_path.endswith("/"):
         raise FabricError(
             f"extra_writes path must be a canonical relative POSIX path: {rel_path!r}"
         )
@@ -961,190 +799,83 @@ def _validate_extra_write_relpath(
         raise FabricError(f"extra_writes path contains non-canonical segment: {rel_path!r}")
 
     for rel_sub in subdirs:
-        prefix = f"{rel_sub}/"
-        if rel_path.startswith(prefix):
-            rel_in_sub = rel_path[len(prefix) :]
-            if (
-                not rel_in_sub
-                or rel_in_sub.startswith("/")
-                or rel_in_sub.endswith("/")
-                or Path(rel_in_sub).is_absolute()
-                or any(seg in ("", ".", "..") for seg in rel_in_sub.split("/"))
-            ):
-                raise FabricError(f"extra_writes path {rel_path!r} has an invalid relative suffix")
-            return rel_sub, rel_in_sub
-
+        if rel_path.startswith(f"{rel_sub}/"):
+            return rel_sub, rel_path.removeprefix(f"{rel_sub}/")
     raise FabricError(f"extra_writes path {rel_path!r} is outside allowed state subdirs")
 
 
 @dataclass
 class _RestoreCommitEntry:
-    target_sub: Path
-    backup_path: Path | None
-    existed: bool
-    state: str  # "exchanging" | "backing_up" | "backed_up" | "creating" | "published"
-    orig_target_id: tuple[int, int] | None = None
-    orig_stage_id: tuple[int, int] | None = None
+    target: Path
+    backup: Path | None  # None when there was nothing at ``target`` before
+    target_id: tuple[int, int] | None
+    stage_id: tuple[int, int] | None
+    state: Literal["exchanging", "backing_up", "backed_up", "published"] = "exchanging"
 
 
-def _lstat_identity(path: Path) -> tuple[bool, tuple[int, int] | None]:
-    """Return ``(exists, (st_dev, st_ino))`` via ``os.lstat``, propagating unexpected OSErrors."""
+def _identity(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)``, or None when nothing is there."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return False, None
-    return True, (int(st.st_dev), int(st.st_ino))
+        return None
+    return st.st_dev, st.st_ino
 
 
-def _restore_backup_dir(
-    target_sub: Path,
-    backup_path: Path,
-    orig_stage_id: tuple[int, int] | None,
-    preserved_backups: list[str],
-    protected_stages: set[Path],
-    *,
-    pre_publication: bool = False,
-) -> None:
-    """Restore a single backup directory back to ``target_sub``, preserving on failure."""
+def _restore_backup_dir(entry: _RestoreCommitEntry, backup: Path) -> bool:
+    """Put the previous folder back; False means the backup has to be kept instead."""
+    target = entry.target
+    published = entry.state not in ("backing_up", "backed_up")
     try:
-        target_exists, target_id = _lstat_identity(target_sub)
+        target_id = _identity(target)
+        if target_id is None:
+            os.replace(backup, target)
+        elif target_id != entry.stage_id and not (published and entry.stage_id is None):
+            return False  # An unrelated folder appeared there; never clobber it.
+        elif try_atomic_dir_exchange(backup, target):
+            remove_path_force(backup)
+        else:
+            remove_path_force(target)
+            os.replace(backup, target)
+        fsync_dir(target.parent)
     except OSError:
-        protected_stages.add(backup_path)
-        preserved_backups.append(str(backup_path))
-        return
+        return False
+    return True
 
-    if not target_exists:
+
+def _undo_restore_commit(entry: _RestoreCommitEntry, backup: Path) -> bool:
+    """Undo one swap from what is on disk; False means the backup has to be kept."""
+    if entry.state in ("exchanging", "backing_up"):
         try:
-            os.replace(backup_path, target_sub)
-            fsync_dir(target_sub.parent)
+            backup_id, target_id = _identity(backup), _identity(entry.target)
         except OSError:
-            protected_stages.add(backup_path)
-            preserved_backups.append(str(backup_path))
-        return
-
-    if (orig_stage_id is not None and target_id == orig_stage_id) or (
-        not pre_publication and orig_stage_id is None
-    ):
-        try:
-            if try_atomic_dir_exchange(backup_path, target_sub):
-                remove_path_force(backup_path)
-            else:
-                remove_path_force(target_sub)
-                os.replace(backup_path, target_sub)
-            fsync_dir(target_sub.parent)
-        except OSError:
-            protected_stages.add(backup_path)
-            preserved_backups.append(str(backup_path))
-        return
-
-    # Unexpected/unrelated target appeared; do not clobber it — preserve backup instead.
-    protected_stages.add(backup_path)
-    preserved_backups.append(str(backup_path))
+            return False
+        if backup_id != entry.target_id:
+            # The previous folder never moved, so ``backup`` holds nothing worth keeping.
+            return target_id == entry.target_id if entry.state == "exchanging" else not backup_id
+    return _restore_backup_dir(entry, backup)
 
 
 def _rollback_restore_commits(
-    committed: list[_RestoreCommitEntry],
-    staged_dirs: list[tuple[str, Path, Path]],
+    committed: list[_RestoreCommitEntry], stage_dirs: Iterable[Path]
 ) -> list[str]:
     """Roll back committed/in-flight state subdir swaps; return any preserved backup paths."""
-    preserved_backups: list[str] = []
-    protected_stages: set[Path] = set()
-
+    preserved: list[Path] = []
     for entry in reversed(committed):
-        target_sub = entry.target_sub
-        entry_backup = entry.backup_path
-        if entry.existed and entry_backup is not None:
-            if entry.state == "exchanging":
-                try:
-                    stage_exists, stage_id = _lstat_identity(entry_backup)
-                    target_exists, target_id = _lstat_identity(target_sub)
-                except OSError:
-                    protected_stages.add(entry_backup)
-                    preserved_backups.append(str(entry_backup))
-                    continue
-                if (
-                    stage_exists
-                    and entry.orig_target_id is not None
-                    and stage_id == entry.orig_target_id
-                ):
-                    _restore_backup_dir(
-                        target_sub,
-                        entry_backup,
-                        entry.orig_stage_id,
-                        preserved_backups,
-                        protected_stages,
-                    )
-                elif (
-                    target_exists
-                    and entry.orig_target_id is not None
-                    and target_id == entry.orig_target_id
-                ):
-                    pass
-                else:
-                    protected_stages.add(entry_backup)
-                    preserved_backups.append(str(entry_backup))
-            elif entry.state == "backing_up":
-                try:
-                    bak_exists, bak_id = _lstat_identity(entry_backup)
-                    target_exists, target_id = _lstat_identity(target_sub)
-                except OSError:
-                    protected_stages.add(entry_backup)
-                    preserved_backups.append(str(entry_backup))
-                    continue
-                if (
-                    bak_exists
-                    and entry.orig_target_id is not None
-                    and bak_id == entry.orig_target_id
-                ):
-                    _restore_backup_dir(
-                        target_sub,
-                        entry_backup,
-                        entry.orig_stage_id,
-                        preserved_backups,
-                        protected_stages,
-                        pre_publication=True,
-                    )
-                elif (
-                    target_exists
-                    and entry.orig_target_id is not None
-                    and target_id == entry.orig_target_id
-                    and not bak_exists
-                ):
-                    pass
-                elif bak_exists:
-                    protected_stages.add(entry_backup)
-                    preserved_backups.append(str(entry_backup))
-            elif entry.state == "backed_up":
-                _restore_backup_dir(
-                    target_sub,
-                    entry_backup,
-                    entry.orig_stage_id,
-                    preserved_backups,
-                    protected_stages,
-                    pre_publication=True,
-                )
-            else:
-                _restore_backup_dir(
-                    target_sub,
-                    entry_backup,
-                    entry.orig_stage_id,
-                    preserved_backups,
-                    protected_stages,
-                )
-        elif not entry.existed:
-            with contextlib.suppress(OSError):
-                target_exists, target_id = _lstat_identity(target_sub)
-                if target_exists and (
-                    entry.orig_stage_id is None or target_id == entry.orig_stage_id
-                ):
-                    remove_path_force(target_sub)
+        if entry.backup is not None:
+            if not _undo_restore_commit(entry, entry.backup):
+                preserved.append(entry.backup)
+            continue
+        with contextlib.suppress(OSError):
+            target_id = _identity(entry.target)
+            if target_id is not None and entry.stage_id in (None, target_id):
+                remove_path_force(entry.target)
 
-    for _sub, _target_sub, stage_dir in staged_dirs:
-        if stage_dir not in protected_stages and os.path.lexists(stage_dir):
+    for stage_dir in stage_dirs:
+        if stage_dir not in preserved and os.path.lexists(stage_dir):
             with contextlib.suppress(OSError):
                 remove_path_force(stage_dir)
-
-    return preserved_backups
+    return [str(path) for path in preserved]
 
 
 def _check_path_components_no_symlink(root: Path, rel_posix: str) -> None:
@@ -1179,6 +910,63 @@ def _dir_is_case_insensitive(directory: Path) -> bool:
             os.unlink(probe_lower)
 
 
+def _case_insensitive_for_merge(directory: Path, merging: Path) -> bool:
+    try:
+        return _dir_is_case_insensitive(directory)
+    except OSError as exc:
+        raise FabricError(
+            f"Cannot verify case-lookup semantics before merging {merging}: {exc}"
+        ) from exc
+
+
+def _case_mode(insensitive: bool) -> str:
+    return "case-insensitive" if insensitive else "case-sensitive"
+
+
+def _keep_existing_files(
+    target: Path, stage_dir: Path, incoming: Collection[str], extra_folded: set[str], limit: int
+) -> None:
+    """Copy the files of ``target`` that nothing incoming replaces into ``stage_dir``."""
+    insensitive = _case_insensitive_for_merge(target, target)
+    stage_insensitive = _case_insensitive_for_merge(stage_dir, target)
+    if insensitive != stage_insensitive:
+        raise FabricError(
+            f"Refusing to merge {target}: target directory case-lookup semantics "
+            f"({_case_mode(insensitive)}) differ from sibling staging directory "
+            f"({_case_mode(stage_insensitive)})",
+            hint=(
+                "Replace the directory explicitly instead of merging, or align the "
+                "directory casefolding attribute with its parent."
+            ),
+        )
+
+    def check_nested(directory: Path) -> None:
+        if directory == target:
+            return
+        nested = _case_insensitive_for_merge(directory, directory)
+        if nested != insensitive:
+            raise FabricError(
+                f"Refusing to merge {target}: nested directory {directory} "
+                f"case-lookup semantics ({_case_mode(nested)}) differ from containing "
+                f"directory ({_case_mode(insensitive)})",
+                hint=(
+                    "Replace the directory explicitly instead of merging, or "
+                    "align nested directory casefolding with the target subdir."
+                ),
+            )
+
+    if insensitive:
+        extra_folded = extra_folded.union(rel.casefold() for rel in incoming)
+    for cur_dir, filenames in _walk_state_dirs(target, enter=check_nested):
+        for name in filenames:
+            path = cur_dir / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(target).as_posix()
+            if rel not in incoming and rel.casefold() not in extra_folded:
+                _write_state_file(stage_dir / rel, read_bounded_regular_bytes(path, limit))
+
+
 def restore_contained_regular_files(
     src_root: Path | None,
     dst_root: Path,
@@ -1205,258 +993,106 @@ def restore_contained_regular_files(
     resolved_dst = dst_root.resolve(strict=True)
 
     # 1. Read and validate all incoming payloads completely before mutating dst_root.
-    staged_payloads: dict[str, dict[str, bytes]] = {sub: {} for sub in subdirs}
-    extra_writes_folded: dict[str, set[str]] = {sub: set() for sub in subdirs}
-    total_files = 0
-    total_bytes = 0
+    payloads: dict[str, dict[str, bytes]] = {sub: {} for sub in subdirs}
+    extra_folded: dict[str, set[str]] = {sub: set() for sub in subdirs}
+    budget = _StateBudget(max_files, max_bytes)
 
     if src_root is not None and os.path.lexists(src_root):
         if src_root.is_symlink() or not src_root.is_dir():
             raise FabricError(f"State source root is not a real directory: {src_root}")
         resolved_src = src_root.resolve(strict=True)
-        for rel_sub in subdirs:
-            sub_src = _resolve_contained_subdir(resolved_src, rel_sub)
+        for sub in subdirs:
+            sub_src = _resolve_contained_subdir(resolved_src, sub)
             if sub_src is None:
                 continue
-            for dirpath, dirnames, filenames in os.walk(
-                sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
-            ):
-                dirnames.sort()
-                filenames.sort()
-                cur_dir = Path(dirpath)
-                for dname in dirnames:
-                    dpath = cur_dir / dname
-                    if dpath.is_symlink():
-                        raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
-                for fname in filenames:
-                    fpath = cur_dir / fname
-                    st = os.lstat(fpath)
-                    if stat.S_ISLNK(st.st_mode):
-                        raise FabricError(f"Refusing symlinked file in app state: {fpath}")
-                    if not stat.S_ISREG(st.st_mode):
-                        raise FabricError(f"Refusing non-regular file in app state: {fpath}")
-                    if total_files >= max_files:
-                        raise FabricError(f"App state exceeds maximum file limit ({max_files})")
-                    rem = max_bytes - total_bytes
-                    if st.st_size > rem:
-                        raise FabricError(
-                            f"App state exceeds maximum byte limit ({max_bytes} bytes)"
-                        )
-                    payload = read_bounded_regular_bytes(fpath, rem)
-                    total_files += 1
-                    total_bytes += len(payload)
-                    rel_in_sub = fpath.relative_to(sub_src).as_posix()
-                    staged_payloads[rel_sub][rel_in_sub] = payload
+            for path, size in _walk_state_files(sub_src):
+                payloads[sub][path.relative_to(sub_src).as_posix()] = budget.read(path, size)
 
-    if extra_writes:
-        for rel_path, payload in sorted(extra_writes.items()):
-            matched_sub, rel_in_sub = _validate_extra_write_relpath(rel_path, subdirs)
-            if not isinstance(payload, bytes):
-                raise FabricError(
-                    f"extra_writes[{rel_path!r}] must be bytes, got {type(payload).__name__}"
-                )
-            rel_in_sub_cf = "/".join(seg.casefold() for seg in rel_in_sub.split("/"))
-            if case_insensitive_extra_writes:
-                extra_writes_folded[matched_sub].add(rel_in_sub_cf)
-                existing_matches = [
-                    existing_key
-                    for existing_key in staged_payloads[matched_sub]
-                    if "/".join(seg.casefold() for seg in existing_key.split("/")) == rel_in_sub_cf
-                ]
-            else:
-                existing_matches = (
-                    [rel_in_sub] if rel_in_sub in staged_payloads[matched_sub] else []
-                )
-            if not existing_matches:
-                if total_files >= max_files:
-                    raise FabricError(f"App state exceeds maximum file limit ({max_files})")
-                total_files += 1
-            else:
-                for existing_key in existing_matches:
-                    total_bytes -= len(staged_payloads[matched_sub].pop(existing_key))
-                total_files -= len(existing_matches) - 1
-            if total_bytes + len(payload) > max_bytes:
-                raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
-            total_bytes += len(payload)
-            staged_payloads[matched_sub][rel_in_sub] = payload
+    for rel_path, payload in sorted((extra_writes or {}).items()):
+        sub, rel = _validate_extra_write_relpath(rel_path, subdirs)
+        if not isinstance(payload, bytes):
+            raise FabricError(
+                f"extra_writes[{rel_path!r}] must be bytes, got {type(payload).__name__}"
+            )
+        incoming = payloads[sub]
+        if case_insensitive_extra_writes:
+            folded = rel.casefold()
+            extra_folded[sub].add(folded)
+            replaced = [name for name in incoming if name.casefold() == folded]
+        else:
+            replaced = [rel] if rel in incoming else []
+        for name in replaced:
+            budget.used_bytes -= len(incoming.pop(name))
+        if replaced:
+            budget.files -= len(replaced) - 1
+        else:
+            budget.add_file()
+        budget.add_bytes(len(payload))
+        incoming[rel] = payload
 
     # Determine which subdirs need publication.
-    active_subdirs = [
-        sub
+    active = [
+        (sub, resolved_dst / sub)
         for sub in subdirs
-        if staged_payloads[sub] or (replace_subdirs and os.path.lexists(resolved_dst / sub))
+        if payloads[sub] or (replace_subdirs and os.path.lexists(resolved_dst / sub))
     ]
-    for sub in active_subdirs:
+    for sub, target in active:
         _check_path_components_no_symlink(resolved_dst, sub)
-        target_sub = resolved_dst / sub
-        if os.path.lexists(target_sub) and not target_sub.is_dir():
-            raise FabricError(f"Expected directory at state target {target_sub}, found file")
+        if os.path.lexists(target) and not target.is_dir():
+            raise FabricError(f"Expected directory at state target {target}, found file")
 
     # 2. Materialize every target subdir into a sibling temp staging directory first.
-    staged_dirs: list[tuple[str, Path, Path]] = []  # (sub, target_path, stage_dir)
+    staged: dict[Path, Path] = {}  # staging directory -> target
     committed: list[_RestoreCommitEntry] = []
-    copied_rel: list[str] = []
+    copied: list[str] = []
     try:
-        for sub in active_subdirs:
-            target_sub = resolved_dst / sub
-            target_sub.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not target_sub.parent.resolve(strict=True).is_relative_to(resolved_dst):
-                raise FabricError(f"State target parent escapes destination root: {target_sub}")
-            stage_dir = Path(tempfile.mkdtemp(prefix=".simstate-stage-", dir=target_sub.parent))
+        for sub, target in active:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not target.parent.resolve(strict=True).is_relative_to(resolved_dst):
+                raise FabricError(f"State target parent escapes destination root: {target}")
+            stage_dir = Path(tempfile.mkdtemp(prefix=".simstate-stage-", dir=target.parent))
+            staged[stage_dir] = target
             os.chmod(stage_dir, 0o700)
-            staged_dirs.append((sub, target_sub, stage_dir))
-            if not replace_subdirs and target_sub.is_dir():
-                try:
-                    target_case_insensitive = _dir_is_case_insensitive(target_sub)
-                    stage_case_insensitive = _dir_is_case_insensitive(stage_dir)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Cannot verify case-lookup semantics before merging {target_sub}: {exc}"
-                    ) from exc
-                if target_case_insensitive != stage_case_insensitive:
-                    raise FabricError(
-                        f"Refusing to merge {target_sub}: target directory case-lookup semantics "
-                        f"({'case-insensitive' if target_case_insensitive else 'case-sensitive'}) "
-                        "differ from sibling staging directory "
-                        f"({'case-insensitive' if stage_case_insensitive else 'case-sensitive'})",
-                        hint=(
-                            "Replace the directory explicitly instead of merging, or align the "
-                            "directory casefolding attribute with its parent."
-                        ),
-                    )
-                dest_case_insensitive = target_case_insensitive
-                staged_exact = staged_payloads[sub]
-                staged_folded = (
-                    {"/".join(seg.casefold() for seg in k.split("/")) for k in staged_payloads[sub]}
-                    if dest_case_insensitive
-                    else set()
-                )
-                extra_folded = extra_writes_folded[sub] if case_insensitive_extra_writes else set()
-                # Preserve existing files when merging.
-                for dirpath, dirnames, filenames in os.walk(
-                    target_sub, topdown=True, followlinks=False, onerror=_raise_walk_error
-                ):
-                    dirnames.sort()
-                    filenames.sort()
-                    cur_dir = Path(dirpath)
-                    if cur_dir != target_sub:
-                        try:
-                            nested_case_insensitive = _dir_is_case_insensitive(cur_dir)
-                        except OSError as exc:
-                            raise FabricError(
-                                f"Cannot verify case-lookup semantics before merging "
-                                f"{cur_dir}: {exc}"
-                            ) from exc
-                        if nested_case_insensitive != target_case_insensitive:
-                            nested_mode = (
-                                "case-insensitive" if nested_case_insensitive else "case-sensitive"
-                            )
-                            parent_mode = (
-                                "case-insensitive" if target_case_insensitive else "case-sensitive"
-                            )
-                            raise FabricError(
-                                f"Refusing to merge {target_sub}: nested directory {cur_dir} "
-                                f"case-lookup semantics ({nested_mode}) differ from containing "
-                                f"directory ({parent_mode})",
-                                hint=(
-                                    "Replace the directory explicitly instead of merging, or "
-                                    "align nested directory casefolding with the target subdir."
-                                ),
-                            )
-                    for dname in dirnames:
-                        dpath = cur_dir / dname
-                        if dpath.is_symlink():
-                            raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
-                    for fname in filenames:
-                        fpath = cur_dir / fname
-                        if not fpath.is_symlink() and fpath.is_file():
-                            rel_existing = fpath.relative_to(target_sub).as_posix()
-                            rel_existing_cf = "/".join(
-                                seg.casefold() for seg in rel_existing.split("/")
-                            )
-                            replaced_by_incoming = (
-                                (rel_existing_cf in staged_folded)
-                                if dest_case_insensitive
-                                else (rel_existing in staged_exact)
-                            )
-                            replaced_by_extra = rel_existing_cf in extra_folded
-                            if not replaced_by_incoming and not replaced_by_extra:
-                                dst_file = stage_dir / rel_existing
-                                dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                                atomic_write_bytes(
-                                    dst_file,
-                                    read_bounded_regular_bytes(fpath, max_bytes),
-                                    mode=0o600,
-                                )
-            for rel_in_sub, payload in sorted(staged_payloads[sub].items()):
-                dst_file = stage_dir / rel_in_sub
-                dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                atomic_write_bytes(dst_file, payload, mode=0o600)
-                copied_rel.append(f"{sub}/{rel_in_sub}")
+            if not replace_subdirs and target.is_dir():
+                _keep_existing_files(target, stage_dir, payloads[sub], extra_folded[sub], max_bytes)
+            for rel, payload in sorted(payloads[sub].items()):
+                _write_state_file(stage_dir / rel, payload)
+                copied.append(f"{sub}/{rel}")
             fsync_dir(stage_dir)
 
         # 3. Publish each staged subdir with explicit backup + rollback tracking.
-        for _sub, target_sub, stage_dir in staged_dirs:
-            existed, orig_target_id = _lstat_identity(target_sub)
-            _stage_exists, orig_stage_id = _lstat_identity(stage_dir)
-            if existed:
-                # Record pre-exchange intent BEFORE calling try_atomic_dir_exchange so a
-                # KeyboardInterrupt immediately after kernel exchange still rolls back cleanly.
-                entry = _RestoreCommitEntry(
-                    target_sub=target_sub,
-                    backup_path=stage_dir,
-                    existed=True,
-                    state="exchanging",
-                    orig_target_id=orig_target_id,
-                    orig_stage_id=orig_stage_id,
-                )
-                committed.append(entry)
-                if try_atomic_dir_exchange(stage_dir, target_sub):
-                    # stage_dir now holds the previous target_sub contents as backup.
-                    entry.state = "published"
-                else:
-                    committed.pop()
-                    backup_path = target_sub.parent / f".simstate-bak-{secrets.token_hex(6)}"
-                    fallback_entry = _RestoreCommitEntry(
-                        target_sub=target_sub,
-                        backup_path=backup_path,
-                        existed=True,
-                        state="backing_up",
-                        orig_target_id=orig_target_id,
-                        orig_stage_id=orig_stage_id,
-                    )
-                    committed.append(fallback_entry)
-                    os.replace(target_sub, backup_path)
-                    fallback_entry.state = "backed_up"
-                    os.replace(stage_dir, target_sub)
-                    fallback_entry.state = "published"
-            else:
-                create_entry = _RestoreCommitEntry(
-                    target_sub=target_sub,
-                    backup_path=None,
-                    existed=False,
-                    state="creating",
-                    orig_target_id=None,
-                    orig_stage_id=orig_stage_id,
-                )
-                committed.append(create_entry)
-                os.replace(stage_dir, target_sub)
-                create_entry.state = "published"
-            fsync_dir(target_sub.parent)
+        for stage_dir, target in staged.items():
+            target_id = _identity(target)
+            # Recorded before anything moves, so an interruption right after still rolls back.
+            entry = _RestoreCommitEntry(
+                target, stage_dir if target_id else None, target_id, _identity(stage_dir)
+            )
+            committed.append(entry)
+            if target_id is None:
+                os.replace(stage_dir, target)
+            elif not try_atomic_dir_exchange(stage_dir, target):
+                backup = target.parent / f".simstate-bak-{secrets.token_hex(6)}"
+                entry.backup = backup
+                entry.state = "backing_up"
+                os.replace(target, backup)
+                entry.state = "backed_up"
+                os.replace(stage_dir, target)
+            entry.state = "published"
+            fsync_dir(target.parent)
     except BaseException as exc:
-        preserved_backups = _rollback_restore_commits(committed, staged_dirs)
-        if preserved_backups and isinstance(exc, Exception):
+        preserved = _rollback_restore_commits(committed, staged)
+        if preserved and isinstance(exc, Exception):
             raise FabricError(
                 f"State restore failed ({exc}); rollback could not restore backup(s) "
-                f"preserved at: {', '.join(preserved_backups)}"
+                f"preserved at: {', '.join(preserved)}"
             ) from exc
         raise
 
     # 4. All subdirs published cleanly — remove backups.
     for entry in committed:
-        if entry.backup_path is not None:
-            remove_path_force(entry.backup_path)
-    return sorted(copied_rel), total_bytes
+        if entry.backup is not None:
+            remove_path_force(entry.backup)
+    return sorted(copied), budget.used_bytes
 
 
 def _has_boot_transition_evidence(rec: Mapping[str, Any]) -> bool:
@@ -1474,6 +1110,12 @@ def boot_operation_conflicts(op_id: object, record: object) -> bool:
     return isinstance(record, Mapping) and "op_id" in record and record["op_id"] != op_id
 
 
+def _is_mesh_envelope(data: Mapping[str, Any]) -> bool:
+    """The mesh put its own job ID in ``op_id``."""
+    job = data.get("mesh_op_id")
+    return isinstance(job, str) and bool(job) and data.get("op_id") == job
+
+
 def boot_scope_conflicts(data: Mapping[str, Any]) -> bool:
     """Check driver operation IDs without treating a mesh job ID as a boot ID."""
     if data.get("boot_op_id_conflict") is True:
@@ -1485,12 +1127,10 @@ def boot_scope_conflicts(data: Mapping[str, Any]) -> bool:
         op_id, data.get("boot")
     ):
         return True
-    raw_mesh = data.get("mesh_op_id")
-    is_mesh_envelope = (
-        isinstance(raw_mesh, str) and bool(raw_mesh) and data.get("op_id") == raw_mesh
-    )
     return (
-        "did_transition" in data and not is_mesh_envelope and boot_operation_conflicts(op_id, data)
+        "did_transition" in data
+        and not _is_mesh_envelope(data)
+        and boot_operation_conflicts(op_id, data)
     )
 
 
@@ -1512,11 +1152,11 @@ def inspect_x86sim_boot(data: Mapping[str, Any]) -> X86SimBootReport:
         record = data if key is None else data.get(key)
         if not isinstance(record, Mapping):
             continue
-        for field in ("udid", "device_uuid", "uuid", "id", "device_id"):
-            value = record.get(field)
+        for name in ("udid", "device_uuid", "uuid", "id", "device_id"):
+            value = record.get(name)
             if isinstance(value, str) and is_uuid_identifier(value.strip()):
                 ids.add(value.strip().lower())
-            elif field in ("device_uuid", "uuid") and value is not None:
+            elif name in ("device_uuid", "uuid") and value is not None:
                 conflict = True
         state = record.get("state", "running")
         if (
@@ -1534,8 +1174,34 @@ def inspect_x86sim_boot(data: Mapping[str, Any]) -> X86SimBootReport:
     return X86SimBootReport(None if conflict else next(iter(ids), None), conflict, unready)
 
 
-def _op_id_conflicts(rec: Mapping[str, Any], expected_op_id: str) -> bool:
-    return boot_operation_conflicts(expected_op_id, rec)
+def _op_conflict() -> dict[str, Any]:
+    return {"did_transition": None, "_op_id_conflict": True}
+
+
+def _claimed_transition(op_id: str | None, record: object) -> Mapping[str, Any] | None:
+    if not isinstance(record, Mapping):
+        return None
+    if op_id is not None and boot_operation_conflicts(op_id, record):
+        return _op_conflict()
+    return record if _has_boot_transition_evidence(record) else None
+
+
+def _scoped_transition(
+    driver: SimboxDriver, op_id: str | None, embedded: object
+) -> Mapping[str, Any] | None:
+    """Find the transition carried by one operation, or recorded by the driver for it."""
+    found = _claimed_transition(op_id, embedded)
+    if found is not None or op_id is None:
+        return found
+    lookup = getattr(driver, "get_boot_transition", None)
+    if callable(lookup):
+        found = _claimed_transition(op_id, lookup(op_id))
+        if found is not None:
+            return found
+    shared = getattr(driver, "last_boot_transition", None)
+    if isinstance(shared, Mapping) and shared.get("op_id") == op_id:
+        return _claimed_transition(None, shared)
+    return None
 
 
 def resolve_boot_transition_record(
@@ -1556,100 +1222,32 @@ def resolve_boot_transition_record(
     metadata is carried.
     """
     if boot_exc is not None:
-        raw_exc_op_id = getattr(boot_exc, "boot_op_id", None)
-        if hasattr(boot_exc, "boot_op_id") and boot_operation_conflicts(raw_exc_op_id, None):
-            return {"did_transition": None, "_op_id_conflict": True}
-        exc_op_id = raw_exc_op_id if isinstance(raw_exc_op_id, str) and raw_exc_op_id else None
-        exc_rec = getattr(boot_exc, "boot_transition", None)
-        if isinstance(exc_rec, Mapping):
-            if exc_op_id is not None and _op_id_conflicts(exc_rec, exc_op_id):
-                return {"did_transition": None, "_op_id_conflict": True}
-            if _has_boot_transition_evidence(exc_rec):
-                return exc_rec
-        if exc_op_id is not None:
-            get_fn = getattr(driver, "get_boot_transition", None)
-            if callable(get_fn):
-                looked_up = get_fn(exc_op_id)
-                if isinstance(looked_up, Mapping):
-                    if _op_id_conflicts(looked_up, exc_op_id):
-                        return {"did_transition": None, "_op_id_conflict": True}
-                    if _has_boot_transition_evidence(looked_up):
-                        return looked_up
-            shared = getattr(driver, "last_boot_transition", None)
-            if (
-                isinstance(shared, Mapping)
-                and shared.get("op_id") == exc_op_id
-                and _has_boot_transition_evidence(shared)
-            ):
-                return shared
-            return None
+        op_id = getattr(boot_exc, "boot_op_id", None)
+        if hasattr(boot_exc, "boot_op_id") and boot_operation_conflicts(op_id, None):
+            return _op_conflict()
+        found = _scoped_transition(driver, op_id, getattr(boot_exc, "boot_transition", None))
+        if found is not None or op_id is not None:
+            return found
 
     if boot_res is not None:
-        res_data = boot_res.data
-        if res_data.get("boot_op_id_conflict") is True or boot_scope_conflicts(res_data):
-            return {"did_transition": None, "_op_id_conflict": True}
-        raw_res_op_id = res_data.get("boot_op_id")
-        res_op_id = raw_res_op_id if isinstance(raw_res_op_id, str) and raw_res_op_id else None
-        raw_mesh_op_id = res_data.get("mesh_op_id")
-        is_remote_transport_op = (
-            getattr(driver, "is_remote_mesh_driver", False) is True
-            and isinstance(raw_mesh_op_id, str)
-            and bool(raw_mesh_op_id)
-            and res_data.get("op_id") == raw_mesh_op_id
-        )
-        if is_remote_transport_op:
-            inline_copy: dict[str, Any] = dict(res_data)
-            inline_copy.pop("op_id", None)
-            inline_data: Mapping[str, Any] = inline_copy
-        else:
-            inline_data = res_data
-        if (
-            res_op_id is not None
-            and "did_transition" in inline_data
-            and _op_id_conflicts(inline_data, res_op_id)
-        ):
-            return {"did_transition": None, "_op_id_conflict": True}
-        nested_boot = res_data.get("boot")
-        if (
-            res_op_id is not None
-            and isinstance(nested_boot, Mapping)
-            and _op_id_conflicts(nested_boot, res_op_id)
-        ):
-            return {"did_transition": None, "_op_id_conflict": True}
-        res_rec = res_data.get("boot_transition")
-        if isinstance(res_rec, Mapping):
-            if res_op_id is not None and _op_id_conflicts(res_rec, res_op_id):
-                return {"did_transition": None, "_op_id_conflict": True}
-            if _has_boot_transition_evidence(res_rec):
-                return res_rec
-        if res_op_id is not None:
-            get_fn = getattr(driver, "get_boot_transition", None)
-            if callable(get_fn):
-                looked_up = get_fn(res_op_id)
-                if isinstance(looked_up, Mapping):
-                    if _op_id_conflicts(looked_up, res_op_id):
-                        return {"did_transition": None, "_op_id_conflict": True}
-                    if _has_boot_transition_evidence(looked_up):
-                        return looked_up
-            shared = getattr(driver, "last_boot_transition", None)
-            if (
-                isinstance(shared, Mapping)
-                and shared.get("op_id") == res_op_id
-                and _has_boot_transition_evidence(shared)
-            ):
-                return shared
-            if "did_transition" in inline_data:
-                if _op_id_conflicts(inline_data, res_op_id):
-                    return {"did_transition": None, "_op_id_conflict": True}
-                return inline_data
-            return None
-        if "did_transition" in inline_data:
-            return inline_data
+        data = boot_res.data
+        if boot_scope_conflicts(data):
+            return _op_conflict()
+        op_id = data.get("boot_op_id")
+        inline: Mapping[str, Any] | None = None
+        if "did_transition" in data:
+            inline = data
+            if getattr(driver, "is_remote_mesh_driver", False) is True and _is_mesh_envelope(data):
+                inline = {key: value for key, value in data.items() if key != "op_id"}
+            elif op_id is not None and boot_operation_conflicts(op_id, data):
+                return _op_conflict()
+        found = _scoped_transition(driver, op_id, data.get("boot_transition"))
+        if found is not None:
+            return found
+        if op_id is not None or inline is not None:
+            return inline
 
-    shared = getattr(driver, "last_boot_transition", None)
-    if isinstance(shared, Mapping) and _has_boot_transition_evidence(shared):
-        return shared
-    return None
+    return _claimed_transition(None, getattr(driver, "last_boot_transition", None))
 
 
 def is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
@@ -1660,25 +1258,26 @@ def is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
     return isinstance(nested, Mapping) and nested.get("rollback_unauthorized") is True
 
 
+def _verified_uuids(data: Mapping[str, Any]) -> set[str]:
+    values = (data.get(key) for key in ("udid", "device_uuid", "device_id"))
+    return {
+        value.strip().lower()
+        for value in values
+        if isinstance(value, str) and is_uuid_identifier(value.strip())
+    }
+
+
 def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
     """Extract a canonical lowercase UUID from a driver result; reject conflicting fields."""
-    if res is None or not isinstance(res.data, Mapping):
+    if res is None:
         return None
-    found: set[str] = set()
-    for key in ("udid", "device_uuid", "device_id"):
-        raw = res.data.get(key)
-        if isinstance(raw, str):
-            cleaned = raw.strip()
-            if cleaned and is_uuid_identifier(cleaned):
-                found.add(cleaned.lower())
+    found = _verified_uuids(res.data)
     if len(found) > 1:
         raise FabricError(
             f"Driver result for {res.action!r} reported conflicting device UUIDs: "
             f"{', '.join(sorted(found))}"
         )
-    if len(found) == 1:
-        return next(iter(found))
-    return None
+    return next(iter(found), None)
 
 
 def validate_worker_device_path(raw: object, field_name: str = "device_path") -> str:
@@ -1693,11 +1292,11 @@ def validate_worker_device_path(raw: object, field_name: str = "device_path") ->
         raise FabricError(f"{field_name} must not be empty")
     if len(text) > 4096:
         raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
-    if "\x00" in text or has_control_chars(text) or has_surrogates(text):
+    if has_control_chars(text) or has_surrogates(text):
         raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
     if text != text.strip():
         raise FabricError(f"{field_name} must not contain leading or trailing whitespace: {text!r}")
-    if text.startswith("~") or not text.startswith("/"):
+    if not text.startswith("/"):
         raise FabricError(
             f"{field_name} must be an absolute worker path without '~' expansion: {text!r}"
         )
@@ -1709,47 +1308,18 @@ def validate_worker_device_path(raw: object, field_name: str = "device_path") ->
 
 def extract_verified_result_device_path(res: DriverActionResult | None) -> str | None:
     """Extract and validate an explicitly published device folder path from ``res.data``."""
-    if res is None or not isinstance(res.data, Mapping):
-        return None
-    if "device_path" not in res.data:
-        return None
-    raw = res.data.get("device_path")
-    if raw is None:
-        return None
-    return validate_worker_device_path(raw, field_name="device_path")
-
-
-def _collect_boot_uuids_from_records(
-    *,
-    boot_res: DriverActionResult | None = None,
-    boot_exc: BaseException | None = None,
-    transition_rec: Mapping[str, Any] | None = None,
-) -> set[str]:
-    """Collect canonical lowercase UUIDs from ``boot_res``, ``boot_exc``, and ``transition_rec``."""
-    found: set[str] = set()
-    sources: list[Mapping[str, Any]] = []
-    if boot_res is not None and isinstance(boot_res.data, Mapping):
-        sources.append(boot_res.data)
-        embedded_res = boot_res.data.get("boot_transition")
-        if isinstance(embedded_res, Mapping):
-            sources.append(embedded_res)
-    if boot_exc is not None:
-        embedded_exc = getattr(boot_exc, "boot_transition", None)
-        if isinstance(embedded_exc, Mapping):
-            sources.append(embedded_exc)
-    if isinstance(transition_rec, Mapping):
-        sources.append(transition_rec)
-    for src in sources:
-        for key in ("udid", "device_uuid", "device_id"):
-            raw = src.get(key)
-            if isinstance(raw, str):
-                cleaned = raw.strip()
-                if cleaned and is_uuid_identifier(cleaned):
-                    found.add(cleaned.lower())
-    return found
+    raw = res.data.get("device_path") if res is not None else None
+    return validate_worker_device_path(raw) if raw is not None else None
 
 
 _TRANSITION_UNSET: Any = object()
+
+# (started_by_us, already_booted, boot_uncertain, ownership_unknown)
+_NOT_OURS = (False, False, False, False)
+_STARTED_BY_US = (True, False, False, False)
+_ALREADY_BOOTED = (False, True, False, False)
+_BOOT_UNCERTAIN = (False, False, True, False)
+_OWNERSHIP_UNKNOWN = (False, False, False, True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1779,12 +1349,13 @@ def resolve_boot_evidence(
         else transition_rec
     )
     record = dict(resolved) if isinstance(resolved, Mapping) else None
-    conflict = BootEvidence((False, False, True, False), None, conflicting_identity=True)
+    conflict = BootEvidence(_BOOT_UNCERTAIN, None, conflicting_identity=True)
     if record is not None and record.get("_op_id_conflict") is True:
         return conflict
-    identities = _collect_boot_uuids_from_records(
-        boot_res=boot_res, boot_exc=boot_exc, transition_rec=record
-    )
+    sources: list[object] = [record, getattr(boot_exc, "boot_transition", None)]
+    if boot_res is not None:
+        sources += [boot_res.data, boot_res.data.get("boot_transition")]
+    identities = set().union(*(_verified_uuids(src) for src in sources if isinstance(src, Mapping)))
     unready = False
     if boot_res is not None and boot_res.backend is BackendKind.LINUX_X86SIM:
         report = inspect_x86sim_boot(boot_res.data)
@@ -1863,92 +1434,74 @@ def _boot_cleanup_from_record(
     created_by_ensure: bool,
 ) -> tuple[bool, bool, bool, bool]:
     """Classify the captured transition without another mutable driver read."""
-    if boot_exc is not None:
-        exc_rec = getattr(boot_exc, "boot_transition", None)
-        if isinstance(exc_rec, Mapping):
-            if is_rollback_unauthorized(exc_rec):
-                return (False, False, False, False)
-            if exc_rec != transition_rec and exc_rec.get("cleanup_succeeded") is True:
-                return (False, False, False, False)
-
-    if boot_res is not None and isinstance(boot_res.data, Mapping):
-        if is_rollback_unauthorized(boot_res.data):
-            return (False, False, False, False)
-        res_nested = boot_res.data.get("boot_transition")
-        if boot_res.data.get("cleanup_succeeded") is True or (
-            isinstance(res_nested, Mapping)
-            and res_nested != transition_rec
-            and res_nested.get("cleanup_succeeded") is True
+    data = boot_res.data if boot_res is not None else {}
+    for claims in (getattr(boot_exc, "boot_transition", None), data):
+        if isinstance(claims, Mapping) and is_rollback_unauthorized(claims):
+            return _NOT_OURS
+    for claims in (getattr(boot_exc, "boot_transition", None), data.get("boot_transition")):
+        if (
+            isinstance(claims, Mapping)
+            and claims != transition_rec
+            and claims.get("cleanup_succeeded") is True
         ):
-            return (False, False, False, False)
-        if boot_res.data.get("did_transition") is False:
-            res_prior = boot_res.data.get("prior_state")
-            if res_prior == "running":
-                return (False, True, False, False)
-            if not (
-                (created_by_ensure or res_prior == "absent")
-                and boot_res.data.get("attempted") is True
-            ):
-                return (False, False, False, False)
+            return _NOT_OURS
+    if data.get("cleanup_succeeded") is True:
+        return _NOT_OURS
+    if data.get("did_transition") is False:
+        prior_state = data.get("prior_state")
+        if prior_state == "running":
+            return _ALREADY_BOOTED
+        created = created_by_ensure or prior_state == "absent"
+        if not created or data.get("attempted") is not True:
+            return _NOT_OURS
 
-    if isinstance(transition_rec, Mapping):
+    if transition_rec is not None:
         if is_rollback_unauthorized(transition_rec):
-            return (False, False, False, False)
+            return _NOT_OURS
         if "did_transition" in transition_rec:
-            did_trans = transition_rec.get("did_transition")
-            attempted = transition_rec.get("attempted") is True
+            did_transition = transition_rec["did_transition"]
             cleaned_up = transition_rec.get("cleanup_succeeded") is True
+            if did_transition is True:
+                return _NOT_OURS if cleaned_up else _STARTED_BY_US
+            if did_transition is not False:
+                return _BOOT_UNCERTAIN
             prior_state = transition_rec.get("prior_state")
-            if did_trans is True:
-                return (not cleaned_up, False, False, False)
-            if did_trans is False:
-                if prior_state == "running":
-                    return (False, True, False, False)
-                if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
-                    return (True, False, False, False)
-                return (False, False, False, False)
-            return (False, False, True, False)
+            if prior_state == "running":
+                return _ALREADY_BOOTED
+            created = created_by_ensure or prior_state == "absent"
+            attempted = transition_rec.get("attempted") is True
+            return _STARTED_BY_US if created and attempted and not cleaned_up else _NOT_OURS
         if transition_rec.get("already_booted") is True:
-            return (False, True, False, False)
+            return _ALREADY_BOOTED
         if transition_rec.get("started_by_us") is True:
-            return (True, False, False, False)
+            return _STARTED_BY_US
 
     if boot_exc is not None:
-        outcome = getattr(boot_exc, "outcome", None)
-        code = getattr(boot_exc, "code", None)
-        if outcome is not None or code is not None:
-            uncertain = outcome == "uncertain" or code in ("wait_timeout", "transport_error")
-            return (False, False, uncertain, False)
-        return (False, False, True, False)
+        outcome, code = getattr(boot_exc, "outcome", None), getattr(boot_exc, "code", None)
+        if outcome in (None, "uncertain") and code is None:
+            return _BOOT_UNCERTAIN
+        uncertain = outcome == "uncertain" or code in ("wait_timeout", "transport_error")
+        return _BOOT_UNCERTAIN if uncertain else _NOT_OURS
+    if boot_res is None or data.get("outcome") == "uncertain":
+        return _BOOT_UNCERTAIN
 
-    if boot_res is None:
-        return (False, False, True, False)
-
-    if boot_res.data.get("outcome") == "uncertain":
-        return (False, False, True, False)
-
-    transition = boot_res.data.get("lifecycle_transition")
-    has_already_flag = "already_booted" in boot_res.data
-    already_booted = boot_res.data.get("already_booted") is True or transition == "already_running"
-    partial_boot = boot_res.data.get("partial_boot") is True or transition == "partial_boot"
-    explicit_started = (
-        transition in ("started", "created_and_started", "thawed", "woken")
-        or boot_res.data.get("started_by_us") is True
-        or (has_already_flag and boot_res.data.get("already_booted") is False)
-    )
-    if partial_boot:
-        bt = boot_res.data.get("boot_transition")
-        cleaned_up = boot_res.data.get("cleanup_succeeded") is True or (
-            isinstance(bt, Mapping) and bt.get("cleanup_succeeded") is True
-        )
-        return (not cleaned_up, False, False, False)
-    if already_booted:
-        return (False, True, False, False)
-    if boot_res.ok:
-        if explicit_started or created_by_ensure:
-            return (True, False, False, False)
-        return (False, False, False, True)
-    return (False, False, False, False)
+    transition = data.get("lifecycle_transition")
+    if data.get("partial_boot") is True or transition == "partial_boot":
+        nested = data.get("boot_transition")
+        cleaned_up = isinstance(nested, Mapping) and nested.get("cleanup_succeeded") is True
+        return _NOT_OURS if cleaned_up else _STARTED_BY_US
+    if data.get("already_booted") is True or transition == "already_running":
+        return _ALREADY_BOOTED
+    if not boot_res.ok:
+        return _NOT_OURS
+    if (
+        created_by_ensure
+        or transition in ("started", "created_and_started", "thawed", "woken")
+        or data.get("started_by_us") is True
+        or data.get("already_booted") is False
+    ):
+        return _STARTED_BY_US
+    return _OWNERSHIP_UNKNOWN
 
 
 def reconcile_boot_ownership(
@@ -1962,75 +1515,38 @@ def reconcile_boot_ownership(
 
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
     """
-    started, already, uncertain, unknown, _verified_uuid = reconcile_boot_cleanup(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
-        created_by_ensure=created_by_ensure,
-    )
-    return (started, already, uncertain, unknown)
+    return resolve_boot_evidence(
+        driver, boot_res=boot_res, boot_exc=boot_exc, created_by_ensure=created_by_ensure
+    ).ownership
 
 
 _JSON_CYCLE_PLACEHOLDER = "[cycle]"
 _JSON_DEPTH_LIMIT_PLACEHOLDER = "[depth-limit-exceeded]"
 
 
-def _sanitize_json_value(
-    value: object,
-    *,
-    depth: int,
-    max_depth: int,
-    seen: set[int],
-) -> Any:
-    if depth > max_depth:
-        return _JSON_DEPTH_LIMIT_PLACEHOLDER
+def _sanitize_json_value(value: object, depth: int, max_depth: int, seen: set[int]) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-    if isinstance(value, Path):
+    if not isinstance(value, (list, tuple, Mapping)):
         return sanitize_detail(str(value))
-    if isinstance(value, str):
-        return sanitize_detail(value)
-    if isinstance(value, (list, tuple)):
-        obj_id = id(value)
-        if obj_id in seen:
-            return _JSON_CYCLE_PLACEHOLDER
-        if depth >= max_depth:
-            return _JSON_DEPTH_LIMIT_PLACEHOLDER
-        seen.add(obj_id)
-        try:
-            return [
-                _sanitize_json_value(
-                    item,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                    seen=seen,
-                )
-                for item in value
-            ]
-        finally:
-            seen.discard(obj_id)
-    if isinstance(value, Mapping):
-        obj_id = id(value)
-        if obj_id in seen:
-            return _JSON_CYCLE_PLACEHOLDER
-        if depth >= max_depth:
-            return _JSON_DEPTH_LIMIT_PLACEHOLDER
-        seen.add(obj_id)
-        try:
+    if id(value) in seen:
+        return _JSON_CYCLE_PLACEHOLDER
+    if depth >= max_depth:
+        return _JSON_DEPTH_LIMIT_PLACEHOLDER
+    seen.add(id(value))
+    try:
+        if isinstance(value, Mapping):
             return {
-                sanitize_single_line(str(k), max_len=256): _sanitize_json_value(
-                    v,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                    seen=seen,
+                sanitize_single_line(str(key), max_len=256): _sanitize_json_value(
+                    item, depth + 1, max_depth, seen
                 )
-                for k, v in value.items()
+                for key, item in value.items()
             }
-        finally:
-            seen.discard(obj_id)
-    return sanitize_detail(str(value))
+        return [_sanitize_json_value(item, depth + 1, max_depth, seen) for item in value]
+    finally:
+        seen.discard(id(value))
 
 
 def sanitize_json_data(value: object, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
@@ -2043,7 +1559,7 @@ def sanitize_json_data(value: object, *, max_depth: int = MAX_JSON_DEPTH) -> Any
     """
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
         raise FabricError(f"max_depth must be a non-negative integer, got {max_depth!r}")
-    return _sanitize_json_value(value, depth=0, max_depth=max_depth, seen=set())
+    return _sanitize_json_value(value, 0, max_depth, set())
 
 
 def sanitize_action_field(value: object) -> Any:
@@ -2171,20 +1687,16 @@ class StateCapableDriver(Protocol):
 DEFAULT_PROBE_MAX_WORKERS = 6
 
 
-def _probe_supports_deadline(driver: SimboxDriver) -> bool:
+def _accepts_keyword(fn: Any, name: str, *, forwards: bool = False) -> bool:
+    """Whether ``fn`` takes ``name`` as a keyword, or any keyword at all when ``forwards``."""
     try:
-        sig = inspect.signature(driver.probe_capabilities)
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == "deadline" and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
+    param = params.get(name)
+    if param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD):
+        return True
+    return forwards and any(other.kind == other.VAR_KEYWORD for other in params.values())
 
 
 _CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
@@ -2196,6 +1708,11 @@ _CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
     BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
 }
 _EVENT_WAIT_CHUNK_SECONDS = 60.0
+_PROBE_ERRORS = (SimboxError, OSError, subprocess.TimeoutExpired, ValueError, RuntimeError)
+
+
+def _conservative_provenance(backend: BackendKind) -> HardwareProvenance:
+    return _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER)
 
 
 def _capture_driver_fallback_provenance(
@@ -2205,13 +1722,11 @@ def _capture_driver_fallback_provenance(
     """Return conservative provenance without invoking live hardware-probing properties."""
     driver_dict = getattr(driver, "__dict__", None)
     if isinstance(driver_dict, Mapping):
-        cached = driver_dict.get("_probed_provenance")
-        if isinstance(cached, HardwareProvenance):
-            return cached
-        direct = driver_dict.get("_provenance")
-        if isinstance(direct, HardwareProvenance):
-            return direct
-    return _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER)
+        for name in ("_probed_provenance", "_provenance"):
+            known = driver_dict.get(name)
+            if isinstance(known, HardwareProvenance):
+                return known
+    return _conservative_provenance(backend)
 
 
 def _wait_event_until(event: threading.Event, deadline: float | None) -> bool:
@@ -2241,19 +1756,18 @@ def _offline_probe_manifest(
     fallback_provenance: HardwareProvenance | None = None,
     allow_driver_property_reads: bool = True,
 ) -> NodeCapabilityManifest:
-    if fallback_node_id is not None:
-        node_id = fallback_node_id
-    elif allow_driver_property_reads:
-        node_id = DriverRegistry._fallback_node_id(driver, backend)
-    else:
-        node_id = f"local-{backend.value}"
-    if fallback_provenance is not None:
-        provenance = fallback_provenance
-    elif allow_driver_property_reads:
-        provenance = _capture_driver_fallback_provenance(driver, backend)
-    else:
-        provenance = _CONSERVATIVE_BACKEND_PROVENANCE.get(
-            backend, HardwareProvenance.EXTERNAL_PROVIDER
+    node_id, provenance = fallback_node_id, fallback_provenance
+    if node_id is None:
+        node_id = (
+            DriverRegistry._fallback_node_id(driver, backend)
+            if allow_driver_property_reads
+            else f"local-{backend.value}"
+        )
+    if provenance is None:
+        provenance = (
+            _capture_driver_fallback_provenance(driver, backend)
+            if allow_driver_property_reads
+            else _conservative_provenance(backend)
         )
     return NodeCapabilityManifest(
         node_id=node_id,
@@ -2307,6 +1821,50 @@ def _is_driver_probe_busy(driver_key: int) -> bool:
         return driver_key in _INFLIGHT_PROBE_OWNERS
 
 
+@contextlib.contextmanager
+def _probe_claim(driver: SimboxDriver) -> Iterator[bool]:
+    """Yield whether this thread may probe ``driver``; let go again unless an outer call did it."""
+    allowed, owns_claim = _claim_driver_probe(id(driver))
+    try:
+        yield allowed
+    finally:
+        if owns_claim:
+            _release_driver_probe(id(driver))
+
+
+@dataclass(eq=False)
+class _ProbeSlot:
+    """One registered driver during :meth:`DriverRegistry.probe_all`."""
+
+    backend: BackendKind
+    driver: SimboxDriver
+    labels: tuple[str, ...]
+    fallback_node_id: str
+    fallback_provenance: HardwareProvenance
+    busy: bool = False
+    done: threading.Event = field(default_factory=threading.Event)
+    completed_at: float | None = None
+    manifest: NodeCapabilityManifest | None = None
+    error: BaseException | None = None
+
+    def offline(self, warning: str) -> NodeCapabilityManifest:
+        return _offline_probe_manifest(
+            self.driver,
+            self.backend,
+            self.labels,
+            warning,
+            fallback_node_id=self.fallback_node_id,
+            fallback_provenance=self.fallback_provenance,
+        )
+
+    def skipped(self) -> NodeCapabilityManifest:
+        return self.offline(_still_running(self.backend))
+
+
+def _still_running(backend: BackendKind) -> str:
+    return f"Capability probe skipped: previous probe for {backend.value} is still running"
+
+
 class DriverRegistry:
     """In-memory registry of pluggable :class:`SimboxDriver` instances keyed by BackendKind."""
 
@@ -2356,14 +1914,11 @@ class DriverRegistry:
         driver = self._drivers.get(backend)
         if driver is None:
             registered = ", ".join(b.value for b in self._drivers)
-            hint = (
-                f"Registered backends: {registered}"
-                if registered
-                else "No drivers are currently registered."
-            )
             raise FabricError(
                 f"No driver registered for backend {backend.value!r}",
-                hint=hint,
+                hint=f"Registered backends: {registered}"
+                if registered
+                else "No drivers are currently registered.",
             )
         return driver
 
@@ -2383,20 +1938,11 @@ class DriverRegistry:
     def _fallback_node_id(driver: SimboxDriver, backend: BackendKind) -> str:
         try:
             raw_node_id = getattr(driver, "node_id", None)
-        except (
-            SimboxError,
-            OSError,
-            subprocess.TimeoutExpired,
-            ValueError,
-            RuntimeError,
-            AttributeError,
-        ):
+        except _PROBE_ERRORS:
             raw_node_id = None
         if isinstance(raw_node_id, str) and raw_node_id:
-            try:
+            with contextlib.suppress(FabricError):
                 return validate_fabric_slug(raw_node_id, "node_id")
-            except FabricError:
-                pass
         return f"local-{backend.value}"
 
     def probe_driver(
@@ -2415,77 +1961,35 @@ class DriverRegistry:
         from registration-time snapshots so busy/timeout returns never read live driver
         properties. Unregistered drivers preserve :func:`probe_driver_defensively` semantics.
         """
-        resolved_backend = backend
-        if resolved_backend is None:
-            for reg_backend, reg_driver in self._drivers.items():
-                if reg_driver is driver:
-                    resolved_backend = reg_backend
-                    break
-        if resolved_backend is not None and self._drivers.get(resolved_backend) is driver:
-            reg_node_id, reg_prov = self._registered_fallback_meta(resolved_backend)
-            if fallback_node_id is None:
-                fallback_node_id = reg_node_id
-            if fallback_provenance is None:
-                fallback_provenance = reg_prov
+        if backend is None:
+            backend = next((known for known, reg in self._drivers.items() if reg is driver), None)
+        if backend is not None and self._drivers.get(backend) is driver:
+            node_id, provenance = self._fallback_meta[backend]
+            fallback_node_id = node_id if fallback_node_id is None else fallback_node_id
+            fallback_provenance = provenance if fallback_provenance is None else fallback_provenance
         return probe_driver_defensively(
             driver,
             labels=labels,
-            backend=resolved_backend,
+            backend=backend,
             deadline=deadline,
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,
         )
 
-    def _invoke_probe_driver(
-        self,
-        driver: SimboxDriver,
-        *,
-        labels: tuple[str, ...],
-        backend: BackendKind,
-        deadline: float | None,
-        fallback_node_id: str | None = None,
-        fallback_provenance: HardwareProvenance | None = None,
-    ) -> NodeCapabilityManifest:
+    def _probe_slot(self, slot: _ProbeSlot, deadline: float | None) -> NodeCapabilityManifest:
+        # A subclass may override probe_driver() without the newer keywords.
+        options: dict[str, Any] = {}
         if type(self).probe_driver is DriverRegistry.probe_driver:
-            return self.probe_driver(
-                driver,
-                labels=labels,
-                backend=backend,
-                deadline=deadline,
-                fallback_node_id=fallback_node_id,
-                fallback_provenance=fallback_provenance,
-            )
-        if deadline is None:
-            return self.probe_driver(driver, labels=labels, backend=backend)
-        try:
-            sig = inspect.signature(self.probe_driver)
-            accepts_deadline = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                or (
-                    p.name == "deadline"
-                    and p.kind
-                    in (
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        inspect.Parameter.KEYWORD_ONLY,
-                    )
-                )
-                for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            accepts_deadline = False
-        if accepts_deadline:
-            return self.probe_driver(driver, labels=labels, backend=backend, deadline=deadline)
-        return self.probe_driver(driver, labels=labels, backend=backend)
-
-    def _registered_fallback_meta(self, backend: BackendKind) -> tuple[str, HardwareProvenance]:
-        """Return registration-time fallback metadata without touching driver properties."""
-        cached = self._fallback_meta.get(backend)
-        if cached is not None:
-            return cached
-        return (
-            f"local-{backend.value}",
-            _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER),
-        )
+            options = {
+                "deadline": deadline,
+                "fallback_node_id": slot.fallback_node_id,
+                "fallback_provenance": slot.fallback_provenance,
+            }
+        elif deadline is not None and _accepts_keyword(
+            self.probe_driver, "deadline", forwards=True
+        ):
+            options = {"deadline": deadline}
+        return self.probe_driver(slot.driver, labels=slot.labels, backend=slot.backend, **options)
 
     def probe_all(
         self,
@@ -2507,6 +2011,7 @@ class DriverRegistry:
             raise FabricError(
                 f"max_workers must be a positive integer or None, got {max_workers!r}"
             )
+        deadline: float | None = None
         if timeout is not None:
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
                 raise FabricError(f"timeout must be a positive number or None, got {timeout!r}")
@@ -2516,71 +2021,25 @@ class DriverRegistry:
                 raise FabricError("timeout must be a finite positive number") from exc
             if not math.isfinite(timeout_f) or timeout_f <= 0.0:
                 raise FabricError("timeout must be a finite positive number")
-            deadline: float | None = time.monotonic() + timeout_f
-        else:
-            deadline = None
+            deadline = time.monotonic() + timeout_f
 
         clean_labels = merge_labels(labels)
-        pairs = list(self._drivers.items())
-        if not pairs:
+        slots = [
+            _ProbeSlot(backend, driver, clean_labels, *self._fallback_meta[backend])
+            for backend, driver in self._drivers.items()
+        ]
+        if not slots:
             return []
 
         worker_cap = max_workers if max_workers is not None else DEFAULT_PROBE_MAX_WORKERS
-        if (len(pairs) == 1 or worker_cap == 1) and deadline is None:
-            sync_results: list[NodeCapabilityManifest] = []
-            for backend, driver in pairs:
-                fb_node_id, fb_prov = self._registered_fallback_meta(backend)
-                driver_key = id(driver)
-                allowed, owns_claim = _claim_driver_probe(driver_key)
-                if not allowed:
-                    sync_results.append(
-                        _offline_probe_manifest(
-                            driver,
-                            backend,
-                            clean_labels,
-                            (
-                                f"Capability probe skipped: previous probe for "
-                                f"{backend.value} is still running"
-                            ),
-                            fallback_node_id=fb_node_id,
-                            fallback_provenance=fb_prov,
-                        )
-                    )
-                    continue
-                try:
-                    sync_results.append(
-                        self._invoke_probe_driver(
-                            driver,
-                            labels=clean_labels,
-                            backend=backend,
-                            deadline=None,
-                            fallback_node_id=fb_node_id,
-                            fallback_provenance=fb_prov,
-                        )
-                    )
-                finally:
-                    if owns_claim:
-                        _release_driver_probe(driver_key)
-            return sync_results
+        results: list[NodeCapabilityManifest] = []
+        if (len(slots) == 1 or worker_cap == 1) and deadline is None:
+            for slot in slots:
+                with _probe_claim(slot.driver) as allowed:
+                    results.append(self._probe_slot(slot, None) if allowed else slot.skipped())
+            return results
 
-        pool_size = min(len(pairs), worker_cap)
-        slots: list[dict[str, Any]] = []
-        for backend, driver in pairs:
-            fb_node_id, fb_prov = self._registered_fallback_meta(backend)
-            slots.append(
-                {
-                    "backend": backend,
-                    "driver": driver,
-                    "driver_key": id(driver),
-                    "fallback_node_id": fb_node_id,
-                    "fallback_provenance": fb_prov,
-                    "already_inflight": False,
-                    "done": threading.Event(),
-                    "completed_at": None,
-                    "manifest": None,
-                    "error": None,
-                }
-            )
+        pool_size = min(len(slots), worker_cap)
         stop_event = threading.Event()
         gate = threading.Condition()
         active_workers = 0
@@ -2590,162 +2049,78 @@ class DriverRegistry:
             with gate:
                 gate.notify_all()
 
-        def _worker(slot: dict[str, Any]) -> None:
+        def _enter_pool() -> bool:
+            nonlocal active_workers
+            with gate:
+                while not stop_event.is_set():
+                    rem = math.inf if deadline is None else deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    if active_workers < pool_size:
+                        active_workers += 1
+                        return True
+                    gate.wait(None if deadline is None else min(_EVENT_WAIT_CHUNK_SECONDS, rem))
+                return False
+
+        def _worker(slot: _ProbeSlot) -> None:
             nonlocal active_workers
             acquired = False
-            owns_claim = False
-            driver_key: int = slot["driver_key"]
             try:
-                with gate:
-                    while not stop_event.is_set() and active_workers >= pool_size:
-                        if deadline is not None:
-                            rem = deadline - time.monotonic()
-                            if rem <= 0.0:
-                                return
-                            gate.wait(timeout=min(_EVENT_WAIT_CHUNK_SECONDS, rem))
-                        else:
-                            gate.wait()
-                    if stop_event.is_set():
-                        return
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return
-                    active_workers += 1
-                    acquired = True
-
-                allowed, owns_claim = _claim_driver_probe(driver_key)
-                if not allowed:
-                    slot["already_inflight"] = True
+                acquired = _enter_pool()
+                if not acquired:
                     return
-
-                slot["manifest"] = self._invoke_probe_driver(
-                    slot["driver"],
-                    labels=clean_labels,
-                    backend=slot["backend"],
-                    deadline=deadline,
-                    fallback_node_id=slot["fallback_node_id"],
-                    fallback_provenance=slot["fallback_provenance"],
-                )
-                slot["completed_at"] = time.monotonic()
+                with _probe_claim(slot.driver) as allowed:
+                    if allowed:
+                        slot.manifest = self._probe_slot(slot, deadline)
+                        slot.completed_at = time.monotonic()
+                    else:
+                        slot.busy = True
             except BaseException as exc:
-                slot["error"] = exc
-                slot["completed_at"] = time.monotonic()
+                slot.error = exc
+                slot.completed_at = time.monotonic()
             finally:
-                if owns_claim:
-                    _release_driver_probe(driver_key)
                 if acquired:
                     with gate:
                         active_workers -= 1
                         gate.notify_all()
-                slot["done"].set()
+                slot.done.set()
 
         threads: list[threading.Thread] = []
-        timed_out_any = False
-        abnormal_exit = False
+        timed_out = False
         try:
             for idx, slot in enumerate(slots):
-                driver_key = slot["driver_key"]
-                if _is_driver_probe_busy(driver_key):
-                    slot["already_inflight"] = True
-                    slot["done"].set()
+                if _is_driver_probe_busy(id(slot.driver)):
+                    slot.busy = True
+                    slot.done.set()
                     continue
                 thread = threading.Thread(
-                    target=_worker,
-                    args=(slot,),
-                    name=f"simbox-probe-{idx}",
-                    daemon=True,
+                    target=_worker, args=(slot,), name=f"simbox-probe-{idx}", daemon=True
                 )
                 thread.start()
                 threads.append(thread)
 
-            results: list[NodeCapabilityManifest] = []
             for slot in slots:
-                done_event: threading.Event = slot["done"]
-                finished = _wait_event_until(done_event, deadline)
-                if slot["already_inflight"]:
-                    results.append(
-                        _offline_probe_manifest(
-                            slot["driver"],
-                            slot["backend"],
-                            clean_labels,
-                            (
-                                f"Capability probe skipped: previous probe for "
-                                f"{slot['backend'].value} is still running"
-                            ),
-                            fallback_node_id=slot["fallback_node_id"],
-                            fallback_provenance=slot["fallback_provenance"],
-                            allow_driver_property_reads=False,
-                        )
-                    )
+                in_time = _wait_event_until(slot.done, deadline)
+                if slot.busy:
+                    results.append(slot.skipped())
                     continue
-                if not finished:
-                    timed_out_any = True
-                    _signal_stop()
-                    results.append(
-                        _offline_probe_manifest(
-                            slot["driver"],
-                            slot["backend"],
-                            clean_labels,
-                            f"Capability probe timed out for {slot['backend'].value}",
-                            fallback_node_id=slot["fallback_node_id"],
-                            fallback_provenance=slot["fallback_provenance"],
-                            allow_driver_property_reads=False,
-                        )
-                    )
+                if deadline is not None:
+                    in_time &= slot.completed_at is not None and slot.completed_at <= deadline
+                if in_time and slot.error is not None:
+                    raise slot.error
+                if in_time and slot.manifest is not None:
+                    results.append(slot.manifest)
                     continue
-                completed_at: float | None = slot["completed_at"]
-                if slot["error"] is not None:
-                    if (
-                        deadline is not None
-                        and completed_at is not None
-                        and completed_at > deadline
-                    ):
-                        timed_out_any = True
-                        _signal_stop()
-                        results.append(
-                            _offline_probe_manifest(
-                                slot["driver"],
-                                slot["backend"],
-                                clean_labels,
-                                f"Capability probe timed out for {slot['backend'].value}",
-                                fallback_node_id=slot["fallback_node_id"],
-                                fallback_provenance=slot["fallback_provenance"],
-                                allow_driver_property_reads=False,
-                            )
-                        )
-                        continue
-                    abnormal_exit = True
-                    _signal_stop()
-                    raise slot["error"]
-                manifest = slot["manifest"]
-                if manifest is None or (
-                    deadline is not None and (completed_at is None or completed_at > deadline)
-                ):
-                    timed_out_any = True
-                    _signal_stop()
-                    results.append(
-                        _offline_probe_manifest(
-                            slot["driver"],
-                            slot["backend"],
-                            clean_labels,
-                            f"Capability probe timed out for {slot['backend'].value}",
-                            fallback_node_id=slot["fallback_node_id"],
-                            fallback_provenance=slot["fallback_provenance"],
-                            allow_driver_property_reads=False,
-                        )
-                    )
-                else:
-                    results.append(manifest)
-            return results
+                timed_out = True
+                _signal_stop()
+                results.append(slot.offline(f"Capability probe timed out for {slot.backend.value}"))
         except BaseException:
-            abnormal_exit = True
             _signal_stop()
             raise
-        finally:
-            if timed_out_any or abnormal_exit:
-                _signal_stop()
-            else:
-                for thread in threads:
-                    thread.join()
+        if not timed_out:
+            for thread in threads:
+                thread.join()
+        return results
 
 
 def probe_driver_defensively(
@@ -2768,96 +2143,49 @@ def probe_driver_defensively(
     clean_labels = merge_labels(labels)
     resolved_backend = backend if backend is not None else driver.backend
 
-    if deadline is not None and time.monotonic() >= deadline:
+    def offline(
+        warning: str, status: NodeStatus = NodeStatus.OFFLINE, *, reads: bool = False
+    ) -> NodeCapabilityManifest:
         return _offline_probe_manifest(
             driver,
             resolved_backend,
             clean_labels,
-            f"Capability probe timed out before starting for {resolved_backend.value}",
-            fallback_node_id=fallback_node_id,
-            fallback_provenance=fallback_provenance,
-            allow_driver_property_reads=False,
-        )
-
-    driver_key = id(driver)
-    allowed, owns_claim = _claim_driver_probe(driver_key)
-    if not allowed:
-        return _offline_probe_manifest(
-            driver,
-            resolved_backend,
-            clean_labels,
-            (
-                f"Capability probe skipped: previous probe for "
-                f"{resolved_backend.value} is still running"
-            ),
-            fallback_node_id=fallback_node_id,
-            fallback_provenance=fallback_provenance,
-            allow_driver_property_reads=False,
-        )
-
-    try:
-        if deadline is not None and _probe_supports_deadline(driver):
-            probe_fn: Any = driver.probe_capabilities
-            manifest: NodeCapabilityManifest = probe_fn(labels=clean_labels, deadline=deadline)
-            return manifest
-        return driver.probe_capabilities(labels=clean_labels)
-    except (
-        SimboxError,
-        OSError,
-        subprocess.TimeoutExpired,
-        ValueError,
-        RuntimeError,
-    ) as exc:
-        unsupported_errnos = {errno.ENOSYS}
-        enotsup = getattr(errno, "ENOTSUP", None)
-        if isinstance(enotsup, int):
-            unsupported_errnos.add(enotsup)
-        status = (
-            NodeStatus.UNSUPPORTED
-            if isinstance(exc, OSError) and exc.errno in unsupported_errnos
-            else NodeStatus.OFFLINE
-        )
-        return _offline_probe_manifest(
-            driver,
-            resolved_backend,
-            clean_labels,
-            f"Capability probe failed for {resolved_backend.value}: {exc}",
+            warning,
             status=status,
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,
+            allow_driver_property_reads=reads,
         )
-    finally:
-        if owns_claim:
-            _release_driver_probe(driver_key)
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return offline(f"Capability probe timed out before starting for {resolved_backend.value}")
 
-def _boot_callable_accepts_kwarg(
-    boot_fn: Any, kwarg: str, *, allow_var_keyword: bool = False
-) -> bool:
-    """Return True iff ``boot_fn`` accepts ``kwarg`` (or ``**kwargs`` when allowed)."""
-    if not callable(boot_fn):
-        return False
-    try:
-        sig = inspect.signature(boot_fn)
-    except (TypeError, ValueError):
-        return False
-    params = sig.parameters
-    param = params.get(kwarg)
-    if param is not None and param.kind in (
-        inspect.Parameter.KEYWORD_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    ):
-        return True
-    return allow_var_keyword and any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
+    with _probe_claim(driver) as allowed:
+        if not allowed:
+            return offline(_still_running(resolved_backend))
+        try:
+            probe_fn: Any = driver.probe_capabilities
+            options: dict[str, Any] = {}
+            if deadline is not None and _accepts_keyword(probe_fn, "deadline", forwards=True):
+                options["deadline"] = deadline
+            manifest: NodeCapabilityManifest = probe_fn(labels=clean_labels, **options)
+            return manifest
+        except _PROBE_ERRORS as exc:
+            unsupported = isinstance(exc, OSError) and exc.errno in (
+                errno.ENOSYS,
+                getattr(errno, "ENOTSUP", errno.ENOSYS),
+            )
+            return offline(
+                f"Capability probe failed for {resolved_backend.value}: {exc}",
+                NodeStatus.UNSUPPORTED if unsupported else NodeStatus.OFFLINE,
+                reads=True,
+            )
 
 
 def _driver_boot_declares_kwarg(driver: Any, kwarg: str) -> bool:
     """Return True iff ``driver.boot_device`` accepts ``kwarg`` (including x86sim forwarders)."""
-    boot_fn = getattr(driver, "boot_device", None)
     x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
-    return _boot_callable_accepts_kwarg(boot_fn, kwarg, allow_var_keyword=x86sim)
+    return _accepts_keyword(getattr(driver, "boot_device", None), kwarg, forwards=x86sim)
 
 
 def driver_boot_declares_expected_uuid(driver: Any) -> bool:
@@ -2892,51 +2220,29 @@ def call_driver_boot_device(
         kwargs["dry_run"] = dry_run
     if timeout is not None:
         kwargs["timeout"] = timeout
-    try:
-        sig = inspect.signature(captured_boot_fn)
-    except (TypeError, ValueError):
-        sig = None
-    params = sig.parameters if sig is not None else {}
-    forwarding = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM and any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
+    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
     for key, value in (
         ("expected_uuid", expected_uuid),
         ("expected_device_path", expected_device_path),
     ):
         if value is None:
             continue
-        param = params.get(key)
-        named = param is not None and param.kind in (
-            inspect.Parameter.KEYWORD_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-        if named or forwarding:
-            kwargs[key] = value
-        else:
+        if not _accepts_keyword(captured_boot_fn, key, forwards=x86sim):
             raise BootPinUnsupported(
                 f"Refusing unbound boot for {target_id!r}: driver {type(driver).__name__} "
                 f"cannot enforce {key!r} target identity pinning."
             )
+        kwargs[key] = value
     res: DriverActionResult = captured_boot_fn(target_id, **kwargs)
     return res
 
 
 def stop_selector_keywords(stop_fn: Any, *, x86sim: bool) -> frozenset[str]:
     """Return enforceable stop options, including x86sim forwarding adapters."""
-    try:
-        params = inspect.signature(stop_fn).parameters
-    except (TypeError, ValueError):
-        return frozenset()
-    keys = frozenset({"by_uuid", "allow_ambiguous_cli", "expected_serials"})
-    if x86sim and any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        return keys
     return frozenset(
         name
-        for name in keys
-        if name in params
-        and params[name].kind
-        in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for name in ("by_uuid", "allow_ambiguous_cli", "expected_serials")
+        if _accepts_keyword(stop_fn, name, forwards=x86sim)
     )
 
 
@@ -2973,39 +2279,24 @@ def call_driver_stop_device(
             f"Refusing unattended x86sim stop for {target_id!r}: the driver cannot "
             "enforce an identity-exclusive stop. Inspect the device and stop it explicitly."
         )
-    if by_uuid is True and x86sim and "by_uuid" not in kwargs:
-        raise FabricError(
-            f"Refusing UUID-pinned x86sim stop for {target_id!r}: the driver cannot "
-            "enforce by_uuid=True. Inspect the device and stop it explicitly."
-        )
-    if (
-        by_uuid is False
-        and x86sim
-        and "by_uuid" not in kwargs
-        and isinstance(target_id, str)
-        and is_uuid_identifier(target_id.strip())
-    ):
-        raise FabricError(
-            f"Refusing display-name x86sim stop for UUID-shaped target {target_id!r}: "
-            "the driver cannot enforce by_uuid=False."
-        )
-    if (
-        x86sim
-        and by_uuid is not None
-        and "by_uuid" not in kwargs
-        and (by_uuid or is_uuid_identifier(target_id.strip()))
-    ):
-        raise FabricError(
-            f"Refusing x86sim stop for {target_id!r}: driver cannot enforce by_uuid={by_uuid}."
-        )
-    if backend is BackendKind.MAC_NATIVE and by_uuid is not None and "by_uuid" not in kwargs:
+    if by_uuid is not None and "by_uuid" not in kwargs:
         target_is_uuid = isinstance(target_id, str) and is_uuid_identifier(target_id.strip())
-        if by_uuid is True and not target_is_uuid:
+        if x86sim and by_uuid:
+            raise FabricError(
+                f"Refusing UUID-pinned x86sim stop for {target_id!r}: the driver cannot "
+                "enforce by_uuid=True. Inspect the device and stop it explicitly."
+            )
+        if x86sim and target_is_uuid:
+            raise FabricError(
+                f"Refusing display-name x86sim stop for UUID-shaped target {target_id!r}: "
+                "the driver cannot enforce by_uuid=False."
+            )
+        if backend is BackendKind.MAC_NATIVE and by_uuid and not target_is_uuid:
             raise FabricError(
                 f"Refusing UUID-only macOS stop for non-UUID target {target_id!r}: "
                 "MacNativeDriver cannot enforce by_uuid=True on a display name."
             )
-        if by_uuid is False and target_is_uuid:
+        if backend is BackendKind.MAC_NATIVE and not by_uuid and target_is_uuid:
             raise FabricError(
                 f"Refusing display-name macOS stop for UUID-shaped target {target_id!r}: "
                 "MacNativeDriver resolves UUID-shaped identifiers by UDID rather than display name."
