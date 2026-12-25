@@ -26,45 +26,15 @@ _PCI_VENDOR_MAP: dict[str, str] = {
 }
 _MAX_SYSFS_BYTES = 64
 _JEMALLOC_SONAME = "libjemalloc.so.2"
-_JEMALLOC_MACHINE_ABI_QUALIFIER: dict[str, str] = {
-    "x86_64": "x86-64",
-    "amd64": "x86-64",
-    "aarch64": "aarch64",
-    "arm64": "aarch64",
-}
-_JEMALLOC_ELF_MACHINE: dict[str, int] = {
-    "x86_64": 62,  # EM_X86_64
-    "amd64": 62,  # EM_X86_64
-    "aarch64": 183,  # EM_AARCH64
-    "arm64": 183,  # EM_AARCH64
-}
+# machine -> (ldconfig ABI tag, ELF e_machine, multiarch directory)
+_X86_64 = ("x86-64", 62, "x86_64-linux-gnu")
+_AARCH64 = ("aarch64", 183, "aarch64-linux-gnu")
+_JEMALLOC_ARCHES = {"x86_64": _X86_64, "amd64": _X86_64, "aarch64": _AARCH64, "arm64": _AARCH64}
 _JEMALLOC_LDCONFIG_LEFT_RE = re.compile(r"^\s*([^\s(]+)\s*\(([^)]*)\)\s*$")
 _JEMALLOC_LDCONFIG_FALLBACK_PATHS: tuple[Path, ...] = (
     Path("/sbin/ldconfig"),
     Path("/usr/sbin/ldconfig"),
 )
-_JEMALLOC_FALLBACK_CANDIDATES_BY_ARCH: dict[str, tuple[Path, ...]] = {
-    "x86_64": (
-        Path("/usr/lib64/libjemalloc.so.2"),
-        Path("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
-        Path("/usr/lib/libjemalloc.so.2"),
-    ),
-    "amd64": (
-        Path("/usr/lib64/libjemalloc.so.2"),
-        Path("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"),
-        Path("/usr/lib/libjemalloc.so.2"),
-    ),
-    "aarch64": (
-        Path("/usr/lib64/libjemalloc.so.2"),
-        Path("/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"),
-        Path("/usr/lib/libjemalloc.so.2"),
-    ),
-    "arm64": (
-        Path("/usr/lib64/libjemalloc.so.2"),
-        Path("/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"),
-        Path("/usr/lib/libjemalloc.so.2"),
-    ),
-}
 _JEMALLOC_FALLBACK_CANDIDATES: tuple[Path, ...] | None = None
 _TRUSTED_SYSTEM_LIB_ROOTS: tuple[Path, ...] = (
     Path("/usr/lib"),
@@ -72,9 +42,11 @@ _TRUSTED_SYSTEM_LIB_ROOTS: tuple[Path, ...] = (
     Path("/lib"),
     Path("/lib64"),
 )
-_read_bounded_proc_bytes = read_bounded_proc_bytes
-_has_control_chars = has_control_chars
-_read_exact_fd = read_exact_fd
+
+
+def _read_sysfs(path: Path) -> str:
+    raw = read_bounded_proc_bytes(path, _MAX_SYSFS_BYTES)
+    return raw.decode("ascii", errors="ignore").strip().lower()
 
 
 def detect_host_gpu_vendors(
@@ -88,39 +60,24 @@ def detect_host_gpu_vendors(
     except OSError:
         return ()
 
-    vendors: list[str] = []
-    seen: set[str] = set()
+    vendors: dict[str, None] = {}
     for dev_dir in entries:
         try:
-            cls_raw = (
-                _read_bounded_proc_bytes(dev_dir / "class", _MAX_SYSFS_BYTES)
-                .decode("ascii", errors="ignore")
-                .strip()
-                .lower()
-            )
-            if not cls_raw.startswith(_PCI_DISPLAY_CLASS_PREFIX):
+            if not _read_sysfs(dev_dir / "class").startswith(_PCI_DISPLAY_CLASS_PREFIX):
                 continue
-            ven_raw = (
-                _read_bounded_proc_bytes(dev_dir / "vendor", _MAX_SYSFS_BYTES)
-                .decode("ascii", errors="ignore")
-                .strip()
-                .lower()
-            )
+            vendor = _PCI_VENDOR_MAP.get(_read_sysfs(dev_dir / "vendor"))
         except OSError:
             continue
-        vendor = _PCI_VENDOR_MAP.get(ven_raw)
-        if vendor is not None and vendor not in seen:
-            seen.add(vendor)
-            vendors.append(vendor)
+        if vendor is not None:
+            vendors[vendor] = None
     return tuple(vendors)
 
 
 def _parse_ldconfig_jemalloc_paths(output: str, *, machine: str | None = None) -> list[Path]:
     """Extract native 64-bit libjemalloc.so.2 candidate paths from `ldconfig -p` output."""
     arch = (machine if machine is not None else platform.machine()).strip().lower()
-    required_abi = _JEMALLOC_MACHINE_ABI_QUALIFIER.get(arch)
-    paths: list[Path] = []
-    seen: set[str] = set()
+    known = _JEMALLOC_ARCHES.get(arch)
+    paths: dict[str, Path] = {}
     for line in output.splitlines():
         if "=>" not in line:
             continue
@@ -129,73 +86,57 @@ def _parse_ldconfig_jemalloc_paths(output: str, *, machine: str | None = None) -
         if not lib_path or "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
             continue
         match = _JEMALLOC_LDCONFIG_LEFT_RE.match(left)
-        if not match:
+        if not match or match[1] != _JEMALLOC_SONAME:
             continue
-        soname = match.group(1)
-        if soname != _JEMALLOC_SONAME:
-            continue
-        abi_tokens = {token.strip().lower() for token in match.group(2).split(",")}
-        if required_abi is not None and required_abi not in abi_tokens:
-            continue
-        if lib_path not in seen:
-            seen.add(lib_path)
-            paths.append(Path(lib_path))
-    return paths
+        abi_tokens = {token.strip().lower() for token in match[2].split(",")}
+        if known is None or known[0] in abi_tokens:
+            paths[lib_path] = Path(lib_path)
+    return list(paths.values())
 
 
 def _get_jemalloc_fallback_candidates() -> tuple[Path, ...]:
     if _JEMALLOC_FALLBACK_CANDIDATES is not None:
         return _JEMALLOC_FALLBACK_CANDIDATES
-    return _JEMALLOC_FALLBACK_CANDIDATES_BY_ARCH.get(platform.machine().lower(), ())
+    known = _JEMALLOC_ARCHES.get(platform.machine().lower())
+    if known is None:
+        return ()
+    return tuple(
+        Path("/usr", directory, _JEMALLOC_SONAME)
+        for directory in ("lib64", f"lib/{known[2]}", "lib")
+    )
 
 
-def _verify_trusted_shared_lib(
-    candidate: Path,
-    *,
-    trusted_roots: Sequence[Path],
-) -> Path | None:
+def _is_under(path: Path, root: Path) -> bool:
+    """Check the root both as written and with its links resolved."""
+    if path.is_relative_to(root):
+        return True
+    try:
+        return path.is_relative_to(root.resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _verify_trusted_shared_lib(candidate: Path, *, trusted_roots: Sequence[Path]) -> Path | None:
     """Verify candidate is a readable native 64-bit ET_DYN ELF under trusted system roots."""
-    expected_machine = _JEMALLOC_ELF_MACHINE.get(platform.machine().lower())
-    if expected_machine is None or not trusted_roots:
-        return None
-    raw = str(candidate)
-    if not raw or _has_control_chars(raw):
+    known = _JEMALLOC_ARCHES.get(platform.machine().lower())
+    if known is None or has_control_chars(str(candidate)):
         return None
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return None
-    if _has_control_chars(str(resolved)):
+    if has_control_chars(str(resolved)):
+        return None
+    if not any(_is_under(resolved, root) for root in trusted_roots):
         return None
 
-    in_trusted_root = False
-    for root in trusted_roots:
-        try:
-            if resolved.is_relative_to(root):
-                in_trusted_root = True
-                break
-        except ValueError:
-            pass
-        try:
-            resolved_root = root.resolve(strict=False)
-            if resolved.is_relative_to(resolved_root):
-                in_trusted_root = True
-                break
-        except (OSError, RuntimeError, ValueError):
-            continue
-    if not in_trusted_root:
-        return None
-
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = -1
     try:
-        fd = os.open(resolved, open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o002:
             return None
-        if (st.st_mode & 0o002) != 0:
-            return None
-        hdr = _read_exact_fd(fd, 20)
+        hdr = read_exact_fd(fd, 20)
     except OSError:
         return None
     finally:
@@ -203,72 +144,59 @@ def _verify_trusted_shared_lib(
             with contextlib.suppress(OSError):
                 os.close(fd)
 
-    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+    # ELFCLASS64, ELFDATA2LSB, then ET_DYN for the native machine
+    if len(hdr) < 20 or hdr[:6] != b"\x7fELF\x02\x01":
         return None
-    if hdr[4] != 2 or hdr[5] != 1:  # ELFCLASS64, ELFDATA2LSB
-        return None
-    e_type, e_machine = struct.unpack_from("<HH", hdr, 16)
-    if e_type != 3 or e_machine != expected_machine:  # ET_DYN, native machine
-        return None
-    return resolved
+    return resolved if struct.unpack_from("<HH", hdr, 16) == (3, known[1]) else None
+
+
+def _ldconfig_jemalloc_paths() -> list[Path]:
+    ldconfig_bin = shutil.which("ldconfig")
+    if ldconfig_bin is None:
+        for fallback in _JEMALLOC_LDCONFIG_FALLBACK_PATHS:
+            with contextlib.suppress(OSError):
+                if fallback.is_file():
+                    ldconfig_bin = str(fallback)
+                    break
+    if ldconfig_bin is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [ldconfig_bin, "-p"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return _parse_ldconfig_jemalloc_paths(proc.stdout) if proc.returncode == 0 else []
 
 
 def detect_host_jemalloc() -> Path | None:
     """Probe native 64-bit libjemalloc.so.2 under trusted system library roots on Linux."""
     if not sys.platform.startswith("linux"):
         return None
-    if _JEMALLOC_ELF_MACHINE.get(platform.machine().lower()) is None:
+    if platform.machine().lower() not in _JEMALLOC_ARCHES or not _TRUSTED_SYSTEM_LIB_ROOTS:
         return None
-    if not _TRUSTED_SYSTEM_LIB_ROOTS:
-        return None
-
-    ldconfig_bin = shutil.which("ldconfig")
-    if ldconfig_bin is None:
-        for fallback in _JEMALLOC_LDCONFIG_FALLBACK_PATHS:
-            try:
-                if fallback.is_file():
-                    ldconfig_bin = str(fallback)
-                    break
-            except OSError:
-                continue
-
-    if ldconfig_bin is not None:
-        try:
-            proc = subprocess.run(
-                [ldconfig_bin, "-p"],
-                capture_output=True,
-                text=True,
-                env={**os.environ, "LC_ALL": "C"},
-                timeout=15,
-                check=False,
+    for find in (_ldconfig_jemalloc_paths, _get_jemalloc_fallback_candidates):
+        for candidate in find():
+            verified = _verify_trusted_shared_lib(
+                candidate, trusted_roots=_TRUSTED_SYSTEM_LIB_ROOTS
             )
-            if proc.returncode == 0:
-                for cand in _parse_ldconfig_jemalloc_paths(proc.stdout):
-                    verified = _verify_trusted_shared_lib(
-                        cand, trusted_roots=_TRUSTED_SYSTEM_LIB_ROOTS
-                    )
-                    if verified is not None:
-                        return verified
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-
-    for candidate in _get_jemalloc_fallback_candidates():
-        verified = _verify_trusted_shared_lib(candidate, trusted_roots=_TRUSTED_SYSTEM_LIB_ROOTS)
-        if verified is not None:
-            return verified
+            if verified is not None:
+                return verified
     return None
 
 
-def _is_jemalloc_preload(value: object) -> bool:
+def is_jemalloc_preload(value: object) -> bool:
     """Return True if an existing LD_PRELOAD value points strictly to libjemalloc.so*."""
     if not isinstance(value, str):
         return False
     stripped = value.strip()
     if not stripped:
         return True
-    if any(ch.isspace() for ch in stripped) or ":" in stripped:
+    if ":" in stripped or len(stripped.split()) > 1:
         return False
     return Path(stripped).name.startswith("libjemalloc.so")
-
-
-is_jemalloc_preload = _is_jemalloc_preload

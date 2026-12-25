@@ -6,7 +6,6 @@ from simbox.core.host import detect_btrfs_nocomp, read_host_cpuinfo_flags
 from simbox.optimize.guest import (
     parse_guest_optimize_summary,
     resolve_debloat_script,
-    summarize_guest_optimize_output,
 )
 from simbox.optimize.jemalloc import (
     detect_host_gpu_vendors,
@@ -77,7 +76,6 @@ __all__ = [
     "resolve_live_vm_pid",
     "resolve_vm_toml_file_path",
     "set_btrfs_compression_none",
-    "summarize_guest_optimize_output",
     "update_vm_toml_cpu_flags",
     "update_vm_toml_extra_env",
     "vm_lifecycle_lock",

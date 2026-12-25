@@ -11,21 +11,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 from simbox.core.fs import (
     MAX_TOML_BYTES,
     VM_LIFECYCLE_LOCK_NAME,
-    read_bounded_proc_bytes,
-    read_bounded_regular_bytes,
-    read_bounded_regular_bytes_with_mode,
     vm_lifecycle_lock,
 )
-from simbox.core.validate import (
-    MAX_VM_CPUS,
-    MAX_VM_MEMORY_GB,
-    VALID_DISK_CONTROLLERS,
-    has_control_chars,
-    has_surrogates,
-    validate_bounded_int,
-    validate_positive_timeout,
-)
-from simbox.errors import VmError
+from simbox.core.validate import MAX_VM_CPUS, MAX_VM_MEMORY_GB, VALID_DISK_CONTROLLERS
 
 if TYPE_CHECKING:
     from simbox.paths import SimboxPaths
@@ -69,13 +57,6 @@ class VmManagerProtocol(Protocol):
     ) -> Any: ...
 
 
-def validate_path_value(path: Path | str, label: str) -> Path:
-    raw = str(path)
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or has_control_chars(raw):
-        raise VmError(f"Invalid {label} path: {raw!r}")
-    return Path(raw)
-
-
 @dataclass(frozen=True)
 class PinResult:
     """Result of 1:1 physical-core pinning for a live QEMU VM."""
@@ -105,11 +86,7 @@ class OptimizeStep:
     detail: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "status": self.status,
-            "detail": self.detail,
-        }
+        return {"name": self.name, "status": self.status, "detail": self.detail}
 
 
 @dataclass(frozen=True)
@@ -156,13 +133,5 @@ __all__ = [
     "OptimizeStep",
     "PinResult",
     "VmManagerProtocol",
-    "has_control_chars",
-    "has_surrogates",
-    "read_bounded_proc_bytes",
-    "read_bounded_regular_bytes",
-    "read_bounded_regular_bytes_with_mode",
-    "validate_bounded_int",
-    "validate_path_value",
-    "validate_positive_timeout",
     "vm_lifecycle_lock",
 ]

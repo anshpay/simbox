@@ -2750,8 +2750,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
 
     def test_wave5_guest_summary_and_running_arm64_skip_messages(self, tmp_path: Path) -> None:
         from simbox.optimize.guest import (
-            _parse_guest_optimize_summary,
-            _summarize_guest_optimize_output,
+            parse_guest_optimize_summary,
         )
 
         full_out = (
@@ -2769,7 +2768,7 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             "Skipped/Warnings (1):\n"
             "  - sim:cache-prune (xcrun timed out)\n"
         )
-        summary = _summarize_guest_optimize_output(full_out)
+        summary = parse_guest_optimize_summary(full_out)[1]
         assert summary.startswith("Applied 8 optimization(s): spotlight:off, siri:off")
         assert "(+2 more)" in summary
         assert "(1 skipped/warning(s))" in summary
@@ -2782,12 +2781,12 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             "  - sudo unavailable\n"
             "  - defaults unavailable\n"
         )
-        zero_status, zero_detail = _parse_guest_optimize_summary(zero_with_skips)
+        zero_status, zero_detail = parse_guest_optimize_summary(zero_with_skips)
         assert zero_status == "skipped"
         assert zero_detail == "Applied 0 optimizations (2 skipped/warning(s))"
         assert "already tuned" not in zero_detail
 
-        zero_clean_status, zero_clean_detail = _parse_guest_optimize_summary(
+        zero_clean_status, zero_clean_detail = parse_guest_optimize_summary(
             "=== simbox macOS debloat summary ===\nApplied (0):\nSkipped/Warnings (0):\n"
         )
         assert zero_clean_status == "applied"

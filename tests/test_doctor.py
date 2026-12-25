@@ -2058,7 +2058,7 @@ class TestArm64TcgDoctorCheck:
 
         # optimize.py parity for RecursionError (mock tomllib.loads for Python 3.12 compatibility)
         with patch("tomllib.loads", side_effect=RecursionError):
-            assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, False)
+            assert _classify_toml_table_header("[" + "a." * 2000 + "b]") == (False, None)
         with (
             patch("tomllib.loads", side_effect=_loads_with_targeted_recursion),
             pytest.raises(VmError, match="Failed to read or parse"),

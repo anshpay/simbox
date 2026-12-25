@@ -5,114 +5,71 @@ from __future__ import annotations
 import contextlib
 import importlib.resources
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from simbox.errors import SimboxError
 from simbox.optimize.lock import VmManagerProtocol
 
 
-def _parse_guest_optimize_summary(guest_out: str) -> tuple[str, str]:
+def _find_counted_header(lines: Sequence[str], title: str) -> tuple[int, int] | None:
+    """Return the index and count of the first ``title (N):`` line."""
+    for idx, line in enumerate(lines):
+        if match := re.match(rf"^{title}\s*\(([0-9]{{1,9}})\)\s*:$", line):
+            return idx, int(match[1])
+    return None
+
+
+def _bullet_items(lines: Sequence[str], bullet: str) -> list[str]:
+    """Collect the bulleted lines up to the first line that is neither bulleted nor blank."""
+    items: list[str] = []
+    for line in lines:
+        if line.startswith(bullet):
+            items.append(line[len(bullet) :].strip())
+        elif line:
+            break
+    return items
+
+
+def parse_guest_optimize_summary(guest_out: str) -> tuple[str, str]:
     """Parse debloat-macos.sh summary into `(step_status, concise_detail)`."""
-    lines = guest_out.splitlines()
-    start_idx = 0
-    for idx, raw_line in enumerate(lines):
-        if raw_line.strip() == "=== simbox macOS debloat summary ===":
-            start_idx = idx + 1
-            break
-    summary_lines = lines[start_idx:]
+    lines = [line.strip() for line in guest_out.splitlines()]
+    title = "=== simbox macOS debloat summary ==="
+    if title in lines:
+        lines = lines[lines.index(title) + 1 :]
 
-    applied_idx: int | None = None
-    applied_header = ""
-    applied_header_count: int | None = None
-    for idx, raw_line in enumerate(summary_lines):
-        stripped = raw_line.strip()
-        m = re.match(r"^Applied\s*\(([0-9]{1,9})\)\s*:$", stripped)
-        if m:
-            applied_idx = idx
-            applied_header = stripped
-            applied_header_count = int(m.group(1))
-            break
-    if applied_idx is None:
-        for idx, raw_line in enumerate(summary_lines):
-            stripped = raw_line.strip()
-            if stripped.startswith("Applied"):
-                applied_idx = idx
-                applied_header = stripped
-                break
-    if applied_idx is None:
-        return ("applied", "Completed guest optimization")
+    applied = _find_counted_header(lines, "Applied")
+    applied_count: int | None = None
+    if applied is not None:
+        applied_idx, applied_count = applied
+    else:
+        uncounted = [idx for idx, line in enumerate(lines) if line.startswith("Applied")]
+        if not uncounted:
+            return "applied", "Completed guest optimization"
+        applied_idx = uncounted[0]
+    header = lines[applied_idx]
+    lines = lines[applied_idx + 1 :]
+    items = _bullet_items(lines, "+ ")
 
-    applied_items: list[str] = []
-    skipped_idx: int | None = None
-    skipped_header_count: int | None = None
-    for idx, raw_line in enumerate(summary_lines[applied_idx + 1 :], start=applied_idx + 1):
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        m_skip = re.match(r"^Skipped/Warnings\s*\(([0-9]{1,9})\)\s*:$", stripped)
-        if m_skip:
-            skipped_idx = idx
-            skipped_header_count = int(m_skip.group(1))
-            break
-        if stripped.startswith("+ "):
-            item = stripped[2:].strip()
-            if item:
-                applied_items.append(item)
-            continue
-        break
+    skipped_count = 0
+    if skipped := _find_counted_header(lines, "Skipped/Warnings"):
+        skipped_count = len(_bullet_items(lines[skipped[0] + 1 :], "- ")) or skipped[1]
+    suffix = f" ({skipped_count} skipped/warning(s))" if skipped_count else ""
 
-    skipped_items: list[str] = []
-    if skipped_idx is None:
-        for idx, raw_line in enumerate(summary_lines[applied_idx + 1 :], start=applied_idx + 1):
-            stripped = raw_line.strip()
-            m_skip = re.match(r"^Skipped/Warnings\s*\(([0-9]{1,9})\)\s*:$", stripped)
-            if m_skip:
-                skipped_idx = idx
-                skipped_header_count = int(m_skip.group(1))
-                break
-    if skipped_idx is not None:
-        for raw_line in summary_lines[skipped_idx + 1 :]:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("- "):
-                item = stripped[2:].strip()
-                if item:
-                    skipped_items.append(item)
-                continue
-            break
-
-    skipped_count = len(skipped_items) if skipped_items else (skipped_header_count or 0)
-    skip_suffix = f" ({skipped_count} skipped/warning(s))" if skipped_count > 0 else ""
-
-    if applied_items:
-        preview = ", ".join(applied_items[:6])
-        if len(applied_items) > 6:
-            preview = f"{preview} (+{len(applied_items) - 6} more)"
-        return ("applied", f"Applied {len(applied_items)} optimization(s): {preview}{skip_suffix}")
-
-    if applied_header_count is not None:
-        if applied_header_count == 0:
-            status = "skipped" if skipped_count > 0 else "applied"
-            return (status, f"Applied 0 optimizations{skip_suffix}")
-        return ("applied", f"Applied {applied_header_count} optimization(s){skip_suffix}")
-
-    if applied_header.endswith(":"):
-        cleaned = applied_header.rstrip(":").strip() or "Completed guest optimization"
-        return ("applied", f"{cleaned}{skip_suffix}")
-    return ("applied", f"{applied_header}{skip_suffix}")
-
-
-def _summarize_guest_optimize_output(guest_out: str) -> str:
-    """Summarize debloat-macos.sh stdout into a concise single-line OptimizeStep detail."""
-    _, detail = _parse_guest_optimize_summary(guest_out)
-    return detail
+    if items:
+        preview = ", ".join(items[:6])
+        if len(items) > 6:
+            preview += f" (+{len(items) - 6} more)"
+        return "applied", f"Applied {len(items)} optimization(s): {preview}{suffix}"
+    if applied_count == 0:
+        return "skipped" if skipped_count else "applied", f"Applied 0 optimizations{suffix}"
+    if applied_count is not None:
+        return "applied", f"Applied {applied_count} optimization(s){suffix}"
+    return "applied", f"{header.rstrip(':').strip()}{suffix}"
 
 
 @contextlib.contextmanager
-def _resolve_debloat_script(vm_manager: VmManagerProtocol) -> Iterator[Path]:
-
+def resolve_debloat_script(vm_manager: VmManagerProtocol) -> Iterator[Path]:
     override = vm_manager.paths.home / "guest" / "debloat-macos.sh"
     if override.is_file():
         yield override
@@ -125,8 +82,3 @@ def _resolve_debloat_script(vm_manager: VmManagerProtocol) -> Iterator[Path]:
         )
     with importlib.resources.as_file(resource) as resolved:
         yield resolved
-
-
-parse_guest_optimize_summary = _parse_guest_optimize_summary
-summarize_guest_optimize_output = _summarize_guest_optimize_output
-resolve_debloat_script = _resolve_debloat_script

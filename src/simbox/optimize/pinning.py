@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import time
 from pathlib import Path
@@ -21,9 +20,10 @@ _MAX_PID_FILE_BYTES = 64
 _MAX_PROC_STAT_BYTES = 64 * 1024
 _MAX_CMDLINE_BYTES = 1024 * 1024
 _MAX_SYSFS_BYTES = 64
-_read_bounded_proc_bytes = read_bounded_proc_bytes
-_read_bounded_regular_bytes = read_bounded_regular_bytes
-_validate_positive_timeout = validate_positive_timeout
+
+
+def _read_topology_id(path: Path) -> int:
+    return int(read_bounded_proc_bytes(path, _MAX_SYSFS_BYTES).decode("utf-8").strip())
 
 
 def discover_physical_core_cpus(
@@ -52,70 +52,39 @@ def discover_physical_core_cpus(
     for cpu_id in sorted_allowed:
         topo_dir = sysfs_cpu_root / f"cpu{cpu_id}" / "topology"
         try:
-            pkg_raw = (
-                _read_bounded_proc_bytes(topo_dir / "physical_package_id", _MAX_SYSFS_BYTES)
-                .decode("utf-8")
-                .strip()
-            )
-            core_raw = (
-                _read_bounded_proc_bytes(topo_dir / "core_id", _MAX_SYSFS_BYTES)
-                .decode("utf-8")
-                .strip()
-            )
-            pkg_id = int(pkg_raw)
-            core_id = int(core_raw)
-        except (OSError, UnicodeDecodeError, ValueError):
+            pkg_id = _read_topology_id(topo_dir / "physical_package_id")
+            core_id = _read_topology_id(topo_dir / "core_id")
+        except (OSError, ValueError):
             return sorted_allowed, []
-
-        die_id = 0
         try:
-            die_raw = (
-                _read_bounded_proc_bytes(topo_dir / "die_id", _MAX_SYSFS_BYTES)
-                .decode("utf-8")
-                .strip()
-            )
-            if die_raw:
-                die_id = int(die_raw)
-        except (OSError, UnicodeDecodeError, ValueError):
+            die_id = _read_topology_id(topo_dir / "die_id")
+        except (OSError, ValueError):
             die_id = 0
-
         groups.setdefault((pkg_id, die_id, core_id), []).append(cpu_id)
 
-    primary: list[int] = []
-    secondary: list[int] = []
-    sorted_groups = sorted(
-        groups.items(),
-        key=lambda item: (item[0][0], item[0][1], item[0][2], item[1][0]),
-    )
-    for _key, members in sorted_groups:
-        members.sort()
-        primary.append(members[0])
-        secondary.extend(members[1:])
-    return primary, secondary
+    cores = [members for _, members in sorted(groups.items())]
+    return [core[0] for core in cores], [cpu for core in cores for cpu in core[1:]]
 
 
 def _arg_references_pidfile(arg: str, pid_strs: set[str]) -> bool:
-    for pid_str in pid_strs:
-        if (
-            arg == pid_str
-            or arg.endswith(f"={pid_str}")
-            or arg.startswith(f"{pid_str},")
-            or f"={pid_str}," in arg
-        ):
-            return True
-    return False
+    return any(
+        arg == pid_str
+        or arg.endswith(f"={pid_str}")
+        or arg.startswith(f"{pid_str},")
+        or f"={pid_str}," in arg
+        for pid_str in pid_strs
+    )
 
 
 def resolve_live_vm_pid(vm_dir: Path, *, proc_root: Path = Path("/proc")) -> int | None:
     """Return the live QEMU PID for vm_dir if qemu.pid points to a verified live QEMU process."""
     pid_file = vm_dir / "qemu.pid"
     try:
-        raw_bytes = _read_bounded_regular_bytes(pid_file, _MAX_PID_FILE_BYTES)
-        raw_pid = raw_bytes.decode("ascii").strip()
+        raw_pid = read_bounded_regular_bytes(pid_file, _MAX_PID_FILE_BYTES).decode("ascii").strip()
     except (OSError, UnicodeDecodeError):
         return None
 
-    if not raw_pid or not raw_pid.isdigit():
+    if not raw_pid.isdigit():
         return None
     pid = int(raw_pid)
     if not 0 < pid <= 2**31 - 1:
@@ -124,29 +93,18 @@ def resolve_live_vm_pid(vm_dir: Path, *, proc_root: Path = Path("/proc")) -> int
     if proc_root == Path("/proc"):
         try:
             os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
+        except OSError:
             return None
 
-    stat_path = proc_root / str(pid) / "stat"
+    proc_dir = proc_root / str(pid)
     try:
-        stat_text = _read_bounded_proc_bytes(stat_path, _MAX_PROC_STAT_BYTES).decode(
-            "utf-8", errors="replace"
-        )
+        stat_raw = read_bounded_proc_bytes(proc_dir / "stat", _MAX_PROC_STAT_BYTES)
+        _, rparen, after = stat_raw.decode("utf-8", errors="replace").rpartition(")")
+        state = after.lstrip()[:1]
+        if not rparen or state in {"", "Z", "X"}:
+            return None
+        raw_cmdline = read_bounded_proc_bytes(proc_dir / "cmdline", _MAX_CMDLINE_BYTES)
     except OSError:
-        return None
-    rparen = stat_text.rfind(")")
-    if rparen == -1:
-        return None
-    after = stat_text[rparen + 1 :].lstrip()
-    if not after or after[0] in ("Z", "X"):
-        return None
-
-    cmdline_path = proc_root / str(pid) / "cmdline"
-    try:
-        raw_cmdline = _read_bounded_proc_bytes(cmdline_path, _MAX_CMDLINE_BYTES)
-    except OSError:
-        return None
-    if not raw_cmdline:
         return None
 
     argv = [part.decode("utf-8", errors="replace") for part in raw_cmdline.split(b"\x00") if part]
@@ -159,9 +117,7 @@ def resolve_live_vm_pid(vm_dir: Path, *, proc_root: Path = Path("/proc")) -> int
     with contextlib.suppress(OSError, RuntimeError):
         pid_strs.add(str(vm_dir.resolve() / "qemu.pid"))
 
-    if any(_arg_references_pidfile(arg, pid_strs) for arg in argv):
-        return pid
-    return None
+    return pid if any(_arg_references_pidfile(arg, pid_strs) for arg in argv) else None
 
 
 def pin_vm_threads(
@@ -176,7 +132,7 @@ def pin_vm_threads(
     """Pin guest vCPU threads 1:1 to physical host cores and isolate helper threads."""
     clean_name = validate_vm_name(name)
     clean_qmp_timeout = (
-        _validate_positive_timeout(qmp_timeout, "qmp_timeout") if qmp_timeout is not None else None
+        validate_positive_timeout(qmp_timeout, "qmp_timeout") if qmp_timeout is not None else None
     )
     deadline = time.monotonic() + clean_qmp_timeout if clean_qmp_timeout is not None else None
 
@@ -221,9 +177,8 @@ def pin_vm_threads(
     if not cpus_info:
         raise VmError(f"QMP query-cpus-fast returned no guest vCPUs for VM {clean_name!r}")
 
-    sorted_vcpus = sorted(cpus_info, key=lambda entry: int(entry["cpu-index"]))
     vcpu_pairs: list[tuple[int, int]] = []
-    for entry in sorted_vcpus:
+    for entry in sorted(cpus_info, key=lambda entry: int(entry["cpu-index"])):
         cpu_idx = int(entry["cpu-index"])
         tid = entry.get("thread-id")
         if tid is None:
@@ -246,11 +201,9 @@ def pin_vm_threads(
             hint=f"Retry 'simbox vm pin {clean_name}' once the VM is stably running.",
         )
 
-    task_tids: set[int] = set()
-    for task_entry in task_entries:
-        if task_entry.name.isascii() and task_entry.name.isdigit():
-            task_tids.add(int(task_entry.name))
-
+    task_tids = {
+        int(entry.name) for entry in task_entries if entry.name.isascii() and entry.name.isdigit()
+    }
     for cpu_idx, tid in vcpu_pairs:
         if tid not in task_tids:
             raise VmError(
@@ -258,27 +211,17 @@ def pin_vm_threads(
                 f"QEMU PID {pid} of VM {clean_name!r}"
             )
 
-    primary_phys_cpus, secondary_cpus = discover_physical_core_cpus(sysfs_cpu_root=sysfs_cpu_root)
-    all_ordered = primary_phys_cpus + secondary_cpus
-    if not all_ordered:
+    primary_cpus, secondary_cpus = discover_physical_core_cpus(sysfs_cpu_root=sysfs_cpu_root)
+    all_cpus = primary_cpus + secondary_cpus
+    if not all_cpus:
         raise VmError("No allowed host CPUs available for thread pinning")
+    pool = primary_cpus if len({tid for _, tid in vcpu_pairs}) <= len(primary_cpus) else all_cpus
 
-    unique_vcpu_tids = list(dict.fromkeys(tid for _, tid in vcpu_pairs))
-    dedicated_pool = (
-        primary_phys_cpus if len(unique_vcpu_tids) <= len(primary_phys_cpus) else all_ordered
-    )
-
-    vcpu_pin_map: dict[int, int] = {}
     tid_to_cpu: dict[int, int] = {}
-    used_vcpu_cpus: set[int] = set()
-    next_pool_idx = 0
-
     for cpu_idx, tid in vcpu_pairs:
         if tid in tid_to_cpu:
-            vcpu_pin_map[cpu_idx] = tid_to_cpu[tid]
             continue
-        target_cpu = dedicated_pool[next_pool_idx % len(dedicated_pool)]
-        next_pool_idx += 1
+        target_cpu = pool[len(tid_to_cpu) % len(pool)]
         try:
             os.sched_setaffinity(tid, {target_cpu})
         except (AttributeError, OSError) as exc:
@@ -287,29 +230,21 @@ def pin_vm_threads(
                 f"to CPU {target_cpu}: {exc}"
             ) from exc
         tid_to_cpu[tid] = target_cpu
-        vcpu_pin_map[cpu_idx] = target_cpu
-        used_vcpu_cpus.add(target_cpu)
 
-    vcpu_tids = set(tid_to_cpu)
-    io_cpus = [c for c in primary_phys_cpus if c not in used_vcpu_cpus]
-    if not io_cpus:
-        io_cpus = [c for c in all_ordered if c not in used_vcpu_cpus]
-    if not io_cpus:
-        io_cpus = list(all_ordered)
-
-    io_cpu_set = set(io_cpus)
+    used_cpus = set(tid_to_cpu.values())
+    io_cpus = (
+        [cpu for cpu in primary_cpus if cpu not in used_cpus]
+        or [cpu for cpu in all_cpus if cpu not in used_cpus]
+        or all_cpus
+    )
     other_threads_pinned = 0
-    for tid in sorted(task_tids):
-        if tid in vcpu_tids:
-            continue
+    for tid in sorted(task_tids - tid_to_cpu.keys()):
         try:
-            os.sched_setaffinity(tid, io_cpu_set)
+            os.sched_setaffinity(tid, set(io_cpus))
             other_threads_pinned += 1
         except ProcessLookupError:
             continue
         except (AttributeError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno == errno.ESRCH:
-                continue
             raise VmError(
                 f"Failed to pin QEMU helper thread tid={tid} of VM {clean_name!r}: {exc}"
             ) from exc
@@ -317,7 +252,7 @@ def pin_vm_threads(
     return PinResult(
         vm_name=clean_name,
         pid=pid,
-        vcpu_pin_map=vcpu_pin_map,
+        vcpu_pin_map={cpu_idx: tid_to_cpu[tid] for cpu_idx, tid in vcpu_pairs},
         other_threads_pinned=other_threads_pinned,
         io_cpus=tuple(io_cpus),
     )

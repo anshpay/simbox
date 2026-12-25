@@ -6,18 +6,12 @@ import os
 import platform
 import shutil
 import stat
-import subprocess
-import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox.core.fs import (
-    MAX_TOML_BYTES,
-    read_bounded_regular_bytes,
-    vm_config_lock,
-    vm_lifecycle_lock,
-)
+from simbox.core.fs import vm_config_lock, vm_lifecycle_lock
 from simbox.core.host import detect_btrfs_nocomp, read_host_cpuinfo_flags
 from simbox.core.validate import (
     MAX_VM_CPUS,
@@ -49,15 +43,22 @@ from simbox.optimize.storage import (
     detect_path_fstype,
     has_external_disk_snapshots,
     resolve_vm_toml_file_path,
+    run_btrfs,
     set_btrfs_compression_none,
 )
-from simbox.optimize.toml_config import update_vm_toml_cpu_flags, update_vm_toml_extra_env
+from simbox.optimize.toml_config import (
+    read_vm_toml,
+    update_vm_toml_cpu_flags,
+    update_vm_toml_extra_env,
+)
 from simbox.ssh import GuestSshClient
 
 if TYPE_CHECKING:
     from simbox.ssh import SshConfig
 
 _BYTES_PER_GIB = 1024**3
+_Q35 = "q35-x86_64"
+_VMAPPLE = "vmapple-arm64"
 
 
 @dataclass(frozen=True)
@@ -71,14 +72,15 @@ class _VmOptimizeContext:
     disk_path: Path | None
     aux_path: Path | None
     aux_is_relative: bool
-    cur_log_level: Any
-    extra_env_tbl: dict[str, Any]
-    cur_shader_cache: Any
     running: bool
 
 
+def _table(doc: Mapping[str, Any], key: str) -> dict[str, Any]:
+    value = doc.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _validate_optimize_args(
-    name: str,
     *,
     cpus: int | None,
     memory_gb: int | None,
@@ -86,14 +88,14 @@ def _validate_optimize_args(
     enable_jemalloc: bool,
     disable_legacy_hda: bool,
     guest: bool,
-    minimal_ui: bool,
-    sim_tune: bool,
-) -> str:
-    clean_name = validate_vm_name(name)
-    if not isinstance(enable_jemalloc, bool):
-        raise VmError(f"enable_jemalloc must be a bool, got {type(enable_jemalloc).__name__}")
-    if not isinstance(disable_legacy_hda, bool):
-        raise VmError(f"disable_legacy_hda must be a bool, got {type(disable_legacy_hda).__name__}")
+    guest_args: list[str],
+) -> None:
+    for label, flag in (
+        ("enable_jemalloc", enable_jemalloc),
+        ("disable_legacy_hda", disable_legacy_hda),
+    ):
+        if not isinstance(flag, bool):
+            raise VmError(f"{label} must be a bool, got {type(flag).__name__}")
     if cpus is not None:
         validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
     if memory_gb is not None:
@@ -105,32 +107,15 @@ def _validate_optimize_args(
             f"Invalid disk_controller {disk_controller!r}; "
             f"expected one of {sorted(VALID_DISK_CONTROLLERS)}"
         )
-    if not guest:
-        guest_only_opts: list[str] = []
-        if minimal_ui:
-            guest_only_opts.append("--minimal-ui")
-        if not sim_tune:
-            guest_only_opts.append("--no-sim-tune")
-        if guest_only_opts:
-            raise VmError(
-                f"{', '.join(guest_only_opts)} can only be used with --guest",
-                hint="Pass --guest to apply macOS guest optimization options.",
-            )
-    return clean_name
+    if guest_args and not guest:
+        raise VmError(
+            f"{', '.join(guest_args)} can only be used with --guest",
+            hint="Pass --guest to apply macOS guest optimization options.",
+        )
 
 
 def _load_vm_optimize_context(
-    vm_manager: VmManagerProtocol,
-    clean_name: str,
-    *,
-    cpus: int | None,
-    memory_gb: int | None,
-    disk_controller: str | None,
-    defrag: bool,
-    live_only: bool,
-    guest: bool,
-    ssh_config: SshConfig | None,
-    proc_root: Path,
+    vm_manager: VmManagerProtocol, clean_name: str, proc_root: Path
 ) -> _VmOptimizeContext:
     vm_dir = vm_manager.vm_dir(clean_name)
     toml_path = vm_dir / "vm.toml"
@@ -139,19 +124,7 @@ def _load_vm_optimize_context(
             f"VM directory or vm.toml not found for {clean_name!r}: {vm_dir}",
             hint=f"Verify VM {clean_name!r} exists with 'simbox vm list'.",
         )
-
-    try:
-        raw_toml = read_bounded_regular_bytes(toml_path, MAX_TOML_BYTES).decode("utf-8")
-        doc = tomllib.loads(raw_toml)
-    except (
-        OSError,
-        tomllib.TOMLDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ) as exc:
-        raise VmError(f"Failed to read or parse {toml_path}: {exc}") from exc
-
+    _, _, doc = read_vm_toml(toml_path)
     profile = str(doc.get("profile") or "unknown")
     try:
         resolved_vm_dir = vm_dir.resolve()
@@ -160,64 +133,10 @@ def _load_vm_optimize_context(
     disk_path, _ = resolve_vm_toml_file_path(
         doc.get("disk"), vm_dir, resolved_vm_dir, toml_path, "disk"
     )
-
-    aux_path: Path | None = None
-    aux_is_relative = False
-    if profile == "vmapple-arm64":
-        raw_vmapple = doc.get("vmapple")
-        vmapple_tbl: dict[str, Any] = raw_vmapple if isinstance(raw_vmapple, dict) else {}
-        aux_path, aux_is_relative = resolve_vm_toml_file_path(
-            vmapple_tbl.get("aux"), vm_dir, resolved_vm_dir, toml_path, "aux"
-        )
-
-    raw_logs = doc.get("logs")
-    logs_tbl: dict[str, Any] = raw_logs if isinstance(raw_logs, dict) else {}
-    cur_log_level = logs_tbl.get("level")
-    raw_extra_env = doc.get("extra_env")
-    extra_env_tbl: dict[str, Any] = raw_extra_env if isinstance(raw_extra_env, dict) else {}
-    cur_shader_cache = extra_env_tbl.get("MESA_SHADER_CACHE_MAX_SIZE")
-
-    running = resolve_live_vm_pid(vm_dir, proc_root=proc_root) is not None
-
-    offline_flags: list[str] = []
-    if defrag:
-        offline_flags.append("--defrag")
-    if cpus is not None:
-        offline_flags.append("--cpus")
-    if memory_gb is not None:
-        offline_flags.append("--memory")
-    if disk_controller is not None:
-        offline_flags.append("--disk-controller")
-
-    if offline_flags and live_only:
-        raise VmError(
-            f"Cannot combine {', '.join(offline_flags)} with --live-only",
-            hint="Omit --live-only while the VM is stopped to apply offline configuration changes.",
-        )
-    if disk_controller is not None and profile != "q35-x86_64":
-        raise VmError(
-            f"--disk-controller is only supported for q35-x86_64 VMs "
-            f"(VM {clean_name!r} uses profile {profile!r})"
-        )
-    if offline_flags and running:
-        raise VmError(
-            f"Cannot apply {', '.join(offline_flags)} while VM {clean_name!r} is running",
-            hint=(
-                f"Stop the VM first ('simbox vm stop {clean_name}') or run with "
-                "--live-only for live-safe optimizations."
-            ),
-        )
-    if guest:
-        if not running:
-            raise VmError(
-                f"--guest optimization requires VM {clean_name!r} to be running",
-                hint=(
-                    f"Start the VM first ('simbox vm start {clean_name}') and re-run with --guest."
-                ),
-            )
-        if ssh_config is None:
-            raise VmError("--guest optimization requires an SshConfig")
-
+    raw_aux = _table(doc, "vmapple").get("aux") if profile == _VMAPPLE else None
+    aux_path, aux_is_relative = resolve_vm_toml_file_path(
+        raw_aux, vm_dir, resolved_vm_dir, toml_path, "aux"
+    )
     return _VmOptimizeContext(
         clean_name=clean_name,
         vm_dir=vm_dir,
@@ -228,293 +147,190 @@ def _load_vm_optimize_context(
         disk_path=disk_path,
         aux_path=aux_path,
         aux_is_relative=aux_is_relative,
-        cur_log_level=cur_log_level,
-        extra_env_tbl=extra_env_tbl,
-        cur_shader_cache=cur_shader_cache,
-        running=running,
+        running=resolve_live_vm_pid(vm_dir, proc_root=proc_root) is not None,
     )
 
 
-def _step_btrfs_disk_compression(
+def _check_vm_state(
     ctx: _VmOptimizeContext,
-    mounts_path: Path,
-    steps: list[OptimizeStep],
-) -> str | None:
+    *,
+    offline_flags: list[str],
+    disk_controller: str | None,
+    live_only: bool,
+    guest: bool,
+    ssh_config: SshConfig | None,
+) -> None:
+    """Refuse options that the VM's profile or running state cannot honour."""
+    name = ctx.clean_name
+    if offline_flags and live_only:
+        raise VmError(
+            f"Cannot combine {', '.join(offline_flags)} with --live-only",
+            hint="Omit --live-only while the VM is stopped to apply offline configuration changes.",
+        )
+    if disk_controller is not None and ctx.profile != _Q35:
+        raise VmError(
+            f"--disk-controller is only supported for q35-x86_64 VMs "
+            f"(VM {name!r} uses profile {ctx.profile!r})"
+        )
+    if offline_flags and ctx.running:
+        raise VmError(
+            f"Cannot apply {', '.join(offline_flags)} while VM {name!r} is running",
+            hint=(
+                f"Stop the VM first ('simbox vm stop {name}') or run with "
+                "--live-only for live-safe optimizations."
+            ),
+        )
+    if guest and not ctx.running:
+        raise VmError(
+            f"--guest optimization requires VM {name!r} to be running",
+            hint=f"Start the VM first ('simbox vm start {name}') and re-run with --guest.",
+        )
+    if guest and ssh_config is None:
+        raise VmError("--guest optimization requires an SshConfig")
+
+
+def _disk_compression_step(ctx: _VmOptimizeContext, fstype: str | None) -> OptimizeStep:
     """Step 1: Disable transparent btrfs compression on the main VM disk image."""
     disk_path = ctx.disk_path
     if disk_path is None or not os.path.lexists(disk_path):
-        steps.append(
-            OptimizeStep(
-                name="btrfs_compression",
-                status="skipped",
-                detail="VM disk image path not found",
-            )
-        )
-        return None
-
-    fstype = detect_path_fstype(disk_path, mounts_path)
-    if fstype != "btrfs":
-        steps.append(
-            OptimizeStep(
-                name="btrfs_compression",
-                status="skipped",
-                detail=f"Filesystem is {fstype or 'unknown'} (not btrfs)",
-            )
-        )
-        return fstype
-
-    nocomp = detect_btrfs_nocomp(disk_path)
-    if nocomp is True:
-        steps.append(
-            OptimizeStep(
-                name="btrfs_compression",
-                status="already_optimal",
-                detail=f"{disk_path.name} already has btrfs compression=none",
-            )
-        )
-    elif nocomp is False:
-        set_btrfs_compression_none(disk_path)
-        steps.append(
-            OptimizeStep(
-                name="btrfs_compression",
-                status="applied",
-                detail=f"Set btrfs compression=none on {disk_path.name}",
-            )
-        )
+        status, detail = "skipped", "VM disk image path not found"
+    elif fstype != "btrfs":
+        status, detail = "skipped", f"Filesystem is {fstype or 'unknown'} (not btrfs)"
     else:
-        steps.append(
-            OptimizeStep(
-                name="btrfs_compression",
-                status="skipped",
-                detail=f"Could not query btrfs inode flags on {disk_path.name}",
-            )
-        )
-    return fstype
+        nocomp = detect_btrfs_nocomp(disk_path)
+        if nocomp is True:
+            status = "already_optimal"
+            detail = f"{disk_path.name} already has btrfs compression=none"
+        elif nocomp is False:
+            set_btrfs_compression_none(disk_path)
+            status, detail = "applied", f"Set btrfs compression=none on {disk_path.name}"
+        else:
+            status = "skipped"
+            detail = f"Could not query btrfs inode flags on {disk_path.name}"
+    return OptimizeStep("btrfs_compression", status, detail)
 
 
-def _step_btrfs_aux_compression(
-    ctx: _VmOptimizeContext,
-    mounts_path: Path,
-    steps: list[OptimizeStep],
-    notes: list[str],
-) -> None:
+def _mode(path: Path, *, follow_symlinks: bool) -> int:
+    try:
+        return os.stat(path, follow_symlinks=follow_symlinks).st_mode
+    except OSError:
+        return 0
+
+
+def _trimmed_aux_target(ctx: _VmOptimizeContext, trimmed: Path, mode: int) -> Path | None:
+    """Return the regular trimmed aux image to tune, refusing a relative one outside the VM."""
+    is_link = stat.S_ISLNK(mode)
+    if not ctx.aux_is_relative:
+        return trimmed if stat.S_ISREG(mode) else None
+    root = ctx.resolved_vm_dir
+    try:
+        ancestor = root
+        for part in trimmed.relative_to(root).parent.parts:
+            ancestor /= part
+            if not ancestor.resolve(strict=True).is_relative_to(root):
+                raise VmError(
+                    f"refusing relative trimmed aux path with ancestor escaping VM directory {root}"
+                )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise VmError(f"cannot resolve path: {exc}") from exc
+    if not is_link and not stat.S_ISREG(mode):
+        return None
+    try:
+        try:
+            resolved = trimmed.resolve(strict=True)
+        except FileNotFoundError:
+            if not is_link:
+                raise
+            resolved = trimmed.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise VmError(f"cannot resolve {'symlink' if is_link else 'path'}: {exc}") from exc
+    if not resolved.is_relative_to(root) or resolved == root:
+        raise VmError(f"refusing relative trimmed aux path escaping VM directory {root}")
+    return resolved if not is_link and stat.S_ISREG(os.lstat(resolved).st_mode) else None
+
+
+def _aux_compression_step(
+    ctx: _VmOptimizeContext, mounts_path: Path, notes: list[str]
+) -> OptimizeStep | None:
     """Step 1b: Disable transparent btrfs compression on vmapple-arm64 aux image(s)."""
-    if ctx.profile != "vmapple-arm64" or ctx.aux_path is None:
-        return
-
     aux_path = ctx.aux_path
-    aux_applied: list[str] = []
-    aux_optimal: list[str] = []
-    aux_unverified: list[str] = []
-    aux_failed: list[str] = []
-    trimmed_deferred: str | None = None
+    if aux_path is None:
+        return None
+    applied: list[str] = []
+    optimal: list[str] = []
+    unverified: list[str] = []
+    failed: list[str] = []
 
-    def _tune_regular_aux(aux_file: Path) -> None:
+    def tune(aux_file: Path) -> None:
         if detect_path_fstype(aux_file, mounts_path) != "btrfs":
             return
-        aux_nocomp = detect_btrfs_nocomp(aux_file)
-        if aux_nocomp is True:
-            aux_optimal.append(aux_file.name)
-        elif aux_nocomp is False:
+        nocomp = detect_btrfs_nocomp(aux_file)
+        if nocomp is False:
             try:
                 set_btrfs_compression_none(aux_file)
             except (VmError, OSError) as exc:
-                aux_failed.append(f"{aux_file.name} ({exc})")
+                failed.append(f"{aux_file.name} ({exc})")
             else:
-                aux_applied.append(aux_file.name)
+                applied.append(aux_file.name)
         else:
-            aux_unverified.append(aux_file.name)
+            (optimal if nocomp is True else unverified).append(aux_file.name)
 
-    try:
-        aux_st = os.lstat(aux_path)
-    except OSError:
-        aux_st = None
-    aux_is_regular = (
-        aux_st is not None and not stat.S_ISLNK(aux_st.st_mode) and stat.S_ISREG(aux_st.st_mode)
-    )
-    if aux_is_regular:
-        _tune_regular_aux(aux_path)
+    if stat.S_ISREG(_mode(aux_path, follow_symlinks=False)):
+        tune(aux_path)
 
-    trimmed_candidate = aux_path.with_name(f"{aux_path.name}.trimmed")
+    trimmed = aux_path.with_name(f"{aux_path.name}.trimmed")
+    deferred = ""
+    trimmed_mode = 0
     try:
-        trimmed_st = os.lstat(trimmed_candidate)
+        trimmed_mode = os.lstat(trimmed).st_mode
     except FileNotFoundError:
-        trimmed_st = None
-        aux_backs_regular = aux_is_regular
-        if not aux_backs_regular and aux_st is not None and stat.S_ISLNK(aux_st.st_mode):
-            try:
-                aux_target_st = os.stat(aux_path)
-            except OSError:
-                aux_target_st = None
-            aux_backs_regular = aux_target_st is not None and stat.S_ISREG(aux_target_st.st_mode)
         if (
-            aux_backs_regular
-            and detect_path_fstype(trimmed_candidate.parent, mounts_path) == "btrfs"
+            stat.S_ISREG(_mode(aux_path, follow_symlinks=True))
+            and detect_path_fstype(trimmed.parent, mounts_path) == "btrfs"
         ):
-            trimmed_deferred = trimmed_candidate.name
+            deferred = f"{trimmed.name} not yet created; rerun after first start"
+            notes.append(
+                f"{trimmed.name} does not exist yet; run 'simbox vm optimize {ctx.clean_name}' "
+                "after first start to apply btrfs compression=none once created."
+            )
     except OSError as exc:
-        trimmed_st = None
-        aux_failed.append(f"{trimmed_candidate.name} ({exc})")
-
-    if trimmed_st is not None:
-        _tune_trimmed_aux_candidate(
-            ctx=ctx,
-            trimmed_candidate=trimmed_candidate,
-            trimmed_st=trimmed_st,
-            tune_fn=_tune_regular_aux,
-            aux_failed=aux_failed,
-        )
-
-    deferred_suffix = (
-        f" ({trimmed_deferred} not yet created; rerun after first start)"
-        if trimmed_deferred is not None
-        else ""
-    )
-
-    if aux_failed:
-        detail_parts = [f"Failed to set btrfs compression=none on {', '.join(aux_failed)}"]
-        if aux_applied:
-            detail_parts.append(f"applied: {', '.join(aux_applied)}")
-        if aux_optimal:
-            detail_parts.append(f"already optimal: {', '.join(aux_optimal)}")
-        if aux_unverified:
-            detail_parts.append(f"unverified: {', '.join(aux_unverified)}")
-        steps.append(
-            OptimizeStep(
-                name="btrfs_aux_compression",
-                status="failed",
-                detail="; ".join(detail_parts) + deferred_suffix,
-            )
-        )
-        notes.append(
-            f"Failed to disable btrfs compression on auxiliary image(s): {', '.join(aux_failed)}"
-        )
-    elif aux_applied:
-        detail_parts = [f"Set btrfs compression=none on {', '.join(aux_applied)}"]
-        if aux_optimal:
-            detail_parts.append(f"already optimal: {', '.join(aux_optimal)}")
-        if aux_unverified:
-            detail_parts.append(f"unverified: {', '.join(aux_unverified)}")
-        steps.append(
-            OptimizeStep(
-                name="btrfs_aux_compression",
-                status="applied",
-                detail="; ".join(detail_parts) + deferred_suffix,
-            )
-        )
-    elif aux_optimal and not aux_unverified:
-        steps.append(
-            OptimizeStep(
-                name="btrfs_aux_compression",
-                status="already_optimal",
-                detail=(
-                    f"{', '.join(aux_optimal)} already has btrfs compression=none" + deferred_suffix
-                ),
-            )
-        )
-    elif aux_optimal or aux_unverified:
-        detail_parts = []
-        if aux_optimal:
-            detail_parts.append(f"{', '.join(aux_optimal)} already has btrfs compression=none")
-        if aux_unverified:
-            detail_parts.append(f"could not query btrfs inode flags on {', '.join(aux_unverified)}")
-        steps.append(
-            OptimizeStep(
-                name="btrfs_aux_compression",
-                status="skipped",
-                detail="; ".join(detail_parts) + deferred_suffix,
-            )
-        )
-    elif trimmed_deferred is not None:
-        steps.append(
-            OptimizeStep(
-                name="btrfs_aux_compression",
-                status="skipped",
-                detail=f"{trimmed_deferred} not yet created; rerun after first start",
-            )
-        )
-
-    if trimmed_deferred is not None:
-        notes.append(
-            f"{trimmed_deferred} does not exist yet; run 'simbox vm optimize {ctx.clean_name}' "
-            "after first start to apply btrfs compression=none once created."
-        )
-
-
-def _tune_trimmed_aux_candidate(
-    *,
-    ctx: _VmOptimizeContext,
-    trimmed_candidate: Path,
-    trimmed_st: os.stat_result,
-    tune_fn: Any,
-    aux_failed: list[str],
-) -> None:
-    ancestor_escaped_reason: str | None = None
-    if ctx.aux_is_relative:
+        failed.append(f"{trimmed.name} ({exc})")
+    if trimmed_mode:
         try:
-            rel_parent_parts = trimmed_candidate.relative_to(ctx.resolved_vm_dir).parent.parts
-            cur_ancestor = ctx.resolved_vm_dir
-            for part in rel_parent_parts:
-                cur_ancestor = cur_ancestor / part
-                if not cur_ancestor.resolve(strict=True).is_relative_to(ctx.resolved_vm_dir):
-                    ancestor_escaped_reason = (
-                        "refusing relative trimmed aux path with ancestor escaping "
-                        f"VM directory {ctx.resolved_vm_dir}"
-                    )
-                    break
-        except (OSError, RuntimeError, ValueError) as exc:
-            ancestor_escaped_reason = f"cannot resolve path: {exc}"
-
-    if ancestor_escaped_reason is not None:
-        aux_failed.append(f"{trimmed_candidate.name} ({ancestor_escaped_reason})")
-    elif stat.S_ISLNK(trimmed_st.st_mode):
-        if ctx.aux_is_relative:
-            try:
-                try:
-                    resolved_trimmed = trimmed_candidate.resolve(strict=True)
-                except FileNotFoundError:
-                    resolved_trimmed = trimmed_candidate.resolve(strict=False)
-            except (OSError, RuntimeError) as exc:
-                aux_failed.append(f"{trimmed_candidate.name} (cannot resolve symlink: {exc})")
-            else:
-                if (
-                    not resolved_trimmed.is_relative_to(ctx.resolved_vm_dir)
-                    or resolved_trimmed == ctx.resolved_vm_dir
-                ):
-                    aux_failed.append(
-                        f"{trimmed_candidate.name} "
-                        f"(refusing relative trimmed aux path escaping VM directory "
-                        f"{ctx.resolved_vm_dir})"
-                    )
-    elif stat.S_ISREG(trimmed_st.st_mode):
-        if ctx.aux_is_relative:
-            escaped_reason: str | None = None
-            resolved_trimmed_reg: Path | None = None
-            try:
-                resolved_trimmed_reg = trimmed_candidate.resolve(strict=True)
-                if (
-                    not resolved_trimmed_reg.is_relative_to(ctx.resolved_vm_dir)
-                    or resolved_trimmed_reg == ctx.resolved_vm_dir
-                ):
-                    escaped_reason = (
-                        f"refusing relative trimmed aux path escaping VM directory "
-                        f"{ctx.resolved_vm_dir}"
-                    )
-            except (OSError, RuntimeError, ValueError) as exc:
-                escaped_reason = f"cannot resolve path: {exc}"
-
-            if escaped_reason is not None or resolved_trimmed_reg is None:
-                aux_failed.append(f"{trimmed_candidate.name} ({escaped_reason or 'invalid path'})")
-            else:
-                try:
-                    final_st = os.lstat(resolved_trimmed_reg)
-                except OSError as exc:
-                    aux_failed.append(f"{trimmed_candidate.name} ({exc})")
-                else:
-                    if not stat.S_ISLNK(final_st.st_mode) and stat.S_ISREG(final_st.st_mode):
-                        tune_fn(resolved_trimmed_reg)
+            target = _trimmed_aux_target(ctx, trimmed, trimmed_mode)
+        except (VmError, OSError) as exc:
+            failed.append(f"{trimmed.name} ({exc})")
         else:
-            tune_fn(trimmed_candidate)
+            if target is not None:
+                tune(target)
+
+    others = [
+        f"{label}: {', '.join(names)}"
+        for label, names in (("already optimal", optimal), ("unverified", unverified))
+        if names
+    ]
+    if failed:
+        status = "failed"
+        if applied:
+            others.insert(0, f"applied: {', '.join(applied)}")
+        parts = [f"Failed to set btrfs compression=none on {', '.join(failed)}", *others]
+        notes.insert(
+            0, f"Failed to disable btrfs compression on auxiliary image(s): {', '.join(failed)}"
+        )
+    elif applied:
+        status = "applied"
+        parts = [f"Set btrfs compression=none on {', '.join(applied)}", *others]
+    else:
+        status = "already_optimal" if optimal and not unverified else "skipped"
+        parts = []
+        if optimal:
+            parts.append(f"{', '.join(optimal)} already has btrfs compression=none")
+        if unverified:
+            parts.append(f"could not query btrfs inode flags on {', '.join(unverified)}")
+        if not parts:
+            return OptimizeStep("btrfs_aux_compression", status, deferred) if deferred else None
+    suffix = f" ({deferred})" if deferred else ""
+    return OptimizeStep("btrfs_aux_compression", status, "; ".join(parts) + suffix)
 
 
 def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str | None) -> None:
@@ -524,21 +340,17 @@ def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str 
             f"--defrag is only supported on btrfs filesystems (detected {fstype or 'unknown'})",
             hint="Omit --defrag on non-btrfs volumes.",
         )
-
     try:
         st = os.lstat(disk_path)
     except OSError as exc:
         raise VmError(f"Cannot inspect disk image {disk_path} for defragmentation: {exc}") from exc
-
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(st.st_mode):
         raise VmError(f"Refusing to defragment symlink or non-regular file: {disk_path}")
-
     try:
         resolved_vm_dir = vm_dir.resolve()
         resolved_disk = disk_path.resolve()
     except (OSError, RuntimeError) as exc:
         raise VmError(f"Cannot resolve disk image {disk_path} for defragmentation: {exc}") from exc
-
     if not resolved_disk.is_relative_to(resolved_vm_dir):
         raise VmError(
             f"Refusing to defragment disk image outside VM directory {resolved_vm_dir}: "
@@ -548,7 +360,6 @@ def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str 
                 "the VM directory."
             ),
         )
-
     if has_external_disk_snapshots(vm_dir):
         raise VmError(
             f"Refusing to defragment {disk_path.name}: VM {vm_name!r} has external btrfs "
@@ -559,571 +370,254 @@ def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str 
             ),
         )
 
-    allocated_size = max(0, int(st.st_blocks) * 512)
-    required_bytes = max(2 * _BYTES_PER_GIB, allocated_size + 2 * _BYTES_PER_GIB)
+    required_bytes = st.st_blocks * 512 + 2 * _BYTES_PER_GIB
     try:
-        usage = shutil.disk_usage(disk_path.parent)
+        free_bytes = shutil.disk_usage(disk_path.parent).free
     except OSError as exc:
         raise VmError(
             f"Unable to check free disk space before defragmenting {disk_path}: {exc}"
         ) from exc
-
-    if usage.free < required_bytes:
-        avail_gib = usage.free / _BYTES_PER_GIB
-        req_gib = required_bytes / _BYTES_PER_GIB
+    if free_bytes < required_bytes:
         raise DiskSpaceError(
             f"Insufficient free disk space to defragment {disk_path.name}: "
-            f"{avail_gib:.1f} GiB available, need at least {req_gib:.1f} GiB",
+            f"{free_bytes / _BYTES_PER_GIB:.1f} GiB available, need at least "
+            f"{required_bytes / _BYTES_PER_GIB:.1f} GiB",
             path=disk_path.parent,
             required_bytes=required_bytes,
-            available_bytes=usage.free,
+            available_bytes=free_bytes,
             hint="Free up disk space on the btrfs volume before running --defrag.",
         )
-
-    btrfs_bin = shutil.which("btrfs")
-    if not btrfs_bin:
-        raise VmError(
-            "btrfs command not found in PATH",
-            hint="Install btrfs-progs (e.g. Arch: sudo pacman -S btrfs-progs).",
-        )
-
-    try:
-        proc = subprocess.run(
-            [btrfs_bin, "filesystem", "defragment", "--", str(disk_path)],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "LC_ALL": "C"},
-            timeout=600.0,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise VmError(
-            f"Timed out defragmenting {disk_path} after 600s",
-            hint="Check host storage I/O load and retry.",
-        ) from exc
-    except OSError as exc:
-        raise VmError(f"Failed to execute btrfs defragment for {disk_path}: {exc}") from exc
-
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise VmError(f"btrfs filesystem defragment failed for {disk_path}: {detail}")
+    run_btrfs(
+        "filesystem",
+        "defragment",
+        disk_path,
+        timeout=600.0,
+        what="btrfs defragment",
+        timed_out=f"Timed out defragmenting {disk_path} after 600s",
+    )
 
 
-def _step_btrfs_defrag(
-    ctx: _VmOptimizeContext,
-    *,
-    defrag: bool,
-    fstype: str | None,
-    proc_root: Path,
-    steps: list[OptimizeStep],
-) -> None:
+def _defrag_step(ctx: _VmOptimizeContext, fstype: str | None, proc_root: Path) -> OptimizeStep:
     """Step 2: Optional stopped-only btrfs defragmentation."""
-    if not defrag:
-        return
-    if ctx.disk_path is None or not os.path.lexists(ctx.disk_path):
-        raise VmError(f"Cannot defragment: disk image not found for VM {ctx.clean_name!r}")
-    with vm_lifecycle_lock(ctx.vm_dir, action=f"defragment VM {ctx.clean_name!r}"):
+    name, disk_path = ctx.clean_name, ctx.disk_path
+    if disk_path is None or not os.path.lexists(disk_path):
+        raise VmError(f"Cannot defragment: disk image not found for VM {name!r}")
+    with vm_lifecycle_lock(ctx.vm_dir, action=f"defragment VM {name!r}"):
         if resolve_live_vm_pid(ctx.vm_dir, proc_root=proc_root) is not None:
             raise VmError(
-                f"Refusing to defragment {ctx.disk_path.name}: VM {ctx.clean_name!r} is running",
-                hint=(
-                    f"Stop the VM first ('simbox vm stop {ctx.clean_name}') "
-                    "before running --defrag."
-                ),
+                f"Refusing to defragment {disk_path.name}: VM {name!r} is running",
+                hint=f"Stop the VM first ('simbox vm stop {name}') before running --defrag.",
             )
-        _defrag_btrfs_disk(ctx.vm_dir, ctx.clean_name, ctx.disk_path, fstype)
-    steps.append(
-        OptimizeStep(
-            name="btrfs_defrag",
-            status="applied",
-            detail=f"Defragmented {ctx.disk_path.name} on btrfs",
-        )
-    )
+        _defrag_btrfs_disk(ctx.vm_dir, name, disk_path, fstype)
+    return OptimizeStep("btrfs_defrag", "applied", f"Defragmented {disk_path.name} on btrfs")
 
 
-def _step_stopped_vm_config(
-    vm_manager: VmManagerProtocol,
-    ctx: _VmOptimizeContext,
-    *,
-    cpus: int | None,
-    memory_gb: int | None,
-    disk_controller: str | None,
-    live_only: bool,
-    cpuid: bool,
-    tune_log_level: bool,
-    shader_cache: bool,
-    enable_jemalloc: bool,
-    disable_legacy_hda: bool,
-    proc_root: Path,
-    cpuinfo_path: Path,
-    steps: list[OptimizeStep],
-    notes: list[str],
-) -> None:
-    """Step 3: Stopped-VM reims-ctl settings, x86_64 CPUID flags, jemalloc, and legacy HDA."""
-    if ctx.running or live_only:
-        reason = "VM is running" if ctx.running else "--live-only requested"
-        steps.append(
-            OptimizeStep(
-                name="vm_settings",
-                status="skipped",
-                detail=f"Skipped offline reims-ctl settings ({reason})",
-            )
-        )
-        steps.append(
-            OptimizeStep(
-                name="cpuid_flags",
-                status="skipped",
-                detail=(
-                    f"Skipped offline vm.toml CPUID flag tuning ({reason})"
-                    if ctx.profile == "q35-x86_64"
-                    else f"x86_64 CPUID flags do not apply to profile {ctx.profile!r}"
-                ),
-            )
-        )
-        steps.append(
-            OptimizeStep(
-                name="jemalloc",
-                status="skipped",
-                detail=f"Skipped offline vm.toml jemalloc allocator tuning ({reason})",
-            )
-        )
-        steps.append(
-            OptimizeStep(
-                name="legacy_hda",
-                status="skipped",
-                detail=(
-                    f"Skipped offline vm.toml legacy HDA tuning ({reason})"
-                    if ctx.profile == "q35-x86_64"
-                    else (
-                        f"Legacy HDA opt-out only applies to q35-x86_64 VMs "
-                        f"(profile={ctx.profile!r})"
-                    )
-                ),
-            )
-        )
-        if ctx.running:
-            if ctx.profile == "q35-x86_64":
-                notes.append(
-                    f"Run 'simbox vm optimize {ctx.clean_name}' while stopped to apply offline "
-                    "log-level, shader-cache, jemalloc, legacy HDA, and CPUID tuning."
-                )
-            else:
-                notes.append(
-                    f"Run 'simbox vm optimize {ctx.clean_name}' while stopped to apply offline "
-                    "log-level, shader-cache, and jemalloc tuning."
-                )
-        return
-
-    with vm_config_lock(ctx.vm_dir, action=f"optimize VM {ctx.clean_name!r}"):
-        if resolve_live_vm_pid(ctx.vm_dir, proc_root=proc_root) is not None:
-            raise VmError(f"Refusing offline configuration: VM {ctx.clean_name!r} is running")
-        _apply_reims_ctl_settings(
-            vm_manager,
-            ctx,
-            cpus=cpus,
-            memory_gb=memory_gb,
-            disk_controller=disk_controller,
-            tune_log_level=tune_log_level,
-            shader_cache=shader_cache,
-            steps=steps,
-        )
-        _apply_cpuid_flags_step(ctx, cpuid=cpuid, cpuinfo_path=cpuinfo_path, steps=steps)
-        _apply_extra_env_tuning_step(
-            ctx,
-            enable_jemalloc=enable_jemalloc,
-            disable_legacy_hda=disable_legacy_hda,
-            steps=steps,
-        )
+def _q35_only_step(ctx: _VmOptimizeContext, name: str) -> OptimizeStep | None:
+    """Return the skipped step for a q35-only setting on another profile."""
+    if ctx.profile == _Q35:
+        return None
+    detail = {
+        "cpuid_flags": f"x86_64 CPUID flags do not apply to profile {ctx.profile!r}",
+        "legacy_hda": (
+            f"Legacy HDA opt-out only applies to q35-x86_64 VMs (profile={ctx.profile!r})"
+        ),
+    }[name]
+    return OptimizeStep(name, "skipped", detail)
 
 
-def _apply_reims_ctl_settings(
-    vm_manager: VmManagerProtocol,
-    ctx: _VmOptimizeContext,
-    *,
-    cpus: int | None,
-    memory_gb: int | None,
-    disk_controller: str | None,
-    tune_log_level: bool,
-    shader_cache: bool,
-    steps: list[OptimizeStep],
-) -> None:
-    cur_log_level = ctx.cur_log_level
-    cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
-    cur_shader_cache = ctx.cur_shader_cache
+def _offline_skipped_steps(ctx: _VmOptimizeContext, notes: list[str]) -> list[OptimizeStep]:
+    reason = "VM is running" if ctx.running else "--live-only requested"
+    if ctx.running:
+        tuning = "jemalloc, legacy HDA, and CPUID" if ctx.profile == _Q35 else "and jemalloc"
+        notes.append(
+            f"Run 'simbox vm optimize {ctx.clean_name}' while stopped to apply offline "
+            f"log-level, shader-cache, {tuning} tuning."
+        )
+
+    def skipped(name: str, what: str) -> OptimizeStep:
+        return OptimizeStep(name, "skipped", f"Skipped offline {what} ({reason})")
+
+    return [
+        skipped("vm_settings", "reims-ctl settings"),
+        _q35_only_step(ctx, "cpuid_flags") or skipped("cpuid_flags", "vm.toml CPUID flag tuning"),
+        skipped("jemalloc", "vm.toml jemalloc allocator tuning"),
+        _q35_only_step(ctx, "legacy_hda") or skipped("legacy_hda", "vm.toml legacy HDA tuning"),
+    ]
+
+
+def _current_doc(ctx: _VmOptimizeContext) -> dict[str, Any]:
+    """Read vm.toml again under the lock, keeping the first reading if that fails."""
     try:
-        fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
-        fresh_doc = tomllib.loads(fresh_toml)
-    except (
-        OSError,
-        tomllib.TOMLDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ):
-        pass
-    else:
-        raw_logs = fresh_doc.get("logs")
-        logs_tbl: dict[str, Any] = raw_logs if isinstance(raw_logs, dict) else {}
-        cur_log_level = logs_tbl.get("level")
-        raw_extra_env = fresh_doc.get("extra_env")
-        cur_extra_env = raw_extra_env if isinstance(raw_extra_env, dict) else {}
-        cur_shader_cache = cur_extra_env.get("MESA_SHADER_CACHE_MAX_SIZE")
+        return read_vm_toml(ctx.toml_path)[2]
+    except VmError:
+        return ctx.doc
 
-    req_log_level = (
-        OPTIMAL_REIMS_VGPU_LOG_LEVEL
-        if (tune_log_level and cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
-        else None
-    )
-    req_env: dict[str, str] | None = None
+
+def _vm_settings_step(
+    vm_manager: VmManagerProtocol,
+    ctx: _VmOptimizeContext,
+    *,
+    cpus: int | None,
+    memory_gb: int | None,
+    disk_controller: str | None,
+    tune_log_level: bool,
+    shader_cache: bool,
+) -> OptimizeStep:
+    doc = _current_doc(ctx)
+    log_level: str | None = None
+    if tune_log_level and _table(doc, "logs").get("level") != OPTIMAL_REIMS_VGPU_LOG_LEVEL:
+        log_level = OPTIMAL_REIMS_VGPU_LOG_LEVEL
+    env: dict[str, str] = {}
     if shader_cache:
-        env_updates: dict[str, str] = {}
-        if cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
-            env_updates["MESA_SHADER_CACHE_MAX_SIZE"] = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
+        env["MESA_SHADER_CACHE_MAX_SIZE"] = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
         if "nvidia" in detect_host_gpu_vendors():
-            if cur_extra_env.get("__GL_SHADER_DISK_CACHE") != "1":
-                env_updates["__GL_SHADER_DISK_CACHE"] = "1"
-            if (
-                cur_extra_env.get("__GL_SHADER_DISK_CACHE_SIZE")
-                != RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
-            ):
-                env_updates["__GL_SHADER_DISK_CACHE_SIZE"] = RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
-        if env_updates:
-            req_env = env_updates
+            env["__GL_SHADER_DISK_CACHE"] = "1"
+            env["__GL_SHADER_DISK_CACHE_SIZE"] = RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
+        current = _table(doc, "extra_env")
+        env = {key: val for key, val in env.items() if current.get(key) != val}
 
-    if any(x is not None for x in (cpus, memory_gb, disk_controller, req_log_level, req_env)):
+    changes = [f"{key}={val}" for key, val in env.items()]
+    if log_level is not None:
+        changes.insert(0, "log_level=optimal")
+    if disk_controller is not None:
+        changes.insert(0, f"disk_controller={disk_controller}")
+    if memory_gb is not None:
+        changes.insert(0, f"memory={memory_gb}G")
+    if cpus is not None:
+        changes.insert(0, f"cpus={cpus}")
+    if changes:
         vm_manager.set_vm_options(
             ctx.clean_name,
             cpus=cpus,
             memory_gb=memory_gb,
             disk_controller=disk_controller,
-            log_level=req_log_level,
-            env_vars=req_env,
+            log_level=log_level,
+            env_vars=env or None,
         )
-        applied_parts: list[str] = []
-        if cpus is not None:
-            applied_parts.append(f"cpus={cpus}")
-        if memory_gb is not None:
-            applied_parts.append(f"memory={memory_gb}G")
-        if disk_controller is not None:
-            applied_parts.append(f"disk_controller={disk_controller}")
-        if req_log_level is not None:
-            applied_parts.append("log_level=optimal")
-        if req_env is not None:
-            applied_parts.extend(f"{k}={v}" for k, v in req_env.items())
-        steps.append(
-            OptimizeStep(
-                name="vm_settings",
-                status="applied",
-                detail="Applied " + ", ".join(applied_parts),
-            )
+        return OptimizeStep("vm_settings", "applied", "Applied " + ", ".join(changes))
+    checked = [
+        subject
+        for subject, wanted in (
+            ("log level", tune_log_level),
+            ("shader cache environment", shader_cache),
         )
-    elif not tune_log_level and not shader_cache:
-        steps.append(
-            OptimizeStep(
-                name="vm_settings",
-                status="skipped",
-                detail="No reims-ctl settings requested",
-            )
-        )
-    else:
-        optimal_parts: list[str] = []
-        if tune_log_level:
-            optimal_parts.append("log level")
-        if shader_cache:
-            optimal_parts.append("shader cache environment")
-        detail_subject = " and ".join(optimal_parts).capitalize()
-        steps.append(
-            OptimizeStep(
-                name="vm_settings",
-                status="already_optimal",
-                detail=f"{detail_subject} already optimal",
-            )
-        )
+        if wanted
+    ]
+    if not checked:
+        return OptimizeStep("vm_settings", "skipped", "No reims-ctl settings requested")
+    subject = " and ".join(checked).capitalize()
+    return OptimizeStep("vm_settings", "already_optimal", f"{subject} already optimal")
 
 
-def _apply_cpuid_flags_step(
-    ctx: _VmOptimizeContext,
-    *,
-    cpuid: bool,
-    cpuinfo_path: Path,
-    steps: list[OptimizeStep],
-) -> None:
+def _cpuid_flags_step(ctx: _VmOptimizeContext, cpuid: bool, cpuinfo_path: Path) -> OptimizeStep:
+    name = "cpuid_flags"
     if not cpuid:
-        steps.append(
-            OptimizeStep(name="cpuid_flags", status="skipped", detail="Disabled via --no-cpuid")
+        return OptimizeStep(name, "skipped", "Disabled via --no-cpuid")
+    if not_q35 := _q35_only_step(ctx, name):
+        return not_q35
+    if not isinstance(ctx.doc.get("q35"), dict):
+        return OptimizeStep(name, "skipped", "No [q35] table found in vm.toml")
+    host_flags = read_host_cpuinfo_flags(cpuinfo_path)
+    candidates = [flag for feature, flag in SAFE_X86_EXTRA_CPU_FLAGS if feature in host_flags]
+    if not candidates:
+        return OptimizeStep(
+            name, "skipped", "Host CPU does not advertise additional safe x86_64 flags"
         )
-    elif ctx.profile != "q35-x86_64":
-        steps.append(
-            OptimizeStep(
-                name="cpuid_flags",
-                status="skipped",
-                detail=f"x86_64 CPUID flags do not apply to profile {ctx.profile!r}",
-            )
-        )
-    elif not isinstance(ctx.doc.get("q35"), dict):
-        steps.append(
-            OptimizeStep(
-                name="cpuid_flags",
-                status="skipped",
-                detail="No [q35] table found in vm.toml",
-            )
-        )
-    else:
-        host_flags = read_host_cpuinfo_flags(cpuinfo_path)
-        candidates = [
-            qemu_flag
-            for host_feat, qemu_flag in SAFE_X86_EXTRA_CPU_FLAGS
-            if host_feat in host_flags
-        ]
-        if not candidates:
-            steps.append(
-                OptimizeStep(
-                    name="cpuid_flags",
-                    status="skipped",
-                    detail="Host CPU does not advertise additional safe x86_64 flags",
-                )
-            )
-        else:
-            changed, added = update_vm_toml_cpu_flags(ctx.vm_dir, candidates)
-            if changed:
-                steps.append(
-                    OptimizeStep(
-                        name="cpuid_flags",
-                        status="applied",
-                        detail=f"Added safe CPUID flags: {', '.join(added)}",
-                    )
-                )
-            else:
-                steps.append(
-                    OptimizeStep(
-                        name="cpuid_flags",
-                        status="already_optimal",
-                        detail="All host-supported safe x86_64 CPUID flags already present",
-                    )
-                )
+    changed, added = update_vm_toml_cpu_flags(ctx.vm_dir, candidates)
+    if changed:
+        return OptimizeStep(name, "applied", f"Added safe CPUID flags: {', '.join(added)}")
+    return OptimizeStep(
+        name, "already_optimal", "All host-supported safe x86_64 CPUID flags already present"
+    )
 
 
-def _apply_extra_env_tuning_step(
-    ctx: _VmOptimizeContext,
-    *,
-    enable_jemalloc: bool,
-    disable_legacy_hda: bool,
-    steps: list[OptimizeStep],
-) -> None:
-    jemalloc_path = detect_host_jemalloc() if enable_jemalloc else None
-    # The caller holds the lifecycle lock across all offline edits.
-    cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
-    try:
-        fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
-        fresh_doc = tomllib.loads(fresh_toml)
-        if isinstance(fresh_doc.get("extra_env"), dict):
-            cur_extra_env = fresh_doc["extra_env"]
-    except (
-        OSError,
-        tomllib.TOMLDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        RecursionError,
-    ):
-        pass
-
-    batched_extra_env: dict[str, str] = {}
-    pending_env_steps: list[OptimizeStep] = []
-
-    if not enable_jemalloc:
-        pending_env_steps.append(
-            OptimizeStep(name="jemalloc", status="skipped", detail="Disabled via --no-jemalloc")
+def _jemalloc_step(enable: bool, env: Mapping[str, Any], updates: dict[str, str]) -> OptimizeStep:
+    if not enable:
+        return OptimizeStep("jemalloc", "skipped", "Disabled via --no-jemalloc")
+    library = detect_host_jemalloc()
+    if library is None:
+        return OptimizeStep(
+            "jemalloc", "skipped", "Host libjemalloc.so.2 not found in trusted system library paths"
         )
-    elif jemalloc_path is None:
-        pending_env_steps.append(
-            OptimizeStep(
-                name="jemalloc",
-                status="skipped",
-                detail="Host libjemalloc.so.2 not found in trusted system library paths",
-            )
+    current = env.get("LD_PRELOAD")
+    if current == str(library):
+        return OptimizeStep("jemalloc", "already_optimal", f"LD_PRELOAD already set to {library}")
+    if current is not None and not is_jemalloc_preload(current):
+        return OptimizeStep(
+            "jemalloc", "skipped", f"Preserved existing non-jemalloc LD_PRELOAD={current!r}"
         )
-    else:
-        jemalloc_str = str(jemalloc_path)
-        cur_ld_preload = cur_extra_env.get("LD_PRELOAD")
-        if cur_ld_preload == jemalloc_str:
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="jemalloc",
-                    status="already_optimal",
-                    detail=f"LD_PRELOAD already set to {jemalloc_str}",
-                )
-            )
-        elif cur_ld_preload is not None and not is_jemalloc_preload(cur_ld_preload):
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="jemalloc",
-                    status="skipped",
-                    detail=f"Preserved existing non-jemalloc LD_PRELOAD={cur_ld_preload!r}",
-                )
-            )
-        else:
-            batched_extra_env["LD_PRELOAD"] = jemalloc_str
-            pending_env_steps.append(
-                OptimizeStep(
-                    name="jemalloc",
-                    status="applied",
-                    detail=f"Set LD_PRELOAD={jemalloc_str} in [extra_env]",
-                )
-            )
-
-    if not disable_legacy_hda:
-        pending_env_steps.append(
-            OptimizeStep(
-                name="legacy_hda",
-                status="skipped",
-                detail="Preserved via --keep-legacy-hda",
-            )
-        )
-    elif ctx.profile != "q35-x86_64":
-        pending_env_steps.append(
-            OptimizeStep(
-                name="legacy_hda",
-                status="skipped",
-                detail=(
-                    f"Legacy HDA opt-out only applies to q35-x86_64 VMs (profile={ctx.profile!r})"
-                ),
-            )
-        )
-    elif cur_extra_env.get("REIMS_NO_LEGACY_HDA") == "1":
-        pending_env_steps.append(
-            OptimizeStep(
-                name="legacy_hda",
-                status="already_optimal",
-                detail="REIMS_NO_LEGACY_HDA=1 already set (virtio-sound-pci active)",
-            )
-        )
-    else:
-        batched_extra_env["REIMS_NO_LEGACY_HDA"] = "1"
-        pending_env_steps.append(
-            OptimizeStep(
-                name="legacy_hda",
-                status="applied",
-                detail=("Set REIMS_NO_LEGACY_HDA=1 in [extra_env] (virtio-sound-pci preserved)"),
-            )
-        )
-
-    if batched_extra_env:
-        update_vm_toml_extra_env(ctx.vm_dir, batched_extra_env)
-
-    steps.extend(pending_env_steps)
+    updates["LD_PRELOAD"] = str(library)
+    return OptimizeStep("jemalloc", "applied", f"Set LD_PRELOAD={library} in [extra_env]")
 
 
-def _step_vcpu_pinning(
+def _legacy_hda_step(
+    ctx: _VmOptimizeContext, disable: bool, env: Mapping[str, Any], updates: dict[str, str]
+) -> OptimizeStep:
+    name = "legacy_hda"
+    if not disable:
+        return OptimizeStep(name, "skipped", "Preserved via --keep-legacy-hda")
+    if not_q35 := _q35_only_step(ctx, name):
+        return not_q35
+    if env.get("REIMS_NO_LEGACY_HDA") == "1":
+        return OptimizeStep(
+            name,
+            "already_optimal",
+            "REIMS_NO_LEGACY_HDA=1 already set (virtio-sound-pci active)",
+        )
+    updates["REIMS_NO_LEGACY_HDA"] = "1"
+    return OptimizeStep(
+        name, "applied", "Set REIMS_NO_LEGACY_HDA=1 in [extra_env] (virtio-sound-pci preserved)"
+    )
+
+
+def _pinning_step(
     vm_manager: VmManagerProtocol,
     ctx: _VmOptimizeContext,
     *,
     pin: bool,
     sysfs_cpu_root: Path,
     proc_root: Path,
-    steps: list[OptimizeStep],
-) -> PinResult | None:
+) -> tuple[OptimizeStep, PinResult | None]:
     """Step 4: Live 1:1 physical-core vCPU pinning."""
-    if ctx.running and pin:
-        pin_result = pin_vm_threads(
-            vm_manager,
-            ctx.clean_name,
-            sysfs_cpu_root=sysfs_cpu_root,
-            proc_root=proc_root,
-        )
-        steps.append(
-            OptimizeStep(
-                name="vcpu_pinning",
-                status="applied",
-                detail=(
-                    f"Pinned {len(pin_result.vcpu_pin_map)} vCPU(s) 1:1 and "
-                    f"{pin_result.other_threads_pinned} helper thread(s) to CPUs "
-                    f"{list(pin_result.io_cpus)}"
-                ),
-            )
-        )
-        return pin_result
     if not pin:
-        steps.append(
-            OptimizeStep(name="vcpu_pinning", status="skipped", detail="Disabled via --no-pin")
+        return OptimizeStep("vcpu_pinning", "skipped", "Disabled via --no-pin"), None
+    if not ctx.running:
+        detail = (
+            f"VM is stopped (use 'simbox vm start {ctx.clean_name} --pin' or "
+            f"'simbox vm pin {ctx.clean_name}' when running)"
         )
-        return None
-    steps.append(
-        OptimizeStep(
-            name="vcpu_pinning",
-            status="skipped",
-            detail=(
-                f"VM is stopped (use 'simbox vm start {ctx.clean_name} --pin' or "
-                f"'simbox vm pin {ctx.clean_name}' when running)"
-            ),
-        )
+        return OptimizeStep("vcpu_pinning", "skipped", detail), None
+    result = pin_vm_threads(
+        vm_manager, ctx.clean_name, sysfs_cpu_root=sysfs_cpu_root, proc_root=proc_root
     )
-    return None
-
-
-def _step_guest_optimize(
-    vm_manager: VmManagerProtocol,
-    *,
-    guest: bool,
-    minimal_ui: bool,
-    sim_tune: bool,
-    ssh_config: SshConfig | None,
-    steps: list[OptimizeStep],
-) -> None:
-    """Step 5: Optional guest macOS + iOS Simulator lossless optimization."""
-    if not guest:
-        return
-    if ssh_config is None:
-        raise VmError("--guest optimization requires an SshConfig")
-    script_args: list[str] = []
-    if minimal_ui:
-        script_args.append("--minimal-ui")
-    if not sim_tune:
-        script_args.append("--no-sim-tune")
-    bridge = IphoneBridge(GuestSshClient(ssh_config))
-    with resolve_debloat_script(vm_manager) as script_path:
-        guest_out = bridge.run_guest_script(script_path, args=script_args)
-    guest_status, summary_line = parse_guest_optimize_summary(guest_out)
-    steps.append(
-        OptimizeStep(
-            name="guest_optimize",
-            status=guest_status,
-            detail=summary_line,
-        )
+    detail = (
+        f"Pinned {len(result.vcpu_pin_map)} vCPU(s) 1:1 and "
+        f"{result.other_threads_pinned} helper thread(s) to CPUs {list(result.io_cpus)}"
     )
+    return OptimizeStep("vcpu_pinning", "applied", detail), result
 
 
-def _step_arm64_tcg_advisory(
-    ctx: _VmOptimizeContext,
-    *,
-    cpus: int | None,
-    notes: list[str],
-) -> None:
+def _arm64_tcg_advisory(ctx: _VmOptimizeContext, cpus: int | None) -> str | None:
     """Advisory note for ARM64 TCG vCPU over-allocation on non-ARM64 hosts."""
     host_arch = platform.machine().lower()
-    if ctx.profile != "vmapple-arm64" or host_arch in {"aarch64", "arm64"}:
-        return
-    if cpus is not None:
-        effective_cpus: int | None = cpus
-    else:
-        raw_cpus = ctx.doc.get("cpus")
-        effective_cpus = (
-            raw_cpus if (isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool)) else None
+    if ctx.profile != _VMAPPLE or host_arch in {"aarch64", "arm64"}:
+        return None
+    count = ctx.doc.get("cpus") if cpus is None else cpus
+    if not isinstance(count, int) or isinstance(count, bool):
+        return None
+    prefix = f"ARM64 TCG on {host_arch or 'non-arm64'}"
+    fix = f"run 'simbox vm optimize {ctx.clean_name} --cpus 4' while stopped)."
+    if not 0 < count <= MAX_VM_CPUS:
+        return (
+            f"{prefix} has an out-of-range vCPU count in vm.toml "
+            f"(valid range 1..{MAX_VM_CPUS}; {fix}"
         )
-    if effective_cpus is None:
-        return
-    arch_label = host_arch or "non-arm64"
-    if effective_cpus <= 0 or effective_cpus > MAX_VM_CPUS:
-        notes.append(
-            f"ARM64 TCG on {arch_label} has an out-of-range vCPU count in vm.toml "
-            f"(valid range 1..{MAX_VM_CPUS}; run "
-            f"'simbox vm optimize {ctx.clean_name} --cpus 4' while stopped)."
+    if count > 4:
+        return (
+            f"{prefix} is configured with {count} vCPUs; "
+            f">4 vCPUs causes host APU all-core downclocking and MTTCG contention ({fix}"
         )
-    elif effective_cpus > 4:
-        notes.append(
-            f"ARM64 TCG on {arch_label} is configured with {effective_cpus} vCPUs; "
-            ">4 vCPUs causes host APU all-core downclocking and MTTCG contention "
-            f"(run 'simbox vm optimize {ctx.clean_name} --cpus 4' while stopped)."
-        )
+    return None
 
 
 def optimize_vm(
@@ -1151,73 +645,86 @@ def optimize_vm(
     proc_root: Path = Path("/proc"),
 ) -> OptimizeReport:
     """Apply lossless host, storage, config, pinning, and optional guest optimizations to a VM."""
-    clean_name = _validate_optimize_args(
-        name,
+    clean_name = validate_vm_name(name)
+    guest_args = ["--minimal-ui"] if minimal_ui else []
+    if not sim_tune:
+        guest_args.append("--no-sim-tune")
+    _validate_optimize_args(
         cpus=cpus,
         memory_gb=memory_gb,
         disk_controller=disk_controller,
         enable_jemalloc=enable_jemalloc,
         disable_legacy_hda=disable_legacy_hda,
         guest=guest,
-        minimal_ui=minimal_ui,
-        sim_tune=sim_tune,
+        guest_args=guest_args,
     )
-    ctx = _load_vm_optimize_context(
-        vm_manager,
-        clean_name,
-        cpus=cpus,
-        memory_gb=memory_gb,
+    ctx = _load_vm_optimize_context(vm_manager, clean_name, proc_root)
+    offline_flags = [
+        flag
+        for flag, requested in (
+            ("--defrag", defrag),
+            ("--cpus", cpus is not None),
+            ("--memory", memory_gb is not None),
+            ("--disk-controller", disk_controller is not None),
+        )
+        if requested
+    ]
+    _check_vm_state(
+        ctx,
+        offline_flags=offline_flags,
         disk_controller=disk_controller,
-        defrag=defrag,
         live_only=live_only,
         guest=guest,
         ssh_config=ssh_config,
-        proc_root=proc_root,
     )
 
-    steps: list[OptimizeStep] = []
     notes: list[str] = []
+    fstype = None if ctx.disk_path is None else detect_path_fstype(ctx.disk_path, mounts_path)
+    steps = [_disk_compression_step(ctx, fstype)]
+    if aux_step := _aux_compression_step(ctx, mounts_path, notes):
+        steps.append(aux_step)
+    if defrag:
+        steps.append(_defrag_step(ctx, fstype, proc_root))
 
-    fstype = _step_btrfs_disk_compression(ctx, mounts_path, steps)
-    _step_btrfs_aux_compression(ctx, mounts_path, steps, notes)
-    _step_btrfs_defrag(ctx, defrag=defrag, fstype=fstype, proc_root=proc_root, steps=steps)
-    _step_stopped_vm_config(
-        vm_manager,
-        ctx,
-        cpus=cpus,
-        memory_gb=memory_gb,
-        disk_controller=disk_controller,
-        live_only=live_only,
-        cpuid=cpuid,
-        tune_log_level=tune_log_level,
-        shader_cache=shader_cache,
-        enable_jemalloc=enable_jemalloc,
-        disable_legacy_hda=disable_legacy_hda,
-        proc_root=proc_root,
-        cpuinfo_path=cpuinfo_path,
-        steps=steps,
-        notes=notes,
+    # Step 3: stopped-VM reims-ctl settings, x86_64 CPUID flags, jemalloc, and legacy HDA.
+    if ctx.running or live_only:
+        steps += _offline_skipped_steps(ctx, notes)
+    else:
+        with vm_config_lock(ctx.vm_dir, action=f"optimize VM {clean_name!r}"):
+            if resolve_live_vm_pid(ctx.vm_dir, proc_root=proc_root) is not None:
+                raise VmError(f"Refusing offline configuration: VM {clean_name!r} is running")
+            settings = _vm_settings_step(
+                vm_manager,
+                ctx,
+                cpus=cpus,
+                memory_gb=memory_gb,
+                disk_controller=disk_controller,
+                tune_log_level=tune_log_level,
+                shader_cache=shader_cache,
+            )
+            steps += [settings, _cpuid_flags_step(ctx, cpuid, cpuinfo_path)]
+            env = _table(_current_doc(ctx), "extra_env")
+            updates: dict[str, str] = {}
+            steps.append(_jemalloc_step(enable_jemalloc, env, updates))
+            steps.append(_legacy_hda_step(ctx, disable_legacy_hda, env, updates))
+            if updates:
+                update_vm_toml_extra_env(ctx.vm_dir, updates)
+
+    pin_step, pin_result = _pinning_step(
+        vm_manager, ctx, pin=pin, sysfs_cpu_root=sysfs_cpu_root, proc_root=proc_root
     )
-    pin_result = _step_vcpu_pinning(
-        vm_manager,
-        ctx,
-        pin=pin,
-        sysfs_cpu_root=sysfs_cpu_root,
-        proc_root=proc_root,
-        steps=steps,
-    )
-    _step_guest_optimize(
-        vm_manager,
-        guest=guest,
-        minimal_ui=minimal_ui,
-        sim_tune=sim_tune,
-        ssh_config=ssh_config,
-        steps=steps,
-    )
-    _step_arm64_tcg_advisory(ctx, cpus=cpus, notes=notes)
+    steps.append(pin_step)
+    if guest and ssh_config is not None:
+        # Step 5: optional guest macOS + iOS Simulator lossless optimization.
+        bridge = IphoneBridge(GuestSshClient(ssh_config))
+        with resolve_debloat_script(vm_manager) as script_path:
+            guest_out = bridge.run_guest_script(script_path, args=guest_args)
+        steps.append(OptimizeStep("guest_optimize", *parse_guest_optimize_summary(guest_out)))
+    if advisory := _arm64_tcg_advisory(ctx, cpus):
+        notes.append(advisory)
 
     return OptimizeReport(
-        vm_name=ctx.clean_name,
+        vm_name=clean_name,
         vm_dir=ctx.vm_dir,
         profile=ctx.profile,
         running=ctx.running,
