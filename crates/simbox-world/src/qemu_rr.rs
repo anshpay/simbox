@@ -219,6 +219,11 @@ fn validate(accelerator: Accelerator, shift: u8, steps: usize, bundle: &str) -> 
     Ok(())
 }
 
+fn json_digest(value: &impl Serialize) -> Result<Sha256Digest> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::Protocol)?;
+    Ok(Sha256Digest::of(&bytes))
+}
+
 impl ReplayConfig {
     fn validate(&self) -> Result<()> {
         validate(
@@ -241,9 +246,7 @@ impl ReplayConfig {
 
     pub fn digest(&self) -> Result<Sha256Digest> {
         self.validate()?;
-        let bytes =
-            serde_json::to_vec(&("simbox.qemu-rr.v1", self)).map_err(|_| Error::Protocol)?;
-        Ok(Sha256Digest::of(&bytes))
+        json_digest(&("simbox.qemu-rr.v1", self))
     }
 
     pub fn compare(&self, observations: &[Checkpoint]) -> Result<Outcome> {
@@ -354,32 +357,17 @@ struct Process(Child);
 
 impl Process {
     fn reap_failure(&self, deadline: Deadline) -> Option<Error> {
-        let id = Pid::from_child(&self.0);
-        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         let grace = Deadline(deadline.0.min(Instant::now() + Duration::from_millis(250)));
-        loop {
-            if grace.remaining().is_err() {
-                return None;
-            }
-            match process::waitid(WaitId::Pid(id), options) {
-                Ok(Some(status)) => {
-                    return match status.exit_status() {
-                        Some(0) => None,
-                        code => Some(Error::ProcessFailed(code)),
-                    };
-                }
-                Ok(None) => {
-                    if grace.pause().is_err() {
-                        return None;
-                    }
-                }
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return None,
-            }
-        }
+        self.wait_until(grace)
+            .err()
+            .filter(|e| matches!(e, Error::ProcessFailed(_)))
     }
 
     fn wait(self, deadline: Deadline) -> Result<()> {
+        self.wait_until(deadline)
+    }
+
+    fn wait_until(&self, deadline: Deadline) -> Result<()> {
         // Leave the leader waitable until Drop has signalled the group. Reaping
         // it first could allow its PID to be reused by an unrelated group.
         let id = Pid::from_child(&self.0);
@@ -497,7 +485,7 @@ fn capture(binary: &Path, args: &[&str], dir: &File, deadline: Deadline) -> Resu
 struct Qmp {
     reader: BufReader<Channel>,
     id: u64,
-    events: Vec<Value>,
+    events: Vec<(String, Value)>,
     truncated: bool,
     /// Time over which QEMU kept answering while its replay count stood still.
     stalled: Duration,
@@ -531,11 +519,13 @@ impl Qmp {
         channel.write_all(data.as_bytes())?;
         loop {
             let mut response = self.frame()?;
-            if let Some(event) = response["event"].as_str() {
+            if let Some(Value::String(event)) = response.get_mut("event") {
                 if self.events.len() >= 64 {
                     return Err(Error::Protocol);
                 }
-                self.events.push(json!([event, response["data"]]));
+                let event = std::mem::take(event);
+                let data = response.get_mut("data").map_or(Value::Null, Value::take);
+                self.events.push((event, data));
                 continue;
             }
             if response["id"].as_u64() != Some(self.id) {
@@ -611,15 +601,15 @@ impl Qmp {
             .as_str()
             .filter(|s| s.contains("EIP=") || s.contains("RIP="))
             .ok_or(Error::MissingObservation)?;
-        if !self.events.iter().any(|e| e[0] == "RESUME")
-            || !self.events.iter().any(|e| e[0] == "STOP")
+        if !self.events.iter().any(|(event, _)| event == "RESUME")
+            || !self.events.iter().any(|(event, _)| event == "STOP")
         {
             return Err(Error::MissingObservation);
         }
         Checkpoint::new(
             count,
             shift,
-            Sha256Digest::of(json!(self.events).to_string().as_bytes()),
+            json_digest(&self.events)?,
             Sha256Digest::of(text.as_bytes()),
         )
     }
