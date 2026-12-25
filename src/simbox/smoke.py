@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import itertools
 import math
 import os
 import plistlib
@@ -9,7 +10,7 @@ import struct
 import tempfile
 import time
 import xml.parsers.expat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -280,6 +281,7 @@ class _FrameColors:
         self.opaque = 65535 if bit_depth == 16 else 255
         self.early_exit_spread = 8 * 257 if bit_depth == 16 else 8
         self.unique: set[tuple[int, ...]] = set()
+        self.indices: set[int] = set()
         self.capped = False
         self.min_color = self.min_alpha = self.opaque
         self.max_color = self.max_alpha = 0
@@ -309,6 +311,12 @@ class _FrameColors:
                 self.max_color = high
 
 
+def _distinct[T](values: Iterable[T]) -> Iterator[T]:
+    """Drop most repeats, in order, a small batch at a time: a row can hold millions of pixels."""
+    for batch in itertools.batched(values, 1024):
+        yield from dict.fromkeys(batch)
+
+
 def _samples(row: bytes, width: int, depth: int) -> Iterable[int]:
     if depth == 8:
         return row[:width]
@@ -326,18 +334,19 @@ def _inspect_scanline(row: bytes, *, width: int, png: ParsedPng, colors: _FrameC
         if png.palette is None:
             raise ValueError("Indexed PNG scanline missing PLTE palette")
         transparency = png.trns_palette or b""
-        for idx in set(_samples(row, width, depth)):
+        for idx in set(_samples(row, width, depth)) - colors.indices:
             if idx >= len(png.palette):
                 raise ValueError("palette_index_out_of_range")
             alpha = transparency[idx] if idx < len(transparency) else 255
             colors.record((*png.palette[idx], alpha) if alpha else (0, 0, 0, 0))
+            colors.indices.add(idx)
         return
 
-    # Below, each color is looked at once, in order: repeats change nothing.
+    # Below, repeats change nothing, so most are dropped first.
     seen = colors.unique
     if png.color_type == 0:
         scale = 255 // ((1 << depth) - 1) if depth < 8 else 1
-        for sample in dict.fromkeys(_samples(row, width, depth)):
+        for sample in _distinct(_samples(row, width, depth)):
             gray = (0, 0) if sample == png.trns_gray else (sample * scale, colors.opaque)
             if gray in seen:
                 continue
@@ -349,7 +358,7 @@ def _inspect_scanline(row: bytes, *, width: int, png: ParsedPng, colors: _FrameC
     fmt = ">" + ("H" if depth == 16 else "B") * png.channels
     transparent = (0, 0) if png.color_type == 4 else (0, 0, 0, 0)
     rgb = png.color_type == 2
-    for pixel in dict.fromkeys(struct.iter_unpack(fmt, row)):
+    for pixel in _distinct(struct.iter_unpack(fmt, row)):
         if rgb:
             pixel = transparent if pixel == png.trns_rgb else (*pixel, colors.opaque)
         elif not pixel[-1]:
