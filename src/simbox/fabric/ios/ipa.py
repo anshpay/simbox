@@ -30,6 +30,10 @@ from simbox.errors import FabricError
 
 MAX_IPA = 256 << 20
 MAX_EXPANDED = 1 << 30
+_OPENSSL_VERIFY = (
+    *("openssl", "cms", "-verify", "-binary", "-noverify"),
+    *("-inform", "DER", "-in"),
+)
 
 
 @dataclass(frozen=True)
@@ -146,38 +150,33 @@ def _payload(archive: zipfile.ZipFile) -> str:
     return f"Payload/{root}/"
 
 
-def _verify_cms(work: Path, directory: bytes, signature: bytes) -> None:
-    # Verify the detached CMS over the primary CodeDirectory. Apple trust and
-    # resource/page hashes still require Mac codesign and device validation.
-    if sys.platform == "darwin":
-        return
-    tool = shutil.which("openssl", path="/usr/bin:/bin")
+def _cms_tool_ok(work: Path, argv: list[str], purpose: str) -> bool:
+    tool = shutil.which(argv[0], path="/usr/bin:/bin")
     if not tool:
-        raise FabricError("Install OpenSSL to check the detached CMS signature")
-    atomic_write_bytes(work / "directory", directory, mode=0o600)
-    atomic_write_bytes(work / "signature", signature, mode=0o600)
+        name = "OpenSSL" if argv[0] == "openssl" else argv[0]
+        raise FabricError(f"Install {name} to {purpose}")
     code, *_ = run_process_group_bounded(
-        [
-            tool,
-            "cms",
-            "-verify",
-            "-binary",
-            "-noverify",
-            "-inform",
-            "DER",
-            "-in",
-            "signature",
-            "-content",
-            "directory",
-            "-out",
-            "/dev/null",
-        ],
+        [tool, *argv[1:]],
         cwd=work,
         env=c_locale_env({"PATH": "/usr/bin:/bin"}),
         timeout_seconds=10,
         max_stream_bytes=1024,
     )
-    _check(code == 0, "Cannot verify detached CMS signature")
+    return code == 0
+
+
+def _verify_cms(work: Path, directory: bytes, signature: bytes) -> None:
+    # Verify the detached CMS over the primary CodeDirectory. Apple trust and
+    # resource/page hashes still require Mac codesign and device validation.
+    if sys.platform == "darwin":
+        return
+    atomic_write_bytes(work / "directory", directory, mode=0o600)
+    atomic_write_bytes(work / "signature", signature, mode=0o600)
+    argv = [*_OPENSSL_VERIFY, "signature", "-content", "directory", "-out", "/dev/null"]
+    _check(
+        _cms_tool_ok(work, argv, "check the detached CMS signature"),
+        "Cannot verify detached CMS signature",
+    )
 
 
 def _macho(data: bytes, work: Path) -> None:
@@ -246,30 +245,11 @@ def _decode_profile(raw: bytes, work: Path) -> dict[str, Any]:
         cmd = ["security", "cms", "-D", "-i", str(source), "-o", str(decoded)]
     else:
         # Verify CMS content integrity. The profile's own certs are not a trust anchor.
-        cmd = [
-            "openssl",
-            "cms",
-            "-verify",
-            "-binary",
-            "-noverify",
-            "-inform",
-            "DER",
-            "-in",
-            str(source),
-            "-out",
-            str(decoded),
-        ]
-    tool = shutil.which(cmd[0], path="/usr/bin:/bin")
-    if not tool:
-        raise FabricError(f"Install {cmd[0]} to decode the provisioning profile")
-    code, *_ = run_process_group_bounded(
-        [tool, *cmd[1:]],
-        cwd=work,
-        env=c_locale_env({"PATH": "/usr/bin:/bin"}),
-        timeout_seconds=10,
-        max_stream_bytes=1024,
+        cmd = [*_OPENSSL_VERIFY, str(source), "-out", str(decoded)]
+    _check(
+        _cms_tool_ok(work, cmd, "decode the provisioning profile"),
+        "Cannot decode the signed provisioning profile",
     )
-    _check(code == 0, "Cannot decode the signed provisioning profile")
     return _plist(read_bounded_regular_bytes(decoded, 4 << 20))
 
 
