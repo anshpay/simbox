@@ -44,6 +44,7 @@ VALID_XCODE_UPLOAD_SUFFIXES: frozenset[str] = frozenset({".pkg", ".xip"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off", ""})
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
+_AUTHORITY_RE = re.compile(r"(?:\[([^\]]*)\]|([^:]*))(?::([0-9]{1,5}))?")
 
 
 def parse_bool_env(raw: str | None, *, default: bool = False, label: str = "boolean") -> bool:
@@ -102,27 +103,15 @@ def validate_worker_offline_seconds(
     label: str = "worker_offline_seconds",
 ) -> float:
     """Validate a finite numeric worker offline timeout within [2, 300] seconds."""
+    limits = f"between {MIN_WORKER_OFFLINE_SECONDS:g} and {MAX_WORKER_OFFLINE_SECONDS:g}"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise HostCheckError(
-            f"{label} must be a finite number between {MIN_WORKER_OFFLINE_SECONDS:g} "
-            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got {value!r}"
-        )
+        raise HostCheckError(f"{label} must be a finite number {limits}, got {value!r}")
     try:
         numeric = float(value)
     except OverflowError as exc:
-        raise HostCheckError(
-            f"{label} must be between {MIN_WORKER_OFFLINE_SECONDS:g} "
-            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got overflow value"
-        ) from exc
-    if (
-        not math.isfinite(numeric)
-        or numeric < MIN_WORKER_OFFLINE_SECONDS
-        or numeric > MAX_WORKER_OFFLINE_SECONDS
-    ):
-        raise HostCheckError(
-            f"{label} must be between {MIN_WORKER_OFFLINE_SECONDS:g} "
-            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got {value!r}"
-        )
+        raise HostCheckError(f"{label} must be {limits}, got overflow value") from exc
+    if not MIN_WORKER_OFFLINE_SECONDS <= numeric <= MAX_WORKER_OFFLINE_SECONDS:
+        raise HostCheckError(f"{label} must be {limits}, got {value!r}")
     return numeric
 
 
@@ -137,30 +126,25 @@ def parse_float_env(
     """Parse a strict finite ASCII float environment variable within [minimum, maximum]."""
     if raw is None:
         return default
+    limits = f"between {minimum:g} and {maximum:g}"
+    invalid = HostCheckError(
+        f"Invalid number for {label}: {raw!r}", hint=f"Expected a finite number {limits}."
+    )
     if not raw.isascii() or has_control_chars(raw):
-        raise HostCheckError(
-            f"Invalid number for {label}: {raw!r}",
-            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
-        )
+        raise invalid
     text = raw.strip()
     if not text:
         return default
     if len(text) > 32:
-        raise HostCheckError(
-            f"Invalid number for {label}: {raw!r}",
-            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
-        )
+        raise invalid
     try:
         value = float(text)
-    except (ValueError, OverflowError) as exc:
+    except ValueError as exc:
+        raise invalid from exc
+    if not math.isfinite(value) or not minimum <= value <= maximum:
         raise HostCheckError(
-            f"Invalid number for {label}: {raw!r}",
-            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
-        ) from exc
-    if not math.isfinite(value) or value < minimum or value > maximum:
-        raise HostCheckError(
-            f"{label} must be between {minimum:g} and {maximum:g}, got {raw!r}",
-            hint=f"Set {label} to a finite number between {minimum:g} and {maximum:g}.",
+            f"{label} must be {limits}, got {raw!r}",
+            hint=f"Set {label} to a finite number {limits}.",
         )
     return value
 
@@ -203,70 +187,39 @@ def is_ipv6_host(host: str) -> bool:
     return True
 
 
+def _is_loopback_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def is_loopback_host(host: str) -> bool:
     """Return True if ``host`` unambiguously refers to loopback."""
     cleaned = host.strip().strip("[]").lower()
     if cleaned == "localhost":
         return True
     try:
-        addr = ipaddress.ip_address(cleaned)
+        return _is_loopback_address(ipaddress.ip_address(cleaned))
     except ValueError:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped.is_loopback
-    return addr.is_loopback
 
 
 def is_loopback_authority(value: str) -> bool:
     """Accept a literal local HTTP Host with an optional valid decimal port."""
-    raw = value.strip(" \t")
-    if not raw:
+    match = _AUTHORITY_RE.fullmatch(value.strip(" \t"))
+    if match is None:
         return False
-    port_str: str | None = None
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end < 0:
-            return False
-        host = raw[1:end]
-        rest = raw[end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return False
-            port_str = rest[1:]
-        if "%" in host:
-            return False
-        try:
-            addr = ipaddress.ip_address(host)
-        except ValueError:
-            return False
-        if not isinstance(addr, ipaddress.IPv6Address):
-            return False
-        is_lb = addr.ipv4_mapped.is_loopback if addr.ipv4_mapped is not None else addr.is_loopback
-    else:
-        if ":" in raw:
-            host, port_str = raw.rsplit(":", 1)
-            if ":" in host:
-                return False
-        else:
-            host = raw
-        if host.lower() == "localhost":
-            is_lb = True
-        else:
-            try:
-                addr = ipaddress.ip_address(host)
-            except ValueError:
-                return False
-            if not isinstance(addr, ipaddress.IPv4Address):
-                return False
-            is_lb = addr.is_loopback
-    if not is_lb:
+    bracketed, plain, port = match.groups()
+    if port is not None and not 1 <= int(port) <= 65535:
         return False
-    if port_str is not None:
-        if not re.fullmatch(r"[0-9]{1,5}", port_str, re.ASCII):
-            return False
-        if not (1 <= int(port_str) <= 65535):
-            return False
-    return True
+    if bracketed is None and plain.lower() == "localhost":
+        return True
+    try:
+        if bracketed is None:
+            return ipaddress.IPv4Address(plain).is_loopback
+        return "%" not in bracketed and _is_loopback_address(ipaddress.IPv6Address(bracketed))
+    except ValueError:
+        return False
 
 
 def validate_auth_token(token: str) -> str:
@@ -413,14 +366,6 @@ def parse_trusted_proxies(raw: str | None) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _reject_empty_cli_arg(value: str | None, flag: str) -> str | None:
-    if value is None:
-        return None
-    if not value.strip():
-        raise HostCheckError(f"Invalid {flag}: value cannot be empty")
-    return value
-
-
 @dataclass(frozen=True)
 class DeployConfig:
     """Validated runtime configuration for the clean-room ``simbox serve`` gateway."""
@@ -493,56 +438,59 @@ class DeployConfig:
         source = os.environ if env is None else env
 
         # Reject explicit empty CLI overrides loudly instead of silently falling back or clearing.
-        _reject_empty_cli_arg(host, "--host")
-        _reject_empty_cli_arg(auth_token, "--token")
-        _reject_empty_cli_arg(auto_fetch_runtime, "--auto-fetch-runtime")
-        _reject_empty_cli_arg(auto_dev_mode, "--dev-mode")
-        _reject_empty_cli_arg(xcode_url, "--xcode-url")
-        _reject_empty_cli_arg(default_device, "--default-device")
-        _reject_empty_cli_arg(default_preset, "--default-preset")
-        _reject_empty_cli_arg(gpu, "--gpu")
-        _reject_empty_cli_arg(trusted_proxies, "--trusted-proxies")
+        for flag, given in (
+            ("--host", host),
+            ("--token", auth_token),
+            ("--auto-fetch-runtime", auto_fetch_runtime),
+            ("--dev-mode", auto_dev_mode),
+            ("--xcode-url", xcode_url),
+            ("--default-device", default_device),
+            ("--default-preset", default_preset),
+            ("--gpu", gpu),
+            ("--trusted-proxies", trusted_proxies),
+        ):
+            if given is not None and not given.strip():
+                raise HostCheckError(f"Invalid {flag}: value cannot be empty")
+
+        def text(given: str | None, name: str) -> str:
+            return given if given is not None else source.get(name, "")
+
+        def choice(given: str | None, name: str, default: str) -> str:
+            return given if given is not None else source.get(name, "").strip() or default
+
+        def flag_value(given: bool | None, name: str, *, default: bool = False) -> bool:
+            if given is not None:
+                return given
+            return parse_bool_env(source.get(name), default=default, label=name)
+
+        def port_env(name: str, default: int) -> int:
+            return parse_int_env(
+                source.get(name), default=default, minimum=1, maximum=65535, label=name
+            )
 
         # Port precedence: CLI > $PORT (Railway/Render/Fly/Cloud Run) > $SIMBOX_PORT > 8080.
-        raw_paas_port = source.get("PORT")
-        raw_simbox_port = source.get("SIMBOX_PORT")
+        on_paas = bool(source.get("PORT", "").strip())
         if port is not None:
             resolved_port = validate_port(port, "port", error_cls=HostCheckError)
-        elif raw_paas_port is not None and raw_paas_port.strip():
-            resolved_port = parse_int_env(
-                raw_paas_port, default=DEFAULT_LISTEN_PORT, minimum=1, maximum=65535, label="PORT"
-            )
         else:
-            resolved_port = parse_int_env(
-                raw_simbox_port,
-                default=DEFAULT_LISTEN_PORT,
-                minimum=1,
-                maximum=65535,
-                label="SIMBOX_PORT",
-            )
+            resolved_port = port_env("PORT" if on_paas else "SIMBOX_PORT", DEFAULT_LISTEN_PORT)
 
         # Host precedence: CLI > $SIMBOX_LISTEN_HOST > (0.0.0.0 if $PORT set else 127.0.0.1).
-        if host is not None:
-            resolved_host = validate_listen_host(host)
-        elif source.get("SIMBOX_LISTEN_HOST", "").strip():
-            resolved_host = validate_listen_host(source["SIMBOX_LISTEN_HOST"])
-        elif raw_paas_port is not None and raw_paas_port.strip():
-            resolved_host = PUBLIC_LISTEN_HOST
+        raw_host = text(host, "SIMBOX_LISTEN_HOST")
+        if raw_host.strip():
+            resolved_host = validate_listen_host(raw_host)
         else:
-            resolved_host = DEFAULT_LISTEN_HOST
+            resolved_host = PUBLIC_LISTEN_HOST if on_paas else DEFAULT_LISTEN_HOST
 
         if upstream_port is not None:
             resolved_upstream = validate_port(
                 upstream_port, "upstream_port", error_cls=HostCheckError
             )
         else:
-            resolved_upstream = parse_int_env(
-                source.get("SIMBOX_UPSTREAM_PORT"),
+            resolved_upstream = port_env(
+                "SIMBOX_UPSTREAM_PORT",
                 # A provider can assign our usual loopback port to the public gateway.
-                default=8082 if resolved_port == DEFAULT_UPSTREAM_PORT else DEFAULT_UPSTREAM_PORT,
-                minimum=1,
-                maximum=65535,
-                label="SIMBOX_UPSTREAM_PORT",
+                8082 if resolved_port == DEFAULT_UPSTREAM_PORT else DEFAULT_UPSTREAM_PORT,
             )
         if resolved_upstream == resolved_port:
             raise HostCheckError(
@@ -551,21 +499,9 @@ class DeployConfig:
                 hint="Pass a distinct --upstream-port or set SIMBOX_UPSTREAM_PORT.",
             )
 
-        raw_token = auth_token if auth_token is not None else source.get("SIMBOX_AUTH_TOKEN")
-        resolved_token: str | None = None
-        if raw_token is not None and raw_token != "":
-            resolved_token = validate_auth_token(raw_token)
-
-        resolved_auto_token = (
-            auto_token
-            if auto_token is not None
-            else parse_bool_env(
-                source.get("SIMBOX_AUTO_TOKEN"),
-                default=False,
-                label="SIMBOX_AUTO_TOKEN",
-            )
-        )
-
+        raw_token = text(auth_token, "SIMBOX_AUTH_TOKEN")
+        resolved_token = validate_auth_token(raw_token) if raw_token else None
+        resolved_auto_token = flag_value(auto_token, "SIMBOX_AUTO_TOKEN")
         if (
             not is_loopback_host(resolved_host)
             and resolved_token is None
@@ -581,88 +517,41 @@ class DeployConfig:
                 ),
             )
 
-        resolved_secure_cookie = (
-            secure_cookie
-            if secure_cookie is not None
-            else parse_optional_bool_env(
-                source.get("SIMBOX_SECURE_COOKIE"),
-                label="SIMBOX_SECURE_COOKIE",
+        if secure_cookie is None:
+            secure_cookie = parse_optional_bool_env(
+                source.get("SIMBOX_SECURE_COOKIE"), label="SIMBOX_SECURE_COOKIE"
             )
-        )
+        proxies = parse_trusted_proxies(text(trusted_proxies, "SIMBOX_TRUSTED_PROXIES"))
+        bootstrap = flag_value(auto_bootstrap, "SIMBOX_AUTO_BOOTSTRAP")
+        install_engine = flag_value(auto_install_engine, "SIMBOX_AUTO_INSTALL_ENGINE", default=True)
 
-        raw_trusted_proxies = (
-            trusted_proxies if trusted_proxies is not None else source.get("SIMBOX_TRUSTED_PROXIES")
-        )
-        resolved_trusted_proxies = parse_trusted_proxies(raw_trusted_proxies)
+        runtime: str | None = text(auto_fetch_runtime, "SIMBOX_AUTO_FETCH_RUNTIME").strip() or None
+        if runtime is not None:
+            is_default = runtime.lower() == "default"
+            runtime = DEFAULT_IOS_RUNTIME_BUILD if is_default else validate_build_id(runtime)
 
-        resolved_bootstrap = (
-            auto_bootstrap
-            if auto_bootstrap is not None
-            else parse_bool_env(
-                source.get("SIMBOX_AUTO_BOOTSTRAP"),
-                default=False,
-                label="SIMBOX_AUTO_BOOTSTRAP",
+        raw_dev_mode = text(auto_dev_mode, "SIMBOX_DEV_MODE")
+        dev_mode = raw_dev_mode.strip().lower() or None
+        if dev_mode is not None and dev_mode not in VALID_DEV_BOOTSTRAP_MODES:
+            allowed = ", ".join(sorted(VALID_DEV_BOOTSTRAP_MODES))
+            raise HostCheckError(
+                f"Invalid SIMBOX_DEV_MODE {raw_dev_mode!r}; expected one of: {allowed}"
             )
-        )
-        resolved_install_engine = (
-            auto_install_engine
-            if auto_install_engine is not None
-            else parse_bool_env(
-                source.get("SIMBOX_AUTO_INSTALL_ENGINE"),
-                default=True,
-                label="SIMBOX_AUTO_INSTALL_ENGINE",
-            )
-        )
 
-        raw_runtime = (
-            auto_fetch_runtime
-            if auto_fetch_runtime is not None
-            else source.get("SIMBOX_AUTO_FETCH_RUNTIME")
-        )
-        resolved_runtime: str | None = None
-        if raw_runtime is not None and raw_runtime.strip():
-            rt_clean = raw_runtime.strip()
-            if rt_clean.lower() == "default":
-                resolved_runtime = DEFAULT_IOS_RUNTIME_BUILD
-            else:
-                resolved_runtime = validate_build_id(rt_clean)
-
-        raw_dev_mode = auto_dev_mode if auto_dev_mode is not None else source.get("SIMBOX_DEV_MODE")
-        resolved_dev_mode: str | None = None
-        if raw_dev_mode is not None and raw_dev_mode.strip():
-            dm = raw_dev_mode.strip().lower()
-            if dm not in VALID_DEV_BOOTSTRAP_MODES:
-                allowed = ", ".join(sorted(VALID_DEV_BOOTSTRAP_MODES))
-                raise HostCheckError(
-                    f"Invalid SIMBOX_DEV_MODE {raw_dev_mode!r}; expected one of: {allowed}"
-                )
-            resolved_dev_mode = dm
-
-        raw_xcode_url = xcode_url if xcode_url is not None else source.get("SIMBOX_XCODE_URL")
-        resolved_xcode_url: str | None = None
-        if raw_xcode_url is not None and raw_xcode_url.strip():
+        raw_xcode_url = text(xcode_url, "SIMBOX_XCODE_URL")
+        if raw_xcode_url.strip():
             validate_xcode_url_syntax(raw_xcode_url)
-            resolved_xcode_url = raw_xcode_url.strip()
 
-        raw_device = (
-            default_device
-            if default_device is not None
-            else (source.get("SIMBOX_DEFAULT_DEVICE", "").strip() or DEFAULT_DEVICE_NAME)
+        device = validate_device_name(
+            choice(default_device, "SIMBOX_DEFAULT_DEVICE", DEFAULT_DEVICE_NAME)
         )
-        resolved_device = validate_device_name(raw_device)
-
-        raw_preset = (
-            default_preset
-            if default_preset is not None
-            else (source.get("SIMBOX_DEFAULT_PRESET", "").strip() or DEFAULT_DEVICE_PRESET)
+        preset = validate_preset_slug(
+            choice(default_preset, "SIMBOX_DEFAULT_PRESET", DEFAULT_DEVICE_PRESET)
         )
-        resolved_preset = validate_preset_slug(raw_preset)
-
-        raw_gpu = gpu if gpu is not None else (source.get("SIMBOX_GPU", "").strip() or "auto")
-        resolved_gpu = validate_gpu_selector(raw_gpu)
+        resolved_gpu = validate_gpu_selector(choice(gpu, "SIMBOX_GPU", "auto"))
 
         if max_upload_mb is not None:
-            resolved_upload_mb = validate_bounded_int(
+            upload_mb = validate_bounded_int(
                 max_upload_mb,
                 "max_upload_mb",
                 minimum=MIN_MAX_UPLOAD_MB,
@@ -670,7 +559,7 @@ class DeployConfig:
                 error_cls=HostCheckError,
             )
         else:
-            resolved_upload_mb = parse_int_env(
+            upload_mb = parse_int_env(
                 source.get("SIMBOX_MAX_UPLOAD_MB"),
                 default=DEFAULT_MAX_UPLOAD_MB,
                 minimum=MIN_MAX_UPLOAD_MB,
@@ -679,11 +568,9 @@ class DeployConfig:
             )
 
         if worker_offline_seconds is not None:
-            resolved_worker_offline_seconds = validate_worker_offline_seconds(
-                worker_offline_seconds, label="worker_offline_seconds"
-            )
+            offline_seconds = validate_worker_offline_seconds(worker_offline_seconds)
         else:
-            resolved_worker_offline_seconds = parse_float_env(
+            offline_seconds = parse_float_env(
                 source.get("SIMBOX_WORKER_OFFLINE_SECONDS"),
                 default=DEFAULT_WORKER_OFFLINE_SECONDS,
                 minimum=MIN_WORKER_OFFLINE_SECONDS,
@@ -698,18 +585,18 @@ class DeployConfig:
             auth_token=resolved_token,
             auto_token=resolved_auto_token,
             allow_unauthenticated=allow_unauthenticated,
-            secure_cookie=resolved_secure_cookie,
-            trusted_proxies=resolved_trusted_proxies,
-            auto_bootstrap=resolved_bootstrap,
-            auto_install_engine=resolved_install_engine,
-            auto_fetch_runtime=resolved_runtime,
-            auto_dev_mode=resolved_dev_mode,
-            xcode_url=resolved_xcode_url,
-            default_device=resolved_device,
-            default_preset=resolved_preset,
+            secure_cookie=secure_cookie,
+            trusted_proxies=proxies,
+            auto_bootstrap=bootstrap,
+            auto_install_engine=install_engine,
+            auto_fetch_runtime=runtime,
+            auto_dev_mode=dev_mode,
+            xcode_url=raw_xcode_url.strip() or None,
+            default_device=device,
+            default_preset=preset,
             gpu=resolved_gpu,
-            max_upload_bytes=resolved_upload_mb * 1024 * 1024,
-            worker_offline_seconds=resolved_worker_offline_seconds,
+            max_upload_bytes=upload_mb * 1024 * 1024,
+            worker_offline_seconds=offline_seconds,
         )
 
 

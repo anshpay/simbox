@@ -335,36 +335,32 @@ CONSOLE_HTML = """<!DOCTYPE html>
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
+  const say = (id, text) => { $(id).textContent = text; };
+  const show = (id, visible) => $(id).classList.toggle("hidden", !visible);
+  const isHidden = (id) => $(id).classList.contains("hidden");
   let pollTimer = null;
 
-  function setBadge(el, text, kind) {
-    el.textContent = text;
-    el.className = "badge" + (kind ? " " + kind : "");
+  function setBadge(id, text, kind) {
+    say(id, text);
+    $(id).className = "badge " + kind;
   }
 
-  function addMetric(container, label, value) {
+  function addBox(container, className, text = "") {
     const box = document.createElement("div");
-    box.className = "metric";
-    const l = document.createElement("div");
-    l.className = "label";
-    l.textContent = label;
-    const v = document.createElement("div");
-    v.className = "value";
-    v.textContent = value;
-    box.appendChild(l);
-    box.appendChild(v);
+    box.className = className;
+    box.textContent = text;
     container.appendChild(box);
+    return box;
   }
 
-  async function apiFetch(path, opts) {
-    const headers = Object.assign(
-      { "X-Simbox-Request": "1" },
-      (opts && opts.headers) || {}
-    );
-    const resp = await fetch(
-      path,
-      Object.assign({}, opts, { headers, credentials: "same-origin" })
-    );
+  async function readFailure(resp) {
+    const data = await resp.json().catch(() => ({}));
+    return data.error;
+  }
+
+  async function apiFetch(path, opts = {}) {
+    const headers = { "X-Simbox-Request": "1", ...opts.headers };
+    const resp = await fetch(path, { ...opts, headers, credentials: "same-origin" });
     const data = await resp.json().catch(() => ({
       ok: false,
       error: "HTTP " + resp.status,
@@ -379,19 +375,23 @@ CONSOLE_HTML = """<!DOCTYPE html>
     return data;
   }
 
+  const post = (path, data = {}) => apiFetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  const workerPost = (path, data) => post("/api/worker/" + path, data);
+
   let workerTimer, expiry, refreshId = 0, generation = 0, viewing = false;
   let lastFrameEtag = null, frameObjectUrl = null;
   let pairingId = 0, controlId = 0;
   const device = $("remote-device"), screen = $("remote-screen");
   for (const option of $("dev-preset").options) $("remote-preset").add(option.cloneNode(true));
-  const workerPost = (path, data = {}) => apiFetch("/api/worker/" + path, {
-    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
-  });
 
   function hideCode() {
     clearTimeout(expiry);
-    $("worker-secret").textContent = "";
-    $("worker-pair").classList.add("hidden");
+    say("worker-secret", "");
+    show("worker-pair", false);
   }
 
   function stopView() {
@@ -403,82 +403,88 @@ CONSOLE_HTML = """<!DOCTYPE html>
       frameObjectUrl = null;
     }
     screen.removeAttribute("src");
-    screen.classList.add("hidden");
-    $("remote-view").textContent = "Live view";
-    $("view-status").textContent = "";
+    show("remote-screen", false);
+    say("remote-view", "Live view");
+    say("view-status", "");
   }
 
   function selectDevice() {
     controlId++;
     stopView();
-    $("remote-feedback").textContent = "";
-    for (const id of ["remote-name","remote-preset"])
-      $(id).classList.toggle("hidden",!!device.value);
-    for (const op of ["view","home","freeze","thaw"]) $("remote-"+op).disabled = !device.value;
+    say("remote-feedback", "");
+    for (const id of ["remote-name", "remote-preset"]) show(id, !device.value);
+    for (const op of ["view", "home", "freeze", "thaw"]) $("remote-" + op).disabled = !device.value;
   }
   device.onchange = selectDevice;
+
+  const WORKER_HINTS = {
+    ready: "Select a device or create one. Open Live view after boot, then click to tap.",
+    busy: "Worker task in progress.",
+    unavailable: "Use a host with working Darling namespaces.",
+    "install-engine": "Install x86sim on the worker.",
+    "setup-required": "Finish runtime and Xcode setup on the worker.",
+    "boot-blocked": "Run simbox native status on the worker to check boot requirements.",
+    "check-failed": "Check simbox native status on the worker.",
+  };
+
+  function offlineHelp(state, allowed) {
+    if (state.paired) {
+      return "Run simbox serve worker again on the paired host. It reconnects automatically.";
+    }
+    if (!state.enabled) return "Enable console authentication to pair a worker.";
+    if (!allowed) return "Open this console over HTTPS or via 127.0.0.1 to pair.";
+    return "Run simulators on your own compatible Linux host. " +
+      "Set up x86sim and your licensed assets there first. " +
+      "Anyone signed in here can view and control its devices.";
+  }
+
+  function renderWorkerReport(report) {
+    let help = WORKER_HINTS[report.simulator] || "Checking simulator…";
+    if (report.job) help += " Last task: " + report.job;
+    if (report.job === "failed") help += ". Check worker logs.";
+    say("worker-help", help);
+    $("remote-boot").disabled = report.simulator !== "ready";
+    const devices = Array.isArray(report.devices) ? report.devices : [];
+    const signature = JSON.stringify(devices);
+    if (device.dataset.list === signature) return;
+    const old = device.value;
+    device.replaceChildren(...devices.map(d => new Option(d.name + " · " + d.state, d.name)),
+                           new Option("New device", ""));
+    if (device.dataset.list && [...device.options].some(o => o.value === old))
+      device.value = old;
+    if (!device.dataset.list || old !== device.value) selectDevice();
+    device.dataset.list = signature;
+  }
 
   async function refreshWorker() {
     const requestId = ++refreshId;
     clearTimeout(workerTimer);
-    if ($("dashboard").classList.contains("hidden")) return;
+    if (isHidden("dashboard")) return;
     try {
       const state = await apiFetch("/api/worker/status");
-      if (requestId !== refreshId) return;
-      if ($("dashboard").classList.contains("hidden")) return;
-      const report = state.report || {};
-      const local = ["127.0.0.1","[::1]"].includes(location.hostname);
+      if (requestId !== refreshId || isHidden("dashboard")) return;
+      const local = ["127.0.0.1", "[::1]"].includes(location.hostname);
       const allowed = state.enabled && (local || location.protocol === "https:");
-      $("worker-code").classList.toggle("hidden",state.paired || !allowed);
-      $("worker-revoke").classList.toggle("hidden",!state.paired &&
-        !$("worker-code").disabled && !$("worker-secret").textContent);
+      show("worker-code", !state.paired && allowed);
+      show("worker-revoke",
+           state.paired || $("worker-code").disabled || $("worker-secret").textContent);
       if (state.paired) hideCode();
       const label = state.online ? "Online" : state.paired ? "Offline" : "Not paired";
-      setBadge($("worker-state"),label,state.online ? "ok" : "warn");
-      $("worker-controls").classList.toggle("hidden",!state.online);
-      const help = $("worker-help");
-      if (!state.online) {
-        stopView();
-        help.textContent = state.paired
-          ? "Run simbox serve worker again on the paired host. It reconnects automatically."
-          : !state.enabled ? "Enable console authentication to pair a worker."
-          : !allowed ? "Open this console over HTTPS or via 127.0.0.1 to pair."
-          : "Run simulators on your own compatible Linux host. " +
-            "Set up x86sim and your licensed assets there first. " +
-            "Anyone signed in here can view and control its devices.";
+      setBadge("worker-state", label, state.online ? "ok" : "warn");
+      show("worker-controls", state.online);
+      if (state.online) {
+        renderWorkerReport(state.report || {});
       } else {
-        const hints = {
-          ready:"Select a device or create one. Open Live view after boot, then click to tap.",
-          busy:"Worker task in progress.",
-          unavailable:"Use a host with working Darling namespaces.",
-          "install-engine":"Install x86sim on the worker.",
-          "setup-required":"Finish runtime and Xcode setup on the worker.",
-          "boot-blocked":"Run simbox native status on the worker to check boot requirements.",
-          "check-failed":"Check simbox native status on the worker."
-        };
-        help.textContent = (hints[report.simulator] || "Checking simulator…") +
-          (report.job ? " Last task: " + report.job +
-            (report.job === "failed" ? ". Check worker logs." : "") : "");
-        $("remote-boot").disabled = report.simulator !== "ready";
-        const devices = Array.isArray(report.devices) ? report.devices : [];
-        const signature = JSON.stringify(devices);
-        if (device.dataset.list !== signature) {
-          const old = device.value;
-          device.replaceChildren(...devices.map(d => new Option(d.name + " · " + d.state,d.name)),
-                                 new Option("New device",""));
-          if (device.dataset.list && [...device.options].some(o => o.value === old))
-            device.value = old;
-          if (!device.dataset.list || old !== device.value) selectDevice();
-          device.dataset.list = signature;
-        }
+        stopView();
+        say("worker-help", offlineHelp(state, allowed));
       }
-      if (state.enabled) workerTimer = setTimeout(refreshWorker,2000);
+      if (state.enabled) workerTimer = setTimeout(refreshWorker, 2000);
     } catch (err) {
       if (requestId !== refreshId) return;
       stopView();
-      setBadge($("worker-state"),"Connection lost","warn");
-      $("worker-controls").classList.add("hidden");
-      workerTimer = setTimeout(refreshWorker,3000);
+      setBadge("worker-state", "Connection lost", "warn");
+      show("worker-controls", false);
+      workerTimer = setTimeout(refreshWorker, 3000);
     }
   }
   $("worker-code").onclick = async () => {
@@ -486,18 +492,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
     $("worker-code").disabled = true;
     hideCode();
     try {
-      $("worker-error").textContent = "";
+      say("worker-error", "");
       const data = await workerPost("code");
-      if (id !== pairingId) return;
-      if ($("dashboard").classList.contains("hidden")) return;
+      if (id !== pairingId || isHidden("dashboard")) return;
       hideCode();
-      $("worker-command").textContent = "simbox serve worker --pair " + location.origin;
-      $("worker-secret").textContent = data.code;
-      $("worker-pair").classList.remove("hidden");
-      $("worker-revoke").classList.remove("hidden");
-      expiry = setTimeout(hideCode,300000);
+      say("worker-command", "simbox serve worker --pair " + location.origin);
+      say("worker-secret", data.code);
+      show("worker-pair", true);
+      show("worker-revoke", true);
+      expiry = setTimeout(hideCode, 300000);
     } catch (err) {
-      if (id === pairingId) $("worker-error").textContent = err.message;
+      if (id === pairingId) say("worker-error", err.message);
     } finally {
       if (id === pairingId) $("worker-code").disabled = false;
     }
@@ -511,11 +516,12 @@ CONSOLE_HTML = """<!DOCTYPE html>
       stopView();
       hideCode();
       await workerPost("revoke");
-      $("worker-error").textContent = "";
+      say("worker-error", "");
       delete device.dataset.list;
       refreshWorker();
-    } catch (err) { $("worker-error").textContent = err.message; }
-    finally {
+    } catch (err) {
+      say("worker-error", err.message);
+    } finally {
       $("worker-code").disabled = false;
       $("worker-revoke").disabled = false;
     }
@@ -523,41 +529,36 @@ CONSOLE_HTML = """<!DOCTYPE html>
   const targetName = () => device.value || $("remote-name").value.trim();
   $("remote-name").oninput = () => {
     controlId++;
-    $("remote-feedback").textContent = "";
+    say("remote-feedback", "");
   };
   async function control(op, extra = {}) {
     const id = ++controlId, name = targetName();
-    const ownsFeedback = () => id === controlId && name === targetName();
+    const feedback = (text) => {
+      if (id === controlId && name === targetName()) say("remote-feedback", text);
+    };
     try {
-      $("remote-feedback").textContent = "Sending…";
-      await workerPost("action",{op,name,...extra});
-      if (!ownsFeedback()) return;
-      $("remote-feedback").textContent = op === "boot"
-        ? "Boot requested. Check device state." : "Sent";
+      feedback("Sending…");
+      await workerPost("action", { op, name, ...extra });
+      feedback(op === "boot" ? "Boot requested. Check device state." : "Sent");
     } catch (err) {
-      if (ownsFeedback()) $("remote-feedback").textContent = err.message;
+      feedback(err.message);
     }
   }
-  $("remote-boot").onclick = () => control("boot",{preset:$("remote-preset").value});
-  for (const op of ["home","freeze","thaw"]) $("remote-"+op).onclick = () => control(op);
+  $("remote-boot").onclick = () => control("boot", { preset: $("remote-preset").value });
+  for (const op of ["home", "freeze", "thaw"]) $("remote-" + op).onclick = () => control(op);
   screen.onclick = e => {
     const rect = screen.getBoundingClientRect();
-    control("tap",{x:Math.floor(e.offsetX*screen.naturalWidth/rect.width),
-                   y:Math.floor(e.offsetY*screen.naturalHeight/rect.height)});
+    control("tap", { x: Math.floor(e.offsetX * screen.naturalWidth / rect.width),
+                     y: Math.floor(e.offsetY * screen.naturalHeight / rect.height) });
   };
   $("remote-view").onclick = async () => {
     if (viewing) return stopView();
     const name = device.value;
     if (!name) return;
-    lastFrameEtag = null;
-    if (frameObjectUrl) {
-      URL.revokeObjectURL(frameObjectUrl);
-      frameObjectUrl = null;
-    }
     viewing = true;
     const current = ++generation;
-    $("remote-view").textContent = "Stop view";
-    $("view-status").textContent = "Waiting for first frame…";
+    say("remote-view", "Stop view");
+    say("view-status", "Waiting for first frame…");
     while (current === generation) {
       try {
         const headers = { "X-Simbox-Request": "1" };
@@ -568,39 +569,39 @@ CONSOLE_HTML = """<!DOCTYPE html>
         );
         if (current !== generation) return;
         if (response.status === 304) {
-          const nextEtag = response.headers.get("ETag");
-          if (nextEtag) lastFrameEtag = nextEtag;
-          if (!screen.classList.contains("hidden")) {
-            $("view-status").textContent = "Live snapshots · Click the screen to tap";
-          }
+          lastFrameEtag = response.headers.get("ETag") || lastFrameEtag;
         } else if (response.status === 401) {
-          const errData = await response.json().catch(() => ({}));
-          showAuth(errData.error || "Authentication required");
+          showAuth(await readFailure(response) || "Authentication required");
           return;
         } else if (!response.ok) {
-          const errData = await response.json().catch(() => ({}));
-          throw new Error(errData.error || ("Request failed (HTTP " + response.status + ")"));
+          throw new Error(await readFailure(response) ||
+                          "Request failed (HTTP " + response.status + ")");
         } else {
           const blob = await response.blob();
           if (current !== generation) return;
-          const nextUrl = URL.createObjectURL(blob);
-          const prevUrl = frameObjectUrl;
-          frameObjectUrl = nextUrl;
+          const previousUrl = frameObjectUrl;
+          frameObjectUrl = URL.createObjectURL(blob);
           lastFrameEtag = response.headers.get("ETag");
-          screen.src = nextUrl;
-          screen.classList.remove("hidden");
-          if (prevUrl) URL.revokeObjectURL(prevUrl);
-          $("view-status").textContent = "Live snapshots · Click the screen to tap";
+          screen.src = frameObjectUrl;
+          show("remote-screen", true);
+          if (previousUrl) URL.revokeObjectURL(previousUrl);
         }
+        if (!isHidden("remote-screen"))
+          say("view-status", "Live snapshots · Click the screen to tap");
       } catch (err) {
         if (current !== generation) return;
         stopView();
-        $("view-status").textContent = err.message;
+        say("view-status", err.message);
         return;
       }
       await new Promise(resolve => setTimeout(resolve, 350));
     }
   };
+
+  function stopPolling() {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
 
   function showAuth(msg) {
     pairingId++;
@@ -610,100 +611,83 @@ CONSOLE_HTML = """<!DOCTYPE html>
     clearTimeout(workerTimer);
     hideCode();
     stopView();
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    const simFrame = $("sim-frame");
-    if (simFrame) {
-      simFrame.removeAttribute("src");
-    }
-    $("auth-card").classList.remove("hidden");
-    $("dashboard").classList.add("hidden");
-    $("btn-logout").classList.add("hidden");
-    setBadge($("hdr-mode"), "Locked", "warn");
-    if (msg) {
-      $("auth-error").textContent = msg;
-      $("auth-error").classList.remove("hidden");
-    } else {
-      $("auth-error").classList.add("hidden");
-    }
+    stopPolling();
+    $("sim-frame").removeAttribute("src");
+    show("auth-card", true);
+    show("dashboard", false);
+    show("btn-logout", false);
+    setBadge("hdr-mode", "Locked", "warn");
+    if (msg) say("auth-error", msg);
+    show("auth-error", msg);
   }
 
   let deviceDefaultsApplied = false;
-  function renderStatus(data) {
-    if (!deviceDefaultsApplied && data.config) {
-      const preset = $("dev-preset");
-      const configured = data.config.default_preset;
-      if (configured && !Array.from(preset.options).some(o => o.value === configured)) {
+  function applyDeviceDefaults(config) {
+    const preset = $("dev-preset");
+    const configured = config.default_preset;
+    if (configured) {
+      if (![...preset.options].some(o => o.value === configured)) {
         preset.add(new Option(configured, configured));
       }
-      if (configured) preset.value = configured;
-      $("dev-name").value = data.config.default_device || "";
-      deviceDefaultsApplied = true;
+      preset.value = configured;
     }
-    $("auth-card").classList.add("hidden");
-    $("dashboard").classList.remove("hidden");
-    if (data.config && data.config.auth_enabled) {
-      $("btn-logout").classList.remove("hidden");
+    $("dev-name").value = config.default_device || "";
+    deviceDefaultsApplied = true;
+  }
+
+  function renderCapabilities(caps) {
+    const devOnly = caps.mode === "dev-only";
+    setBadge("hdr-mode", (caps.platform_hint || "linux") + " - " + (caps.mode || "unknown"),
+             devOnly ? "warn" : "ok");
+    const grid = $("cap-grid");
+    grid.replaceChildren();
+    for (const [label, value] of [
+      ["Platform / Arch", (caps.platform_hint || "?") + " (" + (caps.arch || "?") + ")"],
+      ["Mode", caps.mode || "unknown"],
+      ["Darling Namespaces", caps.userns_available ? "Available" : "Blocked"],
+      ["KVM device", caps.kvm_available ? "Accessible" : "Unavailable"],
+      ["GPU hint", caps.gpu_vendor || "cpu"],
+      ["Memory", caps.mem_total_mb != null
+        ? (caps.mem_available_mb ?? "?") + " / " + caps.mem_total_mb + " MiB free" : "Unknown"],
+      ["Disk Free", caps.disk_free_gb != null ? caps.disk_free_gb + " GiB" : "Unknown"],
+    ]) {
+      const metric = addBox(grid, "metric");
+      addBox(metric, "label", label);
+      addBox(metric, "value", value);
     }
+    say("mode-notice", caps.mode_reason || "");
+    $("mode-notice").className = "notice" + (devOnly ? " warn" : "");
+    $("warnings-box").replaceChildren();
+    for (const warning of caps.warnings || []) {
+      addBox($("warnings-box"), "notice warn", warning);
+    }
+  }
+
+  function renderJob(job) {
+    show("job-card", job);
+    if (!job) return;
+    const kinds = { succeeded: "ok", failed: "err" };
+    setBadge("job-status", job.kind + ": " + job.status, kinds[job.status] || "warn");
+    say("job-msg", job.message || "");
+    if (job.error) say("job-error", job.error + (job.hint ? " -- " + job.hint : ""));
+    show("job-error", job.error);
+  }
+
+  function renderStatus(data) {
+    const config = data.config;
+    if (!deviceDefaultsApplied && config) applyDeviceDefaults(config);
+    show("auth-card", false);
+    show("dashboard", true);
+    if (config && config.auth_enabled) show("btn-logout", true);
 
     const caps = data.capabilities || {};
     const onb = data.onboarding || {};
-    const modeKind = caps.mode === "dev-only" ? "warn" : "ok";
-    const hdrLabel = (caps.platform_hint || "linux") + " - " + (caps.mode || "unknown");
-    setBadge($("hdr-mode"), hdrLabel, modeKind);
-
-    const grid = $("cap-grid");
-    grid.replaceChildren();
-    addMetric(
-      grid,
-      "Platform / Arch",
-      (caps.platform_hint || "?") + " (" + (caps.arch || "?") + ")"
-    );
-    addMetric(grid, "Mode", caps.mode || "unknown");
-    addMetric(
-      grid,
-      "Darling Namespaces",
-      caps.userns_available ? "Available" : "Blocked"
-    );
-    addMetric(grid, "KVM device", caps.kvm_available ? "Accessible" : "Unavailable");
-    addMetric(grid, "GPU hint", caps.gpu_vendor || "cpu");
-    const memText = caps.mem_total_mb != null
-      ? (caps.mem_available_mb ?? "?") + " / " + caps.mem_total_mb + " MiB free"
-      : "Unknown";
-    addMetric(grid, "Memory", memText);
-    const diskText = caps.disk_free_gb != null ? caps.disk_free_gb + " GiB" : "Unknown";
-    addMetric(grid, "Disk Free", diskText);
-
-    const modeNotice = $("mode-notice");
-    modeNotice.textContent = caps.mode_reason || "";
-    modeNotice.className = "notice" + (caps.mode === "dev-only" ? " warn" : "");
-
-    const warnBox = $("warnings-box");
-    warnBox.replaceChildren();
-    for (const w of (caps.warnings || [])) {
-      const p = document.createElement("div");
-      p.className = "notice warn";
-      p.textContent = w;
-      warnBox.appendChild(p);
-    }
-
-    setBadge(
-      $("st-engine"),
-      onb.engine_installed ? "1. Engine Ready" : "1. Engine Missing",
-      onb.engine_installed ? "ok" : "warn"
-    );
-    setBadge(
-      $("st-runtime"),
-      onb.runtimes_ready ? "2. Runtimes Ready" : "2. No Runtime Yet",
-      onb.runtimes_ready ? "ok" : "warn"
-    );
-    setBadge(
-      $("st-xcode"),
-      onb.xcode_parts_ready ? "3. Xcode Parts Ready" : "3. BYO Xcode Parts Needed",
-      onb.xcode_parts_ready ? "ok" : "warn"
-    );
+    renderCapabilities(caps);
+    for (const [id, ready, yes, no] of [
+      ["st-engine", onb.engine_installed, "1. Engine Ready", "1. Engine Missing"],
+      ["st-runtime", onb.runtimes_ready, "2. Runtimes Ready", "2. No Runtime Yet"],
+      ["st-xcode", onb.xcode_parts_ready, "3. Xcode Parts Ready", "3. BYO Xcode Parts Needed"],
+    ]) setBadge(id, ready ? yes : no, ready ? "ok" : "warn");
 
     const explanations = {
       "unavailable": "Local simulators are unavailable here. You can still try developer setup.",
@@ -714,152 +698,92 @@ CONSOLE_HTML = """<!DOCTYPE html>
       "boot-blocked": "Boot checks have not passed. " + (onb.boot_blockers || []).join(", "),
       "ready": "Simulator checks passed. Choose a device to boot.",
     };
-    $("sim-status").textContent = explanations[data.simulator] || "Simulator status unknown";
-    $("feedback").textContent = JSON.stringify(data.feedback_report, null, 2);
+    say("sim-status", explanations[data.simulator] || "Simulator status unknown");
+    say("feedback", JSON.stringify(data.feedback_report, null, 2));
     const devices = onb.devices || [];
-    $("devices-json").textContent = JSON.stringify(devices, null, 2);
+    say("devices-json", JSON.stringify(devices, null, 2));
 
-    const simWrap = $("sim-view-wrap");
-    const simFrame = $("sim-frame");
-    if (onb.upstream_running) {
-      simWrap.classList.remove("hidden");
-      if (!simFrame.getAttribute("src")) {
-        simFrame.setAttribute("src", "/sim/");
-      }
-    } else {
-      simWrap.classList.add("hidden");
+    show("sim-view-wrap", onb.upstream_running);
+    if (onb.upstream_running && !$("sim-frame").getAttribute("src")) {
+      $("sim-frame").setAttribute("src", "/sim/");
     }
-
-    const job = data.active_job || data.last_job;
-    const jobCard = $("job-card");
-    if (job) {
-      jobCard.classList.remove("hidden");
-      let jKind = "warn";
-      if (job.status === "succeeded") jKind = "ok";
-      else if (job.status === "failed") jKind = "err";
-      setBadge($("job-status"), job.kind + ": " + job.status, jKind);
-      $("job-msg").textContent = job.message || "";
-      if (job.error) {
-        $("job-error").textContent =
-          job.error + (job.hint ? " -- " + job.hint : "");
-        $("job-error").classList.remove("hidden");
-      } else {
-        $("job-error").classList.add("hidden");
-      }
-    } else {
-      jobCard.classList.add("hidden");
-    }
+    renderJob(data.active_job || data.last_job);
 
     const busy = Boolean(data.active_job || data.upload_in_progress);
-    $("btn-install-engine").disabled = busy;
     const noSimulator = caps.mode === "dev-only";
-    $("btn-setup-dev").disabled = busy || !onb.engine_installed;
-    for (const id of ["btn-fetch-runtime", "btn-upload-xcode", "btn-fetch-xcode-url"]) {
-      $(id).disabled = busy || noSimulator || !onb.engine_installed;
-    }
-    $("btn-boot").disabled = busy || noSimulator || data.simulator !== "ready";
-    for (const id of ["btn-freeze", "btn-thaw"]) {
-      $(id).disabled = busy || noSimulator || !devices.length;
-    }
+    const disable = (ids, off) => { for (const id of ids) $(id).disabled = off; };
+    disable(["btn-install-engine"], busy);
+    disable(["btn-setup-dev"], busy || !onb.engine_installed);
+    disable(["btn-fetch-runtime", "btn-upload-xcode", "btn-fetch-xcode-url"],
+            busy || noSimulator || !onb.engine_installed);
+    disable(["btn-boot"], busy || noSimulator || data.simulator !== "ready");
+    disable(["btn-freeze", "btn-thaw"], busy || noSimulator || !devices.length);
 
-    if (busy && !pollTimer) {
-      pollTimer = setInterval(() => { loadStatus().catch(() => {}); }, 2500);
-    } else if (!busy && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
+    if (!busy) stopPolling();
+    else if (!pollTimer) pollTimer = setInterval(refreshStatus, 2500);
   }
 
-  $("download-report").addEventListener("click", () => {
+  $("download-report").onclick = () => {
     const link = document.createElement("a");
     const blob = new Blob([$("feedback").textContent], {type: "application/json"});
     link.href = URL.createObjectURL(blob);
     link.download = "simbox-deployment.json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  });
+  };
 
   async function loadStatus() {
-    const data = await apiFetch("/api/status", { method: "GET" });
-    renderStatus(data);
+    renderStatus(await apiFetch("/api/status", { method: "GET" }));
     refreshWorker();
   }
+  const refreshStatus = () => { loadStatus().catch(() => {}); };
 
-  $("login-form").addEventListener("submit", async (e) => {
+  $("login-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
-      const token = $("token-input").value;
-      await apiFetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token }),
-      });
+      await post("/api/auth/login", { token: $("token-input").value });
       $("token-input").value = "";
       await loadStatus();
     } catch (err) {
       showAuth(err.message);
     }
-  });
+  };
 
-  $("btn-logout").addEventListener("click", async () => {
+  $("btn-logout").onclick = async () => {
     try {
       await apiFetch("/api/auth/logout", { method: "POST" });
     } catch (_err) {}
     showAuth();
-  });
+  };
 
-  async function runAction(path, body) {
-    $("upload-status").textContent = "";
+  const deviceName = () => ({ name: $("dev-name").value.trim() });
+  for (const [id, action, body] of [
+    ["btn-install-engine", "install-engine", () => ({})],
+    ["btn-setup-dev", "setup-dev", () => ({ mode: "no-xcode" })],
+    ["btn-fetch-runtime", "fetch-runtime", () => ({ build_id: $("runtime-select").value })],
+    ["btn-fetch-xcode-url", "setup-xcode-url", () => ({ url: $("xcode-url").value.trim() })],
+    ["btn-boot", "boot-device", () => ({ ...deviceName(), preset: $("dev-preset").value })],
+    ["btn-freeze", "freeze-device", deviceName],
+    ["btn-thaw", "thaw-device", deviceName],
+  ]) $(id).onclick = async () => {
+    say("upload-status", "");
     try {
-      await apiFetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body || {}),
-      });
+      await post("/api/actions/" + action, body());
       await loadStatus();
     } catch (err) {
-      $("upload-status").textContent = "Error: " + err.message;
+      say("upload-status", "Error: " + err.message);
     }
-  }
+  };
+  $("btn-refresh").onclick = refreshStatus;
 
-  $("btn-install-engine").addEventListener("click", () => {
-    runAction("/api/actions/install-engine", {});
-  });
-  $("btn-setup-dev").addEventListener("click", () => {
-    runAction("/api/actions/setup-dev", { mode: "no-xcode" });
-  });
-  $("btn-fetch-runtime").addEventListener("click", () => {
-    runAction("/api/actions/fetch-runtime", { build_id: $("runtime-select").value });
-  });
-  $("btn-fetch-xcode-url").addEventListener("click", () => {
-    runAction("/api/actions/setup-xcode-url", { url: $("xcode-url").value.trim() });
-  });
-  $("btn-boot").addEventListener("click", () => {
-    runAction("/api/actions/boot-device", {
-      name: $("dev-name").value.trim(),
-      preset: $("dev-preset").value,
-    });
-  });
-  $("btn-freeze").addEventListener("click", () => {
-    runAction("/api/actions/freeze-device", { name: $("dev-name").value.trim() });
-  });
-  $("btn-thaw").addEventListener("click", () => {
-    runAction("/api/actions/thaw-device", { name: $("dev-name").value.trim() });
-  });
-  $("btn-refresh").addEventListener("click", () => {
-    loadStatus().catch(() => {});
-  });
-
-  $("btn-upload-xcode").addEventListener("click", async () => {
-    const input = $("xcode-file");
-    const file = input.files && input.files[0];
+  $("btn-upload-xcode").onclick = async () => {
+    const file = $("xcode-file").files[0];
     if (!file) {
-      $("upload-status").textContent =
-        "Select XcodeSystemResources.pkg or Xcode.xip first.";
+      say("upload-status", "Select XcodeSystemResources.pkg or Xcode.xip first.");
       return;
     }
     const sizeMb = Math.round(file.size / (1024 * 1024));
-    $("upload-status").textContent = "Uploading " + file.name + " (" + sizeMb + " MiB)...";
+    say("upload-status", "Uploading " + file.name + " (" + sizeMb + " MiB)...");
     try {
       await apiFetch("/api/actions/upload-xcode", {
         method: "POST",
@@ -869,15 +793,15 @@ CONSOLE_HTML = """<!DOCTYPE html>
         },
         body: file,
       });
-      $("upload-status").textContent = "Uploaded. Extracting Apple simulator parts...";
+      say("upload-status", "Uploaded. Extracting Apple simulator parts...");
       await loadStatus();
     } catch (err) {
-      $("upload-status").textContent = "Upload failed: " + err.message;
+      say("upload-status", "Upload failed: " + err.message);
     }
-  });
+  };
 
   loadStatus().catch((err) => {
-    if ($("auth-card").classList.contains("hidden")) showAuth(err.message);
+    if (isHidden("auth-card")) showAuth(err.message);
   });
 })();
 </script>
