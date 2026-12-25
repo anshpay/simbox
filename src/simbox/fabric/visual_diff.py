@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import array
 import struct
+import sys
 import zlib
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -28,14 +30,16 @@ MAX_DIFF_PIXELS = 16_777_216  # 16 MP cap per image to bound decoded RAM
 DEFAULT_CHANNEL_TOLERANCE = 2  # 8-bit 0..255 scale (-> tolerance * 257 in 16-bit)
 DEFAULT_MAX_DIFF_RATIO = 0.02
 
-_MAX_16BIT = 65535
 _SCALE_8_TO_16 = 257
-_SUB_BYTE_SCALE_16: dict[int, int] = {
-    1: 65535,  # 65535 // 1
-    2: 21845,  # 65535 // 3
-    4: 4369,  # 65535 // 15
-}
-_DIFF_HIGHLIGHT_RGBA8 = (255, 0, 180, 255)
+_HIGH_BYTE = 0 if sys.byteorder == "big" else 1  # of a 16-bit sample in memory
+_DIFF_HIGHLIGHT_RGBA8 = bytes((255, 0, 180, 255))
+_DIMMED = bytes(value // 3 for value in range(256))
+
+
+def _validate_count(value: int, label: str) -> int:
+    return validate_int_range(
+        value, label=label, minimum=1, maximum=MAX_DIFF_PIXELS, error_cls=FabricError
+    )
 
 
 @dataclass(frozen=True)
@@ -49,20 +53,8 @@ class DecodedRgbaImage:
     rgba16: array.array[int]
 
     def __post_init__(self) -> None:
-        validate_int_range(
-            self.width,
-            label="DecodedRgbaImage.width",
-            minimum=1,
-            maximum=MAX_DIFF_PIXELS,
-            error_cls=FabricError,
-        )
-        validate_int_range(
-            self.height,
-            label="DecodedRgbaImage.height",
-            minimum=1,
-            maximum=MAX_DIFF_PIXELS,
-            error_cls=FabricError,
-        )
+        _validate_count(self.width, "DecodedRgbaImage.width")
+        _validate_count(self.height, "DecodedRgbaImage.height")
         if self.width * self.height > MAX_DIFF_PIXELS:
             raise FabricError(
                 f"Decoded image exceeds maximum pixel budget "
@@ -97,35 +89,20 @@ class VisualDiffReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict omitting raw diff PNG bytes."""
-        return {
-            "comparable": self.comparable,
-            "baseline_size": [self.baseline_size[0], self.baseline_size[1]],
-            "candidate_size": [self.candidate_size[0], self.candidate_size[1]],
-            "total_pixels": self.total_pixels,
-            "differing_pixels": self.differing_pixels,
-            "diff_ratio": self.diff_ratio,
-            "max_channel_delta_8bit": self.max_channel_delta_8bit,
-            "mean_abs_error_8bit": self.mean_abs_error_8bit,
-            "channel_tolerance": self.channel_tolerance,
-            "max_diff_ratio": self.max_diff_ratio,
-            "passed": self.passed,
-            "reason": self.reason,
-            "has_diff_png": self.diff_png is not None,
+        out = {
+            name: list(value) if isinstance(value, tuple) else value
+            for name, value in vars(self).items()
+            if name != "diff_png"
         }
+        out["has_diff_png"] = self.diff_png is not None
+        return out
 
 
 def _validate_png_path(path: Path | str, label: str) -> Path:
     if not isinstance(path, (Path, str)):
         raise FabricError(f"{label} must be a Path or str, got {type(path).__name__}")
     raw = str(path)
-    if (
-        not raw
-        or "\x00" in raw
-        or "\n" in raw
-        or "\r" in raw
-        or has_control_chars(raw)
-        or has_surrogates(raw)
-    ):
+    if not raw or has_control_chars(raw) or has_surrogates(raw):
         raise FabricError(f"Invalid {label}: {raw!r}")
     try:
         return Path(raw).expanduser()
@@ -134,269 +111,95 @@ def _validate_png_path(path: Path | str, label: str) -> Path:
 
 
 def _unfilter_scanline(
-    filter_type: int,
-    raw: bytes,
-    prev: bytes,
-    bpp: int,
-    zero_row: bytes,
-    swar_masks: tuple[int, int] | None,
+    filter_type: int, raw: bytes, prev: bytes, bpp: int, masks: tuple[int, int]
 ) -> bytes:
     """Reconstruct a single PNG scanline for filter types 0 (None) through 4 (Paeth)."""
     if filter_type == 0:
         return raw
-
     length = len(raw)
-    if filter_type == 1:  # Sub
-        if length <= bpp:
-            return raw
-        out = bytearray(raw)
-        for i in range(bpp, length):
-            out[i] = (out[i] + out[i - bpp]) & 0xFF
+    blank = bytes(length)
+    # A blank row filtered by Up or Paeth repeats the row above it, and below a blank row
+    # Up changes nothing and Paeth is the same as Sub.
+    if filter_type in (2, 4) and raw == blank:
+        return prev
+    if filter_type == 1 or (filter_type == 4 and prev == blank):  # Sub
+        out = bytearray(length)
+        for channel in range(min(bpp, length)):
+            out[channel::bpp] = bytes([v & 0xFF for v in accumulate(raw[channel::bpp])])
         return bytes(out)
+    if filter_type == 2:  # Up, adding every byte at once inside one large integer
+        low7, high1 = masks
+        a = int.from_bytes(raw, "little")
+        b = int.from_bytes(prev, "little")
+        return (((a & low7) + (b & low7)) ^ ((a ^ b) & high1)).to_bytes(length, "little")
 
-    if filter_type == 2:  # Up
-        if raw == zero_row:
-            return prev
-        if prev == zero_row:
-            return raw
-        if swar_masks is not None:
-            mask7f, mask80 = swar_masks
-        else:
-            mask7f = int.from_bytes(b"\x7f" * length, "little")
-            mask80 = int.from_bytes(b"\x80" * length, "little")
-        a_int = int.from_bytes(raw, "little")
-        b_int = int.from_bytes(prev, "little")
-        return (((a_int & mask7f) + (b_int & mask7f)) ^ ((a_int ^ b_int) & mask80)).to_bytes(
-            length, "little"
-        )
-
+    # ``bpp`` zero bytes stand in for the pixel to the left of the first one.
+    out = bytearray(bpp + length)
     if filter_type == 3:  # Average
-        if raw == zero_row and prev == zero_row:
-            return zero_row
-        out = bytearray(length)
-        limit = min(bpp, length)
-        for i in range(limit):
-            out[i] = (raw[i] + (prev[i] >> 1)) & 0xFF
-        for i in range(bpp, length):
-            out[i] = (raw[i] + ((out[i - bpp] + prev[i]) >> 1)) & 0xFF
-        return bytes(out)
-
-    if filter_type == 4:  # Paeth
-        if raw == zero_row:
-            return prev
-        if prev == zero_row:
-            if length <= bpp:
-                return raw
-            out = bytearray(raw)
-            for i in range(bpp, length):
-                out[i] = (out[i] + out[i - bpp]) & 0xFF
-            return bytes(out)
-        out = bytearray(length)
-        limit = min(bpp, length)
-        for i in range(limit):
-            out[i] = (raw[i] + prev[i]) & 0xFF
-        for i in range(bpp, length):
-            left = out[i - bpp]
-            up = prev[i]
-            up_left = prev[i - bpp]
-            p = left + up - up_left
-            pa = p - left
+        for i, (value, up) in enumerate(zip(raw, prev, strict=True)):
+            out[i + bpp] = (value + ((out[i] + up) >> 1)) & 0xFF
+    elif filter_type == 4:  # Paeth
+        for i, (value, up, up_left) in enumerate(zip(raw, prev, bytes(bpp) + prev, strict=False)):
+            left = out[i]
+            pa = up - up_left
+            pb = left - up_left
+            pc = pa + pb
             if pa < 0:
                 pa = -pa
-            pb = p - up
             if pb < 0:
                 pb = -pb
-            pc = p - up_left
             if pc < 0:
                 pc = -pc
             if pa <= pb and pa <= pc:
-                pred = left
-            elif pb <= pc:
-                pred = up
+                value += left
             else:
-                pred = up_left
-            out[i] = (raw[i] + pred) & 0xFF
-        return bytes(out)
+                value += up if pb <= pc else up_left
+            out[i + bpp] = value & 0xFF
+    else:
+        raise FabricError(f"Unsupported PNG filter type {filter_type}")
+    return bytes(out[bpp:])
 
-    raise FabricError(f"Unsupported PNG filter type {filter_type}")
 
-
-def _decode_scanline_into_rgba16(
-    cur_row: bytes,
-    rgba16: array.array[int],
-    *,
-    width: int,
-    pw: int,
-    x0: int,
-    dx: int,
-    dst_y: int,
-    color_type: int,
-    bit_depth: int,
-    palette_rgba16: list[tuple[int, int, int, int]] | None,
-    trns_gray: int | None,
-    trns_rgb: tuple[int, int, int] | None,
-) -> None:
-    """Decode one unfiltered PNG scanline directly into ``rgba16`` at pass coordinates."""
-    row_base = dst_y * width * 4
-
-    if color_type == 6:  # RGBA
-        if bit_depth == 8:
-            if dx == 1 and x0 == 0:
-                rgba16[row_base : row_base + pw * 4] = array.array(
-                    "H", (b * _SCALE_8_TO_16 for b in cur_row[: pw * 4])
-                )
-                return
-            for px, (r, g, b, a) in enumerate(struct.iter_unpack("BBBB", cur_row[: pw * 4])):
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = r * _SCALE_8_TO_16
-                rgba16[off + 1] = g * _SCALE_8_TO_16
-                rgba16[off + 2] = b * _SCALE_8_TO_16
-                rgba16[off + 3] = a * _SCALE_8_TO_16
-            return
-        # 16-bit RGBA
-        if dx == 1 and x0 == 0:
-            row_arr = array.array("H")
-            row_arr.frombytes(cur_row[: pw * 8])
-            if struct.pack("@H", 1) != struct.pack(">H", 1):
-                row_arr.byteswap()
-            rgba16[row_base : row_base + pw * 4] = row_arr
-            return
-        for px, (r, g, b, a) in enumerate(struct.iter_unpack(">HHHH", cur_row[: pw * 8])):
-            off = row_base + (x0 + px * dx) * 4
-            rgba16[off] = r
-            rgba16[off + 1] = g
-            rgba16[off + 2] = b
-            rgba16[off + 3] = a
-        return
-
-    if color_type == 2:  # RGB
-        if bit_depth == 8:
-            for px, (r, g, b) in enumerate(struct.iter_unpack("BBB", cur_row[: pw * 3])):
-                a16 = 0 if (trns_rgb is not None and (r, g, b) == trns_rgb) else _MAX_16BIT
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = r * _SCALE_8_TO_16
-                rgba16[off + 1] = g * _SCALE_8_TO_16
-                rgba16[off + 2] = b * _SCALE_8_TO_16
-                rgba16[off + 3] = a16
-            return
-        # 16-bit RGB
-        for px, (r, g, b) in enumerate(struct.iter_unpack(">HHH", cur_row[: pw * 6])):
-            a16 = 0 if (trns_rgb is not None and (r, g, b) == trns_rgb) else _MAX_16BIT
-            off = row_base + (x0 + px * dx) * 4
-            rgba16[off] = r
-            rgba16[off + 1] = g
-            rgba16[off + 2] = b
-            rgba16[off + 3] = a16
-        return
-
-    if color_type == 3:  # Indexed (PLTE + optional tRNS)
-        if palette_rgba16 is None:
+def _lookup_colors(parsed: ParsedPng) -> list[tuple[int, int, int, int]] | None:
+    """Return the 8-bit RGBA color of every sample if a pixel is one sample of up to 8 bits."""
+    if parsed.color_type == 3:
+        if parsed.palette is None:
             raise FabricError("Indexed PNG missing PLTE palette")
-        pal_len = len(palette_rgba16)
-        if bit_depth == 8:
-            for px, idx in enumerate(cur_row[:pw]):
-                if idx >= pal_len:
-                    raise FabricError(
-                        f"PNG palette index {idx} out of range (palette size {pal_len})"
-                    )
-                r16, g16, b16, a16 = palette_rgba16[idx]
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = r16
-                rgba16[off + 1] = g16
-                rgba16[off + 2] = b16
-                rgba16[off + 3] = a16
-            return
-        ppb = 8 // bit_depth
-        mask = (1 << bit_depth) - 1
-        for px in range(pw):
-            byte_val = cur_row[px // ppb]
-            shift = 8 - bit_depth * ((px % ppb) + 1)
-            idx = (byte_val >> shift) & mask
-            if idx >= pal_len:
-                raise FabricError(f"PNG palette index {idx} out of range (palette size {pal_len})")
-            r16, g16, b16, a16 = palette_rgba16[idx]
-            off = row_base + (x0 + px * dx) * 4
-            rgba16[off] = r16
-            rgba16[off + 1] = g16
-            rgba16[off + 2] = b16
-            rgba16[off + 3] = a16
-        return
-
-    if color_type == 0:  # Grayscale
-        if bit_depth < 8:
-            ppb = 8 // bit_depth
-            mask = (1 << bit_depth) - 1
-            scale = _SUB_BYTE_SCALE_16[bit_depth]
-            for px in range(pw):
-                byte_val = cur_row[px // ppb]
-                shift = 8 - bit_depth * ((px % ppb) + 1)
-                sample = (byte_val >> shift) & mask
-                # Exact raw sample comparison against tRNS BEFORE scaling.
-                a16 = 0 if (trns_gray is not None and sample == trns_gray) else _MAX_16BIT
-                v16 = sample * scale
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = v16
-                rgba16[off + 1] = v16
-                rgba16[off + 2] = v16
-                rgba16[off + 3] = a16
-            return
-        if bit_depth == 8:
-            for px, sample in enumerate(cur_row[:pw]):
-                a16 = 0 if (trns_gray is not None and sample == trns_gray) else _MAX_16BIT
-                v16 = sample * _SCALE_8_TO_16
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = v16
-                rgba16[off + 1] = v16
-                rgba16[off + 2] = v16
-                rgba16[off + 3] = a16
-            return
-        # 16-bit Grayscale
-        for px, (sample,) in enumerate(struct.iter_unpack(">H", cur_row[: pw * 2])):
-            a16 = 0 if (trns_gray is not None and sample == trns_gray) else _MAX_16BIT
-            off = row_base + (x0 + px * dx) * 4
-            rgba16[off] = sample
-            rgba16[off + 1] = sample
-            rgba16[off + 2] = sample
-            rgba16[off + 3] = a16
-        return
-
-    if color_type == 4:  # Grayscale + Alpha
-        if bit_depth == 8:
-            for px, (g, a) in enumerate(struct.iter_unpack("BB", cur_row[: pw * 2])):
-                g16 = g * _SCALE_8_TO_16
-                off = row_base + (x0 + px * dx) * 4
-                rgba16[off] = g16
-                rgba16[off + 1] = g16
-                rgba16[off + 2] = g16
-                rgba16[off + 3] = a * _SCALE_8_TO_16
-            return
-        # 16-bit Grayscale + Alpha
-        for px, (g, a) in enumerate(struct.iter_unpack(">HH", cur_row[: pw * 4])):
-            off = row_base + (x0 + px * dx) * 4
-            rgba16[off] = g
-            rgba16[off + 1] = g
-            rgba16[off + 2] = g
-            rgba16[off + 3] = a
-        return
-
-    raise FabricError(f"Unsupported PNG color type {color_type}")
+        alphas = (parsed.trns_palette or b"").ljust(len(parsed.palette), b"\xff")
+        return [(*rgb, alpha) for rgb, alpha in zip(parsed.palette, alphas, strict=False)]
+    if parsed.color_type == 0 and parsed.bit_depth <= 8:
+        top = (1 << parsed.bit_depth) - 1
+        # Exact raw sample comparison against tRNS BEFORE scaling.
+        return [
+            (v * 255 // top, v * 255 // top, v * 255 // top, 0 if v == parsed.trns_gray else 255)
+            for v in range(top + 1)
+        ]
+    return None
 
 
-def _decode_parsed_png_rgba16(
-    parsed: ParsedPng,
-    *,
-    max_pixels: int = MAX_DIFF_PIXELS,
+def _split_direct_channels(row: bytes, parsed: ParsedPng) -> list[tuple[bytes, bytes]]:
+    """Return the high and low bytes of the RGBA channels of a row that stores them directly."""
+    size = parsed.bit_depth // 8
+    step = parsed.channels * size
+    channels = [(row[at::step], row[at + size - 1 :: step]) for at in range(0, step, size)]
+    if parsed.color_type in (0, 2):
+        clear = parsed.trns_rgb if parsed.trns_gray is None else (parsed.trns_gray,)
+        if clear is None:
+            alpha = b"\xff" * (len(row) // step)
+        else:
+            key = b"".join(sample.to_bytes(size, "big") for sample in clear)
+            pixels = (row[at : at + step] for at in range(0, len(row), step))
+            alpha = bytes([0 if pixel == key else 255 for pixel in pixels])
+        channels.append((alpha, alpha))
+    return channels[:1] * (4 - len(channels)) + channels
+
+
+def decode_parsed_png_rgba16(
+    parsed: ParsedPng, *, max_pixels: int = MAX_DIFF_PIXELS
 ) -> DecodedRgbaImage:
-    """Decode an already-validated :class:`ParsedPng` into a 16-bit RGBA image."""
-    validate_int_range(
-        max_pixels,
-        label="max_pixels",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
-    width = parsed.width
-    height = parsed.height
+    """Decode an already-parsed PNG without re-parsing headers or chunks."""
+    _validate_count(max_pixels, "max_pixels")
+    width, height, bit_depth = parsed.width, parsed.height, parsed.bit_depth
     total_pixels = width * height
     if total_pixels > max_pixels:
         raise FabricError(
@@ -404,183 +207,100 @@ def _decode_parsed_png_rgba16(
             f"{total_pixels} pixels > {max_pixels})"
         )
 
-    bit_depth = parsed.bit_depth
-    color_type = parsed.color_type
-    channels = parsed.channels
-    bpp = max(1, (channels * bit_depth + 7) // 8)
-
-    palette_rgba16: list[tuple[int, int, int, int]] | None = None
-    if color_type == 3:
-        if parsed.palette is None:
-            raise FabricError("Indexed PNG missing PLTE palette")
-        trns_pal = parsed.trns_palette
-        trns_len = len(trns_pal) if trns_pal is not None else 0
-        palette_rgba16 = [
-            (
-                r * _SCALE_8_TO_16,
-                g * _SCALE_8_TO_16,
-                b * _SCALE_8_TO_16,
-                (trns_pal[idx] if trns_pal is not None and idx < trns_len else 255)
-                * _SCALE_8_TO_16,
-            )
-            for idx, (r, g, b) in enumerate(parsed.palette)
-        ]
-
-    if parsed.interlace == 0:
-        pass_specs: list[tuple[int, int, int, int, int, int]] = [(0, 0, 1, 1, width, height)]
-    else:
-        pass_specs = []
-        for x0, y0, dx, dy in ADAM7_PASSES:
-            pw = (width - x0 + dx - 1) // dx
-            ph = (height - y0 + dy - 1) // dy
-            if pw > 0 and ph > 0:
-                pass_specs.append((x0, y0, dx, dy, pw, ph))
-
-    if [(pw, ph) for _, _, _, _, pw, ph in pass_specs] != parsed.passes:
-        raise FabricError("PNG interlace pass geometry does not match parsed pass table")
-
+    colors = _lookup_colors(parsed)
+    tables = [bytes(column).ljust(256, b"\0") for column in zip(*colors or (), strict=True)]
+    bits_per_pixel = parsed.channels * bit_depth
     rgba16 = array.array("H", [0]) * (total_pixels * 4)
-    raw_pixels = parsed.raw_pixels
+    out = memoryview(rgba16).cast("B")
     cursor = 0
 
-    for x0, y0, dx, dy, pw, ph in pass_specs:
-        stride = (pw * channels * bit_depth + 7) // 8
-        row_step = 1 + stride
-        zero_row = b"\x00" * stride
-        prev_row = zero_row
-        swar_masks: tuple[int, int] | None = None
+    for x0, y0, dx, dy in ADAM7_PASSES if parsed.interlace else ((0, 0, 1, 1),):
+        pw = (width - x0 + dx - 1) // dx
+        if pw <= 0:
+            continue
+        stride = (pw * bits_per_pixel + 7) // 8
+        masks = (
+            int.from_bytes(b"\x7f" * stride, "little"),
+            int.from_bytes(b"\x80" * stride, "little"),
+        )
+        row = bytes(stride)
+        for y in range(y0, height, dy):
+            filter_type = parsed.raw_pixels[cursor]
+            raw = parsed.raw_pixels[cursor + 1 : cursor + 1 + stride]
+            cursor += 1 + stride
+            row = _unfilter_scanline(filter_type, raw, row, max(1, bits_per_pixel // 8), masks)
+            if colors is None:
+                channels = _split_direct_channels(row, parsed)
+            else:
+                samples = row
+                if bit_depth < 8:
+                    top = (1 << bit_depth) - 1
+                    shifts = range(8 - bit_depth, -1, -bit_depth)
+                    samples = bytes([byte >> shift & top for byte in row for shift in shifts][:pw])
+                if max(samples) >= len(colors):
+                    bad = next(index for index in samples if index >= len(colors))
+                    raise FabricError(
+                        f"PNG palette index {bad} out of range (palette size {len(colors)})"
+                    )
+                planes = [samples.translate(table) for table in tables]
+                channels = list(zip(planes, planes, strict=True))
+            line = bytearray(pw * 8)
+            for at, (high, low) in enumerate(channels):
+                line[at * 2 + _HIGH_BYTE :: 8] = high
+                line[at * 2 + 1 - _HIGH_BYTE :: 8] = low
+            start = (y * width + x0) * 8
+            end = (y + 1) * width * 8
+            if dx == 1:
+                out[start:end] = line
+            else:
+                for at in range(8):
+                    out[start + at : end : dx * 8] = line[at::8]
 
-        for py in range(ph):
-            filter_type = raw_pixels[cursor]
-            row_raw = raw_pixels[cursor + 1 : cursor + row_step]
-            cursor += row_step
-
-            if (
-                filter_type == 2
-                and swar_masks is None
-                and row_raw != zero_row
-                and prev_row != zero_row
-            ):
-                swar_masks = (
-                    int.from_bytes(b"\x7f" * stride, "little"),
-                    int.from_bytes(b"\x80" * stride, "little"),
-                )
-
-            cur_row = _unfilter_scanline(
-                filter_type,
-                row_raw,
-                prev_row,
-                bpp,
-                zero_row,
-                swar_masks,
-            )
-            prev_row = cur_row
-
-            _decode_scanline_into_rgba16(
-                cur_row,
-                rgba16,
-                width=width,
-                pw=pw,
-                x0=x0,
-                dx=dx,
-                dst_y=y0 + py * dy,
-                color_type=color_type,
-                bit_depth=bit_depth,
-                palette_rgba16=palette_rgba16,
-                trns_gray=parsed.trns_gray,
-                trns_rgb=parsed.trns_rgb,
-            )
-
-    return DecodedRgbaImage(
-        width=width,
-        height=height,
-        bit_depth=bit_depth,
-        color_type=color_type,
-        rgba16=rgba16,
-    )
+    return DecodedRgbaImage(width, height, bit_depth, parsed.color_type, rgba16)
 
 
 def _raise_png_parse_error(
-    err: dict[str, Any],
-    *,
-    max_pixels: int,
-    prefix: str | None = None,
+    err: dict[str, Any], *, max_pixels: int, prefix: str | None = None
 ) -> NoReturn:
     reason = err.get("reason", "invalid_png")
     if reason == "image_too_large":
-        width = err.get("width")
-        height = err.get("height")
-        cap = err.get("max_pixels", max_pixels)
-        if isinstance(width, int) and isinstance(height, int):
-            detail = f"{width}x{height} = {width * height} pixels > {cap}"
-        else:
-            detail = f"> {cap}"
-        msg = f"PNG image exceeds maximum pixel budget ({detail})"
-        raise FabricError(f"{prefix}: {msg}" if prefix is not None else msg)
-    if prefix is not None:
-        raise FabricError(f"{prefix}: {reason}")
-    raise FabricError(f"Invalid PNG image: {reason}")
+        width, height = err["width"], err["height"]
+        reason = (
+            f"PNG image exceeds maximum pixel budget "
+            f"({width}x{height} = {width * height} pixels > {max_pixels})"
+        )
+    elif prefix is None:
+        prefix = "Invalid PNG image"
+    raise FabricError(f"{prefix}: {reason}" if prefix is not None else reason)
 
 
-def decode_png_rgba16(
-    data: bytes,
-    *,
-    max_pixels: int = MAX_DIFF_PIXELS,
-) -> DecodedRgbaImage:
+def decode_png_rgba16(data: bytes, *, max_pixels: int = MAX_DIFF_PIXELS) -> DecodedRgbaImage:
     """Validate and decode raw RFC 2083 PNG bytes into a 16-bit RGBA image."""
-    pixels_cap = validate_int_range(
-        max_pixels,
-        label="max_pixels",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
+    _validate_count(max_pixels, "max_pixels")
     if not isinstance(data, bytes):
         raise FabricError(f"PNG payload must be bytes, got {type(data).__name__}")
-    parsed, err = parse_and_validate_png_bytes(data, max_pixels=pixels_cap)
+    parsed, err = parse_and_validate_png_bytes(data, max_pixels=max_pixels)
     if parsed is None:
-        _raise_png_parse_error(err, max_pixels=pixels_cap)
-    return _decode_parsed_png_rgba16(parsed, max_pixels=pixels_cap)
+        _raise_png_parse_error(err, max_pixels=max_pixels)
+    return decode_parsed_png_rgba16(parsed, max_pixels=max_pixels)
 
 
-def decode_parsed_png_rgba16(
-    parsed: ParsedPng,
-    *,
-    max_pixels: int = MAX_DIFF_PIXELS,
-) -> DecodedRgbaImage:
-    """Decode an already-parsed PNG without re-parsing headers or chunks."""
-    pixels_cap = validate_int_range(
-        max_pixels,
-        label="max_pixels",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
-    return _decode_parsed_png_rgba16(parsed, max_pixels=pixels_cap)
+def _decode_png_file(path: Path, role: str, max_pixels: int) -> DecodedRgbaImage:
+    parsed, err = parse_and_validate_png_file(path, max_pixels=max_pixels)
+    if parsed is None:
+        _raise_png_parse_error(err, max_pixels=max_pixels, prefix=f"Invalid {role} PNG {path}")
+    return decode_parsed_png_rgba16(parsed, max_pixels=max_pixels)
 
 
 def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
-    crc = zlib.crc32(chunk_type)
-    crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
+    crc = zlib.crc32(payload, zlib.crc32(chunk_type))
     return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
 
 
 def encode_rgba8_png(width: int, height: int, rgba8: bytes | bytearray) -> bytes:
     """Encode an 8-bit RGBA pixel buffer into a deterministic RFC 2083 PNG."""
-    validate_int_range(
-        width,
-        label="width",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
-    validate_int_range(
-        height,
-        label="height",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
+    _validate_count(width, "width")
+    _validate_count(height, "height")
     if width * height > MAX_DIFF_PIXELS:
         raise FabricError(
             f"PNG dimensions exceed maximum pixel budget ({width}x{height} > {MAX_DIFF_PIXELS})"
@@ -593,19 +313,16 @@ def encode_rgba8_png(width: int, height: int, rgba8: bytes | bytearray) -> bytes
             f"rgba8 length {len(rgba8)} does not match {width}x{height}x4 ({expected_len})"
         )
 
-    row_bytes = width * 4
     view = memoryview(rgba8)
-    raw = bytearray(height * (1 + row_bytes))
-    dst = 0
-    for y in range(height):
-        raw[dst] = 0  # Filter type 0 (None)
-        dst += 1
-        src_start = y * row_bytes
-        raw[dst : dst + row_bytes] = view[src_start : src_start + row_bytes]
-        dst += row_bytes
-
+    row_bytes = width * 4
+    # Every row starts with filter type 0 (None).
+    raw = b"".join(
+        part
+        for at in range(0, expected_len, row_bytes)
+        for part in (b"\0", view[at : at + row_bytes])
+    )
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    compressed = zlib.compress(bytes(raw), level=6)
+    compressed = zlib.compress(raw, level=6)
     return (
         PNG_SIGNATURE
         + _png_chunk(b"IHDR", ihdr)
@@ -615,13 +332,9 @@ def encode_rgba8_png(width: int, height: int, rgba8: bytes | bytearray) -> bytes
 
 
 def _validate_compare_params(
-    *,
-    channel_tolerance: int,
-    max_diff_ratio: float,
-    include_diff_png: bool,
-    max_pixels: int,
-) -> tuple[int, float, bool, int]:
-    tol = validate_int_range(
+    channel_tolerance: int, max_diff_ratio: float, include_diff_png: bool, max_pixels: int
+) -> float:
+    validate_int_range(
         channel_tolerance,
         label="channel_tolerance",
         minimum=0,
@@ -629,167 +342,88 @@ def _validate_compare_params(
         error_cls=FabricError,
     )
     ratio = validate_finite_float(
-        max_diff_ratio,
-        label="max_diff_ratio",
-        minimum=0.0,
-        maximum=1.0,
-        error_cls=FabricError,
+        max_diff_ratio, label="max_diff_ratio", minimum=0.0, maximum=1.0, error_cls=FabricError
     )
     if not isinstance(include_diff_png, bool):
         raise FabricError(f"include_diff_png must be a bool, got {type(include_diff_png).__name__}")
-    pixels_cap = validate_int_range(
-        max_pixels,
-        label="max_pixels",
-        minimum=1,
-        maximum=MAX_DIFF_PIXELS,
-        error_cls=FabricError,
-    )
-    return tol, ratio, include_diff_png, pixels_cap
+    _validate_count(max_pixels, "max_pixels")
+    return ratio
 
 
-def _build_dimmed_rgba8(rgba16: array.array[int], total_pixels: int) -> bytearray:
-    out = bytearray(total_pixels * 4)
-    for p in range(total_pixels):
-        off = p * 4
-        a16 = rgba16[off + 3]
-        if a16 == 0:
-            continue
-        out[off] = (rgba16[off] >> 8) // 3
-        out[off + 1] = (rgba16[off + 1] >> 8) // 3
-        out[off + 2] = (rgba16[off + 2] >> 8) // 3
-        out[off + 3] = a16 >> 8
-    return out
+def _dim_row(row: array.array[int]) -> bytearray:
+    """Return a row as 8-bit RGBA at a third of its brightness, blank where it is transparent."""
+    high = row.tobytes()[_HIGH_BYTE::2]
+    dimmed = bytearray(high.translate(_DIMMED))
+    dimmed[3::4] = alphas = high[3::4]
+    x = alphas.find(0)
+    while x >= 0:
+        if row[x * 4 + 3] == 0:
+            dimmed[x * 4 : x * 4 + 4] = bytes(4)
+        x = alphas.find(0, x + 1)
+    return dimmed
 
 
 def _compare_decoded_images(
     baseline: DecodedRgbaImage,
     candidate: DecodedRgbaImage,
-    *,
     channel_tolerance: int,
     max_diff_ratio: float,
     include_diff_png: bool,
 ) -> VisualDiffReport:
-    base_size = (baseline.width, baseline.height)
-    cand_size = (candidate.width, candidate.height)
-    if base_size != cand_size:
-        return VisualDiffReport(
-            comparable=False,
-            baseline_size=base_size,
-            candidate_size=cand_size,
-            total_pixels=0,
-            differing_pixels=0,
-            diff_ratio=1.0,
-            max_channel_delta_8bit=0.0,
-            mean_abs_error_8bit=0.0,
-            channel_tolerance=channel_tolerance,
-            max_diff_ratio=max_diff_ratio,
-            passed=False,
-            reason="dimension_mismatch",
-            diff_png=None,
-        )
+    width, height = baseline.width, baseline.height
+    comparable = (width, height) == (candidate.width, candidate.height)
+    total_pixels = width * height if comparable else 0
+    tolerance = channel_tolerance * _SCALE_8_TO_16
+    differing_pixels = max_delta = total_delta = 0
+    diff = bytearray()
 
-    width = baseline.width
-    height = baseline.height
-    total_pixels = width * height
-    base_rgba = baseline.rgba16
-    cand_rgba = candidate.rgba16
-
-    if base_rgba == cand_rgba:
-        diff_png = (
-            encode_rgba8_png(width, height, _build_dimmed_rgba8(base_rgba, total_pixels))
-            if include_diff_png
-            else None
-        )
-        return VisualDiffReport(
-            comparable=True,
-            baseline_size=base_size,
-            candidate_size=cand_size,
-            total_pixels=total_pixels,
-            differing_pixels=0,
-            diff_ratio=0.0,
-            max_channel_delta_8bit=0.0,
-            mean_abs_error_8bit=0.0,
-            channel_tolerance=channel_tolerance,
-            max_diff_ratio=max_diff_ratio,
-            passed=True,
-            reason="identical",
-            diff_png=diff_png,
-        )
-
-    tol16 = channel_tolerance * _SCALE_8_TO_16
-    differing_pixels = 0
-    global_max_delta16 = 0
-    total_abs_delta16 = 0
-    diff_buf = bytearray(total_pixels * 4) if include_diff_png else None
-    hl_r, hl_g, hl_b, hl_a = _DIFF_HIGHLIGHT_RGBA8
-
-    for p in range(total_pixels):
-        off = p * 4
-        a1 = base_rgba[off + 3]
-        a2 = cand_rgba[off + 3]
-        if a1 == 0 and a2 == 0:
-            # Fully transparent pixels are visually identical regardless of hidden RGB channels.
+    for start in range(0, total_pixels * 4, width * 4):
+        base_row = baseline.rgba16[start : start + width * 4]
+        cand_row = candidate.rgba16[start : start + width * 4]
+        if include_diff_png:
+            diff += _dim_row(base_row)
+        if base_row == cand_row:
             continue
+        base, cand = iter(base_row), iter(cand_row)
+        pixels = zip(base, base, base, base, cand, cand, cand, cand, strict=True)
+        for at, (r1, g1, b1, a1, r2, g2, b2, a2) in enumerate(pixels):
+            if a1 == 0 and a2 == 0:
+                # Fully transparent pixels look identical regardless of hidden RGB channels.
+                continue
+            dr, dg, db, da = abs(r1 - r2), abs(g1 - g2), abs(b1 - b2), abs(a1 - a2)
+            delta = max(dr, dg, db, da)
+            if delta == 0:
+                continue
+            total_delta += dr + dg + db + da
+            if delta > max_delta:
+                max_delta = delta
+            if delta > tolerance:
+                differing_pixels += 1
+                if include_diff_png:
+                    diff[start + at * 4 : start + at * 4 + 4] = _DIFF_HIGHLIGHT_RGBA8
 
-        r1 = base_rgba[off]
-        g1 = base_rgba[off + 1]
-        b1 = base_rgba[off + 2]
-        dr = abs(r1 - cand_rgba[off])
-        dg = abs(g1 - cand_rgba[off + 1])
-        db = abs(b1 - cand_rgba[off + 2])
-        da = abs(a1 - a2)
-
-        px_max = dr
-        if dg > px_max:
-            px_max = dg
-        if db > px_max:
-            px_max = db
-        if da > px_max:
-            px_max = da
-
-        if px_max > global_max_delta16:
-            global_max_delta16 = px_max
-        total_abs_delta16 += dr + dg + db + da
-
-        if px_max > tol16:
-            differing_pixels += 1
-            if diff_buf is not None:
-                diff_buf[off] = hl_r
-                diff_buf[off + 1] = hl_g
-                diff_buf[off + 2] = hl_b
-                diff_buf[off + 3] = hl_a
-        elif diff_buf is not None and a1 != 0:
-            diff_buf[off] = (r1 >> 8) // 3
-            diff_buf[off + 1] = (g1 >> 8) // 3
-            diff_buf[off + 2] = (b1 >> 8) // 3
-            diff_buf[off + 3] = a1 >> 8
-
-    diff_ratio = differing_pixels / total_pixels
-    max_channel_delta_8bit = global_max_delta16 / float(_SCALE_8_TO_16)
-    mean_abs_error_8bit = (total_abs_delta16 / float(total_pixels * 4)) / float(_SCALE_8_TO_16)
-    passed = diff_ratio <= max_diff_ratio
-    if global_max_delta16 == 0:
+    diff_ratio = differing_pixels / total_pixels if comparable else 1.0
+    passed = comparable and diff_ratio <= max_diff_ratio
+    if not comparable:
+        reason = "dimension_mismatch"
+    elif max_delta == 0:
         reason = "identical"
-    elif passed:
-        reason = "within_tolerance"
     else:
-        reason = "diff_ratio_exceeded"
-
-    diff_png = encode_rgba8_png(width, height, diff_buf) if diff_buf is not None else None
+        reason = "within_tolerance" if passed else "diff_ratio_exceeded"
     return VisualDiffReport(
-        comparable=True,
-        baseline_size=base_size,
-        candidate_size=cand_size,
+        comparable=comparable,
+        baseline_size=(width, height),
+        candidate_size=(candidate.width, candidate.height),
         total_pixels=total_pixels,
         differing_pixels=differing_pixels,
         diff_ratio=diff_ratio,
-        max_channel_delta_8bit=max_channel_delta_8bit,
-        mean_abs_error_8bit=mean_abs_error_8bit,
+        max_channel_delta_8bit=max_delta / _SCALE_8_TO_16,
+        mean_abs_error_8bit=total_delta / max(1, total_pixels * 4) / _SCALE_8_TO_16,
         channel_tolerance=channel_tolerance,
         max_diff_ratio=max_diff_ratio,
         passed=passed,
         reason=reason,
-        diff_png=diff_png,
+        diff_png=encode_rgba8_png(width, height, diff) if diff else None,
     )
 
 
@@ -803,21 +437,12 @@ def compare_png_bytes(
     max_pixels: int = MAX_DIFF_PIXELS,
 ) -> VisualDiffReport:
     """Compare two in-memory PNG payloads and produce a :class:`VisualDiffReport`."""
-    tol, ratio, want_diff, pixels_cap = _validate_compare_params(
-        channel_tolerance=channel_tolerance,
-        max_diff_ratio=max_diff_ratio,
-        include_diff_png=include_diff_png,
-        max_pixels=max_pixels,
+    ratio = _validate_compare_params(
+        channel_tolerance, max_diff_ratio, include_diff_png, max_pixels
     )
-    baseline = decode_png_rgba16(baseline_png, max_pixels=pixels_cap)
-    candidate = decode_png_rgba16(candidate_png, max_pixels=pixels_cap)
-    return _compare_decoded_images(
-        baseline,
-        candidate,
-        channel_tolerance=tol,
-        max_diff_ratio=ratio,
-        include_diff_png=want_diff,
-    )
+    baseline = decode_png_rgba16(baseline_png, max_pixels=max_pixels)
+    candidate = decode_png_rgba16(candidate_png, max_pixels=max_pixels)
+    return _compare_decoded_images(baseline, candidate, channel_tolerance, ratio, include_diff_png)
 
 
 def compare_decoded_rgba_images(
@@ -830,29 +455,16 @@ def compare_decoded_rgba_images(
     max_pixels: int = MAX_DIFF_PIXELS,
 ) -> VisualDiffReport:
     """Compare two already-decoded 16-bit RGBA images without re-inflating PNGs."""
-    tol, ratio, want_diff, pixels_cap = _validate_compare_params(
-        channel_tolerance=channel_tolerance,
-        max_diff_ratio=max_diff_ratio,
-        include_diff_png=include_diff_png,
-        max_pixels=max_pixels,
+    ratio = _validate_compare_params(
+        channel_tolerance, max_diff_ratio, include_diff_png, max_pixels
     )
-    if baseline.width * baseline.height > pixels_cap:
-        raise FabricError(
-            f"Baseline image exceeds maximum pixel budget "
-            f"({baseline.width}x{baseline.height} > {pixels_cap})"
-        )
-    if candidate.width * candidate.height > pixels_cap:
-        raise FabricError(
-            f"Candidate image exceeds maximum pixel budget "
-            f"({candidate.width}x{candidate.height} > {pixels_cap})"
-        )
-    return _compare_decoded_images(
-        baseline,
-        candidate,
-        channel_tolerance=tol,
-        max_diff_ratio=ratio,
-        include_diff_png=want_diff,
-    )
+    for role, image in (("Baseline", baseline), ("Candidate", candidate)):
+        if image.width * image.height > max_pixels:
+            raise FabricError(
+                f"{role} image exceeds maximum pixel budget "
+                f"({image.width}x{image.height} > {max_pixels})"
+            )
+    return _compare_decoded_images(baseline, candidate, channel_tolerance, ratio, include_diff_png)
 
 
 def compare_png_files(
@@ -865,42 +477,15 @@ def compare_png_files(
     max_pixels: int = MAX_DIFF_PIXELS,
 ) -> VisualDiffReport:
     """Compare two PNG files on disk after strict RFC 2083 validation."""
-    tol, ratio, want_diff, pixels_cap = _validate_compare_params(
-        channel_tolerance=channel_tolerance,
-        max_diff_ratio=max_diff_ratio,
-        include_diff_png=include_diff_png,
-        max_pixels=max_pixels,
+    ratio = _validate_compare_params(
+        channel_tolerance, max_diff_ratio, include_diff_png, max_pixels
     )
     base_clean = _validate_png_path(baseline_path, "baseline_path")
     cand_clean = _validate_png_path(candidate_path, "candidate_path")
 
-    parsed_base, base_err = parse_and_validate_png_file(base_clean, max_pixels=pixels_cap)
-    if parsed_base is None:
-        _raise_png_parse_error(
-            base_err,
-            max_pixels=pixels_cap,
-            prefix=f"Invalid baseline PNG {base_clean}",
-        )
-    baseline = _decode_parsed_png_rgba16(parsed_base, max_pixels=pixels_cap)
-    del parsed_base
-
-    parsed_cand, cand_err = parse_and_validate_png_file(cand_clean, max_pixels=pixels_cap)
-    if parsed_cand is None:
-        _raise_png_parse_error(
-            cand_err,
-            max_pixels=pixels_cap,
-            prefix=f"Invalid candidate PNG {cand_clean}",
-        )
-    candidate = _decode_parsed_png_rgba16(parsed_cand, max_pixels=pixels_cap)
-    del parsed_cand
-
-    return _compare_decoded_images(
-        baseline,
-        candidate,
-        channel_tolerance=tol,
-        max_diff_ratio=ratio,
-        include_diff_png=want_diff,
-    )
+    baseline = _decode_png_file(base_clean, "baseline", max_pixels)
+    candidate = _decode_png_file(cand_clean, "candidate", max_pixels)
+    return _compare_decoded_images(baseline, candidate, channel_tolerance, ratio, include_diff_png)
 
 
 __all__ = [
