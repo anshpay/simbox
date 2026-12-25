@@ -139,8 +139,6 @@ _CANONICAL_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
 _MAX_SIM_ENV_BYTES = 65_536
-_DEVICE_DIR_MARKERS = (("data", True), ("sim.env", False), ("name", False), ("model", False))
-_EXPLICIT_UUID_FIELDS = ("udid", "uuid", "device_uuid", "id", "device_id")
 _DEV_UTF8_SUBCOMMANDS = frozenset({"build", "run", "test", "ship", "flutter", "pod"})
 
 FUSE_PROBE_MAX_TIMEOUT = 5.0
@@ -149,51 +147,49 @@ FUSE_PROBE_MIN_BUDGET = 0.4
 
 
 def extract_x86sim_uuid(raw: object) -> str | None:
+    """Return a canonical lowercase UUID if ``raw`` is a UUID string, else ``None``."""
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    return cleaned.lower() if _CANONICAL_UUID_RE.fullmatch(cleaned) else None
+    if not _CANONICAL_UUID_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
 
 
-def _device_dir_has_valid_markers(dir_fd: int) -> bool:
-    found = 0
-    for marker_name, expect_dir in _DEVICE_DIR_MARKERS:
-        try:
-            mode = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        if not (stat.S_ISDIR if expect_dir else stat.S_ISREG)(mode):
-            return False
-        found += 1
-    return found > 0
-
-
-def _open_device_dir(
-    raw_path: object, *, expected_id: str | None = None, require_all_markers_valid: bool = True
+def _open_x86sim_device_dir_fd_with_status(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
 ) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
+    """Validate an x86sim device path and return ``(status, path, dir_fd)`` via ``O_NOFOLLOW``."""
     if raw_path is None:
         return "absent", None, None
-    if not isinstance(raw_path, (Path, str)):
+    if isinstance(raw_path, Path):
+        raw_str = str(raw_path)
+    elif isinstance(raw_path, str):
+        raw_str = raw_path
+    else:
         return "invalid", None, None
-    raw_str = str(raw_path)
     if not raw_str:
         return "absent", None, None
+    if raw_str != raw_str.strip() or raw_str.startswith("-") or has_control_chars(raw_str):
+        return "invalid", None, None
     candidate = Path(raw_str)
-    if (
-        raw_str != raw_str.strip()
-        or raw_str.startswith("-")
-        or has_control_chars(raw_str)
-        or not candidate.is_absolute()
-        or ".." in candidate.parts
-        or candidate == candidate.parent
-    ):
+    if not candidate.is_absolute() or ".." in candidate.parts or candidate == candidate.parent:
         return "invalid", None, None
     if isinstance(expected_id, str):
         clean_id = expected_id.strip()
         if clean_id and extract_x86sim_uuid(clean_id) is None and candidate.name != clean_id:
             return "invalid", None, None
+    try:
+        st_path = os.lstat(candidate)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent", None, None
+        return "invalid", None, None
+    if not stat.S_ISDIR(st_path.st_mode):
+        return "invalid", None, None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -203,35 +199,90 @@ def _open_device_dir(
     try:
         dir_fd = os.open(candidate, flags)
     except OSError as exc:
-        return ("absent" if exc.errno == errno.ENOENT else "invalid"), None, None
+        if exc.errno == errno.ENOENT:
+            return "absent", None, None
+        return "invalid", None, None
     try:
-        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode) or (
-            require_all_markers_valid and not _device_dir_has_valid_markers(dir_fd)
-        ):
+        st_dir = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_dir.st_mode):
             os.close(dir_fd)
             return "invalid", None, None
+        if require_all_markers_valid:
+            has_marker = False
+            for marker_name, expect_dir in (
+                ("data", True),
+                ("sim.env", False),
+                ("name", False),
+                ("model", False),
+            ):
+                try:
+                    m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    os.close(dir_fd)
+                    return "invalid", None, None
+                if expect_dir:
+                    if not stat.S_ISDIR(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+                else:
+                    if not stat.S_ISREG(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+            if not has_marker:
+                os.close(dir_fd)
+                return "invalid", None, None
     except BaseException:
         os.close(dir_fd)
         raise
     return "ok", candidate, dir_fd
 
 
-def validate_x86sim_device_path(raw_path: object, *, expected_id: str | None = None) -> Path | None:
-    status, candidate, dir_fd = _open_device_dir(raw_path, expected_id=expected_id)
+def _open_x86sim_device_dir_fd(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Path, int] | None:
+    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
+    status, candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path, expected_id=expected_id
+    )
     if status != "ok" or candidate is None or dir_fd is None:
         return None
+    return candidate, dir_fd
+
+
+def validate_x86sim_device_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> Path | None:
+    """Return a validated absolute x86sim device directory ``Path``, or ``None``."""
+    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
+    if opened is None:
+        return None
+    candidate, dir_fd = opened
     os.close(dir_fd)
     return candidate
 
 
-def _read_sim_env(
-    raw_path: object, *, expected_id: str | None = None, require_all_markers_valid: bool = True
+def _read_x86sim_sim_env_bytes(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
 ) -> tuple[Literal["ok", "absent", "invalid"], bytes | None]:
-    status, _candidate, dir_fd = _open_device_dir(
-        raw_path, expected_id=expected_id, require_all_markers_valid=require_all_markers_valid
+    """Read bounded ``<device_path>/sim.env`` bytes via anchored ``dir_fd``."""
+    dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path,
+        expected_id=expected_id,
+        require_all_markers_valid=require_all_markers_valid,
     )
-    if status != "ok" or dir_fd is None:
-        return status, None
+    if dir_status != "ok" or dir_fd is None:
+        return dir_status, None
     try:
         return "ok", read_bounded_regular_bytes("sim.env", _MAX_SIM_ENV_BYTES, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -242,10 +293,12 @@ def _read_sim_env(
         os.close(dir_fd)
 
 
-def _parse_sim_env_uuids(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
-    found: set[str] = set()
-    malformed = False
-    for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
+    """Return ``(canonical_uuids, saw_malformed_declaration)`` from ``sim.env`` bytes."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    found_uuids: set[str] = set()
+    saw_malformed = False
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -254,75 +307,96 @@ def _parse_sim_env_uuids(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
         key, sep, val = line.partition("=")
         if sep != "=" or key.strip() != "SIMULATOR_UDID":
             continue
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
-            val = val[1:-1].strip()
-        if uid := extract_x86sim_uuid(val):
-            found.add(uid)
+        cleaned_val = val.strip()
+        if len(cleaned_val) >= 2 and cleaned_val[0] == cleaned_val[-1] and cleaned_val[0] in "'\"":
+            cleaned_val = cleaned_val[1:-1].strip()
+        uid = extract_x86sim_uuid(cleaned_val)
+        if uid is None:
+            saw_malformed = True
         else:
-            malformed = True
-    return frozenset(found), malformed
-
-
-def _device_field(dev: Any, key: str) -> Any:
-    return dev.get(key) if isinstance(dev, Mapping) else getattr(dev, key, None)
-
-
-def _explicit_device_uuids(dev: Any) -> set[str]:
-    return {
-        uid
-        for key in _EXPLICIT_UUID_FIELDS
-        if (uid := extract_x86sim_uuid(_device_field(dev, key))) is not None
-    }
+            found_uuids.add(uid)
+    return frozenset(found_uuids), saw_malformed
 
 
 def collect_x86sim_device_path_uuid_claims(
-    raw_path: object, *, expected_id: str | None = None
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
 ) -> frozenset[str]:
-    """Every UUID ``sim.env`` declares, conflicting ones included, to spot duplicate claims."""
-    status, raw_bytes = _read_sim_env(
+    """Collect every canonical UUID declared in ``<device_path>/sim.env`` for duplicate detection.
+
+    Unlike ``inspect_x86sim_device_udid_from_path`` (which rejects conflicting declarations for
+    positive identity resolution), this helper retains every valid canonical UUID claim even when
+    ``sim.env`` contains multiple conflicting declarations.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(
         raw_path, expected_id=expected_id, require_all_markers_valid=False
     )
-    return (
-        _parse_sim_env_uuids(raw_bytes)[0]
-        if status == "ok" and raw_bytes is not None
-        else frozenset()
-    )
+    if status != "ok" or raw_bytes is None:
+        return frozenset()
+    claims, _saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    return claims
 
 
 def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
-    """Whether ``dev`` claims the UUID in a field or ``sim.env``.
+    """Return True if ``dev`` claims ``target_uuid`` via explicit fields or ``sim.env``.
 
-    ``expected_id`` is not passed on, so siblings with a mismatched folder still count as rivals.
+    Checks explicit identity fields first, then reads ``sim.env`` at most once without
+    ``expected_id`` restriction so siblings with mismatched folder IDs or conflicting
+    ``sim.env`` declarations are still counted as competing UUID claims.
     """
-    clean_target = extract_x86sim_uuid(target_uuid)
-    if dev is None or clean_target is None:
+    if dev is None:
         return False
-    if clean_target in _explicit_device_uuids(dev):
-        return True
-    checked: list[str | Path] = []
-    for raw_path in (_device_field(dev, "path"), _device_field(dev, "device_path")):
-        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked:
-            checked.append(raw_path)
+    clean_target = extract_x86sim_uuid(target_uuid)
+    if clean_target is None:
+        return False
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(dev.get(key)) == clean_target:
+                return True
+        raw_paths: tuple[object, ...] = (dev.get("path"), dev.get("device_path"))
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(getattr(dev, attr, None)) == clean_target:
+                return True
+        raw_paths = (getattr(dev, "path", None), getattr(dev, "device_path", None))
+    checked_paths: list[str | Path] = []
+    for raw_path in raw_paths:
+        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked_paths:
+            checked_paths.append(raw_path)
             if clean_target in collect_x86sim_device_path_uuid_claims(raw_path):
                 return True
     return False
 
 
 def inspect_x86sim_device_udid_from_path(
-    raw_path: object, *, expected_id: str | None = None
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
-    """``absent`` only when nothing is there; anything unreadable or conflicting is ``invalid``."""
-    status, raw_bytes = _read_sim_env(raw_path, expected_id=expected_id)
+    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
+
+    Returns:
+    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
+    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
+    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
+      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
     if status != "ok" or raw_bytes is None:
         return status, None
-    found, malformed = _parse_sim_env_uuids(raw_bytes)
-    return ("invalid", None) if malformed or len(found) != 1 else ("ok", next(iter(found)))
+    found_uuids, saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    if saw_malformed or len(found_uuids) != 1:
+        return "invalid", None
+    return "ok", next(iter(found_uuids))
 
 
 def read_x86sim_device_udid_from_path(
-    raw_path: object, *, expected_id: str | None = None
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
 ) -> str | None:
+    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
     status, uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
     return uid if status == "ok" else None
 
@@ -330,25 +404,58 @@ def read_x86sim_device_udid_from_path(
 def inspect_x86sim_device_identity(
     dev: Any,
 ) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
-    """``ok`` only when explicit fields and ``sim.env`` agree on exactly one UUID."""
+    """Inspect and resolve a canonical lowercase simulator UUID from one ``sim.env`` read.
+
+    Returns:
+    - ``("ok", uuid)`` when explicit UUID fields and/or ``<device.path>/sim.env`` agree on
+      exactly one canonical lowercase UUID.
+    - ``("absent", None)`` when no explicit UUID is present and ``sim.env``/path metadata is
+      genuinely absent.
+    - ``("invalid", None)`` when multiple explicit UUIDs disagree, path/``sim.env`` metadata is
+      invalid/corrupt/conflicting, or an explicit UUID disagrees with ``sim.env``.
+    """
     if dev is None:
         return "absent", None
-    explicit = _explicit_device_uuids(dev)
-    if len(explicit) > 1:
+    explicit_uuids: set[str] = set()
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            uid = extract_x86sim_uuid(dev.get(key))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = dev.get("path")
+        raw_id = dev.get("id")
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            uid = extract_x86sim_uuid(getattr(dev, attr, None))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = getattr(dev, "path", None)
+        raw_id = getattr(dev, "id", None)
+    if len(explicit_uuids) > 1:
         return "invalid", None
-    raw_id = _device_field(dev, "id")
-    env_status, env_uid = inspect_x86sim_device_udid_from_path(
-        _device_field(dev, "path"), expected_id=raw_id if isinstance(raw_id, str) else None
-    )
+    expected_id = raw_id if isinstance(raw_id, str) else None
+    env_status, env_uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
     if env_status == "invalid":
         return "invalid", None
-    if explicit:
-        uid = next(iter(explicit))
-        return ("invalid", None) if env_status == "ok" and env_uid != uid else ("ok", uid)
-    return ("ok", env_uid) if env_status == "ok" and env_uid is not None else ("absent", None)
+    if explicit_uuids:
+        explicit_uid = next(iter(explicit_uuids))
+        if env_status == "ok" and env_uid != explicit_uid:
+            return "invalid", None
+        return "ok", explicit_uid
+    if env_status == "ok" and env_uid is not None:
+        return "ok", env_uid
+    return "absent", None
 
 
 def resolve_x86sim_device_uuid(dev: Any) -> str | None:
+    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
+
+    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
+    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
+    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
+    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
+    and ``sim.env``.
+    """
     status, uid = inspect_x86sim_device_identity(dev)
     return uid if status == "ok" else None
 
