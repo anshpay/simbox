@@ -965,20 +965,16 @@ class TestWave2VmLifecycle:
         fake_pin = PinResult("macos26", 1234, {0: 0, 1: 1}, 2, (2, 3))
         ssh_cfg = SshConfig(host="127.0.0.1", port=2223, user="simbox")
 
-        # 1. Strict small timeout (0.05s) is NOT clamped upward to 0.5s
-        seen_qmp_timeouts: list[float] = []
+        # 1. A short QMP budget must not be rounded up, even with no time spent on setup.
         fake_qmp_fast = MagicMock()
         fake_qmp_fast.__enter__.return_value = fake_qmp_fast
         fake_qmp_fast.query_status.return_value = {"running": True, "status": "running"}
-
-        def capture_qmp(name: str, *, timeout: float = 10.0) -> MagicMock:
-            seen_qmp_timeouts.append(timeout)
-            return fake_qmp_fast
-
-        with patch.object(mgr, "qmp_session", side_effect=capture_qmp):
+        with (
+            patch("simbox.vm.time", SimpleNamespace(monotonic=lambda: 0.0)),
+            patch.object(mgr, "qmp_session", return_value=fake_qmp_fast) as session,
+        ):
             mgr.wake_vm("macos26", timeout=0.05)
-        assert len(seen_qmp_timeouts) == 1
-        assert 0.0 < seen_qmp_timeouts[0] <= 0.05
+        session.assert_called_once_with("macos26", timeout=0.05)
 
         # 2. Non-resumable RunStates raise descriptive VmError without calling resume()
         for bad_state in ("shutdown", "guest-panicked", "internal-error", "io-error", "suspended"):
