@@ -35,6 +35,7 @@ use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags};
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use simbox_kernel::{
     MonotonicGen, SafeSegment,
     lease::{Evidence, Observation},
@@ -1723,35 +1724,17 @@ impl WorldDriver for X86SimDriver {
     }
 
     fn probe(&self, deadline: Instant) -> CapabilityReport {
-        if !self.is_supported_host() {
-            let mut report = CapabilityReport::unavailable(
-                self,
-                false,
-                &format!(
-                    "linux-x86sim requires linux/x86_64 (current host: {}/{})",
-                    self.cfg.host_os, self.cfg.host_arch
-                ),
-            );
-            report.host_os = self.cfg.host_os.clone();
-            report.host_arch = self.cfg.host_arch.clone();
-            return report;
-        }
-
-        let Some(binary) = self.find_binary() else {
-            let mut report = CapabilityReport::unavailable(
-                self,
-                true,
-                "x86sim binary not found under SIMBOX_HOME or PATH",
-            );
-            report.host_os = self.cfg.host_os.clone();
-            report.host_arch = self.cfg.host_arch.clone();
-            return report;
-        };
-
-        let mut report = CapabilityReport::unavailable(self, true, "");
+        let mut report = CapabilityReport::unavailable(self, self.is_supported_host(), "");
         report.host_os = self.cfg.host_os.clone();
         report.host_arch = self.cfg.host_arch.clone();
         report.limitations.clear();
+        let binary = match self.require_binary() {
+            Ok(binary) => binary,
+            Err(error) => {
+                report.limitations.push(error.message);
+                return report;
+            }
+        };
         report.capture_boundaries = vec![ConsistencyBoundary::QuiescentAppContainer];
         report
             .limitations
@@ -1765,32 +1748,30 @@ impl WorldDriver for X86SimDriver {
             );
         }
 
-        // Check `x86sim check --no-aot --json`.
+        let probe = |args: &[&str], remaining: Duration| {
+            let args = args.iter().map(|arg| String::from(*arg)).collect();
+            let out = self
+                .run_x86sim(&binary, args, remaining.min(MAX_PROBE_CMD_TIMEOUT))
+                .ok()?;
+            if out.status_code != Some(0) || out.stdout_truncated {
+                return None;
+            }
+            String::from_utf8(out.stdout).ok()
+        };
         let Ok(rem) = Self::remaining(deadline) else {
             report.limitations.push("probe deadline expired".into());
             return report;
         };
-        let check_out = self.run_x86sim(
-            &binary,
-            vec!["check".into(), "--no-aot".into(), "--json".into()],
-            rem.min(MAX_PROBE_CMD_TIMEOUT),
-        );
-        let parsed_check = match check_out {
-            Ok(out) if out.status_code == Some(0) && !out.stdout_truncated => {
-                std::str::from_utf8(&out.stdout)
-                    .ok()
-                    .and_then(|s| parse_check_json(s).ok())
-            }
-            _ => None,
-        };
-        let Some(check) = parsed_check else {
+        let Some(check) = probe(&["check", "--no-aot", "--json"], rem)
+            .and_then(|text| parse_check_json(&text).ok())
+        else {
             report
                 .limitations
                 .push("x86sim check --no-aot --json failed or returned invalid JSON".into());
             return report;
         };
 
-        report.engine_version = check.version.clone();
+        report.engine_version = check.version;
         // What stops use goes into `warnings`, which the routing error repeats.
         if !check.ready {
             report
@@ -1823,23 +1804,10 @@ impl WorldDriver for X86SimDriver {
             }
         }
 
-        // Probe downloaded runtimes via `x86sim runtime list --json`.
-        let mut downloaded_runtimes = Vec::new();
-        let mut platforms = BTreeSet::new();
-        if let Ok(rem) = Self::remaining(deadline)
-            && let Ok(out) = self.run_x86sim(
-                &binary,
-                vec!["runtime".into(), "list".into(), "--json".into()],
-                rem.min(MAX_PROBE_CMD_TIMEOUT),
-            )
-            && out.status_code == Some(0)
-            && !out.stdout_truncated
-            && let Ok(text) = std::str::from_utf8(&out.stdout)
-            && let Ok((rts, plats)) = parse_runtimes_json(text)
-        {
-            downloaded_runtimes = rts;
-            platforms = plats;
-        }
+        let probe_if_time = |args: &[&str]| probe(args, Self::remaining(deadline).ok()?);
+        let (downloaded_runtimes, platforms) = probe_if_time(&["runtime", "list", "--json"])
+            .and_then(|text| parse_runtimes_json(&text).ok())
+            .unwrap_or_default();
         if downloaded_runtimes.is_empty() {
             report
                 .warnings
@@ -1848,17 +1816,8 @@ impl WorldDriver for X86SimDriver {
         report.supported_runtimes = downloaded_runtimes;
         report.supported_platforms = platforms.into_iter().collect();
 
-        // Probe GPU / Vulkan vs CPU lavapipe rendering via `x86sim gpu --json`.
-        if let Ok(rem) = Self::remaining(deadline)
-            && let Ok(out) = self.run_x86sim(
-                &binary,
-                vec!["gpu".into(), "--json".into()],
-                rem.min(MAX_PROBE_CMD_TIMEOUT),
-            )
-            && out.status_code == Some(0)
-            && !out.stdout_truncated
-            && let Ok(text) = std::str::from_utf8(&out.stdout)
-            && let Ok(gpu_probe) = parse_gpu_json(text)
+        if let Some(gpu_probe) =
+            probe_if_time(&["gpu", "--json"]).and_then(|text| parse_gpu_json(&text).ok())
         {
             report.gpu_available = gpu_probe.hw_gpu_available;
             report.gpu_name = gpu_probe.gpu_name;
@@ -3418,27 +3377,31 @@ fn parse_proc_stat(text: &str) -> Option<ProcStat> {
     })
 }
 
-fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
-    let doc: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim check JSON"))?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON root must be an object"))?;
-    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(Code::CommandFailed.err("unsupported x86sim check JSON schema"));
+fn parse_x86sim_json(raw: &str, command: &str) -> DriverResult<Value> {
+    let doc: Value = serde_json::from_str(raw)
+        .map_err(|_| Code::CommandFailed.err(format!("failed to parse x86sim {command} JSON")))?;
+    if !doc.is_object() {
+        return Err(
+            Code::CommandFailed.err(format!("x86sim {command} JSON root must be an object"))
+        );
     }
-    let ready = obj
-        .get("ready")
-        .and_then(serde_json::Value::as_bool)
+    if doc["schema"].as_u64() != Some(1) {
+        return Err(Code::CommandFailed.err(format!("unsupported x86sim {command} JSON schema")));
+    }
+    Ok(doc)
+}
+
+fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
+    let doc = parse_x86sim_json(raw, "check")?;
+    let ready = doc["ready"]
+        .as_bool()
         .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON missing boolean 'ready'"))?;
-    let version = obj
-        .get("version")
-        .and_then(serde_json::Value::as_str)
+    let version = doc["version"]
+        .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let checks = obj
-        .get("checks")
-        .and_then(serde_json::Value::as_array)
+    let checks = doc["checks"]
+        .as_array()
         .ok_or_else(|| Code::CommandFailed.err("x86sim check JSON missing 'checks' array"))?;
 
     let mut missing_assets = Vec::new();
@@ -3446,22 +3409,10 @@ fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
     let mut darling_failed = false;
     let mut gpu_summary = String::new();
 
-    for item in checks {
-        let Some(entry) = item.as_object() else {
-            continue;
-        };
-        let name = entry
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let level = entry
-            .get("level")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let detail = entry
-            .get("detail")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+    for entry in checks {
+        let name = entry["name"].as_str().unwrap_or_default();
+        let level = entry["level"].as_str().unwrap_or_default();
+        let detail = entry["detail"].as_str().unwrap_or_default();
 
         if level == "fail" && matches!(name, "Apple's simulator parts" | "Runtimes") {
             missing_assets.push(name.to_owned());
@@ -3485,16 +3436,15 @@ fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
         }
     }
 
-    let mut boot_blockers = Vec::new();
-    if let Some(limits) = obj.get("limits").and_then(serde_json::Value::as_object)
-        && let Some(reasons) = limits.get("reasons").and_then(serde_json::Value::as_array)
-    {
-        for r in reasons {
-            if let Some(s) = r.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                boot_blockers.push(s.to_owned());
-            }
-        }
-    }
+    let boot_blockers = doc["limits"]["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned)
+        .collect();
 
     Ok(CheckProbe {
         ready,
@@ -3508,50 +3458,22 @@ fn parse_check_json(raw: &str) -> DriverResult<CheckProbe> {
 }
 
 fn parse_runtimes_json(raw: &str) -> DriverResult<(Vec<String>, BTreeSet<String>)> {
-    let doc: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim runtime list JSON"))?;
-    let obj = doc.as_object().ok_or_else(|| {
-        Code::CommandFailed.err("x86sim runtime list JSON root must be an object")
+    let doc = parse_x86sim_json(raw, "runtime list")?;
+    let rows = doc["runtimes"].as_array().ok_or_else(|| {
+        Code::CommandFailed.err("x86sim runtime list JSON missing 'runtimes' array")
     })?;
-    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(Code::CommandFailed.err("unsupported x86sim runtime list JSON schema"));
-    }
-    let rows = obj
-        .get("runtimes")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            Code::CommandFailed.err("x86sim runtime list JSON missing 'runtimes' array")
-        })?;
 
     let mut runtimes = Vec::new();
     let mut platforms = BTreeSet::new();
-    for item in rows {
-        let Some(row) = item.as_object() else {
-            continue;
-        };
-        if row.get("downloaded").and_then(serde_json::Value::as_bool) != Some(true) {
+    for row in rows {
+        if row["downloaded"].as_bool() != Some(true) {
             continue;
         }
-        let build = row
-            .get("build")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
-        let name = row
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
-        let version = row
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
-        let plat_raw = row
-            .get("platform")
-            .and_then(serde_json::Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
+        let field = |key: &str| row[key].as_str().unwrap_or_default().trim();
+        let build = field("build");
+        let name = field("name");
+        let version = field("version");
+        let plat_raw = field("platform").to_ascii_lowercase();
 
         let plat = match plat_raw.as_str() {
             "xros" | "visionos" => "visionos",
@@ -3596,67 +3518,37 @@ fn parse_runtimes_json(raw: &str) -> DriverResult<(Vec<String>, BTreeSet<String>
 }
 
 fn parse_gpu_json(raw: &str) -> DriverResult<GpuProbe> {
-    let doc: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| Code::CommandFailed.err("failed to parse x86sim gpu JSON"))?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| Code::CommandFailed.err("x86sim gpu JSON root must be an object"))?;
-    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(Code::CommandFailed.err("unsupported x86sim gpu JSON schema"));
-    }
-    let gpus = obj
-        .get("gpus")
-        .and_then(serde_json::Value::as_array)
+    let doc = parse_x86sim_json(raw, "gpu")?;
+    let gpus = doc["gpus"]
+        .as_array()
         .ok_or_else(|| Code::CommandFailed.err("x86sim gpu JSON missing 'gpus' array"))?;
 
-    let mut hw_name: Option<String> = None;
-    let mut sw_name: Option<String> = None;
-    for entry in gpus {
-        let Some(g) = entry.as_object() else {
-            continue;
-        };
-        let usable = g
-            .get("usable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        if !usable {
+    let mut sw_name = None;
+    for gpu in gpus {
+        if gpu["usable"].as_bool() == Some(false) {
             continue;
         }
-        let gtype = g
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let name = g
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
+        let name = gpu["name"].as_str().unwrap_or_default().trim();
         if name.is_empty() {
             continue;
         }
+        let cpu = gpu["type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("cpu"));
         let low = name.to_ascii_lowercase();
-        let is_sw = gtype == "cpu" || low.contains("lavapipe") || low.contains("llvmpipe");
-        if is_sw {
-            if sw_name.is_none() {
-                sw_name = Some(name.to_owned());
-            }
-        } else if hw_name.is_none() {
-            hw_name = Some(name.to_owned());
+        if cpu || low.contains("lavapipe") || low.contains("llvmpipe") {
+            sw_name.get_or_insert(name);
+        } else {
+            return Ok(GpuProbe {
+                hw_gpu_available: true,
+                gpu_name: Some(name.to_owned()),
+            });
         }
     }
-
-    if let Some(hw) = hw_name {
-        Ok(GpuProbe {
-            hw_gpu_available: true,
-            gpu_name: Some(hw),
-        })
-    } else {
-        Ok(GpuProbe {
-            hw_gpu_available: false,
-            gpu_name: sw_name,
-        })
-    }
+    Ok(GpuProbe {
+        hw_gpu_available: false,
+        gpu_name: sw_name.map(str::to_owned),
+    })
 }
 
 // ---------------------------------------------------------------------------

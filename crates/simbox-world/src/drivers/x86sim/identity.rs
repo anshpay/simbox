@@ -301,18 +301,10 @@ pub(super) fn parse_inventory_json(
     raw: &str,
     devices_root: &Path,
 ) -> DriverResult<Vec<InventoryRow>> {
-    let failed = |message: &str| Code::CommandFailed.err(message);
-    let doc: serde_json::Value =
-        serde_json::from_str(raw).map_err(|_| failed("failed to parse x86sim device list JSON"))?;
-    let obj = doc
-        .as_object()
-        .ok_or_else(|| failed("x86sim device list JSON root must be an object"))?;
-    if obj.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(failed("unsupported x86sim device list JSON schema"));
-    }
-    obj.get("phones")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| failed("x86sim device list JSON missing 'phones' array"))?
+    let doc = parse_x86sim_json(raw, "device list")?;
+    doc["phones"]
+        .as_array()
+        .ok_or_else(|| Code::CommandFailed.err("x86sim device list JSON missing 'phones' array"))?
         .iter()
         .map(|row| parse_row(row, devices_root))
         .collect()
