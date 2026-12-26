@@ -557,6 +557,73 @@ def _compute_artifact_id(
     return digest.hexdigest()
 
 
+def _read_artifact_link(path: Path, root: Path, *, staging: bool) -> str:
+    try:
+        target = os.readlink(path)
+    except OSError as exc:
+        context = "" if staging else " in artifact"
+        raise FabricError(f"Failed to read symlink {path}{context}: {exc}") from exc
+    _validate_contained_symlink(path, target, root)
+    return target
+
+
+def _walk_artifact(
+    root: Path, *, staging: bool, max_files: int
+) -> Iterator[tuple[Path, str, int, str | None]]:
+    """Walk the source afresh for each pass, yielding path, relative name, mode and link target."""
+
+    def on_error(exc: OSError) -> None:
+        if staging:
+            raise FabricError(f"Failed to walk source artifact during staging: {exc}") from exc
+        raise FabricError(f"Failed to inspect artifact entry {exc.filename}: {exc}") from exc
+
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=on_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        current_dir = Path(dirpath)
+        parts = current_dir.relative_to(root).parts
+        for listed_dir, names in ((True, dirnames), (False, filenames)):
+            for name in names:
+                _validate_entry_component(name, current_dir)
+                path = current_dir / name
+                try:
+                    mode = os.lstat(path).st_mode
+                except OSError as exc:
+                    if staging:
+                        raise FabricError(
+                            f"Failed to inspect {path} during staging: {exc}"
+                        ) from exc
+                    kind = "directory entry" if listed_dir else "entry"
+                    raise FabricError(f"Failed to inspect artifact {kind} {path}: {exc}") from exc
+
+                # A changed directory type takes precedence over the cap, a changed file does not.
+                is_link = stat.S_ISLNK(mode)
+                if listed_dir and not (is_link or stat.S_ISDIR(mode)):
+                    raise FabricError(f"Unsupported special file in artifact: {path}")
+                if count >= max_files:
+                    context = "" if staging else f": {root}"
+                    raise FabricError(
+                        f"Artifact exceeds maximum entry count of {max_files}{context}"
+                    )
+                count += 1
+
+                target = None
+                if listed_dir and is_link:
+                    target = _read_artifact_link(path, root, staging=staging)
+                rel_path = "/".join((*parts, name))
+                if not staging and "\\" in rel_path:
+                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
+                if not listed_dir:
+                    if is_link:
+                        target = _read_artifact_link(path, root, staging=staging)
+                    elif not stat.S_ISREG(mode):
+                        raise FabricError(f"Unsupported special file in artifact: {path}")
+                yield path, rel_path, mode, target
+
+
 def _fingerprint_directory(
     resolved_root: Path,
     *,
@@ -567,145 +634,39 @@ def _fingerprint_directory(
     effective_max_bytes = MAX_ARTIFACT_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
     entries: list[ArtifactEntry] = []
     running_total = 0
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise FabricError(f"Failed to inspect artifact entry {exc.filename}: {exc}") from exc
-
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_root,
-        topdown=True,
-        followlinks=False,
-        onerror=_on_walk_error,
+    for path, rel_path, mode, target in _walk_artifact(
+        resolved_root, staging=False, max_files=effective_max_files
     ):
-        dirnames.sort()
-        filenames.sort()
-        current_dir = Path(dirpath)
-        rel_dir = current_dir.relative_to(resolved_root)
-        rel_dir_parts = rel_dir.parts
-
-        for name in dirnames:
-            _validate_entry_component(name, current_dir)
-            entry_path = current_dir / name
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
+        permissions = stat.S_IMODE(mode) & 0o777
+        if target is not None:
+            target_bytes = target.encode("utf-8")
+            size = len(target_bytes)
+            if running_total + size > effective_max_bytes:
                 raise FabricError(
-                    f"Failed to inspect artifact directory entry {entry_path}: {exc}"
-                ) from exc
-            if stat.S_ISLNK(st.st_mode):
-                if len(entries) >= effective_max_files:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                        f"{resolved_root}"
-                    )
-                try:
-                    raw_target = os.readlink(entry_path)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to read symlink {entry_path} in artifact: {exc}"
-                    ) from exc
-                _validate_contained_symlink(entry_path, raw_target, resolved_root)
-                rel_path = "/".join((*rel_dir_parts, name))
-                if "\\" in rel_path:
-                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-                target_bytes = raw_target.encode("utf-8")
-                if running_total + len(target_bytes) > effective_max_bytes:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
-                    )
-                running_total += len(target_bytes)
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=hashlib.sha256(target_bytes).hexdigest(),
-                        size_bytes=len(target_bytes),
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=True,
-                        link_target=raw_target,
-                    )
+                    f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
                 )
-            elif stat.S_ISDIR(st.st_mode):
-                if len(entries) >= effective_max_files:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                        f"{resolved_root}"
-                    )
-                rel_path = "/".join((*rel_dir_parts, name))
-                if "\\" in rel_path:
-                    raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=EMPTY_SHA256,
-                        size_bytes=0,
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=False,
-                        link_target=None,
-                        is_dir=True,
-                    )
-                )
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {entry_path}")
-
-        for name in filenames:
-            _validate_entry_component(name, current_dir)
-            entry_path = current_dir / name
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect artifact entry {entry_path}: {exc}") from exc
-            if len(entries) >= effective_max_files:
-                raise FabricError(
-                    f"Artifact exceeds maximum entry count of {effective_max_files}: "
-                    f"{resolved_root}"
-                )
-            rel_path = "/".join((*rel_dir_parts, name))
-            if "\\" in rel_path:
-                raise FabricError(f"Backslash not allowed in artifact path: {rel_path!r}")
-
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    raw_target = os.readlink(entry_path)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to read symlink {entry_path} in artifact: {exc}"
-                    ) from exc
-                _validate_contained_symlink(entry_path, raw_target, resolved_root)
-                target_bytes = raw_target.encode("utf-8")
-                if running_total + len(target_bytes) > effective_max_bytes:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {effective_max_bytes} bytes"
-                    )
-                running_total += len(target_bytes)
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=hashlib.sha256(target_bytes).hexdigest(),
-                        size_bytes=len(target_bytes),
-                        mode=stat.S_IMODE(st.st_mode) & 0o777,
-                        is_symlink=True,
-                        link_target=raw_target,
-                    )
-                )
-            elif stat.S_ISREG(st.st_mode):
-                file_sha, file_size, file_mode, _hdr, _ = _hash_regular_file(
-                    entry_path,
-                    running_total_bytes=running_total,
-                    max_total_bytes=effective_max_bytes,
-                )
-                running_total += file_size
-                entries.append(
-                    ArtifactEntry(
-                        rel_path=rel_path,
-                        sha256=file_sha,
-                        size_bytes=file_size,
-                        mode=file_mode,
-                        is_symlink=False,
-                        link_target=None,
-                    )
-                )
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {entry_path}")
+            digest = hashlib.sha256(target_bytes).hexdigest()
+        elif stat.S_ISDIR(mode):
+            digest = EMPTY_SHA256
+            size = 0
+        else:
+            digest, size, permissions, _, _ = _hash_regular_file(
+                path,
+                running_total_bytes=running_total,
+                max_total_bytes=effective_max_bytes,
+            )
+        running_total += size
+        entries.append(
+            ArtifactEntry(
+                rel_path=rel_path,
+                sha256=digest,
+                size_bytes=size,
+                mode=permissions,
+                is_symlink=target is not None,
+                link_target=target,
+                is_dir=stat.S_ISDIR(mode),
+            )
+        )
 
     entries.sort(key=lambda item: item.rel_path)
     return tuple(entries), running_total
@@ -990,106 +951,34 @@ def _stage_artifact_payload(
         raise FabricError(f"Failed to create staging payload directory: {exc}") from exc
 
     running_total = 0
-    file_count = 0
     staged_dir_modes: list[tuple[Path, int]] = []
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise FabricError(f"Failed to walk source artifact during staging: {exc}") from exc
-
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_source,
-        topdown=True,
-        followlinks=False,
-        onerror=_on_walk_error,
+    for src_entry, rel_path, mode, target in _walk_artifact(
+        resolved_source, staging=True, max_files=MAX_ARTIFACT_FILES
     ):
-        dirnames.sort()
-        filenames.sort()
-        current_dir = Path(dirpath)
-        rel_dir = current_dir.relative_to(resolved_source)
-        dst_dir = staged_payload / rel_dir
-
-        for name in dirnames:
-            _validate_entry_component(name, current_dir)
-            src_entry = current_dir / name
-            dst_entry = dst_dir / name
-            try:
-                st = os.lstat(src_entry)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect {src_entry} during staging: {exc}") from exc
-            if stat.S_ISLNK(st.st_mode):
-                file_count += 1
-                if file_count > MAX_ARTIFACT_FILES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}"
-                    )
-                try:
-                    raw_target = os.readlink(src_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to read symlink {src_entry}: {exc}") from exc
-                _validate_contained_symlink(src_entry, raw_target, resolved_source)
-                target_bytes = raw_target.encode("utf-8")
-                running_total += len(target_bytes)
-                if running_total > MAX_ARTIFACT_TOTAL_BYTES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
-                    )
-                try:
-                    os.symlink(raw_target, dst_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
-            elif stat.S_ISDIR(st.st_mode):
-                file_count += 1
-                if file_count > MAX_ARTIFACT_FILES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}"
-                    )
-                try:
-                    dst_entry.mkdir(mode=0o700)
-                    os.chmod(dst_entry, 0o700)
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to create staged directory {dst_entry}: {exc}"
-                    ) from exc
-                staged_dir_modes.append((dst_entry, stat.S_IMODE(st.st_mode) & 0o777))
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {src_entry}")
-
-        for name in filenames:
-            _validate_entry_component(name, current_dir)
-            src_entry = current_dir / name
-            dst_entry = dst_dir / name
-            try:
-                st = os.lstat(src_entry)
-            except OSError as exc:
-                raise FabricError(f"Failed to inspect {src_entry} during staging: {exc}") from exc
-            file_count += 1
-            if file_count > MAX_ARTIFACT_FILES:
-                raise FabricError(f"Artifact exceeds maximum entry count of {MAX_ARTIFACT_FILES}")
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    raw_target = os.readlink(src_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to read symlink {src_entry}: {exc}") from exc
-                _validate_contained_symlink(src_entry, raw_target, resolved_source)
-                target_bytes = raw_target.encode("utf-8")
-                running_total += len(target_bytes)
-                if running_total > MAX_ARTIFACT_TOTAL_BYTES:
-                    raise FabricError(
-                        f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
-                    )
-                try:
-                    os.symlink(raw_target, dst_entry)
-                except OSError as exc:
-                    raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
-            elif stat.S_ISREG(st.st_mode):
-                copied = _copy_regular_file_safe(
-                    src_entry,
-                    dst_entry,
-                    running_total_bytes=running_total,
+        dst_entry = staged_payload / rel_path
+        if target is not None:
+            running_total += len(target.encode("utf-8"))
+            if running_total > MAX_ARTIFACT_TOTAL_BYTES:
+                raise FabricError(
+                    f"Artifact exceeds maximum total size of {MAX_ARTIFACT_TOTAL_BYTES} bytes"
                 )
-                running_total += copied
-            else:
-                raise FabricError(f"Unsupported special file in artifact: {src_entry}")
+            try:
+                os.symlink(target, dst_entry)
+            except OSError as exc:
+                raise FabricError(f"Failed to stage symlink {dst_entry}: {exc}") from exc
+        elif stat.S_ISDIR(mode):
+            try:
+                dst_entry.mkdir(mode=0o700)
+                os.chmod(dst_entry, 0o700)
+            except OSError as exc:
+                raise FabricError(f"Failed to create staged directory {dst_entry}: {exc}") from exc
+            staged_dir_modes.append((dst_entry, stat.S_IMODE(mode) & 0o777))
+        else:
+            running_total += _copy_regular_file_safe(
+                src_entry,
+                dst_entry,
+                running_total_bytes=running_total,
+            )
 
     # Sync directory entries bottom-up before applying restrictive modes (e.g. 0o500),
     # then restore exact directory permissions so they still match the canonical digest.
