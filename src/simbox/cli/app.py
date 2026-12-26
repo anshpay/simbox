@@ -554,9 +554,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "simbox-v2 verify --spec FILE.simspec --world WORLD."
                 )
         except _CliUsageError as exc:
-            print_json({"ok": False, "error": exc.message, "type": "UsageError"})
-            sys.stdout.flush()
-            return int(ExitCode.USAGE_ERROR)
+            try:
+                print_json({"ok": False, "error": exc.message, "type": "UsageError"})
+            except OSError as write_error:
+                return _stdout_error(write_error)
+            return _flush_stdout(int(ExitCode.USAGE_ERROR))
         finally:
             _JSON_USAGE_ERRORS.reset(token)
 

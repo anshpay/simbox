@@ -54,7 +54,15 @@ def test_cli_closed_stdout_pipe_exits_141_without_stderr(
 @pytest.mark.parametrize("unbuffered", [False, True], ids=["buffered", "unbuffered"])
 @pytest.mark.parametrize(
     "args",
-    [(), ("--help",), ("fabric", "--help"), ("help", "status"), ("--version",), ("version",)],
+    [
+        (),
+        ("--help",),
+        ("fabric", "--help"),
+        ("help", "status"),
+        ("--json", "help"),
+        ("--version",),
+        ("version",),
+    ],
 )
 def test_cli_full_stdout_reports_one_error(args: tuple[str, ...], unbuffered: bool) -> None:
     repo_root = Path(__file__).resolve().parents[1]
