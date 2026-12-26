@@ -112,15 +112,15 @@ def unfilter_scanline(
             return raw
         if raw.endswith(zero_tail):
             return raw[:bpp] * (length // bpp)
-        out = bytearray(length)
-        # Avoid a list of millions of samples for very wide screenshots.
-        if length > _FILTER_BLOCK_BYTES:
-            out[:bpp] = raw[:bpp]
-            for i in range(bpp, length):
-                out[i] = (raw[i] + out[i - bpp]) & 0xFF
-        else:
-            for channel in range(bpp):
-                out[channel::bpp] = bytes([v & 0xFF for v in accumulate(raw[channel::bpp])])
+        out = bytearray(raw)
+        # End each block on a pixel boundary and carry each channel's last sample forward.
+        block = _FILTER_BLOCK_BYTES // bpp * bpp
+        for channel in range(bpp):
+            for start in range(channel, length, block):
+                if start >= block:
+                    out[start] = (out[start] + out[start - bpp]) & 0xFF
+                samples = slice(start, start + block, bpp)
+                out[samples] = bytes([v & 0xFF for v in accumulate(out[samples])])
         return bytes(out)
     if filter_type == 2:
         if prev == zero_row:
