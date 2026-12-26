@@ -4724,6 +4724,64 @@ class TestLinuxX86SimDriver:
 # ---------------------------------------------------------------------------
 
 
+def _list_stopped_vm() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "macos-stopped",
+            "state": "stopped",
+            "running": False,
+            "arch": "x86_64",
+            "profile": "macos26-x64",
+        }
+    ]
+
+
+def _list_paused_vm() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "macos-paused",
+            "state": "paused",
+            "running": False,
+            "arch": "x86_64",
+            "profile": "macos26-x64",
+        }
+    ]
+
+
+@contextlib.contextmanager
+def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
+    raise QmpError("QMP socket not found")
+    yield  # pragma: no cover
+
+
+def _mock_kvm_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_kvm = tmp_path / "dev-kvm"
+    fake_kvm.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
+    monkeypatch.setattr(os, "sysconf", lambda _name: -1)
+    monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
+    monkeypatch.setattr(
+        "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
+        lambda _paths: _make_engine_status(),
+    )
+
+
+def _kvm_project(project: str, name: str) -> SimboxProjectSpec:
+    return SimboxProjectSpec(
+        project_name=project,
+        devices=(
+            DeviceSpec(
+                name=name,
+                platform="macos",
+                preset="macos26-x64",
+                backend=BackendKind.LINUX_KVM_VM,
+            ),
+        ),
+    )
+
+
 class TestLinuxKvmVmDriver:
     @pytest.fixture(autouse=True)
     def qemu_version(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -5945,25 +6003,8 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -6063,11 +6104,6 @@ class TestLinuxKvmVmDriver:
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: None)
 
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
-
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
         # Direct boot_device: create_vm(start=False) runs, then wake_vm fails pre-start.
@@ -6089,31 +6125,11 @@ class TestLinuxKvmVmDriver:
         }
 
         # End-to-end with apply_topology(): ZERO stop_vm calls when boot fails pre-start.
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-prestart-create",
-            devices=(
-                DeviceSpec(
-                    name="macos-new",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-prestart-create", "macos-new")
         apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert apply_res.ok is False
         boot_results = [r for r in apply_res.results if r.action == "boot-device"]
@@ -6137,27 +6153,10 @@ class TestLinuxKvmVmDriver:
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         stop_spy = MagicMock()
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr(mgr, "stop_vm", stop_spy)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -6189,31 +6188,11 @@ class TestLinuxKvmVmDriver:
                 side_effect=PermissionError(errno.EACCES, "Permission denied", str(fake_reims))
             ),
         )
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-perm-error",
-            devices=(
-                DeviceSpec(
-                    name="macos-stopped",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-perm-error", "macos-stopped")
         apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert apply_res.ok is False
         assert mgr.last_wake_started is False
@@ -6230,26 +6209,9 @@ class TestLinuxKvmVmDriver:
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -6301,26 +6263,9 @@ class TestLinuxKvmVmDriver:
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -6427,27 +6372,10 @@ class TestLinuxKvmVmDriver:
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         stop_spy = MagicMock()
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr(mgr, "stop_vm", stop_spy)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
         monkeypatch.setattr(
@@ -6469,31 +6397,11 @@ class TestLinuxKvmVmDriver:
         }
 
         # End-to-end apply_topology(): ZERO stop_vm calls when Popen is interrupted pre-spawn.
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-prespawn-kbint",
-            devices=(
-                DeviceSpec(
-                    name="macos-stopped",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-prespawn-kbint", "macos-stopped")
         with pytest.raises(KeyboardInterrupt, match="interrupted before spawn"):
             apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert mgr.last_wake_started is False
@@ -6512,26 +6420,9 @@ class TestLinuxKvmVmDriver:
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
         monkeypatch.setattr(
@@ -6570,57 +6461,20 @@ class TestLinuxKvmVmDriver:
         stop_vm_spy = MagicMock()
         stop_device_spy = MagicMock(wraps=driver.stop_device)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr(mgr, "stop_vm", stop_vm_spy)
         monkeypatch.setattr(driver, "stop_device", stop_device_spy)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
         monkeypatch.setattr("simbox.vm.subprocess.Popen", popen_spy)
 
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
-
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-prespawn-trace-kbint",
-            devices=(
-                DeviceSpec(
-                    name="macos-stopped",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-prespawn-trace-kbint", "macos-stopped")
 
         for target_code, marker, label in (
             (VmManager.start_vm.__code__, "self._run_cmd(", "pre-run-cmd interrupt"),
@@ -6742,26 +6596,9 @@ class TestLinuxKvmVmDriver:
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -6803,19 +6640,7 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
 
         class _ResumeFailsQmp:
@@ -6859,19 +6684,7 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
 
         class _ResumeFailsQmp:
@@ -6910,8 +6723,9 @@ class TestLinuxKvmVmDriver:
             "cleanup_succeeded": None,
         }
 
-        # Non-"paused" statuses ("prelaunch", "stopped") do NOT downgrade rollback ownership.
+        # A paused label alone cannot confirm the VM is still paused.
         for other_status in (
+            {"status": "paused"},
             {"running": False, "status": "prelaunch"},
             {"running": False, "status": "stopped"},
         ):
@@ -6944,19 +6758,7 @@ class TestLinuxKvmVmDriver:
         stop_vm_spy = MagicMock()
         stop_device_spy = MagicMock(wraps=driver.stop_device)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
         monkeypatch.setattr(mgr, "stop_vm", stop_vm_spy)
         monkeypatch.setattr(driver, "stop_device", stop_device_spy)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
@@ -6976,31 +6778,11 @@ class TestLinuxKvmVmDriver:
 
         monkeypatch.setattr(mgr, "qmp_session", _paused_qmp)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-first-line-kbint",
-            devices=(
-                DeviceSpec(
-                    name="macos-paused",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-first-line-kbint", "macos-paused")
 
         for marker, label in (
             (None, "boot_device first executable line"),
@@ -7055,48 +6837,16 @@ class TestLinuxKvmVmDriver:
         stop_vm_spy = MagicMock()
         stop_device_spy = MagicMock(wraps=driver.stop_device)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
         monkeypatch.setattr(mgr, "stop_vm", stop_vm_spy)
         monkeypatch.setattr(driver, "stop_device", stop_device_spy)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-qmp-resume-kbint",
-            devices=(
-                DeviceSpec(
-                    name="macos-paused",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-qmp-resume-kbint", "macos-paused")
 
         # Subcase 1: fake QMP test double
         fake_resume_spy = MagicMock()
@@ -7246,46 +6996,14 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-qmp-send-boundary",
-            devices=(
-                DeviceSpec(
-                    name="macos-paused",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-qmp-send-boundary", "macos-paused")
 
         for marker, expect_sent, label in (
             ("resume_bytes.append(sock.send(", False, "pre-send-cont"),
@@ -7402,41 +7120,16 @@ class TestLinuxKvmVmDriver:
         fake_reims_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         fake_reims_fail.chmod(0o755)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
 
         # Subcase (a): stopped VM where real failing reims-ctl spawns (last_wake_started=True)
         # and raises VmError, then KeyboardInterrupt hits inside except (SimboxError, OSError).
-        stopped_spec = SimboxProjectSpec(
-            project_name="kvm-driver-err-popen",
-            devices=(
-                DeviceSpec(
-                    name="macos-stopped",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        stopped_spec = _kvm_project("kvm-driver-err-popen", "macos-stopped")
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims_fail)
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
@@ -7512,32 +7205,10 @@ class TestLinuxKvmVmDriver:
 
         # Subcase (b): paused VM where real QMP socket receives "cont" then peer closes for
         # read EOF (QmpError), then KeyboardInterrupt hits inside except (SimboxError, OSError).
-        paused_spec = SimboxProjectSpec(
-            project_name="kvm-driver-err-qmp",
-            devices=(
-                DeviceSpec(
-                    name="macos-paused",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        paused_spec = _kvm_project("kvm-driver-err-qmp", "macos-paused")
         monkeypatch.setattr("simbox.vm.subprocess.Popen", orig_popen)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-paused",
-                    "state": "paused",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_paused_vm)
 
         for target_marker, label in (
             ("_resolve_wake_transition_detail(", "err-handler-first-line-qmp"),
@@ -7644,43 +7315,31 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: 42424)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec_b = SimboxProjectSpec(
-            project_name="kvm-reused-mgr-isolation",
-            devices=(
-                DeviceSpec(
-                    name="macos-b",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec_b = _kvm_project("kvm-reused-mgr-isolation", "macos-b")
 
-        for target_code, marker, label in (
+        for target_code, marker, label, expect_reset in (
+            (
+                LinuxKvmVmDriver.boot_device.__code__,
+                "reset_wake()",
+                "interrupt-before-tracking-reset",
+                False,
+            ),
             (
                 LinuxKvmVmDriver.boot_device.__code__,
                 "wake_res = mgr.wake_vm(",
                 "interrupt-before-wake-vm-call",
+                True,
             ),
             (
                 VmManager.wake_vm.__code__,
                 "attempt = self.reset_wake_tracking()",
                 "interrupt-at-wake-vm-entry",
+                True,
             ),
         ):
             # Step 1: Resume VM A successfully so mgr.last_wake_resumed is True.
@@ -7797,7 +7456,7 @@ class TestLinuxKvmVmDriver:
 
             assert fired == 1
             assert vm_b_qmp_cmds == []
-            assert mgr.last_wake_resumed is False
+            assert mgr.last_wake_resumed is (not expect_reset)
             assert mgr.last_wake_started is False
             assert driver.last_boot_transition is not None
             assert driver.last_boot_transition["did_transition"] is False
@@ -7816,54 +7475,17 @@ class TestLinuxKvmVmDriver:
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_reims.chmod(0o755)
 
-        monkeypatch.setattr(
-            mgr,
-            "list_vms",
-            lambda: [
-                {
-                    "name": "macos-stopped",
-                    "state": "stopped",
-                    "running": False,
-                    "arch": "x86_64",
-                    "profile": "macos26-x64",
-                }
-            ],
-        )
+        monkeypatch.setattr(mgr, "list_vms", _list_stopped_vm)
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
 
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
-
         monkeypatch.setattr(mgr, "qmp_session", _no_qmp)
 
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr("platform.machine", lambda: "x86_64")
-        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
-        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
-        monkeypatch.setattr(
-            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
-            lambda _paths: _make_engine_status(installed=True, with_qemu=True),
-        )
+        _mock_kvm_host(tmp_path, monkeypatch)
 
         registry = DriverRegistry()
         registry.register(driver)
-        spec = SimboxProjectSpec(
-            project_name="kvm-post-popen-finally-kbint",
-            devices=(
-                DeviceSpec(
-                    name="macos-stopped",
-                    platform="macos",
-                    preset="macos26-x64",
-                    backend=BackendKind.LINUX_KVM_VM,
-                ),
-            ),
-        )
+        spec = _kvm_project("kvm-post-popen-finally-kbint", "macos-stopped")
 
         orig_popen = subprocess.Popen
         for target_code, marker, label in (
@@ -7950,11 +7572,6 @@ class TestLinuxKvmVmDriver:
         paths = _make_paths(tmp_path)
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-
-        @contextlib.contextmanager
-        def _no_qmp(_name: str, *, timeout: float = 5.0) -> Iterator[Any]:
-            raise QmpError("QMP socket not found")
-            yield  # pragma: no cover
 
         monkeypatch.setattr("simbox.vm.resolve_live_vm_pid", lambda _vm_dir: None)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
