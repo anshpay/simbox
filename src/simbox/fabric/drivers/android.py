@@ -2579,81 +2579,47 @@ class AndroidDriver:
         Returns ``(cpu_accel_available, kvm_available, warnings)``.
         """
         warnings: list[str] = []
-        accel_proc_ok = False
-        accel_warning: str | None = None
-
         try:
-            accel_proc = self._run_cmd(
+            proc = self._run_cmd(
                 [str(emulator_bin), "-accel-check"],
                 timeout=_DEFAULT_PROBE_CMD_TIMEOUT,
                 sdk_root=sdk_root,
                 deadline=deadline,
             )
-            accel_proc_ok, accel_warning = _parse_accel_check_output(
-                accel_proc.returncode,
-                accel_proc.stdout,
-                accel_proc.stderr,
+            available, warning = _parse_accel_check_output(
+                proc.returncode, proc.stdout, proc.stderr
             )
-        except _DeadlineExpired:
-            raise
         except FabricError as exc:
-            accel_proc_ok = False
-            accel_warning = sanitize_warning(f"emulator -accel-check failed: {exc}")
+            available = False
+            warning = sanitize_warning(f"emulator -accel-check failed: {exc}")
 
         if host_os == "linux":
-            kvm_dev_ok, kvm_dev_warning = _probe_kvm_device(self._kvm_device)
-            if not kvm_dev_ok:
-                if kvm_dev_warning:
-                    warnings.append(sanitize_warning(kvm_dev_warning))
-                if accel_warning and (
-                    not kvm_dev_warning or "/dev/kvm" not in accel_warning.lower()
-                ):
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            if not accel_proc_ok:
-                if accel_warning:
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            return True, True, warnings
-
-        if host_os == "darwin":
-            hvf_sysctl_ok: bool | None = None
-            sysctl_bin = self._which("sysctl", self._build_env())
-            if sysctl_bin is not None:
-                try:
-                    sys_proc = self._run_cmd(
-                        [str(sysctl_bin), "-n", "kern.hv_support"],
+            kvm_ok, kvm_warning = _probe_kvm_device(self._kvm_device)
+            if not kvm_ok:
+                available = False
+                if kvm_warning:
+                    warnings.append(sanitize_warning(kvm_warning))
+                    if warning and "/dev/kvm" in warning.lower():
+                        warning = None
+        elif host_os == "darwin":
+            sysctl = self._which("sysctl", self._build_env())
+            if sysctl is not None:
+                with contextlib.suppress(FabricError):
+                    hv = self._run_cmd(
+                        [str(sysctl), "-n", "kern.hv_support"],
                         timeout=min(_DEFAULT_PROBE_CMD_TIMEOUT, 5.0),
                         deadline=deadline,
                     )
-                    if sys_proc.returncode == 0:
-                        raw_hv = sys_proc.stdout.strip()
-                        if raw_hv == "1":
-                            hvf_sysctl_ok = True
-                        elif raw_hv == "0":
-                            hvf_sysctl_ok = False
-                except _DeadlineExpired:
-                    raise
-                except FabricError:
-                    hvf_sysctl_ok = None
+                    if hv.returncode == 0 and hv.stdout.strip() == "0":
+                        warnings.append(
+                            "macOS Hypervisor.framework (kern.hv_support=0) is unavailable; "
+                            "Android Emulator lacks HVF CPU acceleration."
+                        )
+                        return False, False, warnings
 
-            if hvf_sysctl_ok is False:
-                warnings.append(
-                    "macOS Hypervisor.framework (kern.hv_support=0) is unavailable; "
-                    "Android Emulator lacks HVF CPU acceleration."
-                )
-                return False, False, warnings
-            if not accel_proc_ok:
-                if accel_warning:
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            return True, False, warnings
-
-        if not accel_proc_ok:
-            if accel_warning:
-                warnings.append(sanitize_warning(accel_warning))
-            return False, False, warnings
-        return True, False, warnings
+        if not available and warning:
+            warnings.append(sanitize_warning(warning))
+        return available, host_os == "linux" and available, warnings
 
     def _probe_gpu_rendering(
         self,
@@ -3195,70 +3161,42 @@ class AndroidDriver:
         avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
         by_avd, unresolved = self._resolve_avd_serial_map(adb_bin, sdk_root=primary_sdk_root)
 
-        ordered_names: list[str] = list(avds)
-        seen_names: set[str] = set(avds)
-        for live_avd in sorted(by_avd):
-            if live_avd not in seen_names:
-                seen_names.add(live_avd)
-                ordered_names.append(live_avd)
-
         unresolved_serials = [u.serial for u in unresolved]
         results: list[dict[str, Any]] = []
-        for avd_name in ordered_names:
-            matches = by_avd.get(avd_name, [])
+        for name in avds + sorted(by_avd.keys() - set(avds)):
+            matches = by_avd.get(name, [])
+            record: dict[str, Any] = {"name": name, "device_id": name, "serial": None}
+            details: dict[str, Any] = {}
             if not matches:
-                stopped_record: dict[str, Any] = {
-                    "name": avd_name,
-                    "device_id": avd_name,
-                    "serial": None,
-                    "state": "unknown" if unresolved_serials else "stopped",
-                    "platform": "android",
-                    "backend": self.backend.value,
-                }
+                state = "unknown" if unresolved_serials else "stopped"
                 if unresolved_serials:
-                    stopped_record["unresolved_serials"] = list(unresolved_serials)
-                results.append(stopped_record)
-                continue
-
-            if len(matches) > 1:
-                results.append(
-                    {
-                        "name": avd_name,
-                        "device_id": avd_name,
-                        "serial": None,
-                        "serials": [m.serial for m in matches],
-                        "ambiguous": True,
-                        "state": "offline",
-                        "platform": "android",
-                        "backend": self.backend.value,
-                    }
-                )
-                continue
-
-            entry = matches[0]
-            if entry.adb_state == "device":
-                booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=primary_sdk_root)
-                state = "running" if booted else "booting"
-            elif entry.adb_state == "offline":
+                    details["unresolved_serials"] = list(unresolved_serials)
+            elif len(matches) > 1:
+                record.update(serials=[m.serial for m in matches], ambiguous=True)
                 state = "offline"
-            elif entry.adb_state in {"unauthorized", "authorizing"}:
-                state = "unauthorized"
             else:
-                state = "offline"
-
-            record: dict[str, Any] = {
-                "name": avd_name,
-                "device_id": avd_name,
-                "serial": entry.serial,
-                "state": state,
-                "platform": "android",
-                "backend": self.backend.value,
-                "adb_state": entry.adb_state,
-            }
-            if "model" in entry.properties:
-                record["model"] = entry.properties["model"]
+                entry = matches[0]
+                state = self._attachment_state(adb_bin, entry, primary_sdk_root, fallback="offline")
+                record["serial"] = entry.serial
+                details["adb_state"] = entry.adb_state
+                if "model" in entry.properties:
+                    details["model"] = entry.properties["model"]
+            record.update(state=state, platform="android", backend=self.backend.value)
+            record.update(details)
             results.append(record)
         return results
+
+    def _attachment_state(
+        self, adb_bin: Path, entry: _AdbDevice, sdk_root: Path | None, *, fallback: str
+    ) -> str:
+        if entry.adb_state == "device":
+            booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=sdk_root)
+            return "running" if booted else "booting"
+        if entry.adb_state == "offline":
+            return "offline"
+        if entry.adb_state in {"unauthorized", "authorizing"}:
+            return "unauthorized"
+        return fallback
 
     def _verify_existing_avd_matches_spec(
         self,
@@ -3378,14 +3316,8 @@ class AndroidDriver:
         matches = by_avd.get(avd_name, [])
         if len(matches) == 1:
             entry = matches[0]
-            if entry.adb_state == "device":
-                booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=sdk_root)
-                return ("running" if booted else "booting"), entry.serial
-            if entry.adb_state == "offline":
-                return "offline", entry.serial
-            if entry.adb_state in {"unauthorized", "authorizing"}:
-                return "unauthorized", entry.serial
-            return "unknown", entry.serial
+            state = self._attachment_state(adb_bin, entry, sdk_root, fallback="unknown")
+            return state, entry.serial
         if len(matches) > 1 or unresolved:
             return "unknown", None
         return "stopped", None
