@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
+    EVERYDAY_COMMANDS,
+    TOP_HELP,
     print_json,
     print_output,
     require_cli_path,
@@ -25,37 +27,84 @@ from simbox.cli.common import (
     resolve_native_device_arg,
     resolve_timeout_arg,
 )
-from simbox.cli.formatting import (
-    format_native_boot,
-    format_native_devices,
-    format_setup_disclosure,
-    format_setup_plan,
-)
+from simbox.cli.table import add_arguments
 from simbox.errors import SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.native.client import NativeSimulatorClient
     from simbox.native.models import X86SimDevice
+    from simbox.paths import SimboxPaths
     from simbox.quickstart import SetupOptions, SetupPlan, SetupStep
     from simbox.turbo.client import NativeTurboClient
-
-EVERYDAY_COMMANDS: tuple[str, ...] = (
-    "setup",
-    "status",
-    "start",
-    "stop",
-    "open",
-    "screenshot",
-    "new",
-    "run",
-)
 
 _BUILD_TIMEOUT = 1800.0
 _DEFAULT_BROWSER_LISTEN = "127.0.0.1:7380"
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _DEVICE_HELP = "Simulator name or kind (iphone, ipad, watch, tv). Optional if you have only one."
+
+
+_EVERYDAY_EXAMPLES: dict[str, tuple[str, ...]] = {
+    "setup": (
+        "simbox setup --xcode ~/Downloads/Xcode.xip",
+        "simbox setup ipad",
+        "simbox setup --dev          # also install tools for building apps",
+        "simbox setup --dry-run      # only show what is missing",
+    ),
+    "status": ("simbox status",),
+    "start": ("simbox start", "simbox start ipad"),
+    "stop": ("simbox stop", "simbox stop --all"),
+    "open": ("simbox open", "simbox open ipad"),
+    "screenshot": ("simbox screenshot", "simbox screenshot ipad -o ipad.png"),
+    "new": ("simbox new MyApp",),
+    "run": (
+        "simbox run",
+        "simbox run MyApp --device ipad",
+        "simbox run --dry-run",
+        "simbox run --yes --no-browser",
+    ),
+}
+
+_EVERYDAY_ARGUMENTS = {
+    "setup": """
+  device? | What to create: iphone (default), ipad, watch, tv, vision, duo, or a preset name.
+  --xcode <PATH> | Your Xcode.xip or Xcode.app
+    | (default: newest Xcode*.xip here or in ~/Downloads).
+  --dev! | Also install Swift, xtool, and the iOS SDK.
+  -y,--yes! | Do not ask for confirmation.
+  --dry-run! | Show what is missing without changing anything.
+""",
+    "start": f"""
+  device? | {_DEVICE_HELP}
+  --timeout:float | Seconds to wait (default: 360).
+""",
+    "stop": f"""
+  device? | {_DEVICE_HELP}
+  --all!->stop_all | Stop all simulators.
+""",
+    "open": f"""
+  device? | {_DEVICE_HELP}
+""",
+    "screenshot": f"""
+  device? | {_DEVICE_HELP}
+  -o,--out | Output file (default: <device>-<time>.png here).
+""",
+    "new": """
+  name | Project name.
+""",
+    "run": f"""
+  project?=. | Project folder (default: here).
+  --device | {_DEVICE_HELP}
+  --xcode <PATH> | Your Xcode.xip or Xcode.app if setup is incomplete.
+  -y,--yes! | Do not ask for confirmation before downloading.
+  --dry-run! | Show missing setup steps and downloads without changing anything.
+  --listen={_DEFAULT_BROWSER_LISTEN} | Address for the live browser viewer
+    | (default: {_DEFAULT_BROWSER_LISTEN}).
+  --no-browser! | Launch on the simulator without starting the live browser viewer.
+  --release! | Build in release mode.
+  --timeout:float | Seconds to allow (default: 1800).
+""",
+}
 
 
 def _add_command(
@@ -81,141 +130,13 @@ def register_everyday_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    setup = _add_command(
-        subparsers,
-        json_parent,
-        "setup",
-        "Install everything a simulator needs. Safe to run again at any time.",
-        examples=(
-            "simbox setup --xcode ~/Downloads/Xcode.xip",
-            "simbox setup ipad",
-            "simbox setup --dev          # also install tools for building apps",
-            "simbox setup --dry-run      # only show what is missing",
-        ),
-    )
-    setup.add_argument(
-        "device",
-        nargs="?",
-        default=None,
-        help="What to create: iphone (default), ipad, watch, tv, vision, duo, or a preset name.",
-    )
-    setup.add_argument(
-        "--xcode",
-        metavar="PATH",
-        default=None,
-        help="Your Xcode.xip or Xcode.app (default: newest Xcode*.xip here or in ~/Downloads).",
-    )
-    setup.add_argument(
-        "--dev", action="store_true", help="Also install Swift, xtool, and the iOS SDK."
-    )
-    setup.add_argument("-y", "--yes", action="store_true", help="Do not ask for confirmation.")
-    setup.add_argument(
-        "--dry-run", action="store_true", help="Show what is missing without changing anything."
-    )
-    setup.set_defaults(apple_notice=True)
-
-    _add_command(
-        subparsers,
-        json_parent,
-        "status",
-        "Show setup progress, your simulators, and what to do next.",
-        examples=("simbox status",),
-    )
-
-    start = _add_command(
-        subparsers,
-        json_parent,
-        "start",
-        "Start a simulator and wait for its home screen.",
-        examples=("simbox start", "simbox start ipad"),
-    )
-    start.add_argument("device", nargs="?", default=None, help=_DEVICE_HELP)
-    start.add_argument(
-        "--timeout", type=float, default=None, help="Seconds to wait (default: 360)."
-    )
-
-    stop = _add_command(
-        subparsers,
-        json_parent,
-        "stop",
-        "Stop a running simulator.",
-        examples=("simbox stop", "simbox stop --all"),
-    )
-    stop.add_argument("device", nargs="?", default=None, help=_DEVICE_HELP)
-    stop.add_argument("--all", action="store_true", dest="stop_all", help="Stop all simulators.")
-
-    open_p = _add_command(
-        subparsers,
-        json_parent,
-        "open",
-        "Open the simulator window.",
-        examples=("simbox open", "simbox open ipad"),
-    )
-    open_p.add_argument("device", nargs="?", default=None, help=_DEVICE_HELP)
-
-    shot = _add_command(
-        subparsers,
-        json_parent,
-        "screenshot",
-        "Save a PNG of a running simulator.",
-        examples=("simbox screenshot", "simbox screenshot ipad -o ipad.png"),
-    )
-    shot.add_argument("device", nargs="?", default=None, help=_DEVICE_HELP)
-    shot.add_argument(
-        "-o", "--out", default=None, help="Output file (default: <device>-<time>.png here)."
-    )
-
-    new = _add_command(
-        subparsers,
-        json_parent,
-        "new",
-        "Create a SwiftUI app project in the current directory.",
-        examples=("simbox new MyApp",),
-    )
-    new.add_argument("name", help="Project name.")
-
-    run = _add_command(
-        subparsers,
-        json_parent,
-        "run",
-        "Build an app, install it on a simulator, and launch it.",
-        examples=(
-            "simbox run",
-            "simbox run MyApp --device ipad",
-            "simbox run --dry-run",
-            "simbox run --yes --no-browser",
-        ),
-    )
-    run.add_argument("project", nargs="?", default=".", help="Project folder (default: here).")
-    run.add_argument("--device", default=None, help=_DEVICE_HELP)
-    run.add_argument(
-        "--xcode",
-        metavar="PATH",
-        default=None,
-        help="Your Xcode.xip or Xcode.app if setup is incomplete.",
-    )
-    run.add_argument(
-        "-y", "--yes", action="store_true", help="Do not ask for confirmation before downloading."
-    )
-    run.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show missing setup steps and downloads without changing anything.",
-    )
-    run.add_argument(
-        "--listen",
-        default=_DEFAULT_BROWSER_LISTEN,
-        help=f"Address for the live browser viewer (default: {_DEFAULT_BROWSER_LISTEN}).",
-    )
-    run.add_argument(
-        "--no-browser",
-        action="store_true",
-        help="Launch on the simulator without starting the live browser viewer.",
-    )
-    run.add_argument("--release", action="store_true", help="Build in release mode.")
-    run.add_argument(
-        "--timeout", type=float, default=None, help="Seconds to allow (default: 1800)."
-    )
+    for name in EVERYDAY_COMMANDS:
+        parser = _add_command(
+            subparsers, json_parent, name, TOP_HELP[name], examples=_EVERYDAY_EXAMPLES[name]
+        )
+        if name == "setup":
+            parser.set_defaults(apple_notice=True)
+        add_arguments(parser, _EVERYDAY_ARGUMENTS.get(name, ""))
 
 
 @contextlib.contextmanager
@@ -300,6 +221,7 @@ def _ensure_setup_ready(
 ) -> tuple[SetupPlan, int | None]:
     """Inspect setup, show upfront disclosure, confirm downloads, and run remaining steps."""
     from simbox import quickstart
+    from simbox.cli.formatting import format_setup_disclosure
 
     plan = quickstart.inspect_setup(paths, options, native=native, turbo=turbo)
     if args.dry_run:
@@ -388,6 +310,7 @@ def _handle_status(
     paths: SimboxPaths, args: argparse.Namespace, *, config: SimboxConfig | None
 ) -> int:
     from simbox import quickstart
+    from simbox.cli.formatting import format_native_devices, format_setup_plan
 
     native = resolve_attr("NativeSimulatorClient")(paths=paths)
     options = quickstart.SetupOptions(
@@ -573,6 +496,7 @@ def handle_everyday_command(
         return _handle_stop(native, args, config=config)
 
     if args.command == "start":
+        from simbox.cli.formatting import format_native_boot
         from simbox.native.models import DEFAULT_X86SIM_BOOT_TIMEOUT
 
         device = _pick_device(native, args.device, config=config)

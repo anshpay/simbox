@@ -5,21 +5,79 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
-import json
 import re
 import sys
-from collections.abc import Iterator
-from pathlib import Path
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, overload
 
 from simbox.errors import HostCheckError, SimboxError, SshError, VmError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from simbox.config import SimboxConfig
+    from simbox.paths import SimboxPaths
     from simbox.ssh import SshConfig
 
 DISK_CONTROLLER_CHOICES: tuple[str, ...] = ("ahci", "nvme", "virtio")
+
+EVERYDAY_COMMANDS: tuple[str, ...] = (
+    "setup",
+    "status",
+    "start",
+    "stop",
+    "open",
+    "screenshot",
+    "new",
+    "run",
+)
+
+# Single source of truth for top-level command help strings so ``simbox --help``
+# renders without importing every command submodule.
+TOP_HELP: dict[str, str] = {
+    "setup": "Install everything a simulator needs. Safe to run again at any time.",
+    "status": "Show setup progress, your simulators, and what to do next.",
+    "start": "Start a simulator and wait for its home screen.",
+    "stop": "Stop a running simulator.",
+    "open": "Open the simulator window.",
+    "screenshot": "Save a PNG of a running simulator.",
+    "new": "Create a SwiftUI app project in the current directory.",
+    "run": "Build an app, install it on a simulator, and launch it.",
+    "version": "Print simbox version.",
+    "completion": "Generate shell completion scripts (bash, zsh, fish).",
+    "doctor": "Check this machine for problems, mostly for macOS VMs.",
+    "profiles": "List built-in VM configurations.",
+    "engine": "Install or inspect the simulator and VM engines.",
+    "vm": "Create and control macOS VMs.",
+    "snapshot": "Save and restore VM snapshots.",
+    "iphone": "Control the iOS Simulator inside a macOS VM.",
+    "physical-ios": "Check a USB iPhone on Linux or export a signed IPA on an authorized Mac.",
+    "acceptance": "Run one approved SimboxProbe target or summarize trusted receipts offline.",
+    "native": "Create and control simulators (every option).",
+    "host": "Check and tune Linux performance settings.",
+    "turbo": "Freeze, pool, automate, record, and profile simulators.",
+    "dev": "Build, test, debug, and ship Apple apps.",
+    "drivers": "Prepare guest graphics drivers for macOS 27 VMs.",
+    "serve": "Run the clean-room web console, BYO onboarding gateway, and simulator proxy.",
+    "fabric": (
+        "Manage declarative simbox.toml specs, fabric nodes, policy routing, and artifacts."
+    ),
+    "up": "Plan and apply declarative device topology from simbox.toml.",
+    "down": "Tear down active topology devices declared in simbox.toml.",
+    "join": "Enroll or resume this host as an outbound mesh worker for a Simbox console.",
+    "mesh": "Manage remote outbound mesh worker enrollment and nodes on a Simbox console.",
+    "workflow": "List or run named workflows from simbox.toml.",
+    "build": "Route and execute a hybrid local/remote build, link, sign, or archive step.",
+    "test": "Route and execute a hybrid local/remote test or XCTest step.",
+    "verify": "Run cross-backend differential verification and capture .simtrace on divergence.",
+    "replay": "Verify, inspect, extract, or safely re-run a tamper-evident .simtrace bundle.",
+    "sweep": "Run a visual, foldable, Liquid-Glass, and accessibility matrix sweep.",
+    "state": (
+        "Pack, verify, extract, fork, checkpoint, diff, capture, and restore "
+        "portable .simstate fixtures."
+    ),
+    "interop": "Ecosystem interop adapters (simlock, agent-device, Maestro, xtool 2.0).",
+}
 
 # Verbs the native v2 frontend handles before Python sees argv. A Python-only
 # install has no parser for them, so help, completion and usage errors name
@@ -224,6 +282,8 @@ def add_verbosity_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def print_json(payload: Any) -> None:
+    import json
+
     try:
         rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
     except (ValueError, TypeError) as exc:
@@ -234,6 +294,91 @@ def print_json(payload: Any) -> None:
 def print_output(text: str) -> None:
     if text:
         print(text, end="" if text.endswith("\n") else "\n")
+
+
+def emit_result(
+    use_json: bool,
+    json_payload: Any,
+    text: str | Callable[[], str],
+    *,
+    output: bool = False,
+    json_emitter: Callable[[Any], None] = print_json,
+) -> None:
+    """Emit either JSON or formatted text, evaluating callables only for the chosen mode."""
+    if use_json:
+        json_emitter(json_payload() if callable(json_payload) else json_payload)
+        return
+    rendered = text() if callable(text) else text
+    if output:
+        print_output(rendered)
+    else:
+        print(rendered)
+
+
+def emit_list(
+    use_json: bool,
+    items: Sequence[Any],
+    formatter: Callable[[Any], str],
+    *,
+    output: bool = False,
+    json_emitter: Callable[[Any], None] = print_json,
+) -> int:
+    """Emit a list of ``to_dict()`` items as JSON or via ``formatter``."""
+    emit_result(
+        use_json,
+        lambda: [item.to_dict() for item in items],
+        lambda: formatter(items),
+        output=output,
+        json_emitter=json_emitter,
+    )
+    return 0
+
+
+def emit_model(
+    use_json: bool,
+    obj: Any,
+    formatter: Callable[[Any], str],
+    *,
+    ok: bool | None = True,
+    output: bool = False,
+    json_emitter: Callable[[Any], None] = print_json,
+) -> int:
+    """Emit a ``to_dict()`` model as JSON (optionally with ``ok``) or via ``formatter``."""
+    emit_result(
+        use_json,
+        lambda: obj.to_dict() if ok is None else {"ok": ok, **obj.to_dict()},
+        lambda: formatter(obj),
+        output=output,
+        json_emitter=json_emitter,
+    )
+    return 0 if ok is not False else 1
+
+
+def present_ssh_flags(args: argparse.Namespace) -> list[str]:
+    """Return SSH override flag names set on ``args`` in canonical order."""
+    return [
+        flag
+        for flag, attr in (
+            ("--host", "host"),
+            ("--user", "user"),
+            ("--port", "port"),
+            ("--identity", "identity"),
+        )
+        if getattr(args, attr, None) is not None
+    ]
+
+
+def format_columns(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
+    """Render an aligned plain-text table with a dashed header rule."""
+    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
+    lines = [
+        "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))).rstrip(),
+        "  ".join("-" * widths[i] for i in range(len(headers))).rstrip(),
+    ]
+    lines.extend(
+        "  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip() for row in rows
+    )
+    return lines
 
 
 def add_ssh_options(parser: argparse.ArgumentParser) -> None:
@@ -253,6 +398,8 @@ def optional_cli_path(
         return None
     if not raw or not raw.strip():
         raise err_cls(f"Invalid {flag_name} path: cannot be empty")
+    from pathlib import Path
+
     return Path(raw)
 
 
@@ -264,6 +411,8 @@ def require_cli_path(
 ) -> Path:
     if not raw or not raw.strip():
         raise err_cls(f"Invalid {flag_name} path: cannot be empty")
+    from pathlib import Path
+
     return Path(raw)
 
 
@@ -422,6 +571,8 @@ def build_ssh_config(
             resolved_port = 2222
     resolved_identity = optional_cli_path(args.identity, "--identity", err_cls=SshError)
     if resolved_identity is None and record is not None and record.ssh_identity is not None:
+        from pathlib import Path
+
         resolved_identity = Path(record.ssh_identity)
     raw_host = getattr(args, "host", None)
     if raw_host is None:

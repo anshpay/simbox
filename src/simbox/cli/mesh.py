@@ -10,13 +10,14 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import print_json, print_output, resolve_attr
+from simbox.cli.table import build_table
 from simbox.errors import FabricError, SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
     from simbox.fabric.mesh_protocol import MeshNodeRecord
+    from simbox.paths import SimboxPaths
 
 _BACKEND_CHOICES: tuple[str, ...] = (
     "linux-x86sim",
@@ -159,98 +160,48 @@ def _add_mesh_client_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+_MESH_TABLE = f"""
+join +json | $top
+  console_url? | Console HTTPS URL (or http://127.0.0.1:<port>); optional with --resume.
+  --resume! | Resume using saved credentials.
+  --node-id <ID> | Explicit mesh node ID.
+  --backend={{$backends}} | Explicit local backend driver.
+  --label[] <LABEL> | Node label (repeatable).
+  --code-env={_CODE_ENV_VAR} <VAR> | Env var holding the one-time join code
+    | (default: {_CODE_ENV_VAR}).
+  --once! | Run a single poll cycle and exit.
+  --allow-remote-exec! | Explicit opt-in enabling remote allowlisted build/test step execution
+    | on this host (requires --exec-root; build plugins execute with this user's privileges).
+  --exec-root <DIR> | Workspace directory root for remote build/test steps
+    | (required with --allow-remote-exec).
+mesh >mesh_cmd | $top
+mesh code +json | Issue a one-time mesh join code for a worker node.
+  +client
+  --node-id <ID> | Pin a specific node ID.
+  --label[] <LABEL> | Enforced label (repeatable).
+  --ttl:int={_DEFAULT_JOIN_TTL} <SECONDS> | Join code TTL in seconds
+    | ({_MIN_JOIN_TTL}-{_MAX_JOIN_TTL}; default: 300).
+mesh nodes +json | List remote mesh nodes enrolled on the console.
+  +client
+mesh revoke +json | Revoke an enrolled remote mesh node's credentials.
+  node_id | Mesh node ID to revoke.
+  +client
+"""
+
+
 def register_mesh_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register top-level ``simbox join`` and ``simbox mesh`` commands."""
-    join_p = subparsers.add_parser(
-        "join",
-        parents=[json_parent],
+    build_table(
+        subparsers,
+        _MESH_TABLE,
+        parents={"json": json_parent},
+        snippets={"client": _add_mesh_client_options},
+        choices={"backends": _BACKEND_CHOICES},
         allow_abbrev=False,
-        help="Enroll or resume this host as an outbound mesh worker for a Simbox console.",
     )
-    join_p.add_argument(
-        "console_url",
-        nargs="?",
-        default=None,
-        help="Console HTTPS URL (or http://127.0.0.1:<port>); optional with --resume.",
-    )
-    join_p.add_argument("--resume", action="store_true", help="Resume using saved credentials.")
-    join_p.add_argument("--node-id", default=None, metavar="ID", help="Explicit mesh node ID.")
-    join_p.add_argument(
-        "--backend", choices=_BACKEND_CHOICES, default=None, help="Explicit local backend driver."
-    )
-    join_p.add_argument(
-        "--label", action="append", default=[], metavar="LABEL", help="Node label (repeatable)."
-    )
-    join_p.add_argument(
-        "--code-env",
-        default=_CODE_ENV_VAR,
-        metavar="VAR",
-        help=f"Env var holding the one-time join code (default: {_CODE_ENV_VAR}).",
-    )
-    join_p.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
-    join_p.add_argument(
-        "--allow-remote-exec",
-        action="store_true",
-        help=(
-            "Explicit opt-in enabling remote allowlisted build/test step execution on this host "
-            "(requires --exec-root; build plugins execute with this user's privileges)."
-        ),
-    )
-    join_p.add_argument(
-        "--exec-root",
-        default=None,
-        metavar="DIR",
-        help=(
-            "Workspace directory root for remote build/test steps "
-            "(required with --allow-remote-exec)."
-        ),
-    )
-
-    mesh_p = subparsers.add_parser(
-        "mesh",
-        allow_abbrev=False,
-        help="Manage remote outbound mesh worker enrollment and nodes on a Simbox console.",
-    )
-    mesh_sub = mesh_p.add_subparsers(dest="mesh_cmd", required=True)
-
-    code_p = mesh_sub.add_parser(
-        "code",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="Issue a one-time mesh join code for a worker node.",
-    )
-    _add_mesh_client_options(code_p)
-    code_p.add_argument("--node-id", default=None, metavar="ID", help="Pin a specific node ID.")
-    code_p.add_argument(
-        "--label", action="append", default=[], metavar="LABEL", help="Enforced label (repeatable)."
-    )
-    code_p.add_argument(
-        "--ttl",
-        type=int,
-        default=_DEFAULT_JOIN_TTL,
-        metavar="SECONDS",
-        help=f"Join code TTL in seconds ({_MIN_JOIN_TTL}-{_MAX_JOIN_TTL}; default: 300).",
-    )
-
-    nodes_p = mesh_sub.add_parser(
-        "nodes",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="List remote mesh nodes enrolled on the console.",
-    )
-    _add_mesh_client_options(nodes_p)
-
-    revoke_p = mesh_sub.add_parser(
-        "revoke",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="Revoke an enrolled remote mesh node's credentials.",
-    )
-    revoke_p.add_argument("node_id", help="Mesh node ID to revoke.")
-    _add_mesh_client_options(revoke_p)
 
 
 def _format_join_summary(result: Mapping[str, Any]) -> str:

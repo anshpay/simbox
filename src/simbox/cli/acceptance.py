@@ -3,60 +3,41 @@
 from __future__ import annotations
 
 import argparse
-import json
-import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from simbox.cli.common import print_json
-from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
+from simbox.cli.table import build_table
 from simbox.errors import FabricError
-from simbox.paths import SimboxPaths
+
+if TYPE_CHECKING:
+    from simbox.paths import SimboxPaths
+
+_ACCEPTANCE_TABLE = """
+acceptance +json | $top
+  --revision* | Full lowercase Git revision.
+  --receipt[]?:path | Trusted receipt to summarize. Repeat per backend.
+  --backend={linux-x86sim|linux-kvm-vm|mac-native|physical-ios|android} | Run a single approved
+    | backend. Omit for the offline matrix.
+  --app:path | SimboxProbe simulator .app, Android APK or signed development IPA.
+  --digest | Trusted Simbox CAS ID, or raw SHA-256 for a device IPA.
+  --bundle-id | Expected probe bundle or package ID.
+  --device | Dedicated simulator, AVD or running VM name. Omit for pinned USB.
+  --guest-simulator | Booted simulator UUID inside the named VM.
+  --manual! | Use the USB Documents challenge.
+  --confirm-install! | Allow install and launch. Simulators may be created or booted.
+"""
 
 
 def register_acceptance(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    parser = subparsers.add_parser(
-        "acceptance",
-        parents=[json_parent],
+    build_table(
+        subparsers,
+        _ACCEPTANCE_TABLE,
+        parents={"json": json_parent},
         allow_abbrev=False,
-        help="Run one approved SimboxProbe target or summarize trusted receipts offline.",
-    )
-    parser.add_argument("--revision", required=True, help="Full lowercase Git revision.")
-    parser.add_argument(
-        "--receipt",
-        type=Path,
-        action="append",
-        help="Trusted receipt to summarize. Repeat per backend.",
-    )
-    parser.add_argument(
-        "--backend",
-        help="Run a single approved backend. Omit for the offline matrix.",
-        choices=(
-            "linux-x86sim",
-            "linux-kvm-vm",
-            "mac-native",
-            "physical-ios",
-            "android",
-        ),
-    )
-    parser.add_argument(
-        "--app",
-        type=Path,
-        help="SimboxProbe simulator .app, Android APK or signed development IPA.",
-    )
-    parser.add_argument("--digest", help="Trusted Simbox CAS ID, or raw SHA-256 for a device IPA.")
-    parser.add_argument("--bundle-id", help="Expected probe bundle or package ID.")
-    parser.add_argument(
-        "--device", help="Dedicated simulator, AVD or running VM name. Omit for pinned USB."
-    )
-    parser.add_argument("--guest-simulator", help="Booted simulator UUID inside the named VM.")
-    parser.add_argument("--manual", action="store_true", help="Use the USB Documents challenge.")
-    parser.add_argument(
-        "--confirm-install",
-        action="store_true",
-        help="Allow install and launch. Simulators may be created or booted.",
     )
 
 
@@ -70,6 +51,10 @@ def _receipt_fields(pairs: list[tuple[str, object]]) -> dict[str, str]:
 
 
 def handle_acceptance(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    import json
+    import tempfile
+
+    from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
     from simbox.fabric.acceptance import ProbeTarget, acceptance_matrix, run_probe
     from simbox.fabric.models import BackendKind
 

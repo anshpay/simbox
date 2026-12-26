@@ -6,50 +6,28 @@ import argparse
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import optional_cli_path, print_json, require_cli_path, resolve_attr
-from simbox.cli.formatting import format_driver_artifacts, format_driver_manifest
+from simbox.cli.table import register_table
 from simbox.errors import DriverError, SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.paths import SimboxPaths
+
+_DRIVERS_TABLE = """
+drivers >drivers_cmd | $top
+drivers inspect +json | List discovered reims-vgpu guest driver artifacts (.kext/.rom/.bundle).
+  --reims-src | Path to reims-vgpu source checkout (default: managed engine source dir).
+drivers stage +json | Stage a SHA-256 verified OpenCore driver overlay bundle + guest installer.
+  --reims-src | Path to reims-vgpu source checkout (default: managed engine source dir).
+  --out* | Destination directory for staged overlay artifacts and installer script.
+"""
 
 
 def register_drivers_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    drivers_p = subparsers.add_parser(
-        "drivers",
-        help="Prepare guest graphics drivers for macOS 27 VMs.",
-    )
-    drv_sub = drivers_p.add_subparsers(dest="drivers_cmd", required=True)
-
-    drv_inspect = drv_sub.add_parser(
-        "inspect",
-        parents=[json_parent],
-        help="List discovered reims-vgpu guest driver artifacts (.kext/.rom/.bundle).",
-    )
-    drv_inspect.add_argument(
-        "--reims-src",
-        default=None,
-        help="Path to reims-vgpu source checkout (default: managed engine source dir).",
-    )
-
-    drv_stage = drv_sub.add_parser(
-        "stage",
-        parents=[json_parent],
-        help="Stage a SHA-256 verified OpenCore driver overlay bundle + guest installer.",
-    )
-    drv_stage.add_argument(
-        "--reims-src",
-        default=None,
-        help="Path to reims-vgpu source checkout (default: managed engine source dir).",
-    )
-    drv_stage.add_argument(
-        "--out",
-        required=True,
-        help="Destination directory for staged overlay artifacts and installer script.",
-    )
+    register_table(subparsers, _DRIVERS_TABLE, parents={"json": json_parent})
 
 
 def handle_drivers_command(
@@ -59,6 +37,8 @@ def handle_drivers_command(
     config: SimboxConfig | None = None,
 ) -> int:
     _ = config
+    from simbox.cli.formatting import format_driver_artifacts, format_driver_manifest
+
     if args.drivers_cmd == "inspect":
         reims_src = optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
         src_dir = resolve_attr("resolve_reims_source_dir")(paths, reims_src)

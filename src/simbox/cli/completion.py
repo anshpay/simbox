@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from simbox.cli.common import NATIVE_VERBS
+from simbox.cli.table import build_table
 from simbox.errors import SimboxError
 
 SUPPORTED_SHELLS: tuple[str, ...] = ("bash", "zsh", "fish")
@@ -349,16 +350,14 @@ def generate_completion(parser: argparse.ArgumentParser, shell: str) -> str:
     return _generate_fish(tree)
 
 
+_COMPLETION_TABLE = """
+completion | $top
+  shell={$shells} | Target shell (bash, zsh, or fish).
+"""
+
+
 def register_completion_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
-    comp_p = subparsers.add_parser(
-        "completion",
-        help="Generate shell completion scripts (bash, zsh, fish).",
-    )
-    comp_p.add_argument(
-        "shell",
-        choices=SUPPORTED_SHELLS,
-        help="Target shell (bash, zsh, or fish).",
-    )
+    build_table(subparsers, _COMPLETION_TABLE, choices={"shells": SUPPORTED_SHELLS})
 
 
 __all__ = [

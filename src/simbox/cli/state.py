@@ -20,13 +20,12 @@ from simbox.cli.fabric_common import (
     load_optional_spec,
     make_child_json_parent,
 )
-from simbox.core.fs import read_bounded_regular_bytes
-from simbox.core.validate import strict_json_loads
+from simbox.cli.table import build_table
 from simbox.errors import FabricError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.paths import SimboxPaths
 
 _CHECKPOINT_WARNING = (
     "Simbox v0.1.5 and v0.1.6 reject checkpoints containing parent_sha256 and parent_state_id. "
@@ -55,180 +54,81 @@ def _add_node_flags(parser: argparse.ArgumentParser) -> None:
     add_remote_mesh_flags(parser)
 
 
+_STATE_TABLE = f"""
+state +json >state_cmd | $top
+state pack +child_json | Pack app-container files, defaults, and permissions into a .simstate
+    | fixture.
+  dest | Output .simstate archive path.
+  --name* | Fixture name slug.
+  --bundle-id* | Target app bundle identifier.
+  --platform=ios | Target platform (default: ios).
+  --files-dir <DIR> | Directory containing Documents/, Library/Preferences/, etc.
+  --defaults-json <PATH> | Optional JSON file containing raw UserDefaults key/value pairs.
+  --encoded-defaults! | Interpret --defaults-json as already-encoded Simbox plist marker JSON
+    | (for lossless data/date markers).
+  --permission[] <SERVICE=ACTION> | TCC permission mapping (repeatable, e.g. photos=grant).
+  --notes="" | Optional fixture description.
+  --no-redact! | Disable automatic secret redaction on defaults/notes.
+state inspect +child_json | Verify and display metadata for a .simstate fixture.
+  state_file | Path to .simstate archive.
+state verify +child_json | Stream-verify SHA-256 integrity and safety limits of a .simstate
+    | fixture.
+  state_file | Path to .simstate archive.
+state extract +child_json | Verify and atomically extract a .simstate fixture to a directory.
+  state_file | Path to .simstate archive.
+  dest_dir | Destination directory.
+  --overwrite! | Replace existing destination.
+state fork +child_json | Create a private writable workspace from a verified local .simstate
+    | fixture.
+  state_file | Path to .simstate archive.
+  --name* | New workspace name under SIMBOX_HOME/state-forks.
+  --parent-sha256* | Expected lowercase SHA-256 of the archive bytes.
+state checkpoint +child_json | Save a writable fork without replacing existing files.
+    | {_CHECKPOINT_WARNING}
+  name | Workspace name under SIMBOX_HOME/state-forks.
+  dest | New .simstate archive path outside state-forks.
+  --parent* | Original parent .simstate archive.
+  --parent-sha256* | Trusted SHA-256 of the parent archive.
+state diff +child_json | Compare two verified .simstate fixtures.
+  left_state | Baseline .simstate archive.
+  right_state | Candidate .simstate archive.
+  --require-identical! | Exit 1 if fixture contents differ. Ignore names, state IDs and
+    | timestamps.
+state capture +child_json | Capture live app state from a simulator/device into a .simstate
+    | fixture.
+  device | Target simulator/device name.
+  bundle_id | Target app bundle identifier.
+  dest | Output .simstate archive path.
+  --name | Optional fixture name slug.
+  --platform=ios | Target platform (default: ios).
+  --permission[] <SERVICE=ACTION> | Additional TCC permission metadata to record (repeatable).
+  --notes="" | Optional fixture notes.
+  --no-redact! | Disable automatic secret redaction on captured defaults/notes.
+  +node
+state restore +child_json | Verify and restore a .simstate fixture onto a target
+    | simulator/device.
+  state_file | Path to .simstate archive.
+  device | Target simulator/device name.
+  --bundle-id | Optional bundle_id assertion (must match fixture bundle_id).
+  --strict-permissions! | Fail closed when the target backend cannot apply fixture TCC
+    | permissions.
+  +node
+"""
+
+
 def register_state_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register ``simbox state`` subcommands."""
-    child_json = make_child_json_parent()
-    state_p = subparsers.add_parser(
-        "state",
-        parents=[json_parent],
+    parsers = build_table(
+        subparsers,
+        _STATE_TABLE,
+        parents={"json": json_parent, "child_json": make_child_json_parent()},
+        snippets={"node": _add_node_flags},
         allow_abbrev=False,
-        help="Pack, verify, extract, fork, checkpoint, diff, capture, and restore "
-        "portable .simstate fixtures.",
     )
-    state_sub = state_p.add_subparsers(dest="state_cmd", required=True)
-
-    pack_p = state_sub.add_parser(
-        "pack",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Pack app-container files, defaults, and permissions into a .simstate fixture.",
-    )
-    pack_p.add_argument("dest", help="Output .simstate archive path.")
-    pack_p.add_argument("--name", required=True, help="Fixture name slug.")
-    pack_p.add_argument("--bundle-id", required=True, help="Target app bundle identifier.")
-    pack_p.add_argument("--platform", default="ios", help="Target platform (default: ios).")
-    pack_p.add_argument(
-        "--files-dir",
-        default=None,
-        metavar="DIR",
-        help="Directory containing Documents/, Library/Preferences/, etc.",
-    )
-    pack_p.add_argument(
-        "--defaults-json",
-        default=None,
-        metavar="PATH",
-        help="Optional JSON file containing raw UserDefaults key/value pairs.",
-    )
-    pack_p.add_argument(
-        "--encoded-defaults",
-        action="store_true",
-        default=False,
-        help=(
-            "Interpret --defaults-json as already-encoded Simbox plist marker JSON "
-            "(for lossless data/date markers)."
-        ),
-    )
-    pack_p.add_argument(
-        "--permission",
-        action="append",
-        default=[],
-        metavar="SERVICE=ACTION",
-        help="TCC permission mapping (repeatable, e.g. photos=grant).",
-    )
-    pack_p.add_argument("--notes", default="", help="Optional fixture description.")
-    pack_p.add_argument(
-        "--no-redact",
-        action="store_true",
-        help="Disable automatic secret redaction on defaults/notes.",
-    )
-
-    insp_p = state_sub.add_parser(
-        "inspect",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Verify and display metadata for a .simstate fixture.",
-    )
-    insp_p.add_argument("state_file", help="Path to .simstate archive.")
-
-    ver_p = state_sub.add_parser(
-        "verify",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Stream-verify SHA-256 integrity and safety limits of a .simstate fixture.",
-    )
-    ver_p.add_argument("state_file", help="Path to .simstate archive.")
-
-    ext_p = state_sub.add_parser(
-        "extract",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Verify and atomically extract a .simstate fixture to a directory.",
-    )
-    ext_p.add_argument("state_file", help="Path to .simstate archive.")
-    ext_p.add_argument("dest_dir", help="Destination directory.")
-    ext_p.add_argument("--overwrite", action="store_true", help="Replace existing destination.")
-
-    fork_p = state_sub.add_parser(
-        "fork",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Create a private writable workspace from a verified local .simstate fixture.",
-    )
-    fork_p.add_argument("state_file", help="Path to .simstate archive.")
-    fork_p.add_argument(
-        "--name", required=True, help="New workspace name under SIMBOX_HOME/state-forks."
-    )
-    fork_p.add_argument(
-        "--parent-sha256", required=True, help="Expected lowercase SHA-256 of the archive bytes."
-    )
-
-    checkpoint = state_sub.add_parser(
-        "checkpoint",
-        description=_CHECKPOINT_WARNING,
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Save a writable fork without replacing existing files. " + _CHECKPOINT_WARNING,
-    )
-    checkpoint.add_argument("name", help="Workspace name under SIMBOX_HOME/state-forks.")
-    checkpoint.add_argument("dest", help="New .simstate archive path outside state-forks.")
-    checkpoint.add_argument("--parent", required=True, help="Original parent .simstate archive.")
-    checkpoint.add_argument(
-        "--parent-sha256", required=True, help="Trusted SHA-256 of the parent archive."
-    )
-
-    diff_p = state_sub.add_parser(
-        "diff",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Compare two verified .simstate fixtures.",
-    )
-    diff_p.add_argument("left_state", help="Baseline .simstate archive.")
-    diff_p.add_argument("right_state", help="Candidate .simstate archive.")
-
-    diff_p.add_argument(
-        "--require-identical",
-        action="store_true",
-        help="Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.",
-    )
-
-    cap_p = state_sub.add_parser(
-        "capture",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Capture live app state from a simulator/device into a .simstate fixture.",
-    )
-    cap_p.add_argument("device", help="Target simulator/device name.")
-    cap_p.add_argument("bundle_id", help="Target app bundle identifier.")
-    cap_p.add_argument("dest", help="Output .simstate archive path.")
-    cap_p.add_argument("--name", default=None, help="Optional fixture name slug.")
-    cap_p.add_argument("--platform", default="ios", help="Target platform (default: ios).")
-    cap_p.add_argument(
-        "--permission",
-        action="append",
-        default=[],
-        metavar="SERVICE=ACTION",
-        help="Additional TCC permission metadata to record (repeatable).",
-    )
-    cap_p.add_argument("--notes", default="", help="Optional fixture notes.")
-    cap_p.add_argument(
-        "--no-redact",
-        action="store_true",
-        help="Disable automatic secret redaction on captured defaults/notes.",
-    )
-    _add_node_flags(cap_p)
-
-    rest_p = state_sub.add_parser(
-        "restore",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Verify and restore a .simstate fixture onto a target simulator/device.",
-    )
-    rest_p.add_argument("state_file", help="Path to .simstate archive.")
-    rest_p.add_argument("device", help="Target simulator/device name.")
-    rest_p.add_argument(
-        "--bundle-id",
-        default=None,
-        help="Optional bundle_id assertion (must match fixture bundle_id).",
-    )
-    rest_p.add_argument(
-        "--strict-permissions",
-        action="store_true",
-        help="Fail closed when the target backend cannot apply fixture TCC permissions.",
-    )
-    _add_node_flags(rest_p)
+    parsers[("state", "checkpoint")].description = _CHECKPOINT_WARNING
 
 
 def handle_state_command(
@@ -247,6 +147,9 @@ def handle_state_command(
         files_dir = optional_cli_path(args.files_dir, "--files-dir", err_cls=FabricError)
         defaults: dict[str, Any] = {}
         if args.defaults_json is not None:
+            from simbox.core.fs import read_bounded_regular_bytes
+            from simbox.core.validate import strict_json_loads
+
             def_path = require_cli_path(args.defaults_json, "--defaults-json", err_cls=FabricError)
             try:
                 raw_bytes = read_bounded_regular_bytes(def_path, _MAX_DEFAULTS_JSON_BYTES)

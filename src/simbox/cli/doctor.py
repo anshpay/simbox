@@ -6,27 +6,23 @@ import argparse
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import print_json, resolve_attr
-from simbox.paths import SimboxPaths
+from simbox.cli.table import register_table
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.paths import SimboxPaths
+
+_DOCTOR_TABLE = """
+doctor +json | $top
+  --profile <NAME> | Validate disk space and resources against a specific VM profile.
+"""
 
 
 def register_doctor_parser(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    doctor_parser = subparsers.add_parser(
-        "doctor",
-        parents=[json_parent],
-        help="Check this machine for problems, mostly for macOS VMs.",
-    )
-    doctor_parser.add_argument(
-        "--profile",
-        metavar="NAME",
-        default=None,
-        help="Validate disk space and resources against a specific VM profile.",
-    )
+    register_table(subparsers, _DOCTOR_TABLE, parents={"json": json_parent})
 
 
 def handle_doctor_command(

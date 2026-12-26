@@ -6,36 +6,33 @@ import argparse
 from typing import Any
 
 from simbox.cli.common import print_json, resolve_attr
-from simbox.cli.formatting import (
-    format_mac_display_presets,
-    format_profile_detail,
-    format_profile_table,
-)
+from simbox.cli.table import register_table
 from simbox.errors import SimboxError
+
+_PROFILES_TABLE = """
+profiles >profiles_cmd | $top
+profiles list +json | List available VM profiles.
+profiles show +json | Show details of a VM profile.
+  name | Profile name.
+profiles presets +json | List modern Mac Retina/desktop display presets for macOS 26 & macOS 27
+    | VMs.
+"""
 
 
 def register_profiles_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    profiles_parser = subparsers.add_parser("profiles", help="List built-in VM configurations.")
-    profiles_sub = profiles_parser.add_subparsers(dest="profiles_cmd", required=True)
-
-    profiles_sub.add_parser("list", parents=[json_parent], help="List available VM profiles.")
-
-    profiles_show = profiles_sub.add_parser(
-        "show", parents=[json_parent], help="Show details of a VM profile."
-    )
-    profiles_show.add_argument("name", help="Profile name.")
-
-    profiles_sub.add_parser(
-        "presets",
-        parents=[json_parent],
-        help="List modern Mac Retina/desktop display presets for macOS 26 & macOS 27 VMs.",
-    )
+    register_table(subparsers, _PROFILES_TABLE, parents={"json": json_parent})
 
 
 def handle_profiles_command(args: argparse.Namespace) -> int:
+    from simbox.cli.formatting import (
+        format_mac_display_presets,
+        format_profile_detail,
+        format_profile_table,
+    )
+
     if args.profiles_cmd == "list":
         profiles = resolve_attr("list_profiles")()
         if args.json:

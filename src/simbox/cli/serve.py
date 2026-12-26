@@ -6,12 +6,13 @@ import argparse
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import print_json, print_output, resolve_attr
+from simbox.cli.table import register_table
 from simbox.errors import SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.deploy.models import HostCapabilityReport
+    from simbox.paths import SimboxPaths
 
 
 def _format_capability_report(report: HostCapabilityReport) -> str:
@@ -37,123 +38,40 @@ def _format_capability_report(report: HostCapabilityReport) -> str:
     return "\n".join(lines)
 
 
+_SERVE_TABLE = """
+serve >serve_cmd | $top
+serve worker | Connect this simulator host to an authenticated console.
+  --pair <CONSOLE_URL> | Pair with an HTTPS console using a prompted one-time code.
+serve check +json | Probe host/container capabilities (namespaces, GPU, KVM, RAM, disk)
+    | and deploy mode.
+  --export-report! | Print a minimal JSON report for voluntary deployment feedback.
+serve start +json | Start the authenticated HTTP gateway and onboarding console.
+  --host | Bind host (default: 0.0.0.0 when $PORT is set, otherwise 127.0.0.1).
+  --port:int | Bind port (default: $PORT or $SIMBOX_PORT or 8080).
+  --upstream-port:int | Loopback port for x86sim serve (default: 8081, or 8082 on conflict).
+  --token | Authentication token (overrides SIMBOX_AUTH_TOKEN).
+  --auto-token!? | Persist an auto-generated 0o600 token under SIMBOX_HOME/deploy-token if unset.
+  --allow-unauthenticated! | Explicitly allow unauthenticated non-loopback bind
+    | (trusted private networks only).
+  --auto-bootstrap!? | Automatically run configured first-boot installation/runtime fetch
+    | asynchronously.
+  --auto-fetch-runtime | Optional Apple Simulator runtime build ID to fetch on bootstrap
+    | (e.g. 24B8117).
+  --dev-mode={no-xcode} | Optional Mac-free simbox dev bootstrap mode.
+  --xcode-url | Optional private HTTPS URL to your XcodeSystemResources.pkg or Xcode.xip.
+  --default-device | Default simulator device slug (default: iphone18).
+  --default-preset | Default simulator device preset (default: iphone-18-pro).
+  --gpu | GPU selector for created simulators (default: auto).
+  --trusted-proxies | Comma-separated trusted proxy IPs/CIDRs for X-Forwarded-For rate limiting.
+  --max-upload-mb:int | Max BYO Xcode archive upload size in MiB (default: 640).
+"""
+
+
 def register_serve_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    serve_p = subparsers.add_parser(
-        "serve",
-        help="Run the clean-room web console, BYO onboarding gateway, and simulator proxy.",
-    )
-    serve_sub = serve_p.add_subparsers(dest="serve_cmd", required=True)
-
-    worker = serve_sub.add_parser(
-        "worker", help="Connect this simulator host to an authenticated console."
-    )
-    worker.add_argument(
-        "--pair",
-        metavar="CONSOLE_URL",
-        help="Pair with an HTTPS console using a prompted one-time code.",
-    )
-
-    check = serve_sub.add_parser(
-        "check",
-        parents=[json_parent],
-        help="Probe host/container capabilities (namespaces, GPU, KVM, RAM, disk) and deploy mode.",
-    )
-
-    check.add_argument(
-        "--export-report",
-        action="store_true",
-        help="Print a minimal JSON report for voluntary deployment feedback.",
-    )
-
-    st = serve_sub.add_parser(
-        "start",
-        parents=[json_parent],
-        help="Start the authenticated HTTP gateway and onboarding console.",
-    )
-    st.add_argument(
-        "--host",
-        default=None,
-        help="Bind host (default: 0.0.0.0 when $PORT is set, otherwise 127.0.0.1).",
-    )
-    st.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help="Bind port (default: $PORT or $SIMBOX_PORT or 8080).",
-    )
-    st.add_argument(
-        "--upstream-port",
-        type=int,
-        default=None,
-        help="Loopback port for x86sim serve (default: 8081, or 8082 on conflict).",
-    )
-    st.add_argument(
-        "--token",
-        default=None,
-        help="Authentication token (overrides SIMBOX_AUTH_TOKEN).",
-    )
-    st.add_argument(
-        "--auto-token",
-        action="store_true",
-        default=None,
-        help="Persist an auto-generated 0o600 token under SIMBOX_HOME/deploy-token if unset.",
-    )
-    st.add_argument(
-        "--allow-unauthenticated",
-        action="store_true",
-        help="Explicitly allow unauthenticated non-loopback bind (trusted private networks only).",
-    )
-    st.add_argument(
-        "--auto-bootstrap",
-        action="store_true",
-        default=None,
-        help="Automatically run configured first-boot installation/runtime fetch asynchronously.",
-    )
-    st.add_argument(
-        "--auto-fetch-runtime",
-        default=None,
-        help="Optional Apple Simulator runtime build ID to fetch on bootstrap (e.g. 24B8117).",
-    )
-    st.add_argument(
-        "--dev-mode",
-        choices=("no-xcode",),
-        default=None,
-        help="Optional Mac-free simbox dev bootstrap mode.",
-    )
-    st.add_argument(
-        "--xcode-url",
-        default=None,
-        help="Optional private HTTPS URL to your XcodeSystemResources.pkg or Xcode.xip.",
-    )
-    st.add_argument(
-        "--default-device",
-        default=None,
-        help="Default simulator device slug (default: iphone18).",
-    )
-    st.add_argument(
-        "--default-preset",
-        default=None,
-        help="Default simulator device preset (default: iphone-18-pro).",
-    )
-    st.add_argument(
-        "--gpu",
-        default=None,
-        help="GPU selector for created simulators (default: auto).",
-    )
-    st.add_argument(
-        "--trusted-proxies",
-        default=None,
-        help="Comma-separated trusted proxy IPs/CIDRs for X-Forwarded-For rate limiting.",
-    )
-    st.add_argument(
-        "--max-upload-mb",
-        type=int,
-        default=None,
-        help="Max BYO Xcode archive upload size in MiB (default: 640).",
-    )
+    register_table(subparsers, _SERVE_TABLE, parents={"json": json_parent})
 
 
 def handle_serve_command(

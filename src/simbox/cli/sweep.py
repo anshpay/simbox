@@ -5,25 +5,22 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from simbox.cli.common import (
-    optional_cli_path,
-    print_output,
-    resolve_attr,
-)
+from simbox.cli.common import emit_result, optional_cli_path, resolve_attr
 from simbox.cli.fabric_common import (
     add_remote_mesh_flags,
     build_optional_remote_client,
     emit_fabric_json,
     load_optional_spec,
 )
+from simbox.cli.table import build_table
 from simbox.errors import FabricError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.fabric.models import SimboxProjectSpec
+    from simbox.paths import SimboxPaths
 
 _BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim", "android")
 
@@ -37,213 +34,72 @@ def _sweep_backend(value: str) -> str:
     return value
 
 
+_SWEEP_TABLE = """
+sweep +json >>launch_args | $top
+  --spec <PATH> | Path to simbox.toml.
+  --name | Named [sweeps.<name>] table from simbox.toml (or custom sweep name).
+  --bundle-id | Target app bundle identifier.
+  --app <PATH> | Optional local .app or Android APK path.
+  --artifact-id | Optional CAS artifact ID.
+  --device[]? | Device name to include in matrix (repeatable; overrides spec sweep devices).
+  --platform | Fallback platform for devices not declared in simbox.toml (default: ios).
+  --preset | Fallback preset for undeclared devices (Android uses the default AVD profile).
+  --runtime | Optional target runtime selector
+    | (overrides spec-declared device runtimes when passed).
+  --posture[]? | Posture axis value: default, folded, unfolded, both,
+    | half-portrait, half-landscape, 0, 90, 180.
+  --appearance[]? | Appearance axis value: light, dark, liquid-glass.
+  --dynamic-type[]? | Dynamic Type axis value (XS..XXXL, AX1..AX5).
+  --locale[]? | Locale axis value (e.g. en_US, ar_SA, ja_JP).
+  --baselines-dir <DIR> | Directory holding visual baseline PNGs (<cell_id>.png).
+  --diff-out <DIR> | Directory where diff PNGs are written on visual regressions.
+  --update-baselines! | Atomically record/update visual (and a11y) baselines instead of diffing.
+  --allow-degraded-baselines! | Permit publishing or verifying baselines even when the backend
+    | skipped unsupported UI axes.
+  --max-diff:float | Maximum allowed pixel diff ratio (0.0..1.0; overrides spec).
+  --channel-tolerance:int=2 | Per-channel 8-bit pixel tolerance (0..255, default: 2).
+  --launch-budget-ms:int | Optional launch latency budget in milliseconds (overrides spec).
+  --memory-budget-mb:int | Optional memory footprint budget in megabytes (overrides spec).
+  --a11y! | Capture and audit the accessibility tree for each matrix cell.
+  --a11y-baselines-dir <DIR> | Directory holding accessibility baseline JSON files
+    | (implies --a11y).
+  --min-touch-target:float=44.0 | Minimum interactive touch-target size in pt (default: 44.0).
+  --strict-axes! | Fail closed when a backend does not support a requested UI axis or a11y capture.
+  --settle:float=0.0 | Seconds to settle between app launch and screenshot capture (default: 0.0).
+  --keep-running! | Keep simulators booted after the sweep completes.
+  --dry-run! | Expand matrix and route cells under policy without booting or modifying devices.
+  --target-node | Pin sweep execution to a specific node_id.
+  --backend[]:backend={$backends} | Prefer a simulator backend (repeatable). Android lacks UI
+    | configuration and accessibility capture. Use --target-node to pin placement.
+  --label[] | Required node label (repeatable; e.g. gpu:amd).
+  --html-report <PATH> | Write an offline HTML matrix with embedded PNGs (except on dry runs).
+  --trace-out <PATH> | Write a tamper-evident .simtrace diagnostic bundle on sweep failure
+    | (or always).
+  --always-write-trace! | Write --trace-out even when all sweep cells pass.
+  --timeout:float=120.0 | Per-operation timeout in seconds (default: 120.0).
+  +mesh
+  launch_args* | Optional app launch arguments (pass after '--').
+"""
+
+
 def register_sweep_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register ``simbox sweep``."""
-    p = subparsers.add_parser(
-        "sweep",
-        parents=[json_parent],
+    build_table(
+        subparsers,
+        _SWEEP_TABLE,
+        parents={"json": json_parent},
+        snippets={"mesh": add_remote_mesh_flags},
+        types={"backend": _sweep_backend},
+        choices={"backends": _BACKEND_CHOICES},
         allow_abbrev=False,
-        help="Run a visual, foldable, Liquid-Glass, and accessibility matrix sweep.",
     )
-    p.add_argument("--spec", default=None, metavar="PATH", help="Path to simbox.toml.")
-    p.add_argument(
-        "--name",
-        default=None,
-        help="Named [sweeps.<name>] table from simbox.toml (or custom sweep name).",
-    )
-    p.add_argument("--bundle-id", default=None, help="Target app bundle identifier.")
-    p.add_argument(
-        "--app", default=None, metavar="PATH", help="Optional local .app or Android APK path."
-    )
-    p.add_argument("--artifact-id", default=None, help="Optional CAS artifact ID.")
-    p.add_argument(
-        "--device",
-        action="append",
-        default=None,
-        help="Device name to include in matrix (repeatable; overrides spec sweep devices).",
-    )
-    p.add_argument(
-        "--platform",
-        default=None,
-        help="Fallback platform for devices not declared in simbox.toml (default: ios).",
-    )
-    p.add_argument(
-        "--preset",
-        default=None,
-        help="Fallback preset for undeclared devices (Android uses the default AVD profile).",
-    )
-    p.add_argument(
-        "--runtime",
-        default=None,
-        help=(
-            "Optional target runtime selector "
-            "(overrides spec-declared device runtimes when passed)."
-        ),
-    )
-    p.add_argument(
-        "--posture",
-        action="append",
-        default=None,
-        help=(
-            "Posture axis value: default, folded, unfolded, both, "
-            "half-portrait, half-landscape, 0, 90, 180."
-        ),
-    )
-    p.add_argument(
-        "--appearance",
-        action="append",
-        default=None,
-        help="Appearance axis value: light, dark, liquid-glass.",
-    )
-    p.add_argument(
-        "--dynamic-type",
-        action="append",
-        default=None,
-        help="Dynamic Type axis value (XS..XXXL, AX1..AX5).",
-    )
-    p.add_argument(
-        "--locale",
-        action="append",
-        default=None,
-        help="Locale axis value (e.g. en_US, ar_SA, ja_JP).",
-    )
-    p.add_argument(
-        "--baselines-dir",
-        default=None,
-        metavar="DIR",
-        help="Directory holding visual baseline PNGs (<cell_id>.png).",
-    )
-    p.add_argument(
-        "--diff-out",
-        default=None,
-        metavar="DIR",
-        help="Directory where diff PNGs are written on visual regressions.",
-    )
-    p.add_argument(
-        "--update-baselines",
-        action="store_true",
-        help="Atomically record/update visual (and a11y) baselines instead of diffing.",
-    )
-    p.add_argument(
-        "--allow-degraded-baselines",
-        action="store_true",
-        help=(
-            "Permit publishing or verifying baselines even when the backend skipped "
-            "unsupported UI axes."
-        ),
-    )
-    p.add_argument(
-        "--max-diff",
-        type=float,
-        default=None,
-        help="Maximum allowed pixel diff ratio (0.0..1.0; overrides spec).",
-    )
-    p.add_argument(
-        "--channel-tolerance",
-        type=int,
-        default=2,
-        help="Per-channel 8-bit pixel tolerance (0..255, default: 2).",
-    )
-    p.add_argument(
-        "--launch-budget-ms",
-        type=int,
-        default=None,
-        help="Optional launch latency budget in milliseconds (overrides spec).",
-    )
-    p.add_argument(
-        "--memory-budget-mb",
-        type=int,
-        default=None,
-        help="Optional memory footprint budget in megabytes (overrides spec).",
-    )
-    p.add_argument(
-        "--a11y",
-        action="store_true",
-        help="Capture and audit the accessibility tree for each matrix cell.",
-    )
-    p.add_argument(
-        "--a11y-baselines-dir",
-        default=None,
-        metavar="DIR",
-        help="Directory holding accessibility baseline JSON files (implies --a11y).",
-    )
-    p.add_argument(
-        "--min-touch-target",
-        type=float,
-        default=44.0,
-        help="Minimum interactive touch-target size in pt (default: 44.0).",
-    )
-    p.add_argument(
-        "--strict-axes",
-        action="store_true",
-        help="Fail closed when a backend does not support a requested UI axis or a11y capture.",
-    )
-    p.add_argument(
-        "--settle",
-        type=float,
-        default=0.0,
-        help="Seconds to settle between app launch and screenshot capture (default: 0.0).",
-    )
-    p.add_argument(
-        "--keep-running",
-        action="store_true",
-        help="Keep simulators booted after the sweep completes.",
-    )
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Expand matrix and route cells under policy without booting or modifying devices.",
-    )
-    p.add_argument("--target-node", default=None, help="Pin sweep execution to a specific node_id.")
-    p.add_argument(
-        "--backend",
-        action="append",
-        type=_sweep_backend,
-        choices=_BACKEND_CHOICES,
-        default=[],
-        help=(
-            "Prefer a simulator backend (repeatable). Android lacks UI configuration "
-            "and accessibility capture. Use --target-node to pin placement."
-        ),
-    )
-    p.add_argument(
-        "--label",
-        action="append",
-        default=[],
-        help="Required node label (repeatable; e.g. gpu:amd).",
-    )
-    p.add_argument(
-        "--html-report",
-        metavar="PATH",
-        help="Write an offline HTML matrix with embedded PNGs (except on dry runs).",
-    )
-    p.add_argument(
-        "--trace-out",
-        default=None,
-        metavar="PATH",
-        help="Write a tamper-evident .simtrace diagnostic bundle on sweep failure (or always).",
-    )
-    p.add_argument(
-        "--always-write-trace",
-        action="store_true",
-        help="Write --trace-out even when all sweep cells pass.",
-    )
-    p.add_argument(
-        "--timeout",
-        type=float,
-        default=120.0,
-        help="Per-operation timeout in seconds (default: 120.0).",
-    )
-    add_remote_mesh_flags(p)
-    p.add_argument(
-        "launch_args",
-        nargs="*",
-        help="Optional app launch arguments (pass after '--').",
-    )
-    cast(Any, p).double_dash_tail_dest = "launch_args"
+
+
+def _opt_path(raw: str | None, flag: str) -> Path | None:
+    return optional_cli_path(raw, flag, err_cls=FabricError)
 
 
 def _validate_html_report_not_input(
@@ -268,11 +124,10 @@ def _validate_html_report_not_input(
                 f"--html-report cannot target or write inside --app input: {html_out}"
             )
 
-    spec_candidates: list[Path] = []
-    if spec is not None and spec.source_path:
-        spec_candidates.append(Path(spec.source_path))
-    if raw_spec is not None and raw_spec.strip():
-        spec_candidates.append(Path(raw_spec))
+    spec_candidates = [
+        *([] if spec is None or not spec.source_path else [Path(spec.source_path)]),
+        *([] if raw_spec is None or not raw_spec.strip() else [Path(raw_spec)]),
+    ]
     for candidate in spec_candidates:
         try:
             resolved_spec = candidate.expanduser().resolve()
@@ -280,6 +135,29 @@ def _validate_html_report_not_input(
             continue
         if target == resolved_spec:
             raise FabricError(f"--html-report cannot overwrite --spec input: {html_out}")
+
+
+def _format_sweep_report(report: Any) -> str:
+    lines = [report.summary]
+    for cell_res in report.cells:
+        tag = "OK" if cell_res.ok else "FAIL"
+        lines.append(
+            f"  [{tag}] {cell_res.cell.cell_id} ({cell_res.status}) "
+            f"node={cell_res.node_id or '-'} {cell_res.detail}"
+        )
+        if cell_res.unsupported_axes:
+            lines.append(f"    unsupported_axes: {', '.join(cell_res.unsupported_axes)}")
+        lines.extend(f"    warning: {warn}" for warn in cell_res.warnings)
+    lines.extend(f"  warning: {warn}" for warn in report.warnings)
+    lines.extend(f"  cleanup_warning: {warn}" for warn in report.cleanup_warnings)
+    for label, val in (
+        ("html_report_path", report.html_report_path),
+        ("trace", report.trace_path),
+        ("trace_error", report.trace_error),
+    ):
+        if val:
+            lines.append(f"  {label}: {val}")
+    return "\n".join(lines)
 
 
 def handle_sweep_command(
@@ -292,32 +170,55 @@ def handle_sweep_command(
     _ = config
     spec, spec_text = load_optional_spec(getattr(args, "spec", None), include_text=True)
     remote_client = build_optional_remote_client(args)
-    backend_enum = resolve_attr("BackendKind")
-    preferred_backends = tuple(backend_enum(b) for b in (args.backend or []))
-    launch_args = tuple(args.launch_args or ())
-    app_path = optional_cli_path(args.app, "--app", err_cls=FabricError)
-    baselines_dir = optional_cli_path(args.baselines_dir, "--baselines-dir", err_cls=FabricError)
-    diff_out_dir = optional_cli_path(args.diff_out, "--diff-out", err_cls=FabricError)
-    a11y_baselines_dir = optional_cli_path(
-        args.a11y_baselines_dir, "--a11y-baselines-dir", err_cls=FabricError
+    preferred_backends = tuple(resolve_attr("BackendKind")(b) for b in (args.backend or []))
+    app_path = _opt_path(args.app, "--app")
+    baselines_dir = _opt_path(args.baselines_dir, "--baselines-dir")
+    diff_out_dir = _opt_path(args.diff_out, "--diff-out")
+    a11y_baselines_dir = _opt_path(args.a11y_baselines_dir, "--a11y-baselines-dir")
+    trace_out = _opt_path(args.trace_out, "--trace-out")
+
+    axes = {
+        k: tuple(v) if v is not None else None
+        for k, v in (
+            ("device", args.device),
+            ("posture", args.posture),
+            ("appearance", args.appearance),
+            ("dynamic_type", args.dynamic_type),
+            ("locale", args.locale),
+        )
+    }
+    requested_axes = frozenset(
+        k for k in ("posture", "appearance", "dynamic_type", "locale") if axes[k] is not None
     )
-    trace_out = optional_cli_path(args.trace_out, "--trace-out", err_cls=FabricError)
-
-    cli_devices = tuple(args.device) if args.device is not None else None
-    cli_postures = tuple(args.posture) if args.posture is not None else None
-    cli_appearances = tuple(args.appearance) if args.appearance is not None else None
-    cli_dts = tuple(args.dynamic_type) if args.dynamic_type is not None else None
-    cli_locales = tuple(args.locale) if args.locale is not None else None
-
-    cli_requested_axes: set[str] = set()
-    if cli_postures is not None:
-        cli_requested_axes.add("posture")
-    if cli_appearances is not None:
-        cli_requested_axes.add("appearance")
-    if cli_dts is not None:
-        cli_requested_axes.add("dynamic_type")
-    if cli_locales is not None:
-        cli_requested_axes.add("locale")
+    common_kw: dict[str, Any] = {
+        "bundle_id": args.bundle_id,
+        "app_path": app_path,
+        "artifact_id": args.artifact_id,
+        "runtime_override": args.runtime,
+        "requested_axes": requested_axes,
+        "launch_args": tuple(args.launch_args or ()),
+        "baselines_dir": baselines_dir,
+        "diff_out_dir": diff_out_dir,
+        "update_baselines": bool(args.update_baselines),
+        "channel_tolerance": int(args.channel_tolerance),
+        "launch_budget_ms": args.launch_budget_ms,
+        "memory_budget_mb": args.memory_budget_mb,
+        "audit_accessibility": bool(args.a11y),
+        "a11y_baselines_dir": a11y_baselines_dir,
+        "min_touch_target_pt": float(args.min_touch_target),
+        "strict_axes": bool(args.strict_axes),
+        "allow_degraded_baselines": bool(args.allow_degraded_baselines),
+        "settle_seconds": float(args.settle),
+        "keep_running": bool(args.keep_running),
+        "dry_run": bool(args.dry_run),
+        "target_node_id": args.target_node,
+        "preferred_backends": preferred_backends,
+        "required_labels": tuple(args.label or []),
+        "trace_out": trace_out,
+        "always_write_trace": bool(args.always_write_trace),
+        "spec_toml_text": spec_text,
+        "timeout_seconds": float(args.timeout),
+    }
 
     use_spec_sweep = bool(
         spec is not None
@@ -325,49 +226,22 @@ def handle_sweep_command(
         and (
             args.name is None
             or any(s.name == args.name for s in spec.sweeps)
-            or not any((cli_devices, cli_postures, cli_appearances, cli_dts, cli_locales))
+            or not any(axes.values())
         )
     )
-
     if use_spec_sweep and spec is not None:
         plan = resolve_attr("sweep_plan_from_spec")(
             spec,
             args.name,
-            bundle_id=args.bundle_id,
-            app_path=app_path,
-            artifact_id=args.artifact_id,
-            devices=cli_devices,
+            devices=axes["device"],
             default_platform=args.platform,
             default_preset=args.preset,
-            runtime_override=args.runtime,
-            postures=cli_postures,
-            appearances=cli_appearances,
-            dynamic_types=cli_dts,
-            locales=cli_locales,
-            requested_axes=frozenset(cli_requested_axes),
-            launch_args=launch_args,
-            baselines_dir=baselines_dir,
-            diff_out_dir=diff_out_dir,
-            update_baselines=bool(args.update_baselines),
+            postures=axes["posture"],
+            appearances=axes["appearance"],
+            dynamic_types=axes["dynamic_type"],
+            locales=axes["locale"],
             max_diff_ratio=args.max_diff,
-            channel_tolerance=int(args.channel_tolerance),
-            launch_budget_ms=args.launch_budget_ms,
-            memory_budget_mb=args.memory_budget_mb,
-            audit_accessibility=bool(args.a11y),
-            a11y_baselines_dir=a11y_baselines_dir,
-            min_touch_target_pt=float(args.min_touch_target),
-            strict_axes=bool(args.strict_axes),
-            allow_degraded_baselines=bool(args.allow_degraded_baselines),
-            settle_seconds=float(args.settle),
-            keep_running=bool(args.keep_running),
-            dry_run=bool(args.dry_run),
-            target_node_id=args.target_node,
-            preferred_backends=preferred_backends,
-            required_labels=tuple(args.label or []),
-            trace_out=trace_out,
-            always_write_trace=bool(args.always_write_trace),
-            spec_toml_text=spec_text,
-            timeout_seconds=float(args.timeout),
+            **common_kw,
         )
     else:
         default_platform = "ios" if args.platform is None else args.platform
@@ -378,42 +252,16 @@ def handle_sweep_command(
         )
         plan = resolve_attr("SweepPlan")(
             name="default" if args.name is None else args.name,
-            bundle_id=args.bundle_id,
-            app_path=app_path,
-            artifact_id=args.artifact_id,
-            devices=() if cli_devices is None else cli_devices,
+            devices=() if axes["device"] is None else axes["device"],
             platform=default_platform,
             preset=default_preset,
             runtime=args.runtime,
-            runtime_override=args.runtime,
-            postures=("default",) if cli_postures is None else cli_postures,
-            appearances=("light",) if cli_appearances is None else cli_appearances,
-            dynamic_types=("L",) if cli_dts is None else cli_dts,
-            locales=("en_US",) if cli_locales is None else cli_locales,
-            requested_axes=frozenset(cli_requested_axes),
-            launch_args=launch_args,
-            baselines_dir=baselines_dir,
-            diff_out_dir=diff_out_dir,
-            update_baselines=bool(args.update_baselines),
+            postures=("default",) if axes["posture"] is None else axes["posture"],
+            appearances=("light",) if axes["appearance"] is None else axes["appearance"],
+            dynamic_types=("L",) if axes["dynamic_type"] is None else axes["dynamic_type"],
+            locales=("en_US",) if axes["locale"] is None else axes["locale"],
             max_diff_ratio=0.02 if args.max_diff is None else float(args.max_diff),
-            channel_tolerance=int(args.channel_tolerance),
-            launch_budget_ms=args.launch_budget_ms,
-            memory_budget_mb=args.memory_budget_mb,
-            audit_accessibility=bool(args.a11y),
-            a11y_baselines_dir=a11y_baselines_dir,
-            min_touch_target_pt=float(args.min_touch_target),
-            strict_axes=bool(args.strict_axes),
-            allow_degraded_baselines=bool(args.allow_degraded_baselines),
-            settle_seconds=float(args.settle),
-            keep_running=bool(args.keep_running),
-            dry_run=bool(args.dry_run),
-            target_node_id=args.target_node,
-            preferred_backends=preferred_backends,
-            required_labels=tuple(args.label or []),
-            trace_out=trace_out,
-            always_write_trace=bool(args.always_write_trace),
-            spec_toml_text=spec_text,
-            timeout_seconds=float(args.timeout),
+            **common_kw,
         )
 
     if args.backend:
@@ -423,36 +271,26 @@ def handle_sweep_command(
             dict.fromkeys(cell.platform for cell in expand_sweep_matrix(plan, spec=spec))
         )
         incompatible = [
-            platform
-            for platform in resolved_platforms
-            if not any(
-                (backend == "android") == (platform == "android") for backend in args.backend
-            )
+            p
+            for p in resolved_platforms
+            if not any((b == "android") == (p == "android") for b in args.backend)
         ]
         if incompatible:
             raise FabricError(
                 f"Cannot sweep platform(s) {', '.join(repr(p) for p in incompatible)} "
                 f"on {', '.join(args.backend)}"
             )
-    html_out = optional_cli_path(args.html_report, "--html-report", err_cls=FabricError)
+    html_out = _opt_path(args.html_report, "--html-report")
     if html_out is not None:
         from simbox.fabric.sweep_report import validate_sweep_html_path
 
         html_out = validate_sweep_html_path(html_out, plan=plan, spec=spec)
         _validate_html_report_not_input(
-            html_out,
-            app_path=app_path,
-            spec=spec,
-            raw_spec=getattr(args, "spec", None),
+            html_out, app_path=app_path, spec=spec, raw_spec=getattr(args, "spec", None)
         )
         plan = replace(plan, include_report_images=True)
 
-    report = resolve_attr("run_visual_sweep")(
-        paths,
-        plan,
-        spec=spec,
-        remote_client=remote_client,
-    )
+    report = resolve_attr("run_visual_sweep")(paths, plan, spec=spec, remote_client=remote_client)
     if html_out is not None and not report.dry_run:
         from simbox.fabric.sweep_report import write_sweep_html_report
 
@@ -462,35 +300,14 @@ def handle_sweep_command(
             report = replace(report, warnings=(*report.warnings, exc.message))
         else:
             report = replace(report, html_report_path=str(written))
-    if args.json:
-        emit_fabric_json(report.to_dict(), domain="sweep")
-    else:
-        lines = [report.summary]
-        for cell_res in report.cells:
-            tag = "OK" if cell_res.ok else "FAIL"
-            lines.append(
-                f"  [{tag}] {cell_res.cell.cell_id} ({cell_res.status}) "
-                f"node={cell_res.node_id or '-'} {cell_res.detail}"
-            )
-            if cell_res.unsupported_axes:
-                lines.append(f"    unsupported_axes: {', '.join(cell_res.unsupported_axes)}")
-            for warn in cell_res.warnings:
-                lines.append(f"    warning: {warn}")
-        for warn in report.warnings:
-            lines.append(f"  warning: {warn}")
-        for warn in report.cleanup_warnings:
-            lines.append(f"  cleanup_warning: {warn}")
-        if report.html_report_path:
-            lines.append(f"  html_report_path: {report.html_report_path}")
-        if report.trace_path:
-            lines.append(f"  trace: {report.trace_path}")
-        if report.trace_error:
-            lines.append(f"  trace_error: {report.trace_error}")
-        print_output("\n".join(lines))
+    emit_result(
+        args.json,
+        report.to_dict,
+        lambda: _format_sweep_report(report),
+        output=True,
+        json_emitter=lambda p: emit_fabric_json(p, domain="sweep"),
+    )
     return 0 if report.ok else 1
 
 
-__all__ = [
-    "handle_sweep_command",
-    "register_sweep_parsers",
-]
+__all__ = ["handle_sweep_command", "register_sweep_parsers"]

@@ -3,83 +3,65 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
+from typing import TYPE_CHECKING
 
 from simbox.cli.common import print_json, require_cli_path
 from simbox.cli.fabric_common import make_child_json_parent
-from simbox.paths import SimboxPaths
+from simbox.cli.table import add_arguments, build_table
+
+if TYPE_CHECKING:
+    from simbox.paths import SimboxPaths
+
+_USB_INSTALL_SNIPPET = """
+  --python | Absolute path of the isolated USB helper's Python.
+  --bundle-id* | Exact application identifier without team prefix.
+  --revision* | Full source commit from the trusted build.
+  --ipa* | Unmodified development export.
+  --sha256* | Digest supplied by the trusted build.
+  ^mode* --confirm-install! | Allow a fresh install.
+  ^mode* --dry-run! | Check the IPA without USB access.
+"""
+
+_PHYSICAL_IOS_TABLE = """
+physical-ios +json >device_action | $top
+physical-ios probe +child_json | Check the sole USB iPhone using an existing pairing. No setup
+    | or app access.
+  --python | Absolute path of the isolated USB helper's Python.
+  --pin! | Save this target privately for installs.
+physical-ios install +child_json | Install a new development IPA and check its installed build,
+    | without launching.
+  +usb_install
+physical-ios run +child_json | Install, launch and check an app-generated marker via CoreDevice.
+  +usb_install
+physical-ios manual +child_json | Install and wait for the operator to open the test app
+    | (shared Documents).
+  +usb_install
+physical-ios export +child_json apple_notice! | Archive and export a signed IPA on a prepared Mac
+    | without uploading.
+  --bundle-id* | Exact application identifier without team prefix.
+  --revision* | Full source commit from the trusted build.
+  --mac <USER@HOST> | Use a trusted Mac over SSH and retrieve the checked IPA.
+  --project* | Tracked .xcodeproj in the current checkout.
+  --scheme* | Shared application scheme.
+  --team* | Apple Developer team ID.
+  --profile* | Installed manual signing profile UUID.
+  --method*={debugging|app-store-connect} | Select local device testing or App Store export.
+  --dry-run! | Plan offline, without invoking Xcode.
+"""
 
 
 def register_physical_ios_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    group = subparsers.add_parser(
-        "physical-ios",
-        parents=[json_parent],
+    build_table(
+        subparsers,
+        _PHYSICAL_IOS_TABLE,
+        parents={"json": json_parent, "child_json": make_child_json_parent()},
+        snippets={"usb_install": partial(add_arguments, table=_USB_INSTALL_SNIPPET)},
         allow_abbrev=False,
-        help="Check a USB iPhone on Linux or export a signed IPA on an authorized Mac.",
     )
-    commands = group.add_subparsers(dest="device_action", required=True)
-    for name, help_text in (
-        ("probe", "Check the sole USB iPhone using an existing pairing. No setup or app access."),
-        (
-            "install",
-            "Install a new development IPA and check its installed build, without launching.",
-        ),
-        ("run", "Install, launch and check an app-generated marker via CoreDevice."),
-        ("manual", "Install and wait for the operator to open the test app (shared Documents)."),
-        ("export", "Archive and export a signed IPA on a prepared Mac without uploading."),
-    ):
-        p = commands.add_parser(
-            name, parents=[make_child_json_parent()], allow_abbrev=False, help=help_text
-        )
-        if name != "export":
-            p.add_argument("--python", help="Absolute path of the isolated USB helper's Python.")
-        if name == "probe":
-            p.add_argument(
-                "--pin", action="store_true", help="Save this target privately for installs."
-            )
-            continue
-        p.add_argument(
-            "--bundle-id", required=True, help="Exact application identifier without team prefix."
-        )
-        p.add_argument(
-            "--revision", required=True, help="Full source commit from the trusted build."
-        )
-        if name == "export":
-            p.set_defaults(apple_notice=True)
-            p.add_argument(
-                "--mac",
-                metavar="USER@HOST",
-                help="Use a trusted Mac over SSH and retrieve the checked IPA.",
-            )
-            p.add_argument(
-                "--project", required=True, help="Tracked .xcodeproj in the current checkout."
-            )
-            p.add_argument("--scheme", required=True, help="Shared application scheme.")
-            p.add_argument("--team", required=True, help="Apple Developer team ID.")
-            p.add_argument(
-                "--profile", required=True, help="Installed manual signing profile UUID."
-            )
-            p.add_argument(
-                "--method",
-                choices=("debugging", "app-store-connect"),
-                required=True,
-                help="Select local device testing or App Store export.",
-            )
-            p.add_argument(
-                "--dry-run", action="store_true", help="Plan offline, without invoking Xcode."
-            )
-        else:
-            p.add_argument("--ipa", required=True, help="Unmodified development export.")
-            p.add_argument("--sha256", required=True, help="Digest supplied by the trusted build.")
-            mode = p.add_mutually_exclusive_group(required=True)
-            mode.add_argument(
-                "--confirm-install", action="store_true", help="Allow a fresh install."
-            )
-            mode.add_argument(
-                "--dry-run", action="store_true", help="Check the IPA without USB access."
-            )
 
 
 def handle_physical_ios(paths: SimboxPaths, args: argparse.Namespace) -> int:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
+from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
+    emit_list,
+    emit_result,
     optional_cli_path,
-    parse_int_arg,
     parse_kv_pairs,
     print_json,
     print_output,
@@ -17,34 +19,21 @@ from simbox.cli.common import (
     resolve_native_device_arg,
     resolve_timeout_arg,
 )
-from simbox.cli.formatting import (
-    format_app_cache_diff,
-    format_app_fingerprint,
-    format_frozen_devices,
-    format_host_turbo_report,
-)
 from simbox.cli.table import register_table
 from simbox.errors import IphoneBridgeError, SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
-
-_print_json = print_json
-_print_output = print_output
-_require_path = require_cli_path
-_optional_path = optional_cli_path
-_parse_int_arg = parse_int_arg
-_parse_kv_pairs = parse_kv_pairs
-_resolve_attr = resolve_attr
+    from simbox.paths import SimboxPaths
+    from simbox.turbo.client import NativeTurboClient
 
 
 _TURBO_TABLE = """
-host >host_cmd | Check and tune Linux performance settings.
+host >host_cmd | $top
 host tune +json | Audit KVM/AVIC/APICv, KSM, zram, THP, io_uring, udmabuf, and GPU shader cache.
   --apply! | Create persistent user-space GPU shader cache dirs & env.sh (no root required).
 
-turbo >turbo_cmd | Freeze, pool, automate, record, and profile simulators.
+turbo >turbo_cmd | $top
 turbo pool >turbo_pool_cmd | Manage warm booted simulator device pools & KSM.
 turbo pool status +json | Show pool members, leases, RAM, and KSM.
   --pool=pool | Pool name (default: pool).
@@ -263,12 +252,192 @@ turbo env +json | Apply deterministic test environment (appearance, locale, loca
   --restart! | Restart device after applying.
 """
 
+_SUB_ATTR = {
+    "pool": "turbo_pool_cmd",
+    "saved": "turbo_saved_cmd",
+    "limits": "turbo_limits_cmd",
+    "record": "turbo_record_cmd",
+    "serve": "turbo_serve_cmd",
+    "translator": "turbo_translator_cmd",
+    "aot-features": "turbo_af_cmd",
+    "app-cache": "turbo_ac_cmd",
+    "net": "turbo_net_cmd",
+}
+_STRICT_SUB_GROUPS = frozenset({"pool", "saved", "record", "serve", "aot-features", "net"})
+
+_DOC_CALLS: dict[str, Callable[[NativeTurboClient, argparse.Namespace], dict[str, Any]]] = {
+    "pool status": lambda client, args: client.pool_status(pool=args.pool),
+    "pool take": lambda client, args: client.pool_take(
+        pool=args.pool,
+        ttl=args.ttl,
+        reset=args.reset,
+        wait=args.wait,
+        paired_watch=args.paired_watch,
+        priority=args.priority,
+        holder=args.holder,
+    ),
+    "pool release": lambda client, args: client.pool_release(
+        args.device, pool=args.pool, reset=args.reset
+    ),
+    "pool renew": lambda client, args: client.pool_renew(args.device, pool=args.pool, ttl=args.ttl),
+    "pool down": lambda client, args: client.pool_down(
+        pool=args.pool, delete=args.delete, force=args.force
+    ),
+    "pool ksm": lambda client, args: client.pool_ksm(args.mode),
+    "saved list": lambda client, args: client.saved_list(sizes=args.sizes),
+    "limits status": lambda client, args: client.limits_status(),
+    "ps": lambda client, args: client.ps(args.device, filter_text=args.filter, sort_by=args.sort),
+    "record stop": lambda client, args: client.record_stop(args.device),
+    "record status": lambda client, args: client.record_status(args.device),
+    "aot-config": lambda client, args: client.aot_config(),
+    "aot-features list": lambda client, args: client.aot_features_list(args.device),
+    "env": lambda client, args: client.apply_env(
+        args.device,
+        appearance=args.appearance,
+        language=args.language,
+        locale=args.locale,
+        timezone=args.timezone,
+        location=args.location,
+        grants=args.grant,
+        keychain_reset=args.keychain_reset,
+        restart=args.restart,
+    ),
+}
+
+# key -> (call, "extra_keys[->msg_key]", fallback_tpl)
+_MSG_CALLS: dict[str, tuple[Callable[[NativeTurboClient, argparse.Namespace], str], str, str]] = {
+    "saved save": (
+        lambda client, args: client.saved_save(args.device, args.state_name, replace=args.replace),
+        "action",
+        "Saved state {sub} complete.",
+    ),
+    "saved restore": (
+        lambda client, args: client.saved_restore(
+            args.state_name, args.new_device, replace=args.replace
+        ),
+        "action",
+        "Saved state {sub} complete.",
+    ),
+    "saved delete": (
+        lambda client, args: client.saved_delete(args.state_name),
+        "action",
+        "Saved state {sub} complete.",
+    ),
+    "limits device": (
+        lambda client, args: client.limits_device(
+            args.device,
+            mem_max=args.mem_max,
+            cpu_quota=args.cpu_quota,
+            cpu_weight=args.cpu_weight,
+            io_max=args.io_max,
+            io_iops=args.io_iops,
+        ),
+        "device",
+        "Updated resource caps for {device}.",
+    ),
+    "tap": (lambda client, args: client.tap(args.device, args.target, args.y), "device", "Tapped."),
+    "type": (
+        lambda client, args: client.type_text(
+            args.device,
+            args.text,
+            into=args.into,
+            clear=args.clear,
+            submit=args.submit,
+            keys=args.keys,
+        ),
+        "device",
+        "Typed.",
+    ),
+    "logs": (
+        lambda client, args: client.logs(args.device, args.target, lines=args.lines),
+        "device ->logs",
+        "",
+    ),
+    "fidelity": (lambda client, args: client.fidelity(args.device, args.mode), "device mode", ""),
+    "serve start": (
+        lambda client, args: client.serve_start(
+            listen=args.listen,
+            tailscale=args.tailscale,
+            funnel=args.funnel,
+            cloudflared=args.cloudflared,
+            ttl=args.ttl,
+        ),
+        "action",
+        "",
+    ),
+    "serve status": (lambda client, args: client.serve_status(), "action", ""),
+    "serve stop": (lambda client, args: client.serve_stop(), "action", ""),
+    "translator show": (
+        lambda client, args: client.translator_show(args.device),
+        "device ->output",
+        "",
+    ),
+    "translator clear": (
+        lambda client, args: client.translator_clear(args.device),
+        "device",
+        "Cleared translator overrides on {device}",
+    ),
+    "aot-features preset": (
+        lambda client, args: client.aot_features_preset(args.device, args.preset),
+        "device",
+        "Updated AOT features.",
+    ),
+    "net log": (
+        lambda client, args: client.net_log(
+            args.device, bundle_id=args.app, filter_text=args.filter
+        ),
+        "device action",
+        "",
+    ),
+    "net mock-add": (
+        lambda client, args: client.net_mock_add(
+            args.device,
+            args.url,
+            status_code=args.status,
+            body=args.body,
+            latency_ms=args.latency,
+            fail_kind=args.fail,
+        ),
+        "device action",
+        "",
+    ),
+    "net mock-list": (lambda client, args: client.net_mock_list(args.device), "device action", ""),
+    "net mock-clear": (
+        lambda client, args: client.net_mock_clear(args.device),
+        "device action",
+        "",
+    ),
+}
+
 
 def register_turbo_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
     register_table(subparsers, _TURBO_TABLE, parents={"json": json_parent})
+
+
+def _req_path(raw: str, flag: str) -> Path:
+    return require_cli_path(raw, flag, err_cls=IphoneBridgeError)
+
+
+def _opt_path(raw: str | None, flag: str) -> Path | None:
+    return optional_cli_path(raw, flag, err_cls=IphoneBridgeError)
+
+
+def _emit_doc(use_json: bool, doc: dict[str, Any]) -> int:
+    print_json({**doc, "ok": True} if use_json else doc)
+    return 0
+
+
+def _emit_check(use_json: bool, passed: bool, doc: dict[str, Any]) -> int:
+    print_json({**doc, "passed": passed, "ok": passed} if use_json else doc)
+    return 0 if passed else 1
+
+
+def _emit_msg(use_json: bool, payload: dict[str, Any], msg: str, fallback: str = "") -> int:
+    emit_result(use_json, payload, msg or fallback, output=True)
+    return 0
 
 
 def handle_host_command(
@@ -278,25 +447,93 @@ def handle_host_command(
     config: SimboxConfig | None = None,
 ) -> int:
     _ = config
-    from simbox.doctor import check_vulkan
+    from simbox.cli.formatting import format_host_turbo_report
+    from simbox.doctor import Severity, check_vulkan
 
     if args.host_cmd == "tune":
-        from simbox.doctor import Severity
-
         vulkan_check, gpus = check_vulkan()
-        vulkan_probe_ok = (vulkan_check is None) or (vulkan_check.severity is not Severity.FAIL)
-        report = _resolve_attr("audit_host_turbo")(
+        report = resolve_attr("audit_host_turbo")(
             paths,
             gpus=gpus,
             apply_userspace=args.apply,
-            vulkan_probe_ok=vulkan_probe_ok,
+            vulkan_probe_ok=(vulkan_check is None) or (vulkan_check.severity is not Severity.FAIL),
         )
-        if args.json:
-            _print_json({**report.to_dict(), "ok": True})
-        else:
-            print(format_host_turbo_report(report))
+        emit_result(
+            args.json,
+            lambda: {**report.to_dict(), "ok": True},
+            lambda: format_host_turbo_report(report),
+        )
         return 0
     raise SimboxError(f"Unhandled host subcommand: {args.host_cmd!r}")
+
+
+def _handle_app_cache(
+    paths: SimboxPaths,
+    client: Any,
+    args: argparse.Namespace,
+    config: SimboxConfig | None,
+) -> int | None:
+    from simbox.cli.formatting import format_app_cache_diff, format_app_fingerprint
+    from simbox.turbo.macho import clear_app_bundle_cache, diff_app_bundle_cache, inspect_app_bundle
+
+    sub = args.turbo_ac_cmd
+    if sub in ("inspect", "diff"):
+        fp = inspect_app_bundle(_req_path(args.app_path, "app_path"))
+        if sub == "inspect":
+            emit_result(
+                args.json, lambda: {**fp.to_dict(), "ok": True}, lambda: format_app_fingerprint(fp)
+            )
+        else:
+            diff = diff_app_bundle_cache(paths, args.device, fp)
+            emit_result(
+                args.json,
+                lambda: {**diff.to_dict(), "ok": True},
+                lambda: format_app_cache_diff(diff),
+            )
+        return 0
+    if sub == "install":
+        timeout = resolve_timeout_arg(args.timeout, config=config, default=300.0)
+        res = client.install_app_smart(
+            args.device,
+            _req_path(args.app_path, "app_path"),
+            if_changed=args.if_changed,
+            timeout=timeout,
+        )
+        if args.json:
+            print_json({**res, "ok": True})
+        elif res.get("skipped"):
+            print(f"Skipped reinstall on {args.device}: app bundle Mach-O slices unchanged.")
+        else:
+            print_output(res.get("output") or f"Installed {args.app_path} on {args.device}")
+            if res.get("cache_warning"):
+                print(f"warning: {res['cache_warning']}")
+        return 0
+    if sub == "clear":
+        removed = clear_app_bundle_cache(paths, device=args.device)
+        emit_result(
+            args.json,
+            {"ok": True, "removed": removed, "device": args.device},
+            f"Cleared {removed} cached app bundle fingerprint(s).",
+        )
+        return 0
+    return None
+
+
+def _format_thaw(res: dict[str, Any]) -> str:
+    if res.get("method") == "cgroup_v2":
+        if res.get("stale_record_retired"):
+            return (
+                f"Cleared stale freeze record for {res['device']} "
+                f"(recorded cgroup no longer exists; {res['recorded_pids']} recorded PIDs)"
+            )
+        return (
+            f"Unfroze cgroup for native device {res['device']} in "
+            f"{res['wake_ms']:.1f} ms ({res['recorded_pids']} recorded PIDs)"
+        )
+    return (
+        f"Woke native device {res['device']} via {res['method']} in "
+        f"{res['wake_ms']:.1f} ms ({res['resumed_processes']} processes)"
+    )
 
 
 def handle_turbo_command(
@@ -305,480 +542,218 @@ def handle_turbo_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    from simbox.turbo.macho import (
-        clear_app_bundle_cache,
-        diff_app_bundle_cache,
-        inspect_app_bundle,
-    )
-
-    client = _resolve_attr("NativeTurboClient")(paths=paths)
+    client = resolve_attr("NativeTurboClient")(paths=paths)
     cmd = args.turbo_cmd
+    sub = getattr(args, _SUB_ATTR[cmd]) if cmd in _SUB_ATTR else ""
+    key = f"{cmd} {sub}".strip()
 
-    if cmd == "pool":
-        sub = args.turbo_pool_cmd
-        if sub == "status":
-            doc = client.pool_status(pool=args.pool)
-        elif sub == "up":
-            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=600.0)
-            doc = client.pool_up(
-                args.count,
-                pool=args.pool,
-                model=args.model,
-                preset=args.preset,
-                from_saved=args.from_saved,
-                watch=args.watch,
-                watch_model=args.watch_model,
-                reserve_mb=args.reserve_mb,
-                force=args.force,
-                timeout=eff_timeout,
-            )
-        elif sub == "take":
-            doc = client.pool_take(
-                pool=args.pool,
-                ttl=args.ttl,
-                reset=args.reset,
-                wait=args.wait,
-                paired_watch=args.paired_watch,
-                priority=args.priority,
-                holder=args.holder,
-            )
-        elif sub == "release":
-            doc = client.pool_release(args.device, pool=args.pool, reset=args.reset)
-        elif sub == "renew":
-            doc = client.pool_renew(args.device, pool=args.pool, ttl=args.ttl)
-        elif sub == "down":
-            doc = client.pool_down(pool=args.pool, delete=args.delete, force=args.force)
-        elif sub == "ksm":
-            doc = client.pool_ksm(args.mode)
-        else:
-            raise SimboxError(f"Unhandled pool subcommand: {sub!r}")
-        _print_json({**doc, "ok": True} if args.json else doc)
+    if key in _DOC_CALLS:
+        return _emit_doc(args.json, _DOC_CALLS[key](client, args))
+
+    if key in _MSG_CALLS:
+        call, key_spec, fb_tpl = _MSG_CALLS[key]
+        extra_str, sep, msg_key = key_spec.partition("->")
+        msg = call(client, args)
+        payload = {
+            "ok": True,
+            **{k: sub if k == "action" else getattr(args, k) for k in extra_str.split()},
+            (msg_key if sep else "message"): msg,
+        }
+        emit_result(
+            args.json, payload, lambda: msg or fb_tpl.format(sub=sub, **vars(args)), output=True
+        )
         return 0
+
+    if key == "pool up":
+        doc = client.pool_up(
+            args.count,
+            timeout=resolve_timeout_arg(args.timeout, config=config, default=600.0),
+            pool=args.pool,
+            model=args.model,
+            preset=args.preset,
+            from_saved=args.from_saved,
+            watch=args.watch,
+            watch_model=args.watch_model,
+            reserve_mb=args.reserve_mb,
+            force=args.force,
+        )
+        return _emit_doc(args.json, doc)
 
     if cmd == "freeze":
         rec = client.freeze_device(args.device, pin_inventory_uuid=True)
-        if args.json:
-            _print_json({**rec.to_dict(), "ok": True})
-        else:
-            print(
+        emit_result(
+            args.json,
+            lambda: {**rec.to_dict(), "ok": True},
+            lambda: (
                 f"Frozen native device {rec.device} via {rec.method} "
                 f"({len(rec.pids)} processes at 0% CPU)"
-            )
+            ),
+        )
         return 0
 
     if cmd == "thaw":
         res = client.thaw_device(args.device)
-        if args.json:
-            _print_json({**res, "ok": True})
-        elif res.get("method") == "cgroup_v2":
-            if res.get("stale_record_retired"):
-                print(
-                    f"Cleared stale freeze record for {res['device']} "
-                    f"(recorded cgroup no longer exists; {res['recorded_pids']} recorded PIDs)"
-                )
-            else:
-                print(
-                    f"Unfroze cgroup for native device {res['device']} in "
-                    f"{res['wake_ms']:.1f} ms ({res['recorded_pids']} recorded PIDs)"
-                )
-        else:
-            print(
-                f"Woke native device {res['device']} via {res['method']} in "
-                f"{res['wake_ms']:.1f} ms ({res['resumed_processes']} processes)"
-            )
+        emit_result(args.json, lambda: {**res, "ok": True}, lambda: _format_thaw(res))
         return 0
 
     if cmd == "frozen":
-        recs = client.list_frozen_devices()
-        if args.json:
-            _print_json([r.to_dict() for r in recs])
-        else:
-            print(format_frozen_devices(recs))
-        return 0
+        from simbox.cli.formatting import format_frozen_devices
 
-    if cmd == "saved":
-        sub = args.turbo_saved_cmd
-        if sub == "list":
-            doc = client.saved_list(sizes=args.sizes)
-            _print_json({**doc, "ok": True} if args.json else doc)
-            return 0
-        if sub == "save":
-            msg = client.saved_save(args.device, args.state_name, replace=args.replace)
-        elif sub == "restore":
-            msg = client.saved_restore(args.state_name, args.new_device, replace=args.replace)
-        elif sub == "delete":
-            msg = client.saved_delete(args.state_name)
-        else:
-            raise SimboxError(f"Unhandled saved subcommand: {sub!r}")
-        if args.json:
-            _print_json({"ok": True, "action": sub, "message": msg})
-        else:
-            _print_output(msg or f"Saved state {sub} complete.")
-        return 0
+        return emit_list(args.json, client.list_frozen_devices(), format_frozen_devices)
 
-    if cmd == "limits":
-        sub = args.turbo_limits_cmd
-        if sub == "status":
-            doc = client.limits_status()
-            _print_json({**doc, "ok": True} if args.json else doc)
-            return 0
-        if sub == "set":
-            doc = client.limits_set(_parse_kv_pairs(args.pairs))
-            _print_json({**doc, "ok": True} if args.json else doc)
-            return 0
-        if sub == "device":
-            msg = client.limits_device(
-                args.device,
-                mem_max=args.mem_max,
-                cpu_quota=args.cpu_quota,
-                cpu_weight=args.cpu_weight,
-                io_max=args.io_max,
-                io_iops=args.io_iops,
-            )
-            if args.json:
-                _print_json({"ok": True, "device": args.device, "message": msg})
-            else:
-                _print_output(msg or f"Updated resource caps for {args.device}.")
-            return 0
+    if key == "limits set":
+        return _emit_doc(args.json, client.limits_set(parse_kv_pairs(args.pairs)))
 
     if cmd == "snapshot":
-        as_json = not args.text
+        import json
+
         snap = client.snapshot(
             args.device,
+            as_json=not args.text,
             diff=args.diff,
             all_elements=args.all,
             compact=args.compact,
             ocr=args.ocr,
-            as_json=as_json,
         )
-        if args.json:
+        if args.json or isinstance(snap, dict):
             payload = (
-                {**snap, "ok": True}
-                if isinstance(snap, dict)
-                else {"ok": True, "device": args.device, "snapshot": snap}
+                (
+                    {**snap, "ok": True}
+                    if isinstance(snap, dict)
+                    else {"ok": True, "device": args.device, "snapshot": snap}
+                )
+                if args.json
+                else snap
             )
             if args.compact:
                 print(json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False))
             else:
-                _print_json(payload)
-        elif isinstance(snap, dict):
-            if args.compact:
-                print(json.dumps(snap, separators=(",", ":"), sort_keys=True, allow_nan=False))
-            else:
-                _print_json(snap)
+                print_json(payload)
         else:
-            _print_output(snap)
-        return 0
-
-    if cmd == "tap":
-        msg = client.tap(args.device, args.target, args.y)
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "message": msg})
-        else:
-            _print_output(msg or "Tapped.")
-        return 0
-
-    if cmd == "type":
-        msg = client.type_text(
-            args.device,
-            args.text,
-            into=args.into,
-            clear=args.clear,
-            submit=args.submit,
-            keys=args.keys,
-        )
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "message": msg})
-        else:
-            _print_output(msg or "Typed.")
+            print_output(snap)
         return 0
 
     if cmd == "wait-for":
-        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=15.0)
         msg = client.wait_for(
             args.device,
             args.target,
+            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=15.0),
             gone=args.gone,
             value=args.value,
-            wait_seconds=eff_timeout,
         )
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "message": msg})
-        else:
-            _print_output(msg or "Matched.")
-        return 0
+        return _emit_msg(
+            args.json, {"ok": True, "device": args.device, "message": msg}, msg, "Matched."
+        )
 
     if cmd == "expect":
-        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=10.0)
         passed, msg = client.expect(
             args.device,
             args.target,
+            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=10.0),
             gone=args.gone,
             contains=args.contains,
             value=args.value,
-            wait_seconds=eff_timeout,
         )
-        if args.json:
-            _print_json({"ok": passed, "passed": passed, "device": args.device, "message": msg})
-        else:
-            _print_output(msg or ("PASS" if passed else "FAIL"))
+        _emit_msg(
+            args.json,
+            {"ok": passed, "passed": passed, "device": args.device, "message": msg},
+            msg,
+            "PASS" if passed else "FAIL",
+        )
         return 0 if passed else 1
 
     if cmd == "ax-audit":
         passed, doc = client.ax_audit(
             args.device, dynamic_type=args.dynamic_type, all_rules=args.all
         )
-        _print_json({**doc, "passed": passed, "ok": passed} if args.json else doc)
-        return 0 if passed else 1
-
-    if cmd == "ps":
-        doc = client.ps(args.device, filter_text=args.filter, sort_by=args.sort)
-        _print_json({**doc, "ok": True} if args.json else doc)
-        return 0
-
-    if cmd == "logs":
-        msg = client.logs(args.device, args.target, lines=args.lines)
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "logs": msg})
-        else:
-            _print_output(msg)
-        return 0
-
-    if cmd == "fidelity":
-        msg = client.fidelity(args.device, args.mode)
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "mode": args.mode, "message": msg})
-        else:
-            _print_output(msg)
-        return 0
+        return _emit_check(args.json, passed, doc)
 
     if cmd == "compare":
-        baseline = _require_path(args.baseline, "--baseline", err_cls=IphoneBridgeError)
-        diff_out = _optional_path(args.diff, "--diff", err_cls=IphoneBridgeError)
         passed, doc = client.compare_screen(
             args.device,
-            baseline,
+            _req_path(args.baseline, "--baseline"),
+            diff_out=_opt_path(args.diff, "--diff"),
             tolerance=args.tolerance,
             threshold=args.threshold,
-            diff_out=diff_out,
             record_missing=args.record_missing,
         )
-        if args.json:
-            _print_json({**doc, "passed": passed, "ok": passed})
-        else:
-            _print_json(doc)
-        return 0 if passed else 1
+        return _emit_check(args.json, passed, doc)
 
-    if cmd == "record":
-        sub = args.turbo_record_cmd
-        if sub == "start":
-            out_p = _require_path(args.out, "--out", err_cls=IphoneBridgeError)
-            doc = client.record_start(args.device, out_p, max_seconds=args.max)
-        elif sub == "stop":
-            doc = client.record_stop(args.device)
-        elif sub == "status":
-            doc = client.record_status(args.device)
-        else:
-            raise SimboxError(f"Unhandled record subcommand: {sub!r}")
-        _print_json({**doc, "ok": True} if args.json else doc)
-        return 0
+    if key == "record start":
+        doc = client.record_start(args.device, _req_path(args.out, "--out"), max_seconds=args.max)
+        return _emit_doc(args.json, doc)
 
-    if cmd == "serve":
-        sub = args.turbo_serve_cmd
-        if sub == "start":
-            msg = client.serve_start(
-                listen=args.listen,
-                tailscale=args.tailscale,
-                funnel=args.funnel,
-                cloudflared=args.cloudflared,
-                ttl=args.ttl,
+    if key == "serve link":
+        if args.control:
+            from simbox.config import resolve_option
+
+            # Never silently drop a configured config.device on --control, which would
+            # widen interactive control scope to all devices.
+            eff_device = resolve_option(
+                args.device,
+                env_var="SIMBOX_DEVICE",
+                config_value=config.device if config is not None else None,
+                default=None,
             )
-        elif sub == "status":
-            msg = client.serve_status()
-        elif sub == "stop":
-            msg = client.serve_stop()
-        elif sub == "link":
-            if args.control:
-                from simbox.config import resolve_option
+        else:
+            eff_device = resolve_native_device_arg(args.device, config=config)
+        msg = client.serve_link(device=eff_device, control=args.control, ttl=args.ttl)
+        return _emit_msg(args.json, {"ok": True, "action": "link", "message": msg}, msg)
 
-                # Never silently drop a configured config.device on --control, which would
-                # widen interactive control scope to all devices.
-                eff_device = resolve_option(
-                    args.device,
-                    env_var="SIMBOX_DEVICE",
-                    config_value=config.device if config is not None else None,
-                    default=None,
-                )
-            else:
-                eff_device = resolve_native_device_arg(args.device, config=config)
-            msg = client.serve_link(device=eff_device, control=args.control, ttl=args.ttl)
-        else:
-            raise SimboxError(f"Unhandled serve subcommand: {sub!r}")
-        if args.json:
-            _print_json({"ok": True, "action": sub, "message": msg})
-        else:
-            _print_output(msg)
+    if key == "translator preset":
+        res = client.translator_apply_preset(args.device, args.preset)
+        emit_result(
+            args.json,
+            lambda: {**res, "ok": True},
+            f"Applied translator preset '{args.preset}' to {args.device}",
+        )
         return 0
 
-    if cmd == "translator":
-        sub = args.turbo_translator_cmd
-        if sub == "show":
-            msg = client.translator_show(args.device)
-            if args.json:
-                _print_json({"ok": True, "device": args.device, "output": msg})
-            else:
-                _print_output(msg)
-            return 0
-        if sub == "preset":
-            res = client.translator_apply_preset(args.device, args.preset)
-            if args.json:
-                _print_json({**res, "ok": True})
-            else:
-                print(f"Applied translator preset '{args.preset}' to {args.device}")
-            return 0
-        if sub == "set":
-            msg = client.translator_set(
-                args.device, _parse_kv_pairs(args.pairs), program=args.program
-            )
-            if args.json:
-                _print_json({"ok": True, "device": args.device, "message": msg})
-            else:
-                _print_output(msg or f"Updated translator settings on {args.device}")
-            return 0
-        if sub == "clear":
-            msg = client.translator_clear(args.device)
-            if args.json:
-                _print_json({"ok": True, "device": args.device, "message": msg})
-            else:
-                _print_output(msg or f"Cleared translator overrides on {args.device}")
-            return 0
+    if key == "translator set":
+        msg = client.translator_set(args.device, parse_kv_pairs(args.pairs), program=args.program)
+        return _emit_msg(
+            args.json,
+            {"ok": True, "device": args.device, "message": msg},
+            msg,
+            f"Updated translator settings on {args.device}",
+        )
 
-    if cmd == "aot-config":
-        doc = client.aot_config()
-        _print_json({**doc, "ok": True} if args.json else doc)
-        return 0
-
-    if cmd == "aot-features":
-        sub = args.turbo_af_cmd
-        if sub == "list":
-            doc = client.aot_features_list(args.device)
-            _print_json({**doc, "ok": True} if args.json else doc)
-            return 0
-        if sub == "preset":
-            msg = client.aot_features_preset(args.device, args.preset)
-        elif sub == "set":
-            msg = client.aot_features_set(args.device, args.feature, args.state == "on")
-        else:
-            raise SimboxError(f"Unhandled aot-features subcommand: {sub!r}")
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "message": msg})
-        else:
-            _print_output(msg or "Updated AOT features.")
-        return 0
+    if key == "aot-features set":
+        msg = client.aot_features_set(args.device, args.feature, args.state == "on")
+        return _emit_msg(
+            args.json,
+            {"ok": True, "device": args.device, "message": msg},
+            msg,
+            "Updated AOT features.",
+        )
 
     if cmd == "profile":
-        profile_out = _optional_path(args.out, "--out", err_cls=IphoneBridgeError)
         msg = client.profile_app(
             args.device,
             args.target,
             seconds=args.secs,
-            out_path=profile_out,
+            out_path=_opt_path(args.out, "--out"),
             fmt=args.format,
         )
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "target": args.target, "output": msg})
-        else:
-            _print_output(msg)
-        return 0
+        return _emit_msg(
+            args.json,
+            {"ok": True, "device": args.device, "target": args.target, "output": msg},
+            msg,
+        )
 
     if cmd == "app-cache":
-        sub = args.turbo_ac_cmd
-        if sub == "inspect":
-            fp = inspect_app_bundle(
-                _require_path(args.app_path, "app_path", err_cls=IphoneBridgeError)
-            )
-            if args.json:
-                _print_json({**fp.to_dict(), "ok": True})
-            else:
-                print(format_app_fingerprint(fp))
-            return 0
-        if sub == "diff":
-            fp = inspect_app_bundle(
-                _require_path(args.app_path, "app_path", err_cls=IphoneBridgeError)
-            )
-            diff = diff_app_bundle_cache(paths, args.device, fp)
-            if args.json:
-                _print_json({**diff.to_dict(), "ok": True})
-            else:
-                print(format_app_cache_diff(diff))
-            return 0
-        if sub == "install":
-            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=300.0)
-            res = client.install_app_smart(
-                args.device,
-                _require_path(args.app_path, "app_path", err_cls=IphoneBridgeError),
-                if_changed=args.if_changed,
-                timeout=eff_timeout,
-            )
-            if args.json:
-                _print_json({**res, "ok": True})
-            elif res.get("skipped"):
-                print(f"Skipped reinstall on {args.device}: app bundle Mach-O slices unchanged.")
-            else:
-                _print_output(res.get("output") or f"Installed {args.app_path} on {args.device}")
-                if res.get("cache_warning"):
-                    print(f"warning: {res['cache_warning']}")
-            return 0
-        if sub == "clear":
-            removed = clear_app_bundle_cache(paths, device=args.device)
-            if args.json:
-                _print_json({"ok": True, "removed": removed, "device": args.device})
-            else:
-                print(f"Cleared {removed} cached app bundle fingerprint(s).")
-            return 0
+        rc = _handle_app_cache(paths, client, args, config)
+        if rc is not None:
+            return rc
 
-    if cmd == "net":
-        sub = args.turbo_net_cmd
-        if sub == "capture":
-            msg = client.net_capture(
-                args.device, args.bundle_id, args.state == "on", relaunch=args.relaunch
-            )
-        elif sub == "log":
-            msg = client.net_log(args.device, bundle_id=args.app, filter_text=args.filter)
-        elif sub == "mock-add":
-            msg = client.net_mock_add(
-                args.device,
-                args.url,
-                status_code=args.status,
-                body=args.body,
-                latency_ms=args.latency,
-                fail_kind=args.fail,
-            )
-        elif sub == "mock-list":
-            msg = client.net_mock_list(args.device)
-        elif sub == "mock-clear":
-            msg = client.net_mock_clear(args.device)
-        else:
-            raise SimboxError(f"Unhandled net subcommand: {sub!r}")
-        if args.json:
-            _print_json({"ok": True, "device": args.device, "action": sub, "message": msg})
-        else:
-            _print_output(msg)
-        return 0
-
-    if cmd == "env":
-        doc = client.apply_env(
-            args.device,
-            appearance=args.appearance,
-            language=args.language,
-            locale=args.locale,
-            timezone=args.timezone,
-            location=args.location,
-            grants=args.grant,
-            keychain_reset=args.keychain_reset,
-            restart=args.restart,
+    if key == "net capture":
+        msg = client.net_capture(
+            args.device, args.bundle_id, args.state == "on", relaunch=args.relaunch
         )
-        _print_json({**doc, "ok": True} if args.json else doc)
-        return 0
+        return _emit_msg(
+            args.json, {"ok": True, "device": args.device, "action": "capture", "message": msg}, msg
+        )
 
+    if cmd in _STRICT_SUB_GROUPS:
+        raise SimboxError(f"Unhandled {cmd} subcommand: {sub!r}")
     raise SimboxError(f"Unhandled turbo subcommand: {cmd!r}")

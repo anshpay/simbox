@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -18,11 +18,12 @@ from simbox.cli.fabric_common import (
     load_optional_spec,
     make_child_json_parent,
 )
+from simbox.cli.table import build_table
 from simbox.errors import FabricError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.paths import SimboxPaths
 
 
 def _add_remote_flags(parser: argparse.ArgumentParser) -> None:
@@ -31,213 +32,96 @@ def _add_remote_flags(parser: argparse.ArgumentParser) -> None:
     add_remote_mesh_flags(parser)
 
 
+_INTEROP_TABLE = """
+interop +json >interop_cmd | $top
+interop status +child_json | Probe host availability of simlock, agent-device, Maestro,
+    | and xtool.
+interop simlock +child_json >simlock_cmd | Manage exclusive simulator/device leases via simlock
+    | or built-in flock.
+interop simlock acquire +child_json | Acquire an exclusive lease.
+  resource | Resource/device slug to lock.
+  --owner | Lease owner slug.
+  --ttl:int=300 | Lease TTL in seconds (default: 300).
+  --reentrant! | Refresh an existing lease owned by --owner.
+  --process-scoped+- | Expire lease automatically if --owner-pid (or current PID) exits.
+  --owner-pid:int | Explicit long-lived process PID to bind when --process-scoped is set.
+  --platform | Optional explicit Callstack simlock platform (ios or android).
+  --device-model | Optional explicit exact simulator/device model name for external Callstack
+    | simlock.
+  --builtin! | Force built-in flock lease manager.
+interop simlock release +child_json | Release an exclusive lease.
+  resource | Resource/device slug to unlock.
+  --lease-id | Expected lease ID.
+  --owner | Expected lease owner.
+  --force! | Force release regardless of owner.
+  --builtin! | Force built-in flock lease manager.
+interop simlock list +child_json | List active leases.
+  --include-expired! | Include expired/stale leases.
+interop agent-device +child_json >ad_cmd | Bind fabric devices and run allowlisted agent-device
+    | commands.
+interop agent-device bind +child_json | Resolve a fabric device into an agent-device session
+    | binding.
+  device | Target device name.
+  --platform=ios | Target platform (default: ios).
+  --preset=iphone-18-pro | Target preset (default: iphone-18-pro).
+  --udid | Optional explicit simulator/device UDID.
+  +remote
+interop agent-device run +child_json >>extra_args | Run (or dry-run) an allowlisted agent-device
+    | action.
+  device | Target device name.
+  action | Allowlisted agent-device action (e.g. open, snapshot).
+  --platform=ios | Target platform (default: ios).
+  --udid | Optional explicit simulator/device UDID.
+  --app | Optional bundle identifier.
+  --dry-run! | Build and validate argv only.
+  --timeout:float=60.0 | Command timeout in seconds.
+  +remote
+  extra_args* | Forwarded args (pass after '--').
+interop maestro +child_json >maestro_cmd | Validate and run Maestro YAML flows via Maestro CLI
+    | or built-in native runner.
+interop maestro validate +child_json | Parse and security-validate a Maestro YAML flow.
+  flow_file | Path to Maestro YAML flow file.
+  --allow-run-script! | Permit runScript commands in trusted flows.
+interop maestro run +child_json | Run (or dry-run) a Maestro YAML flow against a fabric
+    | simulator/device.
+  flow_file | Path to Maestro YAML flow file.
+  --device* | Target simulator/device name.
+  --bundle-id | Override flow appId.
+  --platform=ios | Target platform (default: ios).
+  --allow-run-script! | Permit runScript commands in trusted flows.
+  --native! | Force built-in portable subset runner even if Maestro CLI is installed.
+  --dry-run! | Validate flow and routing only.
+  --screenshot-dir <DIR> | Directory for takeScreenshot outputs in native mode.
+  --timeout:float=120.0 | Run timeout in seconds.
+  +remote
+interop xtool +child_json >xtool_cmd | Probe xtool 2.0+, inspect workspaces, and run
+    | policy-enforced xtool commands.
+interop xtool status +child_json | Probe xtool (v1 vs v2+), Swift, and XCTest platform readiness.
+interop xtool inspect +child_json | Inspect xtool.yml / Package.swift workspace metadata safely.
+  workspace?=. | Workspace directory.
+interop xtool run +child_json >>extra_args | Run an allowlisted xtool subcommand with policy &
+    | Apple-hardware checks.
+  subcommand | xtool subcommand (dev, build, test, sign, release...).
+  --workspace=. <DIR> | Workspace directory.
+  --dry-run! | Route and validate argv only.
+  --timeout:float=300.0 | Command timeout in seconds.
+  +remote
+  extra_args* | Forwarded args (pass after '--').
+"""
+
+
 def register_interop_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register ``simbox interop`` subcommands."""
-    child_json = make_child_json_parent()
-    interop_p = subparsers.add_parser(
-        "interop",
-        parents=[json_parent],
+    build_table(
+        subparsers,
+        _INTEROP_TABLE,
+        parents={"json": json_parent, "child_json": make_child_json_parent()},
+        snippets={"remote": _add_remote_flags},
         allow_abbrev=False,
-        help="Ecosystem interop adapters (simlock, agent-device, Maestro, xtool 2.0).",
     )
-    interop_sub = interop_p.add_subparsers(dest="interop_cmd", required=True)
-
-    interop_sub.add_parser(
-        "status",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Probe host availability of simlock, agent-device, Maestro, and xtool.",
-    )
-
-    # simlock
-    sl_p = interop_sub.add_parser(
-        "simlock",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Manage exclusive simulator/device leases via simlock or built-in flock.",
-    )
-    sl_sub = sl_p.add_subparsers(dest="simlock_cmd", required=True)
-    sl_acq = sl_sub.add_parser(
-        "acquire", parents=[child_json], allow_abbrev=False, help="Acquire an exclusive lease."
-    )
-    sl_acq.add_argument("resource", help="Resource/device slug to lock.")
-    sl_acq.add_argument("--owner", default=None, help="Lease owner slug.")
-    sl_acq.add_argument("--ttl", type=int, default=300, help="Lease TTL in seconds (default: 300).")
-    sl_acq.add_argument(
-        "--reentrant", action="store_true", help="Refresh an existing lease owned by --owner."
-    )
-    sl_acq.add_argument(
-        "--process-scoped",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Expire lease automatically if --owner-pid (or current PID) exits.",
-    )
-    sl_acq.add_argument(
-        "--owner-pid",
-        type=int,
-        default=None,
-        help="Explicit long-lived process PID to bind when --process-scoped is set.",
-    )
-    sl_acq.add_argument(
-        "--platform",
-        default=None,
-        help="Optional explicit Callstack simlock platform (ios or android).",
-    )
-    sl_acq.add_argument(
-        "--device-model",
-        default=None,
-        help="Optional explicit exact simulator/device model name for external Callstack simlock.",
-    )
-    sl_acq.add_argument(
-        "--builtin", action="store_true", help="Force built-in flock lease manager."
-    )
-
-    sl_rel = sl_sub.add_parser(
-        "release", parents=[child_json], allow_abbrev=False, help="Release an exclusive lease."
-    )
-    sl_rel.add_argument("resource", help="Resource/device slug to unlock.")
-    sl_rel.add_argument("--lease-id", default=None, help="Expected lease ID.")
-    sl_rel.add_argument("--owner", default=None, help="Expected lease owner.")
-    sl_rel.add_argument("--force", action="store_true", help="Force release regardless of owner.")
-    sl_rel.add_argument(
-        "--builtin", action="store_true", help="Force built-in flock lease manager."
-    )
-
-    sl_lst = sl_sub.add_parser(
-        "list", parents=[child_json], allow_abbrev=False, help="List active leases."
-    )
-    sl_lst.add_argument(
-        "--include-expired", action="store_true", help="Include expired/stale leases."
-    )
-
-    # agent-device
-    ad_p = interop_sub.add_parser(
-        "agent-device",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Bind fabric devices and run allowlisted agent-device commands.",
-    )
-    ad_sub = ad_p.add_subparsers(dest="ad_cmd", required=True)
-    ad_bind = ad_sub.add_parser(
-        "bind",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Resolve a fabric device into an agent-device session binding.",
-    )
-    ad_bind.add_argument("device", help="Target device name.")
-    ad_bind.add_argument("--platform", default="ios", help="Target platform (default: ios).")
-    ad_bind.add_argument(
-        "--preset", default="iphone-18-pro", help="Target preset (default: iphone-18-pro)."
-    )
-    ad_bind.add_argument("--udid", default=None, help="Optional explicit simulator/device UDID.")
-    _add_remote_flags(ad_bind)
-
-    ad_run = ad_sub.add_parser(
-        "run",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Run (or dry-run) an allowlisted agent-device action.",
-    )
-    ad_run.add_argument("device", help="Target device name.")
-    ad_run.add_argument("action", help="Allowlisted agent-device action (e.g. open, snapshot).")
-    ad_run.add_argument("--platform", default="ios", help="Target platform (default: ios).")
-    ad_run.add_argument("--udid", default=None, help="Optional explicit simulator/device UDID.")
-    ad_run.add_argument("--app", default=None, help="Optional bundle identifier.")
-    ad_run.add_argument("--dry-run", action="store_true", help="Build and validate argv only.")
-    ad_run.add_argument("--timeout", type=float, default=60.0, help="Command timeout in seconds.")
-    _add_remote_flags(ad_run)
-    ad_run.add_argument("extra_args", nargs="*", help="Forwarded args (pass after '--').")
-    cast(Any, ad_run).double_dash_tail_dest = "extra_args"
-
-    # maestro
-    m_p = interop_sub.add_parser(
-        "maestro",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Validate and run Maestro YAML flows via Maestro CLI or built-in native runner.",
-    )
-    m_sub = m_p.add_subparsers(dest="maestro_cmd", required=True)
-    m_val = m_sub.add_parser(
-        "validate",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Parse and security-validate a Maestro YAML flow.",
-    )
-    m_val.add_argument("flow_file", help="Path to Maestro YAML flow file.")
-    m_val.add_argument(
-        "--allow-run-script",
-        action="store_true",
-        help="Permit runScript commands in trusted flows.",
-    )
-
-    m_run = m_sub.add_parser(
-        "run",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Run (or dry-run) a Maestro YAML flow against a fabric simulator/device.",
-    )
-    m_run.add_argument("flow_file", help="Path to Maestro YAML flow file.")
-    m_run.add_argument("--device", required=True, help="Target simulator/device name.")
-    m_run.add_argument("--bundle-id", default=None, help="Override flow appId.")
-    m_run.add_argument("--platform", default="ios", help="Target platform (default: ios).")
-    m_run.add_argument(
-        "--allow-run-script",
-        action="store_true",
-        help="Permit runScript commands in trusted flows.",
-    )
-    m_run.add_argument(
-        "--native",
-        action="store_true",
-        help="Force built-in portable subset runner even if Maestro CLI is installed.",
-    )
-    m_run.add_argument("--dry-run", action="store_true", help="Validate flow and routing only.")
-    m_run.add_argument(
-        "--screenshot-dir",
-        default=None,
-        metavar="DIR",
-        help="Directory for takeScreenshot outputs in native mode.",
-    )
-    m_run.add_argument("--timeout", type=float, default=120.0, help="Run timeout in seconds.")
-    _add_remote_flags(m_run)
-
-    # xtool
-    xt_p = interop_sub.add_parser(
-        "xtool",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Probe xtool 2.0+, inspect workspaces, and run policy-enforced xtool commands.",
-    )
-    xt_sub = xt_p.add_subparsers(dest="xtool_cmd", required=True)
-    xt_sub.add_parser(
-        "status",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Probe xtool (v1 vs v2+), Swift, and XCTest platform readiness.",
-    )
-    xt_insp = xt_sub.add_parser(
-        "inspect",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Inspect xtool.yml / Package.swift workspace metadata safely.",
-    )
-    xt_insp.add_argument("workspace", nargs="?", default=".", help="Workspace directory.")
-
-    xt_run = xt_sub.add_parser(
-        "run",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Run an allowlisted xtool subcommand with policy & Apple-hardware checks.",
-    )
-    xt_run.add_argument("subcommand", help="xtool subcommand (dev, build, test, sign, release...).")
-    xt_run.add_argument("--workspace", default=".", metavar="DIR", help="Workspace directory.")
-    xt_run.add_argument("--dry-run", action="store_true", help="Route and validate argv only.")
-    xt_run.add_argument("--timeout", type=float, default=300.0, help="Command timeout in seconds.")
-    _add_remote_flags(xt_run)
-    xt_run.add_argument("extra_args", nargs="*", help="Forwarded args (pass after '--').")
-    cast(Any, xt_run).double_dash_tail_dest = "extra_args"
 
 
 def _handle_simlock(paths: SimboxPaths, args: argparse.Namespace) -> int:

@@ -3,58 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
-from simbox.cli.acceptance import handle_acceptance, register_acceptance
-from simbox.cli.common import NATIVE_VERBS, add_verbosity_flags, make_json_parent, print_json
-from simbox.cli.completion import generate_completion, register_completion_parser
-from simbox.cli.dev import handle_dev_command, register_dev_parsers
-from simbox.cli.doctor import handle_doctor_command, register_doctor_parser
-from simbox.cli.drivers import handle_drivers_command, register_drivers_parsers
-from simbox.cli.engine import handle_engine_command, register_engine_parsers
-from simbox.cli.everyday import (
+from simbox.cli.common import (
     EVERYDAY_COMMANDS,
-    handle_everyday_command,
-    register_everyday_parsers,
+    NATIVE_VERBS,
+    TOP_HELP,
+    add_verbosity_flags,
+    make_json_parent,
+    print_json,
 )
-from simbox.cli.fabric import (
-    handle_fabric_command,
-    handle_topology_command,
-    register_fabric_parsers,
-    register_topology_parsers,
-)
-from simbox.cli.interop import handle_interop_command, register_interop_parsers
-from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
-from simbox.cli.mesh import handle_mesh_command, register_mesh_parsers
-from simbox.cli.native import handle_native_command, register_native_parsers
-from simbox.cli.physical_ios import handle_physical_ios, register_physical_ios_parsers
-from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
-from simbox.cli.serve import handle_serve_command, register_serve_parsers
-from simbox.cli.state import handle_state_command, register_state_parsers
-from simbox.cli.sweep import handle_sweep_command, register_sweep_parsers
-from simbox.cli.turbo import (
-    handle_host_command,
-    handle_turbo_command,
-    register_turbo_parsers,
-)
-from simbox.cli.vm import (
-    handle_snapshot_command,
-    handle_vm_command,
-    register_snapshot_parsers,
-    register_vm_parsers,
-)
-from simbox.cli.workflow import handle_workflow_command, register_workflow_parsers
-from simbox.config import load_config
 from simbox.errors import ExitCode, SimboxError, classify_error_exit_code
-from simbox.logging_setup import configure_logging
-from simbox.paths import SimboxPaths
 
 _CLI_DESCRIPTION = (
     "Run mobile workflows across Linux, team-owned Macs and Android with one simbox.toml."
@@ -261,6 +228,29 @@ def _command_choice_error(message: str) -> str:
     return f"argument command: invalid choice: {verb} (choose from {choices}, {native})"
 
 
+def _format_root_help(helps: Mapping[str, str]) -> str:
+    lines = ["usage: simbox <command> [options]", "", _CLI_DESCRIPTION]
+    for title, names in COMMAND_GROUPS:
+        lines.extend(["", f"{title}:"])
+        lines.extend(f"  {name:<12} {helps[name]}" for name in names)
+    lines.extend(
+        [
+            "",
+            "Global options (before the command):",
+            "  -h, --help     Show this help.",
+            "  -V, --version  Show the version.",
+            "  -v, --verbose  Show more log output (-vv for debug).",
+            "  -q, --quiet    Only show errors.",
+            "  --debug        Same as -vv.",
+            "  --json         Output JSON, the same as --json after the command.",
+            "",
+            _CLI_EPILOG,
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 class _RootParser(_SimboxArgumentParser):
     """Root parser whose help lists commands by purpose instead of one flat block."""
 
@@ -268,33 +258,74 @@ class _RootParser(_SimboxArgumentParser):
         super().error(_command_choice_error(message))
 
     def format_help(self) -> str:
-        helps: dict[str, str] = {}
+        helps: Mapping[str, str] = TOP_HELP
         for action in self._actions:
             if isinstance(action, argparse._SubParsersAction):
                 helps = {choice.dest: choice.help or "" for choice in action._choices_actions}
-        lines = ["usage: simbox <command> [options]", "", _CLI_DESCRIPTION]
-        for title, names in COMMAND_GROUPS:
-            lines.extend(["", f"{title}:"])
-            lines.extend(f"  {name:<12} {helps[name]}" for name in names)
-        lines.extend(
-            [
-                "",
-                "Global options (before the command):",
-                "  -h, --help     Show this help.",
-                "  -V, --version  Show the version.",
-                "  -v, --verbose  Show more log output (-vv for debug).",
-                "  -q, --quiet    Only show errors.",
-                "  --debug        Same as -vv.",
-                "  --json         Output JSON, the same as --json after the command.",
-                "",
-                _CLI_EPILOG,
-                "",
-            ]
-        )
-        return "\n".join(lines)
+        return _format_root_help(helps)
 
 
-def build_parser() -> argparse.ArgumentParser:
+_REGISTRATIONS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (EVERYDAY_COMMANDS, "everyday", "register_everyday_parsers"),
+    (("version",), "", ""),
+    (("completion",), "completion", "register_completion_parser"),
+    (("doctor",), "doctor", "register_doctor_parser"),
+    (("profiles",), "profiles", "register_profiles_parsers"),
+    (("engine",), "engine", "register_engine_parsers"),
+    (("vm",), "vm", "register_vm_parsers"),
+    (("snapshot",), "vm", "register_snapshot_parsers"),
+    (("iphone",), "iphone", "register_iphone_parsers"),
+    (("physical-ios",), "physical_ios", "register_physical_ios_parsers"),
+    (("acceptance",), "acceptance", "register_acceptance"),
+    (("native",), "native", "register_native_parsers"),
+    (("host", "turbo"), "turbo", "register_turbo_parsers"),
+    (("dev",), "dev", "register_dev_parsers"),
+    (("drivers",), "drivers", "register_drivers_parsers"),
+    (("serve",), "serve", "register_serve_parsers"),
+    (("fabric",), "fabric", "register_fabric_parsers"),
+    (("up", "down"), "fabric", "register_topology_parsers"),
+    (("join", "mesh"), "mesh", "register_mesh_parsers"),
+    (("workflow", "build", "test", "verify", "replay"), "workflow", "register_workflow_parsers"),
+    (("sweep",), "sweep", "register_sweep_parsers"),
+    (("state",), "state", "register_state_parsers"),
+    (("interop",), "interop", "register_interop_parsers"),
+)
+
+_HANDLERS: dict[str, tuple[str, str]] = {
+    **dict.fromkeys(EVERYDAY_COMMANDS, ("everyday", "handle_everyday_command")),
+    "host": ("turbo", "handle_host_command"),
+    "turbo": ("turbo", "handle_turbo_command"),
+    "dev": ("dev", "handle_dev_command"),
+    "drivers": ("drivers", "handle_drivers_command"),
+    "serve": ("serve", "handle_serve_command"),
+    "fabric": ("fabric", "handle_fabric_command"),
+    "up": ("fabric", "handle_topology_command"),
+    "down": ("fabric", "handle_topology_command"),
+    "join": ("mesh", "handle_mesh_command"),
+    "mesh": ("mesh", "handle_mesh_command"),
+    **dict.fromkeys(
+        ("workflow", "build", "test", "verify", "replay"),
+        ("workflow", "handle_workflow_command"),
+    ),
+    "sweep": ("sweep", "handle_sweep_command"),
+    "state": ("state", "handle_state_command"),
+    "interop": ("interop", "handle_interop_command"),
+    "doctor": ("doctor", "handle_doctor_command"),
+    "engine": ("engine", "handle_engine_command"),
+    "vm": ("vm", "handle_vm_command"),
+    "snapshot": ("vm", "handle_snapshot_command"),
+    "iphone": ("iphone", "handle_iphone_command"),
+    "native": ("native", "handle_native_command"),
+}
+
+_STRUCTURED_EXIT: dict[str, ExitCode] = {
+    "doctor": ExitCode.HOST_UNREADY,
+    "engine": ExitCode.MISSING_ENGINE,
+    "iphone": ExitCode.GUEST_ERROR,
+}
+
+
+def _build_parser(*, only: str | None = None) -> argparse.ArgumentParser:
     parser: argparse.ArgumentParser = _RootParser(
         prog="simbox",
         description=_CLI_DESCRIPTION,
@@ -317,31 +348,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser_class: type[argparse.ArgumentParser] = _SimboxArgumentParser
     subparsers = parser.add_subparsers(dest="command", prog="simbox", parser_class=parser_class)
 
-    register_everyday_parsers(subparsers, json_parent)
-    subparsers.add_parser("version", help="Print simbox version.")
-    register_completion_parser(subparsers)
-    register_doctor_parser(subparsers, json_parent)
-    register_profiles_parsers(subparsers, json_parent)
-    register_engine_parsers(subparsers, json_parent)
-    register_vm_parsers(subparsers, json_parent)
-    register_snapshot_parsers(subparsers, json_parent)
-    register_iphone_parsers(subparsers, json_parent)
-    register_physical_ios_parsers(subparsers, json_parent)
-    register_acceptance(subparsers, json_parent)
-    register_native_parsers(subparsers, json_parent)
-    register_turbo_parsers(subparsers, json_parent)
-    register_dev_parsers(subparsers, json_parent)
-    register_drivers_parsers(subparsers, json_parent)
-    register_serve_parsers(subparsers, json_parent)
-    register_fabric_parsers(subparsers, json_parent)
-    register_topology_parsers(subparsers, json_parent)
-    register_mesh_parsers(subparsers, json_parent)
-    register_workflow_parsers(subparsers, json_parent)
-    register_sweep_parsers(subparsers, json_parent)
-    register_state_parsers(subparsers, json_parent)
-    register_interop_parsers(subparsers, json_parent)
+    for names, mod_name, reg_name in _REGISTRATIONS:
+        if only is not None and only not in names:
+            for name in names:
+                subparsers.add_parser(name, help=TOP_HELP[name])
+            continue
+        if not mod_name:
+            subparsers.add_parser("version", help=TOP_HELP["version"])
+        elif mod_name == "completion":
+            importlib.import_module("simbox.cli.completion").register_completion_parser(subparsers)
+        else:
+            reg = getattr(importlib.import_module(f"simbox.cli.{mod_name}"), reg_name)
+            reg(subparsers, json_parent)
 
     return parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    return _build_parser(only=None)
 
 
 def _use_structured_exit_codes() -> bool:
@@ -387,93 +411,51 @@ def _apply_root_json(args: argparse.Namespace, parser: argparse.ArgumentParser) 
 
 
 def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if args.command == "version":
+    cmd = args.command
+    if cmd == "version":
         print(f"simbox {get_version()}")
         return int(ExitCode.OK)
+    if cmd == "completion":
+        from simbox.cli.completion import generate_completion
 
-    if args.command == "completion":
         sys.stdout.write(generate_completion(parser, args.shell))
         return int(ExitCode.OK)
+    if cmd == "profiles":
+        from simbox.cli.profiles import handle_profiles_command
 
-    if args.command == "profiles":
         return handle_profiles_command(args)
+
+    from simbox.config import load_config
+    from simbox.paths import SimboxPaths
 
     paths = SimboxPaths()
     config = load_config()
     structured = _use_structured_exit_codes()
+    if cmd == "acceptance":
+        from simbox.cli.acceptance import handle_acceptance
 
-    if args.command in EVERYDAY_COMMANDS:
-        return handle_everyday_command(paths, args, config=config)
-
-    if args.command == "host":
-        return handle_host_command(paths, args, config=config)
-
-    if args.command == "turbo":
-        return handle_turbo_command(paths, args, config=config)
-
-    if args.command == "dev":
-        return handle_dev_command(paths, args, config=config)
-
-    if args.command == "drivers":
-        return handle_drivers_command(paths, args, config=config)
-
-    if args.command == "serve":
-        return handle_serve_command(paths, args, config=config)
-
-    if args.command == "fabric":
-        return handle_fabric_command(paths, args, config=config)
-
-    if args.command in {"up", "down"}:
-        return handle_topology_command(paths, args, config=config)
-
-    if args.command in {"join", "mesh"}:
-        return handle_mesh_command(paths, args, config=config)
-
-    if args.command in {"workflow", "build", "test", "verify", "replay"}:
-        return handle_workflow_command(paths, args, config=config)
-
-    if args.command == "sweep":
-        return handle_sweep_command(paths, args, config=config)
-
-    if args.command == "state":
-        return handle_state_command(paths, args, config=config)
-
-    if args.command == "acceptance":
         return handle_acceptance(paths, args)
+    if cmd == "physical-ios":
+        from simbox.cli.physical_ios import handle_physical_ios
 
-    if args.command == "physical-ios":
         return handle_physical_ios(paths, args)
 
-    if args.command == "interop":
-        return handle_interop_command(paths, args, config=config)
-
-    if args.command == "doctor":
-        rc = handle_doctor_command(paths, args, config=config)
-        return int(ExitCode.HOST_UNREADY) if (rc != 0 and structured) else rc
-
-    if args.command == "engine":
-        rc = handle_engine_command(paths, args, config=config)
-        return int(ExitCode.MISSING_ENGINE) if (rc != 0 and structured) else rc
-
-    if args.command == "vm":
-        return handle_vm_command(paths, args, config=config)
-
-    if args.command == "snapshot":
-        return handle_snapshot_command(paths, args, config=config)
-
-    if args.command == "iphone":
-        rc = handle_iphone_command(paths, args, config=config)
-        return int(ExitCode.GUEST_ERROR) if (rc != 0 and structured) else rc
-
-    if args.command == "native":
-        rc = handle_native_command(paths, args, config=config)
-        if rc != 0 and structured:
-            if getattr(args, "native_cmd", None) == "runtime":
-                return int(ExitCode.GUEST_ERROR)
-            return int(ExitCode.HOST_UNREADY)
-        return rc
-
-    raise SimboxError(f"Unhandled command: {args.command!r}")
+    target = _HANDLERS.get(cmd)
+    if target is None:
+        raise SimboxError(f"Unhandled command: {cmd!r}")
+    mod_name, fn_name = target
+    handler = getattr(importlib.import_module(f"simbox.cli.{mod_name}"), fn_name)
+    rc = int(handler(paths, args, config=config))
+    if rc != 0 and structured:
+        if cmd in _STRUCTURED_EXIT:
+            return int(_STRUCTURED_EXIT[cmd])
+        if cmd == "native":
+            return int(
+                ExitCode.GUEST_ERROR
+                if getattr(args, "native_cmd", None) == "runtime"
+                else ExitCode.HOST_UNREADY
+            )
+    return rc
 
 
 def _stdout_error(exc: OSError) -> int:
@@ -518,29 +500,56 @@ def _show_command_help(parser: argparse.ArgumentParser, path: Sequence[str]) -> 
     parser.print_help()
 
 
+def _write_stdout(text: str) -> int | None:
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as exc:
+        return _stdout_error(exc)
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
         if raw_argv in (["--version"], ["-V"], ["version"]):
-            version = get_version()
-            try:
-                sys.stdout.write(f"simbox {version}\n")
-                sys.stdout.flush()
-            except OSError as exc:
-                return _stdout_error(exc)
+            err = _write_stdout(f"simbox {get_version()}\n")
+            if err is not None:
+                return err
             if raw_argv == ["version"]:
                 return int(ExitCode.OK)
             raise SystemExit(0)
+        if raw_argv in ([], ["-h"], ["--help"], ["help"]):
+            root = _RootParser(prog="simbox", allow_abbrev=False)
+            root.print_help()
+            if raw_argv in (["-h"], ["--help"]):
+                root.exit()
+            try:
+                sys.stdout.flush()
+            except OSError as exc:
+                return _stdout_error(exc)
+            return int(ExitCode.OK)
 
         pre_json = _argv_requests_json(raw_argv)
-        parser = build_parser()
+        # Stop at "--" so that argparse, not the help shortcut, handles what follows it.
+        verb = next(
+            (i for i, arg in enumerate(raw_argv) if arg == "--" or not arg.startswith("-")),
+            None,
+        )
+        if verb is None:
+            only: str | None = ""
+        elif raw_argv[verb] == "--":
+            nxt = raw_argv[verb + 1] if verb + 1 < len(raw_argv) else ""
+            only = None if nxt == "completion" else nxt
+        elif raw_argv[verb] == "completion":
+            only = None
+        elif raw_argv[verb] == "help":
+            only = raw_argv[verb + 1] if verb + 1 < len(raw_argv) else ""
+        else:
+            only = raw_argv[verb]
+        parser = build_parser() if only is None else _build_parser(only=only)
         token = _JSON_USAGE_ERRORS.set(pre_json)
         try:
-            # Stop at "--" so that argparse, not the help shortcut, handles what follows it.
-            verb = next(
-                (i for i, arg in enumerate(raw_argv) if arg == "--" or not arg.startswith("-")),
-                None,
-            )
             if verb is not None and raw_argv[verb] == "help":
                 if parser.parse_args(raw_argv[:verb]).root_json:
                     parser.error("--json is not supported by 'simbox help'")
@@ -573,6 +582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return int(ExitCode.OK)
         want_json = bool(getattr(args, "json", False))
         structured_rc = _use_structured_exit_codes()
+
+        from simbox.logging_setup import configure_logging
 
         configure_logging(
             verbose=int(getattr(args, "verbose", 0)),
