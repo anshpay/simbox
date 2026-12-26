@@ -520,40 +520,32 @@ def _compute_artifact_id(
 ) -> str:
     """Compute canonical SHA-256 digest over header metadata and sorted entry records."""
     digest = hashlib.sha256()
-    header = (
-        json.dumps(
-            {
-                "digest_version": digest_version,
-                "schema_version": schema_version,
-                "kind": kind,
-                "root_type": root_type,
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-        + "\n"
+    encoder = json.JSONEncoder(
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
-    digest.update(header.encode("utf-8"))
+
+    def add(record: object) -> None:
+        digest.update((encoder.encode(record) + "\n").encode("utf-8"))
+
+    add(
+        {
+            "digest_version": digest_version,
+            "schema_version": schema_version,
+            "kind": kind,
+            "root_type": root_type,
+        }
+    )
     for entry in entries:
-        line = (
-            json.dumps(
-                [
-                    entry.rel_path,
-                    _entry_kind_token(entry),
-                    entry.sha256,
-                    entry.size_bytes,
-                    entry.mode & 0o777,
-                    entry.link_target,
-                ],
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
+        add(
+            [
+                entry.rel_path,
+                _entry_kind_token(entry),
+                entry.sha256,
+                entry.size_bytes,
+                entry.mode & 0o777,
+                entry.link_target,
+            ]
         )
-        digest.update(line.encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -778,17 +770,21 @@ def verify_artifact_path(source: Path | str, expected_manifest: ArtifactManifest
             f"expected_manifest must be an ArtifactManifest, got {type(expected_manifest).__name__}"
         )
     _validate_input_path(source)
-    if (
-        _compute_artifact_id(
-            expected_manifest.entries,
-            schema_version=expected_manifest.schema_version,
-            kind=expected_manifest.kind,
-            root_type=expected_manifest.root_type,
-        )
-        != expected_manifest.artifact_id
-    ):
+    if _manifest_id(expected_manifest) != expected_manifest.artifact_id:
         return False
+    return _matches_payload(source, expected_manifest)
 
+
+def _manifest_id(manifest: ArtifactManifest) -> str:
+    return _compute_artifact_id(
+        manifest.entries,
+        schema_version=manifest.schema_version,
+        kind=manifest.kind,
+        root_type=manifest.root_type,
+    )
+
+
+def _matches_payload(source: Path | str, expected_manifest: ArtifactManifest) -> bool:
     single_rel: str | None = None
     if (
         expected_manifest.root_type == "file"
@@ -1291,18 +1287,7 @@ class ArtifactStore:
         return manifest
 
     def _verify_loaded_manifest(self, aid: str, manifest: ArtifactManifest) -> bool:
-        """Verify ``manifest`` and its stored payload without re-reading the manifest file."""
-        if (
-            _compute_artifact_id(
-                manifest.entries,
-                schema_version=manifest.schema_version,
-                kind=manifest.kind,
-                root_type=manifest.root_type,
-            )
-            != aid
-        ):
-            return False
-
+        """Check stored bytes against the same frozen manifest whose ID was validated."""
         try:
             payload = self.payload_path(aid)
             payload_st = os.lstat(payload)
@@ -1310,12 +1295,15 @@ class ArtifactStore:
             return False
         if stat.S_ISLNK(payload_st.st_mode):
             return False
-        return verify_artifact_path(payload, manifest)
+        _validate_input_path(payload)
+        return _matches_payload(payload, manifest)
 
     def verified_manifest(self, artifact_id: str) -> ArtifactManifest:
         """Return the exact manifest checked against the stored payload."""
         manifest = self.get_manifest(artifact_id)
-        if not self._verify_loaded_manifest(artifact_id, manifest):
+        if _manifest_id(manifest) != artifact_id or not self._verify_loaded_manifest(
+            artifact_id, manifest
+        ):
             raise FabricError(
                 f"CAS artifact {artifact_id!r} failed local integrity verification",
                 hint="Store or build the artifact again before installing it.",
@@ -1841,13 +1829,7 @@ class ArtifactStore:
         if (
             parsed.schema_version != expected_manifest.schema_version
             or parsed.artifact_id != expected_manifest.artifact_id
-            or _compute_artifact_id(
-                parsed.entries,
-                schema_version=parsed.schema_version,
-                kind=parsed.kind,
-                root_type=parsed.root_type,
-            )
-            != expected_manifest.artifact_id
+            or _manifest_id(parsed) != expected_manifest.artifact_id
             or parsed.kind != expected_manifest.kind
             or parsed.root_type != expected_manifest.root_type
             or parsed.bundle_id != expected_manifest.bundle_id
