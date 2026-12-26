@@ -5,8 +5,7 @@ from __future__ import annotations
 import argparse
 import shlex
 from collections.abc import Mapping
-from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -18,13 +17,13 @@ from simbox.cli.common import (
 )
 from simbox.cli.fabric_common import (
     AUTH_ENV_VAR,
-    CONSOLE_ENV_VAR,
+    add_remote_mesh_flags,
     build_optional_remote_client,
     emit_fabric_json,
     load_optional_spec,
     make_child_json_parent,
 )
-from simbox.cli.table import add_arguments, build_table
+from simbox.cli.table import build_table
 from simbox.errors import FabricError, SimboxError
 
 if TYPE_CHECKING:
@@ -33,67 +32,25 @@ if TYPE_CHECKING:
     from simbox.fabric.runner import FabricStepRequest
     from simbox.paths import SimboxPaths
 
-_BUILD_BACKENDS = ("linux-x86sim", "mac-native")
-_TEST_BACKENDS = ("linux-x86sim", "mac-native")
 _VERIFY_BACKENDS = ("linux-x86sim", "mac-native", "android")
 _SIMULATOR_PLATFORMS = ("ios", "ipados", "watchos", "tvos", "visionos")
-_BUILD_STEP_CHOICES: tuple[str, ...] = (
-    "build",
-    "kmp-link",
-    "xcode-asset",
-    "sign",
-    "archive",
-    "release",
-)
-_TEST_STEP_CHOICES: tuple[str, ...] = ("test", "xctest")
 
 
 def _emit_json(payload: Any) -> None:
     emit_fabric_json(payload, domain="workflow")
 
 
-def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--console",
-        "--console-url",
-        default=None,
-        metavar="URL",
-        help=f"Optional remote mesh console URL (or set ${CONSOLE_ENV_VAR}).",
-    )
-    parser.add_argument(
-        "--token-env",
-        default=AUTH_ENV_VAR,
-        metavar="VAR",
-        help=f"Env var holding console bearer token (default: {AUTH_ENV_VAR}; '-' for stdin).",
-    )
+_MESH_TIMEOUT = """
+  --timeout:float=120.0 <SECS> | Remote waiter HTTP timeout in seconds (1..300; default: 120).
+"""
 
 
-def _add_step_runner_flags(
-    parser: argparse.ArgumentParser,
-    *,
-    backend_choices: tuple[str, ...],
-    step_choices: tuple[str, ...] = (),
-    default_step: str | None = None,
-) -> None:
-    named = default_step is None
-    if named:
-        parser.add_argument("workflow", metavar="NAME", help="Workflow declared in simbox.toml.")
-        cast(Any, parser).double_dash_tail_dest = "cmd"
-    else:
-        group = parser.add_mutually_exclusive_group()
-        group.add_argument(
-            "--workflow", metavar="NAME", help=f"Run a named {default_step} workflow."
-        )
-        group.add_argument(
-            "--step",
-            choices=step_choices,
-            default=default_step,
-            help=f"Fabric workflow step kind (default: {default_step}).",
-        )
-    output = "--output,--output-artifact" if default_step == "test" else "--output"
-    add_arguments(
-        parser,
-        f"""
+def _step_options(command: Literal["workflow", "build", "test"]) -> str:
+    named = command == "workflow"
+    output = "--output,--output-artifact" if command == "test" else "--output"
+    timeout = "--timeout" if named else "--exec-timeout"
+    cmd = "cmd*" if named else "cmd..."
+    return f"""
   --workspace <DIR> | Local workspace root directory (default: current working directory).
   --cwd=. <REL> | Relative working directory inside workspace / worker exec_root (default: '.').
   {output} <REL> | Relative output artifact path to store/sync via CAS after exit 0.
@@ -107,61 +64,46 @@ def _add_step_runner_flags(
   --runtime | Target runtime constraint.
   --arch | Required host architecture (e.g. arm64).
   --gpu! | Require GPU-capable node.
-  --backend[]={{$step_backends}} | Prefer eligible backends in order (repeatable). Policy and step
-    | capabilities can select another backend. Use --node to pin placement.
+  --backend[]={{linux-x86sim|mac-native}} | Prefer eligible backends in order (repeatable).
+    | Policy and step capabilities can select another backend. Use --node to pin placement.
   --label[] <LABEL> | Required node label (repeatable).
   --node <ID> | Pin a specific target node_id.
   --op-id <OP_ID> | Reuse a stable remote operation ID to reattach without duplicating execution.
   --enrollment-id <ID> | Expected remote mesh enrollment ID when reattaching to a pinned node.
   --spec <FILE> | Path to simbox.toml spec.
-""",
-        choices={"step_backends": backend_choices},
-    )
-    if named:
-        parser.set_defaults(timeout=120.0)
-    else:
-        parser.add_argument(
-            "--timeout",
-            type=float,
-            default=120.0,
-            metavar="SECS",
-            help="Remote waiter HTTP timeout in seconds (1..300; default: 120).",
-        )
-    parser.add_argument(
-        "--timeout" if named else "--exec-timeout",
-        dest="exec_timeout",
-        type=float,
-        metavar="SECS",
-        help="Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show policy-enforced routing plan without executing the command.",
-    )
-    _add_remote_mesh_flags(parser)
-    parser.add_argument(
-        "cmd",
-        nargs="*" if named else argparse.REMAINDER,
-        help="Allowlisted build/test command (pass after '--', e.g. -- swift build).",
-    )
+{"" if named else _MESH_TIMEOUT}
+  {timeout}:float->exec_timeout <SECS> | Step execution timeout in seconds (1..1800;
+    | defaults to workflow timeout or 600).
+  --dry-run! | Show policy-enforced routing plan without executing the command.
+  +remote
+  {cmd} | Allowlisted build/test command (pass after '--', e.g. -- swift build).
+"""
 
 
-_WORKFLOW_TABLE = """
+_STEP_TABLE = f"""
 workflow +json >workflow_action | $top
 workflow list +child_json | Show declared workflows and effective commands.
   --spec <FILE> | Path to simbox.toml spec.
-workflow run +child_json | Run offline preflight or a named command.
+workflow run +child_json >>cmd timeout:float=120.0 | Run offline preflight or a named command.
     | Only command steps accept argv after '--'.
-  +named
+  workflow <NAME> | Workflow declared in simbox.toml.
+{_step_options("workflow")}
 build +json | $top
-  +build
+  ^mode --workflow <NAME> | Run a named build workflow.
+  ^mode --step={{build|kmp-link|xcode-asset|sign|archive|release}}=build | Fabric workflow step kind
+    | (default: build).
+{_step_options("build")}
 test +json | $top
-  +test
+  ^mode --workflow <NAME> | Run a named test workflow.
+  ^mode --step={{test|xctest}}=test | Fabric workflow step kind (default: test).
+{_step_options("test")}
   --shards:int <N> | Split test targets into up to N shards (1..64).
-  --shard-target[]? <TARGET> | Test target or suite (repeatable). Replaces {targets} or appends
+  --shard-target[]? <TARGET> | Test target or suite (repeatable). Replaces {{targets}} or appends
     | to the command.
   --max-concurrency:int <N> | Maximum concurrent shards (1..64, default 4).
+"""
+
+_VERIFY_TABLE = """
 verify +json | $top
   --bundle-id | Launch ID (inferred from --app or --artifact-id).
   --app <PATH> | Local .app or Android APK to install via CAS.
@@ -202,24 +144,9 @@ def register_workflow_parsers(
     """Register named workflows and direct step commands."""
     parsers = build_table(
         subparsers,
-        _WORKFLOW_TABLE,
+        _STEP_TABLE + _VERIFY_TABLE,
         parents={"json": json_parent, "child_json": make_child_json_parent()},
-        snippets={
-            "remote": _add_remote_mesh_flags,
-            "named": partial(_add_step_runner_flags, backend_choices=_BUILD_BACKENDS),
-            "build": partial(
-                _add_step_runner_flags,
-                backend_choices=_BUILD_BACKENDS,
-                step_choices=_BUILD_STEP_CHOICES,
-                default_step="build",
-            ),
-            "test": partial(
-                _add_step_runner_flags,
-                backend_choices=_TEST_BACKENDS,
-                step_choices=_TEST_STEP_CHOICES,
-                default_step="test",
-            ),
-        },
+        snippets={"remote": lambda parser: add_remote_mesh_flags(parser, "--console-url")},
         choices={"verify_backends": _VERIFY_BACKENDS},
         allow_abbrev=False,
     )

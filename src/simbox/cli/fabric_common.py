@@ -53,6 +53,16 @@ def validate_env_name(raw: str | None, flag: str, *, allow_dash: bool = False) -
     return value
 
 
+def read_console_token_env(env_name: str) -> str:
+    token = os.environ.get(env_name, "").strip()
+    if not token:
+        raise FabricError(
+            f"Console bearer token is not set in environment variable {env_name!r}",
+            hint=f"Export {env_name}=<token> or pass --token-env - to read from stdin.",
+        )
+    return token
+
+
 def build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient | None:
     """Lazily construct a ``RemoteMeshClient`` when ``--console`` or env var is set."""
     raw_console = getattr(args, "console", None)
@@ -80,12 +90,7 @@ def build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient |
         if not token:
             raise FabricError("Console bearer token from stdin cannot be empty")
     else:
-        token = os.environ.get(env_name, "").strip()
-        if not token:
-            raise FabricError(
-                f"Console bearer token is not set in environment variable {env_name!r}",
-                hint=f"Export {env_name}=<token> or pass --token-env - to read from stdin.",
-            )
+        token = read_console_token_env(env_name)
     client: RemoteMeshClient = resolve_attr("RemoteMeshClient")(console_url, token)
     return client
 
@@ -198,13 +203,18 @@ def emit_fabric_json(payload: Any, *, domain: str = "fabric") -> None:
         raise FabricError(f"Failed to serialize {domain} output as JSON: {exc}") from exc
 
 
-def add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
+def add_remote_mesh_flags(
+    parser: argparse.ArgumentParser,
+    *console_aliases: str,
+    console_help: str = f"Optional remote mesh console URL (or set ${CONSOLE_ENV_VAR}).",
+) -> None:
     """Attach standard ``--console`` and ``--token-env`` options to a subparser."""
     parser.add_argument(
         "--console",
+        *console_aliases,
         default=None,
         metavar="URL",
-        help=f"Optional remote mesh console URL (or set ${CONSOLE_ENV_VAR}).",
+        help=console_help,
     )
     parser.add_argument(
         "--token-env",
@@ -222,5 +232,6 @@ __all__ = [
     "emit_fabric_json",
     "load_optional_spec",
     "make_child_json_parent",
+    "read_console_token_env",
     "validate_env_name",
 ]

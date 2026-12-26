@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import sys
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from simbox.cli.common import print_json, print_output, resolve_attr
+from simbox.cli import fabric_common
+from simbox.cli.common import print_output, resolve_attr
 from simbox.cli.table import build_table
 from simbox.errors import FabricError, SimboxError
 
@@ -27,24 +27,16 @@ _BACKEND_CHOICES: tuple[str, ...] = (
     "physical-ios",
 )
 _CODE_ENV_VAR = "SIMBOX_JOIN_CODE"
-_AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"
-_CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"
 _MIN_JOIN_TTL = 30
 _MAX_JOIN_TTL = 900
 _DEFAULT_JOIN_TTL = 300
 _SENSITIVE_JOIN_KEYS: frozenset[str] = frozenset(
     {"key", "token", "code", "join_code", "auth_token", "secret"}
 )
-_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
 
 
 def _emit_json(payload: Any) -> None:
-    try:
-        print_json(payload)
-    except FabricError:
-        raise
-    except (SimboxError, ValueError, TypeError) as exc:
-        raise FabricError(f"Failed to serialize mesh command output as JSON: {exc}") from exc
+    fabric_common.emit_fabric_json(payload, domain="mesh command")
 
 
 def _require_non_empty(raw: str | None, label: str, *, hint: str | None = None) -> str:
@@ -64,14 +56,7 @@ def _optional_non_empty(raw: str | None, label: str) -> str | None:
 
 def _validate_env_name(raw: str | None, flag: str, *, allow_dash: bool = False) -> str:
     value = _require_non_empty(raw, flag)
-    if allow_dash and value == "-":
-        return value
-    if not _ENV_VAR_RE.match(value):
-        raise FabricError(
-            f"Invalid {flag} environment variable name",
-            hint=f"Pass a valid POSIX env var name to {flag} (e.g. SIMBOX_AUTH_TOKEN).",
-        )
-    return value
+    return fabric_common.validate_env_name(value, flag, allow_dash=allow_dash)
 
 
 def _read_secret_stream(prompt: str, max_chars: int, *, hint: str) -> str:
@@ -117,27 +102,21 @@ def _build_remote_client(args: argparse.Namespace) -> tuple[RemoteMeshClient, st
     if args.console is not None:
         console_url = _require_non_empty(args.console, "--console")
     else:
-        env_url = os.environ.get(_CONSOLE_ENV_VAR, "").strip()
-        if not env_url:
+        console_url = os.environ.get(fabric_common.CONSOLE_ENV_VAR, "").strip()
+        if not console_url:
             raise FabricError(
                 "Console URL is required for 'simbox mesh'",
-                hint=f"Pass --console https://<host> or set {_CONSOLE_ENV_VAR}.",
+                hint=f"Pass --console https://<host> or set {fabric_common.CONSOLE_ENV_VAR}.",
             )
-        console_url = env_url
 
     env_name = _validate_env_name(args.token_env, "--token-env", allow_dash=True)
     if env_name == "-":
-        hint = f"Pipe a valid bearer token to stdin or set {_AUTH_ENV_VAR}."
+        hint = f"Pipe a valid bearer token to stdin or set {fabric_common.AUTH_ENV_VAR}."
         token = _read_secret_stream("Console bearer token: ", 512, hint=hint)
         if not token:
             raise FabricError("Console bearer token from stdin cannot be empty", hint=hint)
     else:
-        token = os.environ.get(env_name, "").strip()
-        if not token:
-            raise FabricError(
-                f"Console bearer token is not set in environment variable {env_name!r}",
-                hint=f"Export {env_name}=<token> or pass --token-env - to read from stdin.",
-            )
+        token = fabric_common.read_console_token_env(env_name)
 
     client: RemoteMeshClient = resolve_attr("RemoteMeshClient")(console_url, token)
     resolved = getattr(client, "origin", None)
@@ -146,17 +125,8 @@ def _build_remote_client(args: argparse.Namespace) -> tuple[RemoteMeshClient, st
 
 
 def _add_mesh_client_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--console",
-        default=None,
-        metavar="URL",
-        help=f"Console origin URL (defaults to ${_CONSOLE_ENV_VAR}).",
-    )
-    parser.add_argument(
-        "--token-env",
-        default=_AUTH_ENV_VAR,
-        metavar="VAR",
-        help=f"Env var holding console bearer token (default: {_AUTH_ENV_VAR}; '-' for stdin).",
+    fabric_common.add_remote_mesh_flags(
+        parser, console_help=f"Console origin URL (defaults to ${fabric_common.CONSOLE_ENV_VAR})."
     )
 
 
