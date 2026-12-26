@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import operator
 import os
 import plistlib
 import re
@@ -14,12 +15,12 @@ import shutil
 import stat
 import tempfile
 import xml.parsers.expat
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 from simbox import get_version
 from simbox.core.fs import (
@@ -1274,7 +1275,7 @@ def _strict_value_equal(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
         return False
     if isinstance(left, Mapping):
-        if set(left.keys()) != set(right.keys()):
+        if left.keys() != right.keys():
             return False
         return all(_strict_value_equal(left[k], right[k]) for k in left)
     if isinstance(left, list):
@@ -1284,53 +1285,43 @@ def _strict_value_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+class _KeyDiff[K](NamedTuple):
+    added: tuple[K, ...]
+    removed: tuple[K, ...]
+    changed: tuple[K, ...]
+
+
+def _diff_keys[K: (str, tuple[str, str]), V](
+    left: dict[K, V], right: dict[K, V], equal: Callable[[V, V], bool]
+) -> _KeyDiff[K]:
+    added = tuple(sorted(k for k in right if k not in left))
+    removed = tuple(sorted(k for k in left if k not in right))
+    changed = tuple(sorted(k for k, v in left.items() if k in right and not equal(v, right[k])))
+    return _KeyDiff(added, removed, changed)
+
+
+def _changed_keys(left: dict[str, str], right: dict[str, str]) -> tuple[str, ...]:
+    return tuple(sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k)))
+
+
 def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDiff:
     """Verify and compute a type-aware semantic diff between two ``.simstate`` archives."""
     left = load_simstate(left_path)
     right = load_simstate(right_path)
 
-    left_files = left.member_hashes
-    right_files = right.member_hashes
-    added_files = tuple(sorted(set(right_files) - set(left_files)))
-    removed_files = tuple(sorted(set(left_files) - set(right_files)))
-    common_files = sorted(set(left_files) & set(right_files))
-    modified_files = tuple(
-        k for k in common_files if not hmac.compare_digest(left_files[k], right_files[k])
+    files = _diff_keys(left.member_hashes, right.member_hashes, hmac.compare_digest)
+    defaults = _diff_keys(left.defaults, right.defaults, _strict_value_equal)
+    keychain = _diff_keys(
+        {item.key: item.to_dict() for item in left.synthetic_keychain},
+        {item.key: item.to_dict() for item in right.synthetic_keychain},
+        operator.eq,
     )
-    unchanged_count = len(common_files) - len(modified_files)
+    perms_changed = {
+        k: (left.permissions.get(k), right.permissions.get(k))
+        for k in _changed_keys(left.permissions, right.permissions)
+    }
+    stubs_changed = _changed_keys(left.keychain_stubs, right.keychain_stubs)
 
-    left_defs = left.defaults
-    right_defs = right.defaults
-    defs_added = tuple(sorted(set(right_defs) - set(left_defs)))
-    defs_removed = tuple(sorted(set(left_defs) - set(right_defs)))
-    defs_changed = tuple(
-        sorted(
-            k
-            for k in set(left_defs) & set(right_defs)
-            if not _strict_value_equal(left_defs[k], right_defs[k])
-        )
-    )
-
-    perms_changed: dict[str, tuple[str | None, str | None]] = {}
-    for svc in sorted(set(left.permissions) | set(right.permissions)):
-        lv = left.permissions.get(svc)
-        rv = right.permissions.get(svc)
-        if lv != rv:
-            perms_changed[svc] = (lv, rv)
-
-    stubs_changed = tuple(
-        sorted(
-            k
-            for k in set(left.keychain_stubs) | set(right.keychain_stubs)
-            if left.keychain_stubs.get(k) != right.keychain_stubs.get(k)
-        )
-    )
-
-    before = {item.key: item.to_dict() for item in left.synthetic_keychain}
-    after = {item.key: item.to_dict() for item in right.synthetic_keychain}
-    added = tuple(sorted(after.keys() - before.keys()))
-    removed = tuple(sorted(before.keys() - after.keys()))
-    changed = tuple(sorted(k for k in before.keys() & after.keys() if before[k] != after[k]))
     left_env = (left.environment or SimstateEnvironment()).to_dict()
     right_env = (right.environment or SimstateEnvironment()).to_dict()
     env_changed = tuple(sorted(k for k in left_env if left_env[k] != right_env[k]))
@@ -1341,18 +1332,15 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
 
     bundle_changed = left.bundle_id != right.bundle_id
     platform_changed = left.platform != right.platform
-    identical = (
-        not bundle_changed
-        and not platform_changed
-        and not added_files
-        and not removed_files
-        and not modified_files
-        and not defs_added
-        and not defs_removed
-        and not defs_changed
-        and not perms_changed
-        and not stubs_changed
-        and not (added or removed or changed or env_changed)
+    identical = not (
+        bundle_changed
+        or platform_changed
+        or any(files)
+        or any(defaults)
+        or any(keychain)
+        or perms_changed
+        or stubs_changed
+        or env_changed
     )
     return SimstateDiff(
         left_state_id=left.state_id,
@@ -1361,19 +1349,19 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
         right_bundle_id=right.bundle_id,
         bundle_id_changed=bundle_changed,
         platform_changed=platform_changed,
-        added_files=added_files,
-        removed_files=removed_files,
-        modified_files=modified_files,
-        unchanged_file_count=unchanged_count,
-        defaults_added=defs_added,
-        defaults_removed=defs_removed,
-        defaults_changed=defs_changed,
+        added_files=files.added,
+        removed_files=files.removed,
+        modified_files=files.changed,
+        unchanged_file_count=len(left.member_hashes) - len(files.removed) - len(files.changed),
+        defaults_added=defaults.added,
+        defaults_removed=defaults.removed,
+        defaults_changed=defaults.changed,
         permissions_changed=perms_changed,
         keychain_stubs_changed=stubs_changed,
         identical=identical,
-        synthetic_keychain_added=added,
-        synthetic_keychain_removed=removed,
-        synthetic_keychain_changed=changed,
+        synthetic_keychain_added=keychain.added,
+        synthetic_keychain_removed=keychain.removed,
+        synthetic_keychain_changed=keychain.changed,
         environment_changed=env_changed,
     )
 
