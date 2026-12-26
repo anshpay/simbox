@@ -487,6 +487,14 @@ def _show_command_help(parser: argparse.ArgumentParser, path: Sequence[str]) -> 
     parser.print_help()
 
 
+def _flush_stdout(status: int = 0) -> int:
+    try:
+        sys.stdout.flush()
+    except OSError as exc:
+        return _stdout_error(exc)
+    return status
+
+
 def _write_stdout(text: str) -> int | None:
     try:
         sys.stdout.write(text)
@@ -507,15 +515,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return int(ExitCode.OK)
             raise SystemExit(0)
         if raw_argv in ([], ["-h"], ["--help"], ["help"]):
-            root = _RootParser(prog="simbox", allow_abbrev=False)
+            root = _RootParser(prog="simbox", add_help=False)
             root.print_help()
             if raw_argv in (["-h"], ["--help"]):
                 root.exit()
-            try:
-                sys.stdout.flush()
-            except OSError as exc:
-                return _stdout_error(exc)
-            return int(ExitCode.OK)
+            return _flush_stdout()
 
         pre_json = _argv_requests_json(raw_argv)
         # Stop at "--" so that argparse, not the help shortcut, handles what follows it.
@@ -541,11 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if parser.parse_args(raw_argv[:verb]).root_json:
                     parser.error("--json is not supported by 'simbox help'")
                 _show_command_help(parser, raw_argv[verb + 1 :])
-                try:
-                    sys.stdout.flush()
-                except OSError as exc:
-                    return _stdout_error(exc)
-                return int(ExitCode.OK)
+                return _flush_stdout()
             args = parser.parse_args(raw_argv)
             _apply_root_json(args, parser)
             if args.command == "verify" and args.spec and args.spec.endswith(".simspec"):
@@ -562,11 +562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command is None:
             parser.print_help()
-            try:
-                sys.stdout.flush()
-            except OSError as exc:
-                return _stdout_error(exc)
-            return int(ExitCode.OK)
+            return _flush_stdout()
         want_json = bool(getattr(args, "json", False))
         structured_rc = _use_structured_exit_codes()
 
@@ -617,11 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"error: {exc}", file=sys.stderr)
             rc = int(ExitCode.GENERAL_ERROR)
-        try:
-            sys.stdout.flush()
-        except OSError as exc:
-            return _stdout_error(exc)
-        return rc
+        return _flush_stdout(rc)
     except KeyboardInterrupt:
         return int(ExitCode.INTERRUPTED)
     except BrokenPipeError as exc:
