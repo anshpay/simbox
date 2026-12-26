@@ -243,6 +243,23 @@ class _FakeEmulatorConsole:
         self.close()
 
 
+_KVM_NO_AVDS = """
+import sys
+if "-accel-check" in sys.argv:
+    print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+    sys.exit(0)
+if "-list-avds" in sys.argv:
+    sys.exit(0)
+sys.exit(1)
+"""
+_ADB_NO_DEVICES = "import sys; print('List of devices attached'); sys.exit(0)\n"
+_UNEXPECTED_AVDMANAGER = "import sys; sys.exit(99)\n"
+
+
+def _pixel_8(name: str, runtime: str) -> DeviceSpec:
+    return DeviceSpec(name=name, platform="android", preset="pixel_8", runtime=runtime)
+
+
 def _make_sdk_layout(
     sdk_root: Path,
     *,
@@ -583,15 +600,7 @@ def test_probe_degraded_without_avds_or_system_images(tmp_path: Path) -> None:
     _make_sdk_layout(
         sdk,
         with_avdmanager=True,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(),
     )
 
@@ -936,7 +945,7 @@ def test_ensure_device_creates_avd_with_non_interactive_stdin_and_runtime_match(
         driver.ensure_device(ios_spec)
 
     # Dry-run executes nothing
-    spec = DeviceSpec(name="pixel-34", platform="android", preset="pixel_8", runtime="android-34")
+    spec = _pixel_8("pixel-34", "android-34")
     dry = driver.ensure_device(spec, dry_run=True)
     assert dry.ok is True
     assert dry.data["dry_run"] is True
@@ -967,9 +976,7 @@ def test_ensure_device_creates_avd_with_non_interactive_stdin_and_runtime_match(
     assert stat.S_IMODE(os.stat(lock_file).st_mode) == 0o600
 
     # Uninstalled runtime fails cleanly
-    missing_rt = DeviceSpec(
-        name="pixel-99", platform="android", preset="pixel_8", runtime="android-99"
-    )
+    missing_rt = _pixel_8("pixel-99", "android-99")
     miss_res = driver.ensure_device(missing_rt)
     assert miss_res.ok is False
     assert "android-99" in miss_res.detail
@@ -995,23 +1002,19 @@ def test_ensure_device_existing_avd_noop_and_runtime_conflict(
     _make_sdk_layout(
         sdk,
         emulator_script="import sys; print('pixel-35'); sys.exit(0)\n",
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
-        avdmanager_script="import sys; sys.exit(99)\n",  # Must not be called
+        adb_script=_ADB_NO_DEVICES,
+        avdmanager_script=_UNEXPECTED_AVDMANAGER,  # Must not be called
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
-    ok_res = driver.ensure_device(
-        DeviceSpec(name="pixel-35", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    ok_res = driver.ensure_device(_pixel_8("pixel-35", "android-35"))
     assert ok_res.ok is True
     assert ok_res.data["created"] is False
     assert ok_res.data["device_id"] == "pixel-35"
     assert ok_res.data["prior_state"] == "stopped"
 
-    conflict_res = driver.ensure_device(
-        DeviceSpec(name="pixel-35", platform="android", preset="pixel_8", runtime="android-34")
-    )
+    conflict_res = driver.ensure_device(_pixel_8("pixel-35", "android-34"))
     assert conflict_res.ok is False
     assert conflict_res.data["conflict"] is True
     assert conflict_res.data["conflict_field"] == "runtime"
@@ -1897,15 +1900,7 @@ def test_os_default_sdk_root_fallback_linux_and_darwin_host_isolated(
     linux_sdk = linux_home / "Android" / "Sdk"
     _make_sdk_layout(
         linux_sdk,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
     monkeypatch.setenv("HOME", str(linux_home))
@@ -1959,7 +1954,7 @@ def test_runtime_selector_normalization_uses_shared_router_helper(
         ),
     )
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
-    spec = DeviceSpec(name="pixel-api35", platform="android", preset="pixel_8", runtime=selector)
+    spec = _pixel_8("pixel-api35", selector)
     res = driver.ensure_device(spec)
     assert res.ok is True, res.detail
     assert res.data["package"] == "system-images;android-35;google_apis;x86_64"
@@ -1984,15 +1979,7 @@ def test_split_sdk_roots_align_avdmanager_and_advertised_runtimes(
         with_adb=True,
         with_emulator=True,
         with_avdmanager=True,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         avdmanager_script=f"""
             import json, os, pathlib, sys
             pathlib.Path({str(call_a)!r}).write_text(
@@ -2053,9 +2040,7 @@ def test_split_sdk_roots_align_avdmanager_and_advertised_runtimes(
         "system-images;android-34;google_apis;x86_64",
     )
 
-    spec_35 = DeviceSpec(
-        name="pixel-b35", platform="android", preset="pixel_8", runtime="Android API 35"
-    )
+    spec_35 = _pixel_8("pixel-b35", "Android API 35")
     res = driver.ensure_device(spec_35)
     assert res.ok is True, res.detail
     assert not call_a.exists()
@@ -2107,7 +2092,7 @@ def test_ensure_device_preset_conflict_and_concurrent_duplicate_race_without_for
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         avdmanager_script=f"""
             import pathlib, sys
             # Ensure --force is NEVER passed
@@ -2136,11 +2121,7 @@ def test_ensure_device_preset_conflict_and_concurrent_duplicate_race_without_for
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
     # Existing AVD preset mismatch -> conflict (no overwrite)
-    preset_conflict = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-existing", platform="android", preset="pixel_8", runtime="android-35"
-        )
-    )
+    preset_conflict = driver.ensure_device(_pixel_8("pixel-existing", "android-35"))
     assert preset_conflict.ok is False
     assert preset_conflict.data["conflict"] is True
     assert preset_conflict.data["conflict_field"] == "preset"
@@ -2155,18 +2136,14 @@ def test_ensure_device_preset_conflict_and_concurrent_duplicate_race_without_for
 
     # Concurrent duplicate race with MATCHING config -> succeeds with created=False
     race_preset_file.write_text("pixel_8")
-    race_ok = driver.ensure_device(
-        DeviceSpec(name="pixel-race", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    race_ok = driver.ensure_device(_pixel_8("pixel-race", "android-35"))
     assert race_ok.ok is True, race_ok.detail
     assert race_ok.data["created"] is False
 
     # Reset flag and simulate concurrent duplicate race with CONFLICTING preset -> fails closed!
     race_created_flag.unlink()
     race_preset_file.write_text("pixel_6")
-    race_conflict = driver.ensure_device(
-        DeviceSpec(name="pixel-race", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    race_conflict = driver.ensure_device(_pixel_8("pixel-race", "android-35"))
     assert race_conflict.ok is False
     assert race_conflict.data["conflict"] is True
     assert race_conflict.data["conflict_field"] == "preset"
@@ -2488,15 +2465,7 @@ def test_duplicate_package_across_sdk_roots_retains_usable_avdmanager_and_skips_
     fallback_sdk = fake_home / "Android" / "Sdk"
     _make_sdk_layout(
         fallback_sdk,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
     bad_file = tmp_path / "not-a-dir"
@@ -2527,15 +2496,7 @@ def test_duplicate_package_across_sdk_roots_retains_usable_avdmanager_and_skips_
         with_adb=True,
         with_emulator=True,
         with_avdmanager=False,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(
             ("android-35", "google_apis", "x86_64"),
             ("android-34", "google_apis", "x86_64"),
@@ -2589,9 +2550,7 @@ def test_duplicate_package_across_sdk_roots_retains_usable_avdmanager_and_skips_
     # 5 total images across 2 roots (plus fallback HOME root) -> resolved once per unique root
     assert len(resolve_calls) == len(driver_dup._discover_tools().sdk_roots)
 
-    res = driver_dup.ensure_device(
-        DeviceSpec(name="pixel-dup35", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    res = driver_dup.ensure_device(_pixel_8("pixel-dup35", "android-35"))
     assert res.ok is True, res.detail
     assert res.data["created"] is True
     assert res.data["sdk_root"] == str(sdk_b)
@@ -2692,9 +2651,7 @@ def test_ensure_then_boot_across_new_driver_instance_uses_selected_image_sdk_roo
 
     # Driver instance 1 creates the AVD from SDK B
     driver_1 = AndroidDriver(paths=paths)
-    ensure_res = driver_1.ensure_device(
-        DeviceSpec(name="pixel-split", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    ensure_res = driver_1.ensure_device(_pixel_8("pixel-split", "android-35"))
     assert ensure_res.ok is True, ensure_res.detail
     assert ensure_res.data["created"] is True
     assert ensure_res.data["sdk_root"] == str(sdk_b)
@@ -2805,8 +2762,8 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
             "    print(n)\n"
             "sys.exit(0)\n"
         ),
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
-        avdmanager_script="import sys; sys.exit(99)\n",
+        adb_script=_ADB_NO_DEVICES,
+        avdmanager_script=_UNEXPECTED_AVDMANAGER,
         system_images=(
             ("android-34", "google_apis", "x86_64"),
             ("android-35", "google_apis", "x86_64"),
@@ -2816,12 +2773,7 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
 
     # Contradictory package selector against target=android-34 MUST fail closed!
     bad_pkg = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom-34",
-            platform="android",
-            preset="pixel_8",
-            runtime="system-images;android-35;google_apis;x86_64",
-        )
+        _pixel_8("pixel-custom-34", "system-images;android-35;google_apis;x86_64")
     )
     assert bad_pkg.ok is False
     assert bad_pkg.data["conflict"] is True
@@ -2830,14 +2782,7 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
 
     # Matching API runtime selector without config.ini image.sysdir fails bootability check
     # consistently with boot_device() until config.ini declares image.sysdir.1!
-    missing_sysdir_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom-34",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    missing_sysdir_34 = driver.ensure_device(_pixel_8("pixel-custom-34", "android-34"))
     assert missing_sysdir_34.ok is False
     assert missing_sysdir_34.data["conflict"] is True
     assert missing_sysdir_34.data["conflict_field"] == "image.sysdir"
@@ -2849,39 +2794,20 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
         "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
         encoding="utf-8",
     )
-    ok_api34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom-34",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ok_api34 = driver.ensure_device(_pixel_8("pixel-custom-34", "android-34"))
     assert ok_api34.ok is True, ok_api34.detail
     ok_pkg34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom-34",
-            platform="android",
-            preset="pixel_8",
-            runtime="system-images;android-34;google_apis;x86_64",
-        )
+        _pixel_8("pixel-custom-34", "system-images;android-34;google_apis;x86_64")
     )
     assert ok_pkg34.ok is True, ok_pkg34.detail
     still_bad_pkg35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom-34",
-            platform="android",
-            preset="pixel_8",
-            runtime="system-images;android-35;google_apis;x86_64",
-        )
+        _pixel_8("pixel-custom-34", "system-images;android-35;google_apis;x86_64")
     )
     assert still_bad_pkg35.ok is False
     assert still_bad_pkg35.data["conflict"] is True
 
     # Custom path= profile pixel_6 rejects pixel_8 and accepts pixel_6
-    moved_conflict = driver.ensure_device(
-        DeviceSpec(name="pixel-moved", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    moved_conflict = driver.ensure_device(_pixel_8("pixel-moved", "android-35"))
     assert moved_conflict.ok is False
     assert moved_conflict.data["conflict"] is True
     assert moved_conflict.data["conflict_field"] == "preset"
@@ -2896,9 +2822,7 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
     )
 
     # Custom path.rel= profile pixel_6 rejects pixel_8 and accepts pixel_6
-    rel_conflict = driver.ensure_device(
-        DeviceSpec(name="pixel-rel", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    rel_conflict = driver.ensure_device(_pixel_8("pixel-rel", "android-35"))
     assert rel_conflict.ok is False
     assert rel_conflict.data["conflict_field"] == "preset"
     assert rel_conflict.data["actual_preset"] == "pixel_6"
@@ -2910,11 +2834,7 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
     )
 
     # Traversal path.rel fails closed on non-default preset (unverifiable profile)
-    trav_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-traversal", platform="android", preset="pixel_8", runtime="android-35"
-        )
-    )
+    trav_res = driver.ensure_device(_pixel_8("pixel-traversal", "android-35"))
     assert trav_res.ok is False
     assert trav_res.data["conflict"] is True
     assert trav_res.data["conflict_field"] == "preset"
@@ -2954,7 +2874,7 @@ def test_minor_api_level_36_1_aligned_with_router_and_distinct_from_36(
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         avdmanager_script="import sys; sys.exit(0)\n",
         system_images=(
             ("android-36", "google_apis", "x86_64"),
@@ -2978,33 +2898,20 @@ def test_minor_api_level_36_1_aligned_with_router_and_distinct_from_36(
 
     # Ensure creation selects android-36.1 for all 36.1 variants, and android-36 for 36 variants
     for sel_36_1 in ("36.1", "android-36.1", "Android API 36.1", "api-36.1"):
-        res_36_1 = driver.ensure_device(
-            DeviceSpec(name="new-36-1", platform="android", preset="pixel_8", runtime=sel_36_1)
-        )
+        res_36_1 = driver.ensure_device(_pixel_8("new-36-1", sel_36_1))
         assert res_36_1.ok is True, res_36_1.detail
         assert res_36_1.data["package"] == "system-images;android-36.1;google_apis;x86_64"
         assert res_36_1.data["runtime"] == "android-36.1"
 
     for sel_36 in ("36", "android-36", "Android API 36"):
-        res_36 = driver.ensure_device(
-            DeviceSpec(name="new-36", platform="android", preset="pixel_8", runtime=sel_36)
-        )
+        res_36 = driver.ensure_device(_pixel_8("new-36", sel_36))
         assert res_36.ok is True, res_36.detail
         assert res_36.data["package"] == "system-images;android-36;google_apis;x86_64"
         assert res_36.data["runtime"] == "android-36"
 
     # Existing android-36.1 AVD accepts 36.1 selectors and REJECTS 36 selectors
-    assert (
-        driver.ensure_device(
-            DeviceSpec(
-                name="pixel-36-1", platform="android", preset="pixel_8", runtime="Android API 36.1"
-            )
-        ).ok
-        is True
-    )
-    conflict_36 = driver.ensure_device(
-        DeviceSpec(name="pixel-36-1", platform="android", preset="pixel_8", runtime="36")
-    )
+    assert driver.ensure_device(_pixel_8("pixel-36-1", "Android API 36.1")).ok is True
+    conflict_36 = driver.ensure_device(_pixel_8("pixel-36-1", "36"))
     assert conflict_36.ok is False
     assert conflict_36.data["conflict"] is True
     assert conflict_36.data["conflict_field"] == "runtime"
@@ -3013,15 +2920,7 @@ def test_minor_api_level_36_1_aligned_with_router_and_distinct_from_36(
     sdk_only_36_1 = tmp_path / "sdk-only-36-1"
     _make_sdk_layout(
         sdk_only_36_1,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(("android-36.1", "google_apis", "x86_64"),),
     )
     manifest_36_1 = AndroidDriver(
@@ -3186,15 +3085,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
     sdk_arm_only = tmp_path / "sdk-arm-only"
     _make_sdk_layout(
         sdk_arm_only,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         avdmanager_script="import sys; sys.exit(0)\n",
         system_images=(("android-35", "google_apis", "arm64-v8a"),),
     )
@@ -3211,9 +3102,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
         android_mod._select_system_image(scanned, requested_runtime=None, host_arch="x86_64")
         is None
     )
-    ensure_fail = driver_x86.ensure_device(
-        DeviceSpec(name="pixel-arm", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    ensure_fail = driver_x86.ensure_device(_pixel_8("pixel-arm", "android-35"))
     assert ensure_fail.ok is False
     assert "arm64-v8a" in ensure_fail.detail
 
@@ -3230,12 +3119,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
 
     # Explicit incompatible arm64-v8a package selector is rejected on x86_64
     arm_pkg_fail = driver_x86.ensure_device(
-        DeviceSpec(
-            name="pixel-arm-pkg",
-            platform="android",
-            preset="pixel_8",
-            runtime="system-images;android-35;google_apis;arm64-v8a",
-        )
+        _pixel_8("pixel-arm-pkg", "system-images;android-35;google_apis;arm64-v8a")
     )
     assert arm_pkg_fail.ok is False
 
@@ -3260,7 +3144,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(),
     )
     driver_avd_incompat = AndroidDriver(paths=paths, sdk_root=sdk_avd_only, kvm_device=kvm_dev)
@@ -3270,9 +3154,7 @@ def test_host_abi_filtering_rejects_arm64_api28_plus_on_x86_64_and_x86_on_arm64(
     assert manifest_incompat_avd.supported_steps == ()
     assert any("legacy-arm" in w for w in manifest_incompat_avd.warnings)
 
-    existing_abi_err = driver_avd_incompat.ensure_device(
-        DeviceSpec(name="legacy-arm", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    existing_abi_err = driver_avd_incompat.ensure_device(_pixel_8("legacy-arm", "android-35"))
     assert existing_abi_err.ok is False
     assert existing_abi_err.data["conflict"] is True
     assert existing_abi_err.data["conflict_field"] == "abi"
@@ -3296,15 +3178,7 @@ def test_exact_android_package_selector_routes_strictly_through_router(tmp_path:
     sdk = tmp_path / "sdk"
     _make_sdk_layout(
         sdk,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(
             ("android-35", "google_apis", "x86_64"),
             ("android-35", "google_apis", "arm64-v8a"),  # filtered out on x86_64
@@ -3519,7 +3393,7 @@ def test_ensure_device_metadata_write_failure_reports_created_and_repairs_on_ret
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         avdmanager_script=f"""
             import pathlib, sys
             calls_path = pathlib.Path({str(avdmanager_calls)!r})
@@ -3552,9 +3426,7 @@ def test_ensure_device_metadata_write_failure_reports_created_and_repairs_on_ret
         real_save(*args, **kwargs)
 
     monkeypatch.setattr(driver, "_save_avd_sdk_root", _enospc_once)
-    spec = DeviceSpec(
-        name="pixel-enospc", platform="android", preset="pixel_8", runtime="android-35"
-    )
+    spec = _pixel_8("pixel-enospc", "android-35")
 
     # First attempt: avdmanager creates AVD on disk, sidecar write fails with ENOSPC
     first = driver.ensure_device(spec)
@@ -3587,15 +3459,7 @@ def test_system_image_scan_applies_budget_before_sorting_and_warns_on_truncation
     sdk = tmp_path / "sdk"
     _make_sdk_layout(
         sdk,
-        emulator_script="""
-            import sys
-            if "-accel-check" in sys.argv:
-                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
-                sys.exit(0)
-            if "-list-avds" in sys.argv:
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script=_KVM_NO_AVDS,
         system_images=(),
     )
     sys_img_root = sdk / "system-images"
@@ -3709,9 +3573,7 @@ def test_saved_sdk_metadata_is_scoped_to_avd_directory(
             system_images=(("android-35", "google_apis", "x86_64"),),
         )
 
-    spec = DeviceSpec(
-        name="pixel-shared", platform="android", preset="pixel_8", runtime="android-35"
-    )
+    spec = _pixel_8("pixel-shared", "android-35")
 
     # Create pixel-shared in avd_home_1 using sdk_1
     monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home_1))
@@ -3793,8 +3655,8 @@ def test_image_sysdir_entries_follow_emulator_numeric_search_order(
     _make_sdk_layout(
         sdk,
         emulator_script="import sys; print('pixel-order'); sys.exit(0)\n",
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
-        avdmanager_script="import sys; sys.exit(99)\n",
+        adb_script=_ADB_NO_DEVICES,
+        avdmanager_script=_UNEXPECTED_AVDMANAGER,
         system_images=(
             ("android-34", "google_apis", "x86_64"),
             ("android-35", "google_apis", "x86_64"),
@@ -3803,9 +3665,7 @@ def test_image_sysdir_entries_follow_emulator_numeric_search_order(
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
     # Requesting android-35 MUST conflict because emulator boots image.sysdir.1 (android-34)
-    conflict_35 = driver.ensure_device(
-        DeviceSpec(name="pixel-order", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    conflict_35 = driver.ensure_device(_pixel_8("pixel-order", "android-35"))
     assert conflict_35.ok is False
     assert conflict_35.data["conflict"] is True
     assert conflict_35.data["conflict_field"] == "runtime"
@@ -3813,12 +3673,7 @@ def test_image_sysdir_entries_follow_emulator_numeric_search_order(
 
     # Requesting android-34 or matching package succeeds
     ok_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="system-images;android-34;google_apis;x86_64",
-        )
+        _pixel_8("pixel-order", "system-images;android-34;google_apis;x86_64")
     )
     assert ok_34.ok is True, ok_34.detail
 
@@ -3912,14 +3767,12 @@ def test_image_sysdir_ignores_oversized_and_unsupported_indexes(
     _make_sdk_layout(
         sdk,
         emulator_script="import sys; print('pixel-huge-idx'); sys.exit(0)\n",
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
-        avdmanager_script="import sys; sys.exit(99)\n",
+        adb_script=_ADB_NO_DEVICES,
+        avdmanager_script=_UNEXPECTED_AVDMANAGER,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
     res = AndroidDriver(paths=paths, sdk_root=sdk).ensure_device(
-        DeviceSpec(
-            name="pixel-huge-idx", platform="android", preset="pixel_8", runtime="android-35"
-        )
+        _pixel_8("pixel-huge-idx", "android-35")
     )
     assert res.ok is True, res.detail
 
@@ -3961,25 +3814,17 @@ def test_image_sysdir_prefers_existing_image_directory_in_numeric_order(
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
 
     driver = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=kvm_dev)
 
     # Since android-34 is missing and android-35 exists, AVD resolves to android-35!
-    ok_35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-35"
-        )
-    )
+    ok_35 = driver.ensure_device(_pixel_8("pixel-fallback", "android-35"))
     assert ok_35.ok is True, ok_35.detail
 
-    conflict_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-34"
-        )
-    )
+    conflict_34 = driver.ensure_device(_pixel_8("pixel-fallback", "android-34"))
     assert conflict_34.ok is False
     assert conflict_34.data["conflict"] is True
     assert conflict_34.data["actual_runtime"] == "android-35"
@@ -3992,17 +3837,9 @@ def test_image_sysdir_prefers_existing_image_directory_in_numeric_order(
 
     # Once android-34 IS installed, image.sysdir.1 takes numeric precedence over image.sysdir.2!
     _make_complete_system_image(sdk, "android-34", "google_apis", "x86_64")
-    ok_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-34"
-        )
-    )
+    ok_34 = driver.ensure_device(_pixel_8("pixel-fallback", "android-34"))
     assert ok_34.ok is True, ok_34.detail
-    conflict_35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-35"
-        )
-    )
+    conflict_35 = driver.ensure_device(_pixel_8("pixel-fallback", "android-35"))
     assert conflict_35.ok is False
     assert conflict_35.data["actual_runtime"] == "android-34"
 
@@ -4197,7 +4034,7 @@ def test_image_sysdir_preserves_configured_absolute_path_precedence_and_fallback
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
 
@@ -4215,16 +4052,12 @@ def test_image_sysdir_preserves_configured_absolute_path_precedence_and_fallback
     driver = AndroidDriver(paths=paths, sdk_root=configured_sdk, kvm_device=kvm_dev)
 
     # Entry 1 (absolute android-34) EXISTS at its configured location -> MUST win over entry 2!
-    conflict_35 = driver.ensure_device(
-        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    conflict_35 = driver.ensure_device(_pixel_8("pixel-abs", "android-35"))
     assert conflict_35.ok is False
     assert conflict_35.data["conflict"] is True
     assert conflict_35.data["actual_runtime"] == "android-34"
 
-    ok_34 = driver.ensure_device(
-        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-34")
-    )
+    ok_34 = driver.ensure_device(_pixel_8("pixel-abs", "android-34"))
     assert ok_34.ok is True, ok_34.detail
 
     manifest_34 = driver.probe_capabilities()
@@ -4243,9 +4076,7 @@ def test_image_sysdir_preserves_configured_absolute_path_precedence_and_fallback
         "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
         encoding="utf-8",
     )
-    ok_35 = driver.ensure_device(
-        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-35")
-    )
+    ok_35 = driver.ensure_device(_pixel_8("pixel-abs", "android-35"))
     assert ok_35.ok is True, ok_35.detail
 
     # Missing absolute entry 1 + existing absolute entry 2 resolves even with empty sdk_roots!
@@ -4292,7 +4123,7 @@ def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_sp
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(("android-35", "google_apis", "x86_64"),),
     )
 
@@ -4319,26 +4150,12 @@ def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_sp
         encoding="utf-8",
     )
 
-    conflict_35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    conflict_35 = driver.ensure_device(_pixel_8("pixel-boot-order", "android-35"))
     assert conflict_35.ok is False
     assert conflict_35.data["conflict"] is True
     assert conflict_35.data["actual_runtime"] == "android-34"
 
-    ok_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ok_34 = driver.ensure_device(_pixel_8("pixel-boot-order", "android-34"))
     assert ok_34.ok is True, ok_34.detail
 
     manifest_34 = driver.probe_capabilities()
@@ -4365,27 +4182,13 @@ def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_sp
         encoding="utf-8",
     )
 
-    split_35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    split_35 = driver.ensure_device(_pixel_8("pixel-boot-order", "android-35"))
     assert split_35.ok is False
     assert split_35.data["conflict"] is True
     assert split_35.data["actual_runtime"] is None
     assert "conflicting runtime evidence" in split_35.detail
 
-    split_34_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    split_34_res = driver.ensure_device(_pixel_8("pixel-boot-order", "android-34"))
     assert split_34_res.ok is False
     assert split_34_res.data["conflict"] is True
     assert split_34_res.data["actual_runtime"] is None
@@ -4404,14 +4207,7 @@ def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_sp
         "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
         encoding="utf-8",
     )
-    ok_empty_fallback = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    ok_empty_fallback = driver.ensure_device(_pixel_8("pixel-boot-order", "android-35"))
     assert ok_empty_fallback.ok is True, ok_empty_fallback.detail
 
     missing_34 = (
@@ -4423,14 +4219,7 @@ def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_sp
         "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
         encoding="utf-8",
     )
-    ok_missing_fallback = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-boot-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    ok_missing_fallback = driver.ensure_device(_pixel_8("pixel-boot-order", "android-35"))
     assert ok_missing_fallback.ok is True, ok_missing_fallback.detail
     manifest_35 = driver.probe_capabilities()
     assert manifest_35.supported_runtimes == (
@@ -4535,26 +4324,12 @@ def test_boot_files_verified_against_single_sdk_root_for_ensure_sidecar_and_boot
             boot_timeout=10.0,
             poll_interval=0.05,
         )
-        res_34 = driver.ensure_device(
-            DeviceSpec(
-                name="pixel-roots",
-                platform="android",
-                preset="pixel_8",
-                runtime="android-34",
-            )
-        )
+        res_34 = driver.ensure_device(_pixel_8("pixel-roots", "android-34"))
         assert res_34.ok is False
         assert res_34.data["conflict"] is True
         assert res_34.data["actual_runtime"] is None
 
-        res_35 = driver.ensure_device(
-            DeviceSpec(
-                name="pixel-roots",
-                platform="android",
-                preset="pixel_8",
-                runtime="android-35",
-            )
-        )
+        res_35 = driver.ensure_device(_pixel_8("pixel-roots", "android-35"))
         assert res_35.ok is False
         assert res_35.data["conflict"] is True
         assert res_35.data["actual_runtime"] is None
@@ -4575,26 +4350,12 @@ def test_boot_files_verified_against_single_sdk_root_for_ensure_sidecar_and_boot
         poll_interval=0.05,
     )
 
-    reject_35 = driver_ok.ensure_device(
-        DeviceSpec(
-            name="pixel-roots",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    reject_35 = driver_ok.ensure_device(_pixel_8("pixel-roots", "android-35"))
     assert reject_35.ok is False
     assert reject_35.data["conflict"] is True
     assert reject_35.data["actual_runtime"] == "android-34"
 
-    accept_34 = driver_ok.ensure_device(
-        DeviceSpec(
-            name="pixel-roots",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    accept_34 = driver_ok.ensure_device(_pixel_8("pixel-roots", "android-34"))
     assert accept_34.ok is True, accept_34.detail
     assert accept_34.data["metadata_repaired"] is True
     assert accept_34.data["sdk_root"] == str(sdk_b)
@@ -4645,7 +4406,7 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(),
     )
 
@@ -4667,14 +4428,7 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
         encoding="utf-8",
     )
 
-    abs_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    abs_res = driver.ensure_device(_pixel_8("pixel-custom", "android-35"))
     assert abs_res.ok is False
     assert abs_res.data["conflict"] is True
     assert abs_res.data["actual_runtime"] is None
@@ -4692,14 +4446,7 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
         encoding="utf-8",
     )
 
-    rel_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    rel_res = driver.ensure_device(_pixel_8("pixel-custom", "android-35"))
     assert rel_res.ok is False
     assert rel_res.data["conflict"] is True
     assert rel_res.data["actual_runtime"] is None
@@ -4724,26 +4471,12 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
     assert empty_meta.runtime_unverified is False
     assert empty_meta.has_verified_boot_files is False
 
-    mismatch_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    mismatch_res = driver.ensure_device(_pixel_8("pixel-custom", "android-34"))
     assert mismatch_res.ok is False
     assert mismatch_res.data["conflict_field"] == "runtime"
     assert mismatch_res.data["actual_runtime"] == "android-35"
 
-    fallback_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-custom",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    fallback_res = driver.ensure_device(_pixel_8("pixel-custom", "android-35"))
     assert fallback_res.ok is False
     assert fallback_res.data["conflict"] is True
     assert fallback_res.data["conflict_field"] == "boot_files"
@@ -4867,14 +4600,7 @@ def test_mixed_absolute_system_and_relative_ramdisk_kernel_preserves_selected_sd
 
     # 2. ensure_device() accepts API 34 and persists SDK B into the sidecar.
     launch_env_file.unlink()
-    ensure_res = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-mixed",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_res = driver.ensure_device(_pixel_8("pixel-mixed", "android-34"))
     assert ensure_res.ok is True, ensure_res.detail
     assert ensure_res.data["metadata_repaired"] is True
     assert ensure_res.data["sdk_root"] == str(sdk_b)
@@ -4950,7 +4676,7 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(),
     )
     incomplete_34 = sdk_no_mgr / "system-images" / "android-34" / "google_apis" / "x86_64"
@@ -5007,7 +4733,7 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
                 sys.exit(0)
             sys.exit(1)
         """,
-        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        adb_script=_ADB_NO_DEVICES,
         system_images=(),
     )
     (avd_home / "pixel-pointer-only.ini").write_text("target=android-34\n", encoding="utf-8")
@@ -5025,14 +4751,7 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
     assert ptr_meta.has_config_sysdir is False
 
     driver_fallback = AndroidDriver(paths=paths, sdk_root=sdk_fallback, kvm_device=kvm_dev)
-    ensure_ptr_34 = driver_fallback.ensure_device(
-        DeviceSpec(
-            name="pixel-pointer-only",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_ptr_34 = driver_fallback.ensure_device(_pixel_8("pixel-pointer-only", "android-34"))
     assert ensure_ptr_34.ok is False
     assert ensure_ptr_34.data["conflict"] is True
     assert ensure_ptr_34.data["conflict_field"] == "image.sysdir"
@@ -5181,14 +4900,7 @@ def test_root_dependent_earlier_relative_sysdir_retains_verified_sdk_root_for_bo
 
     # 2. ensure_device() accepts API 34 and persists SDK B into the sidecar.
     launch_env_file.unlink()
-    ensure_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-rel-before-abs",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_34 = driver.ensure_device(_pixel_8("pixel-rel-before-abs", "android-34"))
     assert ensure_34.ok is True, ensure_34.detail
     assert ensure_34.data["metadata_repaired"] is True
     assert ensure_34.data["sdk_root"] == str(sdk_b)
@@ -5382,22 +5094,8 @@ def test_boot_file_filename_precedence_across_search_paths(
     )
 
     manifest = driver.probe_capabilities()
-    ensure_34 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-kernel-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
-    ensure_35 = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-kernel-order",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    ensure_34 = driver.ensure_device(_pixel_8("pixel-kernel-order", "android-34"))
+    ensure_35 = driver.ensure_device(_pixel_8("pixel-kernel-order", "android-35"))
 
     if not expect_verified:
         assert manifest.status is NodeStatus.DEGRADED
@@ -5594,14 +5292,7 @@ def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_quali
         "system-images;android-35;google_apis;x86_64",
     )
 
-    ensure_cfg = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-ptr-sysdir",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    ensure_cfg = driver.ensure_device(_pixel_8("pixel-ptr-sysdir", "android-35"))
     assert ensure_cfg.ok is True, ensure_cfg.detail
     assert ensure_cfg.data["metadata_repaired"] is True
     assert ensure_cfg.data["sdk_root"] == str(sdk)
@@ -5843,14 +5534,7 @@ def test_unnumbered_image_sysdir_excluded_from_bootability_and_launch_root(
     assert manifest_unnum.supported_steps == ()
     assert manifest_unnum.supported_runtimes == ()
 
-    ensure_unnum = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-unnumbered",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_unnum = driver.ensure_device(_pixel_8("pixel-unnumbered", "android-34"))
     assert ensure_unnum.ok is False
     assert ensure_unnum.data["conflict_field"] == "image.sysdir"
     assert ensure_unnum.data["missing_config_sysdir"] is True
@@ -5884,14 +5568,7 @@ def test_unnumbered_image_sysdir_excluded_from_bootability_and_launch_root(
         "system-images;android-34;google_apis;x86_64",
     )
 
-    ensure_num = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-unnumbered",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_num = driver.ensure_device(_pixel_8("pixel-unnumbered", "android-34"))
     assert ensure_num.ok is True, ensure_num.detail
     assert ensure_num.data["sdk_root"] == str(sdk)
 
@@ -5983,26 +5660,12 @@ def test_empty_configured_image_sysdir_rejected_by_probe_ensure_and_cold_boot(
     assert manifest_empty.supported_steps == ()
     assert manifest_empty.supported_runtimes == ()
 
-    ensure_mismatch = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-empty-dir",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-35",
-        )
-    )
+    ensure_mismatch = driver.ensure_device(_pixel_8("pixel-empty-dir", "android-35"))
     assert ensure_mismatch.ok is False
     assert ensure_mismatch.data["conflict_field"] == "runtime"
     assert ensure_mismatch.data["actual_runtime"] == "android-34"
 
-    ensure_empty = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-empty-dir",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_empty = driver.ensure_device(_pixel_8("pixel-empty-dir", "android-34"))
     assert ensure_empty.ok is False
     assert ensure_empty.data["conflict"] is True
     assert ensure_empty.data["conflict_field"] == "boot_files"
@@ -6027,14 +5690,7 @@ def test_empty_configured_image_sysdir_rejected_by_probe_ensure_and_cold_boot(
         "system-images;android-34;google_apis;x86_64",
     )
 
-    ensure_ok = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-empty-dir",
-            platform="android",
-            preset="pixel_8",
-            runtime="android-34",
-        )
-    )
+    ensure_ok = driver.ensure_device(_pixel_8("pixel-empty-dir", "android-34"))
     assert ensure_ok.ok is True, ensure_ok.detail
 
     boot_ok = driver.boot_device("pixel-empty-dir")
@@ -6408,9 +6064,7 @@ def test_older_and_modern_arm_images_rejected_on_x86_64_before_popen(
     assert manifest_arm_only.supported_runtimes == ()
 
     # 2. ensure_device and direct cold boot_device reject before Popen
-    ensure_arm = driver.ensure_device(
-        DeviceSpec(name="legacy-arm", platform="android", preset="pixel_8", runtime=api_level)
-    )
+    ensure_arm = driver.ensure_device(_pixel_8("legacy-arm", api_level))
     assert ensure_arm.ok is False
     assert ensure_arm.data["conflict_field"] == "abi"
 
