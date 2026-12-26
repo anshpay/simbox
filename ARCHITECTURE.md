@@ -103,6 +103,7 @@ flowchart TD
 - `simbox/native/` (compatibility facade: `simbox/x86sim.py`) — Zero-VM Apple 27.2 Simulator backend:
   - `models.py`, `presets.py`, `installer.py`, `parsers.py`, `xcode.py`, `client.py`.
 - `simbox/iphone.py` — macOS guest `simctl` bridge (`IphoneBridge`), multi-display `iPhone Duo` support, app bundle tar streaming, and unwedge recovery.
+- `simbox/carplay/` — CarPlay session manager, display/app profiles, backend protocol, `linux-x86sim` and `mac-sim` adapters, and loopback HTTP.
 - `simbox/optimize/` — Discrete host & guest VM optimization pipeline:
   - `lock.py`, `storage.py`, `pinning.py`, `toml_config.py`, `jemalloc.py`, `guest.py`, `orchestrator.py`.
 - `simbox/vm.py` — `VmManager` lifecycle, `state.json` persistence, snapshots, EACS recovery, QMP standby/wake, and standby benchmarking.

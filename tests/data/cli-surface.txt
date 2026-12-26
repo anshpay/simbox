@@ -32,6 +32,7 @@ simbox: subcommand iphone "Control the iOS Simulator inside a macOS VM."
 simbox: subcommand physical-ios "Check a USB iPhone on Linux or export a signed IPA on an authorized Mac."
 simbox: subcommand acceptance "Run one approved SimboxProbe target or summarize trusted receipts offline."
 simbox: subcommand native "Create and control simulators (every option)."
+simbox: subcommand carplay "Start isolated CarPlay sessions, inspect backends, and serve the agent HTTP API."
 simbox: subcommand host "Check and tune Linux performance settings."
 simbox: subcommand turbo "Freeze, pool, automate, record, and profile simulators."
 simbox: subcommand dev "Build, test, debug, and ship Apple apps."
@@ -1638,6 +1639,158 @@ simbox native serve: --ttl {"action": "Store", "dest": "ttl", "default": "None",
 simbox native serve: --control {"action": "StoreTrue", "dest": "control", "const": "True", "default": "False", "help": "Include interactive control link."}
 simbox native serve: --open {"action": "StoreTrue", "dest": "open_browser", "const": "True", "default": "False", "help": "Open in browser."}
 simbox native serve: --tunnel {"action": "Store", "dest": "tunnel", "default": "None", "help": "Optional HTTPS tunnel backend.", "choices": ["tailscale", "funnel", "cloudflared"]}
+# simbox carplay
+simbox carplay: class = "_SimboxArgumentParser"
+simbox carplay: exits_on_error = true
+simbox carplay: prog = "simbox carplay"
+simbox carplay: formatter = "HelpFormatter"
+simbox carplay: abbreviations = true
+simbox carplay: prefix = "-"
+simbox carplay: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay: subcommands {"dest": "carplay_cmd", "required": true, "metavar": null, "help": null}
+simbox carplay: subcommand backends "List CarPlay backends and attach capability."
+simbox carplay: subcommand profiles "List CarPlay display and app profiles."
+simbox carplay: subcommand start "Create an isolated CarPlay session lease."
+simbox carplay: subcommand list "List live CarPlay sessions."
+simbox carplay: subcommand status "Show one CarPlay session."
+simbox carplay: subcommand enable "Ask the session backend to attach a CarPlay display."
+simbox carplay: subcommand stop "Stop a CarPlay session and release its port and workdir."
+simbox carplay: subcommand screenshot "Capture the session CarPlay display."
+simbox carplay: subcommand tap "Tap the session CarPlay display. On Linux this creates the CarPlay touch service on the first tap and sends digitizer down/up to simhid.sock."
+simbox carplay: subcommand serve "Serve the loopback CarPlay HTTP API."
+simbox carplay: subcommand review "Review the session CarPlay frame."
+simbox carplay: subcommand mcp "Serve CarPlay MCP tools on stdio."
+# simbox carplay backends
+simbox carplay backends: class = "_SimboxArgumentParser"
+simbox carplay backends: exits_on_error = true
+simbox carplay backends: prog = "simbox carplay backends"
+simbox carplay backends: formatter = "HelpFormatter"
+simbox carplay backends: abbreviations = true
+simbox carplay backends: prefix = "-"
+simbox carplay backends: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay backends: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+# simbox carplay profiles
+simbox carplay profiles: class = "_SimboxArgumentParser"
+simbox carplay profiles: exits_on_error = true
+simbox carplay profiles: prog = "simbox carplay profiles"
+simbox carplay profiles: formatter = "HelpFormatter"
+simbox carplay profiles: abbreviations = true
+simbox carplay profiles: prefix = "-"
+simbox carplay profiles: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay profiles: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay profiles: --kind {"action": "Store", "dest": "kind", "default": "'all'", "help": "Profile kind to list.", "choices": ["display", "app", "all"]}
+# simbox carplay start
+simbox carplay start: class = "_SimboxArgumentParser"
+simbox carplay start: exits_on_error = true
+simbox carplay start: prog = "simbox carplay start"
+simbox carplay start: formatter = "HelpFormatter"
+simbox carplay start: abbreviations = true
+simbox carplay start: prefix = "-"
+simbox carplay start: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay start: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay start: --backend {"action": "Store", "dest": "backend", "default": "'auto'", "help": "Backend name, or auto."}
+simbox carplay start: --app {"action": "Store", "dest": "app", "default": "'charge-a-smile'", "help": "App profile id."}
+simbox carplay start: --display {"action": "Store", "dest": "display", "default": "'default'", "help": "Display profile id."}
+simbox carplay start: --ttl {"action": "Store", "dest": "ttl", "default": "3600", "type": "int", "help": "Lease lifetime in seconds."}
+simbox carplay start: --udid {"action": "Store", "dest": "udid", "default": "''", "help": "Simulator UDID for the mac-sim backend."}
+# simbox carplay list
+simbox carplay list: class = "_SimboxArgumentParser"
+simbox carplay list: exits_on_error = true
+simbox carplay list: prog = "simbox carplay list"
+simbox carplay list: formatter = "HelpFormatter"
+simbox carplay list: abbreviations = true
+simbox carplay list: prefix = "-"
+simbox carplay list: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay list: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+# simbox carplay status
+simbox carplay status: class = "_SimboxArgumentParser"
+simbox carplay status: exits_on_error = true
+simbox carplay status: prog = "simbox carplay status"
+simbox carplay status: formatter = "HelpFormatter"
+simbox carplay status: abbreviations = true
+simbox carplay status: prefix = "-"
+simbox carplay status: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay status: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay status: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay status: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay enable
+simbox carplay enable: class = "_SimboxArgumentParser"
+simbox carplay enable: exits_on_error = true
+simbox carplay enable: prog = "simbox carplay enable"
+simbox carplay enable: formatter = "HelpFormatter"
+simbox carplay enable: abbreviations = true
+simbox carplay enable: prefix = "-"
+simbox carplay enable: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay enable: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay enable: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay enable: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay stop
+simbox carplay stop: class = "_SimboxArgumentParser"
+simbox carplay stop: exits_on_error = true
+simbox carplay stop: prog = "simbox carplay stop"
+simbox carplay stop: formatter = "HelpFormatter"
+simbox carplay stop: abbreviations = true
+simbox carplay stop: prefix = "-"
+simbox carplay stop: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay stop: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay stop: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay stop: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay screenshot
+simbox carplay screenshot: class = "_SimboxArgumentParser"
+simbox carplay screenshot: exits_on_error = true
+simbox carplay screenshot: prog = "simbox carplay screenshot"
+simbox carplay screenshot: formatter = "HelpFormatter"
+simbox carplay screenshot: abbreviations = true
+simbox carplay screenshot: prefix = "-"
+simbox carplay screenshot: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay screenshot: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay screenshot: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay screenshot: -o/--output {"action": "Store", "dest": "output", "default": "None", "required": true, "help": "PNG output path."}
+simbox carplay screenshot: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay tap
+simbox carplay tap: class = "_SimboxArgumentParser"
+simbox carplay tap: exits_on_error = true
+simbox carplay tap: prog = "simbox carplay tap"
+simbox carplay tap: formatter = "HelpFormatter"
+simbox carplay tap: abbreviations = true
+simbox carplay tap: prefix = "-"
+simbox carplay tap: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay tap: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay tap: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay tap: x {"action": "Store", "dest": "x", "default": "None", "type": "float", "required": true, "help": "CarPlay X coordinate in pixels."}
+simbox carplay tap: y {"action": "Store", "dest": "y", "default": "None", "type": "float", "required": true, "help": "CarPlay Y coordinate in pixels."}
+simbox carplay tap: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay serve
+simbox carplay serve: class = "_SimboxArgumentParser"
+simbox carplay serve: exits_on_error = true
+simbox carplay serve: prog = "simbox carplay serve"
+simbox carplay serve: formatter = "HelpFormatter"
+simbox carplay serve: abbreviations = true
+simbox carplay serve: prefix = "-"
+simbox carplay serve: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay serve: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay serve: --host {"action": "Store", "dest": "host", "default": "'127.0.0.1'", "help": "Loopback bind address."}
+simbox carplay serve: --port {"action": "Store", "dest": "port", "default": "8765", "type": "int", "help": "HTTP port."}
+# simbox carplay review
+simbox carplay review: class = "_SimboxArgumentParser"
+simbox carplay review: exits_on_error = true
+simbox carplay review: prog = "simbox carplay review"
+simbox carplay review: formatter = "HelpFormatter"
+simbox carplay review: abbreviations = true
+simbox carplay review: prefix = "-"
+simbox carplay review: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay review: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay review: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay review: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay mcp
+simbox carplay mcp: class = "_SimboxArgumentParser"
+simbox carplay mcp: exits_on_error = true
+simbox carplay mcp: prog = "simbox carplay mcp"
+simbox carplay mcp: formatter = "HelpFormatter"
+simbox carplay mcp: abbreviations = true
+simbox carplay mcp: prefix = "-"
+simbox carplay mcp: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay mcp: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
 # simbox host
 simbox host: class = "_SimboxArgumentParser"
 simbox host: exits_on_error = true
@@ -3896,6 +4049,7 @@ Simulators and apps, in full:
   native       Create and control simulators (every option).
   dev          Build, test, debug, and ship Apple apps.
   turbo        Freeze, pool, automate, record, and profile simulators.
+  carplay      Start isolated CarPlay sessions, inspect backends, and serve the agent HTTP API.
 
 macOS virtual machines:
   vm           Create and control macOS VMs.

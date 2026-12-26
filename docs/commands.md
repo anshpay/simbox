@@ -260,7 +260,7 @@ Print the list of native verification commands.
 - **Native verification & MCP:** [`driver`](#simbox-driver) · [`play`](#simbox-play) · [`mcp`](#simbox-mcp) · [`init-spec`](#simbox-init-spec) · [`snap`](#simbox-snap) · [`recover-staging`](#simbox-recover-staging) · [`fork`](#simbox-fork) · [`chaos`](#simbox-chaos) · [`diff`](#simbox-diff) · [`verify` (native)](#simbox-verify-native-simspec-mode) · [`equiv`](#simbox-equiv) · [`shrink`](#simbox-shrink) · [`bisect`](#simbox-bisect) · [`help`](#simbox-help)
 - **Project workflows:** [`fabric`](#simbox-fabric) · [`workflow`](#simbox-workflow) · [`build`](#simbox-build) · [`test`](#simbox-test) · [`verify`](#simbox-verify) · [`replay`](#simbox-replay) · [`sweep`](#simbox-sweep) · [`state`](#simbox-state) · [`up`](#simbox-up) · [`down`](#simbox-down)
 - **Everyday commands:** [`setup`](#simbox-setup) · [`status`](#simbox-status) · [`start`](#simbox-start) · [`stop`](#simbox-stop) · [`open`](#simbox-open) · [`screenshot`](#simbox-screenshot) · [`new`](#simbox-new) · [`run`](#simbox-run)
-- **Simulators and apps, in full:** [`native`](#simbox-native) · [`dev`](#simbox-dev) · [`turbo`](#simbox-turbo)
+- **Simulators and apps, in full:** [`native`](#simbox-native) · [`dev`](#simbox-dev) · [`turbo`](#simbox-turbo) · [`carplay`](#simbox-carplay)
 - **macOS virtual machines:** [`vm`](#simbox-vm) · [`snapshot`](#simbox-snapshot) · [`iphone`](#simbox-iphone) · [`profiles`](#simbox-profiles) · [`drivers`](#simbox-drivers)
 - **Other machines and tools:** [`serve`](#simbox-serve) · [`join`](#simbox-join) · [`mesh`](#simbox-mesh) · [`interop`](#simbox-interop) · [`physical-ios`](#simbox-physical-ios) · [`acceptance`](#simbox-acceptance)
 - **This machine:** [`doctor`](#simbox-doctor) · [`engine`](#simbox-engine) · [`host`](#simbox-host) · [`completion`](#simbox-completion) · [`version`](#simbox-version)
@@ -1771,6 +1771,90 @@ Apply deterministic test environment (appearance, locale, location, privacy).
 - `--grant` `GRANT`: Grant permission SERVICE=BUNDLEID (repeatable).
 - `--keychain-reset`: Reset device keychain.
 - `--restart`: Restart device after applying.
+
+### simbox carplay
+
+Start isolated CarPlay sessions, inspect backends, and serve the agent HTTP API.
+
+#### `simbox carplay backends`
+
+List CarPlay backends and attach capability.
+
+#### `simbox carplay profiles`
+
+List CarPlay display and app profiles.
+
+- `--kind`: Profile kind to list. One of: `display`, `app`, `all`.
+
+#### `simbox carplay start`
+
+Create an isolated CarPlay session lease.
+
+- `--backend` `BACKEND`: Backend name, or auto.
+- `--app` `APP`: App profile id.
+- `--display` `DISPLAY`: Display profile id.
+- `--ttl` `TTL`: Lease lifetime in seconds.
+- `--udid` `UDID`: Simulator UDID for the mac-sim backend.
+
+#### `simbox carplay list`
+
+List live CarPlay sessions.
+
+#### `simbox carplay status`
+
+Show one CarPlay session.
+
+- `session_id`: Session id from simbox carplay start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay enable`
+
+Ask the session backend to attach a CarPlay display.
+
+- `session_id`: Session id from simbox carplay start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay stop`
+
+Stop a CarPlay session and release its port and workdir.
+
+- `session_id`: Session id from simbox carplay start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay screenshot`
+
+Capture the session CarPlay display.
+
+- `session_id`: Session id from simbox carplay start.
+- `-o`, `--output` `OUTPUT` (required): PNG output path.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay tap`
+
+Tap the session CarPlay display. On Linux this creates the CarPlay touch service on the first tap and sends digitizer down/up to simhid.sock.
+
+- `session_id`: Session id from simbox carplay start.
+- `x`: CarPlay X coordinate in pixels.
+- `y`: CarPlay Y coordinate in pixels.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay serve`
+
+Serve the loopback CarPlay HTTP API.
+
+- `--host` `HOST`: Loopback bind address.
+- `--port` `PORT`: HTTP port.
+
+#### `simbox carplay review`
+
+Review the session CarPlay frame.
+
+- `session_id`: Session id from simbox carplay start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay mcp`
+
+Serve CarPlay MCP tools on stdio.
 
 ## macOS virtual machines
 

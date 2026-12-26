@@ -54,6 +54,7 @@ TOP_HELP: dict[str, str] = {
     "physical-ios": "Check a USB iPhone on Linux or export a signed IPA on an authorized Mac.",
     "acceptance": "Run one approved SimboxProbe target or summarize trusted receipts offline.",
     "native": "Create and control simulators (every option).",
+    "carplay": "Start isolated CarPlay sessions, inspect backends, and serve the agent HTTP API.",
     "host": "Check and tune Linux performance settings.",
     "turbo": "Freeze, pool, automate, record, and profile simulators.",
     "dev": "Build, test, debug, and ship Apple apps.",
@@ -157,6 +158,8 @@ LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "MeshWorkerConfig": ("simbox.deploy.mesh_worker", "MeshWorkerConfig"),
     "probe_host_capabilities": ("simbox.deploy", "probe_host_capabilities"),
     "run_deploy_server": ("simbox.deploy", "run_deploy_server"),
+    "serve_carplay_http": ("simbox.carplay.http", "serve_carplay_http"),
+    "serve_carplay_mcp": ("simbox.carplay.mcp", "serve_carplay_mcp"),
     "run_mesh_worker": ("simbox.deploy.mesh_worker", "run_mesh_worker"),
     "RemoteMeshClient": ("simbox.fabric.drivers.remote_mesh", "RemoteMeshClient"),
     "build_remote_mesh_executors": (

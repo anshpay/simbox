@@ -70,6 +70,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "simbox" = ["py.typed"]
 "simbox.guest" = ["*.sh"]
+"simbox.carplay" = ["shim/*.c"]
 "simbox.turbo" = ["maui.targets"]
 
 [tool.pytest.ini_options]
@@ -97,7 +98,7 @@ ignore = [
 max-complexity = 50
 
 [tool.ruff.lint.per-file-ignores]
-"src/simbox/{fabric,fabric/drivers,native,turbo}/__init__.py" = ["F403"]  # type checkers read the list in api.py
+"src/simbox/{carplay,fabric,fabric/drivers,native,turbo}/__init__.py" = ["F403"]  # type checkers read the list in api.py
 "src/simbox/x86sim.py" = ["F403"]  # as above
 "src/simbox/cli/*.py" = [
     "T201",  # CLI modules intentionally print user-facing output

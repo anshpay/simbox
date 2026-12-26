@@ -9,6 +9,7 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 | [Getting started](getting-started.md) | Copy-paste agent setup prompt, `simbox mcp`, 30-second offline checks, and optional Linux simulator setup. |
 | [Native verification & MCP](../crates/simbox-cli/README.md) | Use `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `shrink`, `bisect`, and the 19 built-in MCP tools. |
 | [Simulators](simulators.md) | Run iPhone, iPad, Watch, TV, and foldable iPhone Duo; drive UI with agents; freeze/thaw in <1s. |
+| [CarPlay sessions](carplay.md) | Isolate CarPlay sessions, load display and app profiles, and call the backend contract from CLI or HTTP. |
 | [Building apps](building-apps.md) | Build, test, mock APIs, debug, run private Mac QA, and ship apps. |
 | [macOS VMs](macos-vms.md) | Run macOS 26 or 27 VMs with 0% CPU standby, snapshots, and SSH `simctl` automation. |
 

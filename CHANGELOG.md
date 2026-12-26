@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CarPlay session contract.** `simbox carplay` starts isolated sessions with leases, ports, and display/app profiles, including Charge a Smile and the 800×480 default size. Session reads and changes require the lease token. On a Mac, `mac-sim` can enable the external display and capture with `simctl`. Linux attach uses the iOS 27 TVOut path when the host can bind a scale-2 framebuffer and a private cache copy; otherwise enable names the missing condition and writes no frame. Linux `simbox carplay tap` creates the CarPlay touch service on first use and sends digitizer down/up to the device `simhid.sock`. Optional `SIMBOX_CARPLAY_SCREEN_FIX` loads `screenfix.c`, which fills a 0×0 PurpleTVOut size with 720×480 pixels and 150×100 mm. See [CarPlay sessions](docs/carplay.md).
+
 ### Removed
 
 - **The `mac-tart-vm` backend.** Simbox no longer runs macOS virtual machines on a Mac through Tart. It had only been tested with mocks. A `simbox.toml` or saved record that still names it gets an error that says so and what to do, and your Tart virtual machines are not touched. macOS virtual machines on Linux (`linux-kvm-vm`), simulators on a Mac (`mac-native`) and real iPhones (`physical-ios`) stay.
