@@ -4610,7 +4610,6 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     import errno as errno_mod
 
     import simbox.turbo.freeze as turbo_freeze
-    import simbox.turbo.pool as turbo_pool
     from simbox.native.models import X86SimDevice
     from simbox.turbo.freeze import (
         MAX_FREEZE_JSON_DEPTH,
