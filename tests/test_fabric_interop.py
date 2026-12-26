@@ -3098,6 +3098,11 @@ def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_
     assert not tomb_path.exists()
 
 
+def _write_lease(path: Path, **record: object) -> None:
+    path.write_text(json.dumps(record), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
 def test_simlock_canonical_case_insensitive_android_serial_and_uuid_keys(
     tmp_path: Path,
 ) -> None:
@@ -3132,21 +3137,16 @@ def test_simlock_canonical_case_insensitive_android_serial_and_uuid_keys(
     ) -> Path:
         leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = leases_dir / filename
-        path.write_text(
-            json.dumps(
-                {
-                    "lease_id": lease_id,
-                    "resource": resource,
-                    "owner": owner,
-                    "acquired_at": now_iso,
-                    "expires_at": expires_at,
-                    "ttl_seconds": 600,
-                    "backend_mode": backend_mode,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            path,
+            lease_id=lease_id,
+            resource=resource,
+            owner=owner,
+            acquired_at=now_iso,
+            expires_at=expires_at,
+            ttl_seconds=600,
+            backend_mode=backend_mode,
         )
-        os.chmod(path, 0o600)
         return path
 
     case_sensitive = _is_case_sensitive_dir(tmp_path)
@@ -3634,24 +3634,19 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     pid_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     now_real = datetime.now(UTC)
     future_real = (now_real + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    (pid_dir / "emulator-5556.json").write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-huge-pid",
-                "resource": "emulator-5556",
-                "owner": "legacy-ci",
-                "acquired_at": now_real.isoformat().replace("+00:00", "Z"),
-                "expires_at": future_real,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": 2_147_483_648,
-                "hostname": socket.gethostname(),
-                "process_scoped": True,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        pid_dir / "emulator-5556.json",
+        lease_id="lease-huge-pid",
+        resource="emulator-5556",
+        owner="legacy-ci",
+        acquired_at=now_real.isoformat().replace("+00:00", "Z"),
+        expires_at=future_real,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=2_147_483_648,
+        hostname=socket.gethostname(),
+        process_scoped=True,
     )
-    os.chmod(pid_dir / "emulator-5556.json", 0o600)
     assert interop_mod._is_local_pid_dead(2_147_483_648, socket.gethostname()) is False
     listed_pid = list_simlock_leases(paths_pid)
     assert len(listed_pid) == 1
@@ -3961,24 +3956,19 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
     # 1. `EMULATOR-5556.json` stores a valid active lease for `emulator-5558`.
     #    Releasing `emulator-5556` MUST NOT unlink it; releasing `emulator-5558` DOES release it!
     foreign_alt = leases_dir / "EMULATOR-5556.json"
-    foreign_alt.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-for-5558",
-                "resource": "emulator-5558",
-                "owner": "owner-5558",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        foreign_alt,
+        lease_id="lease-for-5558",
+        resource="emulator-5558",
+        owner="owner-5558",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(foreign_alt, 0o600)
 
     rel_5556 = release_simlock_lease(paths, "emulator-5556", force=True, prefer_builtin=True)
     assert rel_5556["released"] is False
@@ -3987,24 +3977,19 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
     # 2. A record under an arbitrary filename whose stored resource IS `emulator-5556` still
     #    matches `emulator-5556` and blocks conflicting acquisition until released!
     alias_5556 = leases_dir / "custom-alias-record.json"
-    alias_5556.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-for-5556-alias",
-                "resource": "EMULATOR-5556",
-                "owner": "owner-5556",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        alias_5556,
+        lease_id="lease-for-5556-alias",
+        resource="EMULATOR-5556",
+        owner="owner-5556",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(alias_5556, 0o600)
 
     with pytest.raises(FabricError, match="already leased by 'owner-5556'"):
         acquire_simlock_lease(
@@ -4036,24 +4021,19 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
     # 4. Canonical destination `emulator-5556.json` occupied by a parsed record for `emulator-5558`:
     #    BOTH built-in acquire AND external acquire refuse to overwrite it!
     canon_foreign = leases_dir / "emulator-5556.json"
-    canon_foreign.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-foreign-canon",
-                "resource": "emulator-5558",
-                "owner": "owner-5558",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        canon_foreign,
+        lease_id="lease-foreign-canon",
+        resource="emulator-5558",
+        owner="owner-5558",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(canon_foreign, 0o600)
 
     with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
         acquire_simlock_lease(
@@ -4083,24 +4063,19 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
             )
         if cmd[1] == "lease":
             # Simulate concurrent foreign write to `iphone18.json` while external lease ran!
-            (leases_dir / "iphone18.json").write_text(
-                json.dumps(
-                    {
-                        "lease_id": "lease-foreign-slug",
-                        "resource": "iphone19",
-                        "owner": "other-owner",
-                        "acquired_at": now_iso,
-                        "expires_at": future_iso,
-                        "ttl_seconds": 600,
-                        "backend_mode": "builtin",
-                        "pid": None,
-                        "hostname": "host-a",
-                        "process_scoped": False,
-                    }
-                ),
-                encoding="utf-8",
+            _write_lease(
+                leases_dir / "iphone18.json",
+                lease_id="lease-foreign-slug",
+                resource="iphone19",
+                owner="other-owner",
+                acquired_at=now_iso,
+                expires_at=future_iso,
+                ttl_seconds=600,
+                backend_mode="builtin",
+                pid=None,
+                hostname="host-a",
+                process_scoped=False,
             )
-            os.chmod(leases_dir / "iphone18.json", 0o600)
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps({"lease": {"id": "cs-r31-foreign"}}), stderr=""
             )
@@ -4161,24 +4136,19 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
     io_dir = paths_io.home / "interop" / "leases"
     io_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     alt_file = io_dir / "EMULATOR-5556.json"
-    alt_file.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-5558-eio",
-                "resource": "emulator-5558",
-                "owner": "owner-5558",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        alt_file,
+        lease_id="lease-5558-eio",
+        resource="emulator-5558",
+        owner="owner-5558",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(alt_file, 0o600)
 
     real_read_bytes = interop_mod.read_bounded_regular_bytes
     eio_targets: set[Path] = {alt_file}
@@ -4227,24 +4197,19 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
 
     upper_file = ci_dir / "Pixel9.json"
     lower_file = ci_dir / "pixel9.json"
-    upper_file.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-pixel9-upper",
-                "resource": "Pixel9",
-                "owner": "owner-upper",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        upper_file,
+        lease_id="lease-pixel9-upper",
+        resource="Pixel9",
+        owner="owner-upper",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(upper_file, 0o600)
 
     real_lstat = interop_mod.os.lstat
     real_iterdir = Path.iterdir
@@ -4313,24 +4278,19 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
     hl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     hl_upper = hl_dir / "Pixel9.json"
     hl_lower = hl_dir / "pixel9.json"
-    hl_upper.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-pixel9-hardlink-exp",
-                "resource": "Pixel9",
-                "owner": "owner-upper",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        hl_upper,
+        lease_id="lease-pixel9-hardlink-exp",
+        resource="Pixel9",
+        owner="owner-upper",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(hl_upper, 0o600)
 
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -4359,24 +4319,19 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
     # (c) Expired foreign record whose stored resource does NOT resolve to `iphone18.json` still
     #     refuses overwrite!
     foreign_expired = ci_dir / "iphone18.json"
-    foreign_expired.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-iphone19-exp",
-                "resource": "iphone19",
-                "owner": "owner-19",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        foreign_expired,
+        lease_id="lease-iphone19-exp",
+        resource="iphone19",
+        owner="owner-19",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(foreign_expired, 0o600)
     with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
         acquire_simlock_lease(
             paths_ci, "iphone18", owner="owner-18", ttl_seconds=60, prefer_builtin=True
@@ -4415,24 +4370,19 @@ def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
     lstat_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     legacy_alt = lstat_dir / "EMULATOR-5556.json"
     canonical_5556 = lstat_dir / "emulator-5556.json"
-    legacy_alt.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-legacy-exp",
-                "resource": "emulator-5556",
-                "owner": "old-owner",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        legacy_alt,
+        lease_id="lease-legacy-exp",
+        resource="emulator-5556",
+        owner="old-owner",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(legacy_alt, 0o600)
 
     real_lstat_id = interop_mod._lstat_file_identity
     real_atomic_write_json = interop_mod.atomic_write_json
@@ -4468,24 +4418,19 @@ def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
     ext_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ext_alt = ext_dir / "EMULATOR-5558.json"
     ext_canon = ext_dir / "emulator-5558.json"
-    ext_alt.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-ext-old",
-                "resource": "emulator-5558",
-                "owner": "old-owner",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "external",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        ext_alt,
+        lease_id="lease-ext-old",
+        resource="emulator-5558",
+        owner="old-owner",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="external",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(ext_alt, 0o600)
     ext_wrote = False
 
     def _track_ext_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
@@ -4545,24 +4490,19 @@ def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
     alias_dir = paths_alias.home / "interop" / "leases"
     alias_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     alias_file = alias_dir / "custom-alias-record.json"
-    alias_file.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-alias-active",
-                "resource": "emulator-5556",
-                "owner": "owner-alias",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        alias_file,
+        lease_id="lease-alias-active",
+        resource="emulator-5556",
+        owner="owner-alias",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(alias_file, 0o600)
     corrupt_unrelated = alias_dir / "phone.json"
     corrupt_unrelated.write_text("{corrupt-json", encoding="utf-8")
     os.chmod(corrupt_unrelated, 0o600)
@@ -4795,24 +4735,19 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
     canon_copy = ren_dir / "emulator-5556.json"
     now_iso = clock[0].isoformat().replace("+00:00", "Z")
     ten_min_iso = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    legacy_copy.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-shorten-r34",
-                "resource": "emulator-5556",
-                "owner": "owner-1",
-                "acquired_at": now_iso,
-                "expires_at": ten_min_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        legacy_copy,
+        lease_id="lease-shorten-r34",
+        resource="emulator-5556",
+        owner="owner-1",
+        acquired_at=now_iso,
+        expires_at=ten_min_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(legacy_copy, 0o600)
 
     real_lstat_id = interop_mod._lstat_file_identity
     real_atomic_write_json = interop_mod.atomic_write_json
@@ -4912,24 +4847,19 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
     fb_unrelated = fb_dir / "unrelated-eio.json"
     fb_now_iso = clock[0].isoformat().replace("+00:00", "Z")
     fb_ten_min = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    fb_legacy.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-fb-retire-r35",
-                "resource": "emulator-5558",
-                "owner": "owner-fb",
-                "acquired_at": fb_now_iso,
-                "expires_at": fb_ten_min,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": None,
-                "hostname": "host-a",
-                "process_scoped": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        fb_legacy,
+        lease_id="lease-fb-retire-r35",
+        resource="emulator-5558",
+        owner="owner-fb",
+        acquired_at=fb_now_iso,
+        expires_at=fb_ten_min,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=None,
+        hostname="host-a",
+        process_scoped=False,
     )
-    os.chmod(fb_legacy, 0o600)
     with monkeypatch.context() as mp:
         mp.setattr(
             interop_mod,
@@ -5052,24 +4982,19 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     hl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     hl_canon = hl_dir / "emulator-5556.json"
     hl_alt = hl_dir / "legacy-hardlink.json"
-    hl_canon.write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-hl-deadpid",
-                "resource": "emulator-5556",
-                "owner": "dead-owner",
-                "acquired_at": now_iso,
-                "expires_at": future_iso,
-                "ttl_seconds": 600,
-                "backend_mode": "builtin",
-                "pid": 9999999,
-                "hostname": socket.gethostname(),
-                "process_scoped": True,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        hl_canon,
+        lease_id="lease-hl-deadpid",
+        resource="emulator-5556",
+        owner="dead-owner",
+        acquired_at=now_iso,
+        expires_at=future_iso,
+        ttl_seconds=600,
+        backend_mode="builtin",
+        pid=9999999,
+        hostname=socket.gethostname(),
+        process_scoped=True,
     )
-    os.chmod(hl_canon, 0o600)
     os.link(hl_canon, hl_alt)
     real_read_bytes = interop_mod.read_bounded_regular_bytes
     real_unlink = Path.unlink
@@ -5103,6 +5028,15 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     assert [le.lease_id for le in list_simlock_leases(paths_hl)] == [hl_new.lease_id]
     assert not hl_alt.exists()
     assert not hl_tomb.exists()
+
+    os.link(hl_canon, hl_alt)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _deny_hl_alt_unlink)
+        with pytest.raises(OSError, match="hardlink cleanup EIO"):
+            release_simlock_lease(paths_hl, "emulator-5556", owner="owner-new", prefer_builtin=True)
+    assert hl_canon.samefile(hl_alt)
+    release_simlock_lease(paths_hl, "emulator-5556", owner="owner-new", prefer_builtin=True)
+    assert not hl_canon.exists() and not hl_alt.exists()
 
     # 2. CR R36 #2 & R37 #1: Strict dir-sync failure on fallback release tombstone:
     #    - (2a) Transient dir-sync failure where rollback succeeds preserves the active lease AND
@@ -6422,23 +6356,18 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         ("legacy-a.json", "lease-aaaaaaaaaaaa0001"),
         ("emulator-5556.json", "lease-zzzzzzzzzzzz0002"),
     ):
-        (leases_hint / fname).write_text(
-            json.dumps(
-                {
-                    "lease_id": lid,
-                    "resource": res_serial,
-                    "owner": "alice",
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                    "ttl_seconds": 300,
-                    "backend_mode": "builtin",
-                    "active": True,
-                    "expired": False,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            leases_hint / fname,
+            lease_id=lid,
+            resource=res_serial,
+            owner="alice",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            ttl_seconds=300,
+            backend_mode="builtin",
+            active=True,
+            expired=False,
         )
-        os.chmod(leases_hint / fname, 0o600)
     with interop_mod.acquire_simlock_cooling_barrier(
         paths_hint,
         (res_serial,),
@@ -6837,41 +6766,31 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
     part_dir = paths_part.home / "interop" / "leases"
     part_dir.mkdir(parents=True, exist_ok=True)
     # Guard A in legacy file + expired lease Z in canonical file:
-    (part_dir / "legacy-guard-a.json").write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-guarda00000001",
-                "resource": res_serial,
-                "owner": "alice",
-                "acquired_at": now_iso,
-                "expires_at": exp_iso,
-                "ttl_seconds": 300,
-                "backend_mode": "builtin",
-                "active": True,
-                "expired": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        part_dir / "legacy-guard-a.json",
+        lease_id="lease-guarda00000001",
+        resource=res_serial,
+        owner="alice",
+        acquired_at=now_iso,
+        expires_at=exp_iso,
+        ttl_seconds=300,
+        backend_mode="builtin",
+        active=True,
+        expired=False,
     )
-    os.chmod(part_dir / "legacy-guard-a.json", 0o600)
     past_iso = (clock[0] - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
-    (part_dir / f"{res_serial}.json").write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-expiredz000002",
-                "resource": res_serial,
-                "owner": "old",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "builtin",
-                "active": False,
-                "expired": True,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        part_dir / f"{res_serial}.json",
+        lease_id="lease-expiredz000002",
+        resource=res_serial,
+        owner="old",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="builtin",
+        active=False,
+        expired=True,
     )
-    os.chmod(part_dir / f"{res_serial}.json", 0o600)
     with interop_mod.acquire_simlock_cooling_barrier(
         paths_part,
         (res_serial,),
@@ -7149,40 +7068,30 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
     paths_r44_ext = SimboxPaths(home=tmp_path / "r44-ext-remaining")
     ext_dir = paths_r44_ext.home / "interop" / "leases"
     ext_dir.mkdir(parents=True, exist_ok=True)
-    (ext_dir / "legacy-builtin-a.json").write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-builtina000001",
-                "resource": res_serial,
-                "owner": "alice",
-                "acquired_at": now_iso,
-                "expires_at": exp_iso,
-                "ttl_seconds": 300,
-                "backend_mode": "builtin",
-                "active": True,
-                "expired": False,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        ext_dir / "legacy-builtin-a.json",
+        lease_id="lease-builtina000001",
+        resource=res_serial,
+        owner="alice",
+        acquired_at=now_iso,
+        expires_at=exp_iso,
+        ttl_seconds=300,
+        backend_mode="builtin",
+        active=True,
+        expired=False,
     )
-    os.chmod(ext_dir / "legacy-builtin-a.json", 0o600)
-    (ext_dir / f"{res_serial}.json").write_text(
-        json.dumps(
-            {
-                "lease_id": "lease-externalz00002",
-                "resource": res_serial,
-                "owner": "ext-owner",
-                "acquired_at": past_iso,
-                "expires_at": past_iso,
-                "ttl_seconds": 60,
-                "backend_mode": "external",
-                "active": False,
-                "expired": True,
-            }
-        ),
-        encoding="utf-8",
+    _write_lease(
+        ext_dir / f"{res_serial}.json",
+        lease_id="lease-externalz00002",
+        resource=res_serial,
+        owner="ext-owner",
+        acquired_at=past_iso,
+        expires_at=past_iso,
+        ttl_seconds=60,
+        backend_mode="external",
+        active=False,
+        expired=True,
     )
-    os.chmod(ext_dir / f"{res_serial}.json", 0o600)
     fake_simlock_bin = "/fake/simlock"
     with interop_mod.acquire_simlock_cooling_barrier(
         paths_r44_ext,
@@ -7204,45 +7113,35 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         assert interop_mod._pending_barrier_override_path(ext_dir, "lease-builtina000001").exists()
         # Control: if canonical holds an ACTIVE external lease, `--builtin` MUST reject BEFORE
         # touching barrier state!
-        (ext_dir / f"{res_serial}.json").write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-externalz00002",
-                    "resource": res_serial,
-                    "owner": "ext-owner",
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                    "ttl_seconds": 300,
-                    "backend_mode": "external",
-                    "active": True,
-                    "expired": False,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            ext_dir / f"{res_serial}.json",
+            lease_id="lease-externalz00002",
+            resource=res_serial,
+            owner="ext-owner",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            ttl_seconds=300,
+            backend_mode="external",
+            active=True,
+            expired=False,
         )
-        os.chmod(ext_dir / f"{res_serial}.json", 0o600)
         with pytest.raises(FabricError, match="cannot release with --builtin"):
             release_simlock_lease(paths_r44_ext, res_serial, force=True, prefer_builtin=True)
         assert interop_mod.find_held_simlock_cooling_barriers(paths_r44_ext, (res_serial,))
         # Restore expired external Z and retry with `prefer_builtin=False` (external routing!),
         # stubbing `interop_mod.run_argv` so no temporary script is executed on `noexec` mounts:
-        (ext_dir / f"{res_serial}.json").write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-externalz00002",
-                    "resource": res_serial,
-                    "owner": "ext-owner",
-                    "acquired_at": past_iso,
-                    "expires_at": past_iso,
-                    "ttl_seconds": 60,
-                    "backend_mode": "external",
-                    "active": False,
-                    "expired": True,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            ext_dir / f"{res_serial}.json",
+            lease_id="lease-externalz00002",
+            resource=res_serial,
+            owner="ext-owner",
+            acquired_at=past_iso,
+            expires_at=past_iso,
+            ttl_seconds=60,
+            backend_mode="external",
+            active=False,
+            expired=True,
         )
-        os.chmod(ext_dir / f"{res_serial}.json", 0o600)
         seen_ext_argvs: list[list[str]] = []
 
         def _fake_run_argv(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -7430,40 +7329,30 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         p = SimboxPaths(home=base_dir)
         ld = p.home / "interop" / "leases"
         ld.mkdir(parents=True, exist_ok=True)
-        (ld / "legacy-builtin-a.json").write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-builtina000045",
-                    "resource": res_serial,
-                    "owner": "alice",
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                    "ttl_seconds": 300,
-                    "backend_mode": "builtin",
-                    "active": True,
-                    "expired": False,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            ld / "legacy-builtin-a.json",
+            lease_id="lease-builtina000045",
+            resource=res_serial,
+            owner="alice",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            ttl_seconds=300,
+            backend_mode="builtin",
+            active=True,
+            expired=False,
         )
-        os.chmod(ld / "legacy-builtin-a.json", 0o600)
-        (ld / f"{res_serial}.json").write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-externalz00045",
-                    "resource": res_serial,
-                    "owner": "ext-owner",
-                    "acquired_at": now_iso if z_active else past_iso,
-                    "expires_at": exp_iso if z_active else past_iso,
-                    "ttl_seconds": 300 if z_active else 60,
-                    "backend_mode": "external",
-                    "active": z_active,
-                    "expired": not z_active,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            ld / f"{res_serial}.json",
+            lease_id="lease-externalz00045",
+            resource=res_serial,
+            owner="ext-owner",
+            acquired_at=now_iso if z_active else past_iso,
+            expires_at=exp_iso if z_active else past_iso,
+            ttl_seconds=300 if z_active else 60,
+            backend_mode="external",
+            active=z_active,
+            expired=not z_active,
         )
-        os.chmod(ld / f"{res_serial}.json", 0o600)
         return p, ld
 
     # 2. CR R45 #2: `prefer_builtin=True` local cleanup of expired external record Z after
@@ -7671,23 +7560,18 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
             with pytest.raises(OSError, match="sync eio p3c"):
                 release_simlock_lease(paths_p3c, res_serial, force=True, prefer_builtin=False)
         # Mark remaining external Z as active while external CLI is absent from PATH.
-        (dir_p3c / f"{res_serial}.json").write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-externalz00045",
-                    "resource": res_serial,
-                    "owner": "ext-owner",
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                    "ttl_seconds": 300,
-                    "backend_mode": "external",
-                    "active": True,
-                    "expired": False,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            dir_p3c / f"{res_serial}.json",
+            lease_id="lease-externalz00045",
+            resource=res_serial,
+            owner="ext-owner",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            ttl_seconds=300,
+            backend_mode="external",
+            active=True,
+            expired=False,
         )
-        os.chmod(dir_p3c / f"{res_serial}.json", 0o600)
         with monkeypatch.context() as mp:
             mp.setattr(interop_mod.shutil, "which", lambda _name: None)
             with pytest.raises(FabricError) as exc_p3c:
@@ -7771,23 +7655,18 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
 
         # Add active legacy built-in lease B (selected as `rep`) alongside expired canonical Z.
         legacy_b = dir_p3e / "legacy-builtin-b.json"
-        legacy_b.write_text(
-            json.dumps(
-                {
-                    "lease_id": "lease-builtinb000047",
-                    "resource": res_serial,
-                    "owner": "bob",
-                    "acquired_at": now_iso,
-                    "expires_at": exp_iso,
-                    "ttl_seconds": 300,
-                    "backend_mode": "builtin",
-                    "active": True,
-                    "expired": False,
-                }
-            ),
-            encoding="utf-8",
+        _write_lease(
+            legacy_b,
+            lease_id="lease-builtinb000047",
+            resource=res_serial,
+            owner="bob",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            ttl_seconds=300,
+            backend_mode="builtin",
+            active=True,
+            expired=False,
         )
-        os.chmod(legacy_b, 0o600)
         canon_z = dir_p3e / f"{res_serial}.json"
         real_path_unlink = Path.unlink
 
