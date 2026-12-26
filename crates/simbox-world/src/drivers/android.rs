@@ -391,8 +391,12 @@ struct ResolvedEmulator {
 }
 
 impl ResolvedEmulator {
-    fn args(&self) -> Vec<String> {
-        vec!["-t".to_owned(), self.transport_id.clone()]
+    fn args<'a>(&'a self, command: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        ["-t", &self.transport_id]
+            .into_iter()
+            .chain(command)
+            .map(str::to_owned)
+            .collect()
     }
 
     fn identity(&self) -> DeviceIdentity {
@@ -925,6 +929,23 @@ fn checkpoint_digest(mut file: File, deadline: Instant, disk: bool) -> DriverRes
     Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
+fn command(program: &Path, args: Vec<String>, timeout: Duration) -> CommandSpec {
+    CommandSpec {
+        program: program.to_path_buf(),
+        args,
+        env_overrides: BTreeMap::new(),
+        stdin: None,
+        max_stdin_bytes: 0,
+        timeout,
+        max_stdout_bytes: DEFAULT_STDIO_LIMIT,
+        max_stderr_bytes: DEFAULT_STDIO_LIMIT,
+    }
+}
+
+fn stderr_detail(output: &CommandOutput) -> String {
+    sanitize_single_line(&String::from_utf8_lossy(&output.stderr), 256)
+}
+
 fn is_run_as_refusal(stderr: &str, stdout: &str) -> bool {
     let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
     combined.contains("not debuggable")
@@ -1138,21 +1159,9 @@ impl AndroidDriver {
         &self,
         program: &Path,
         args: Vec<String>,
-        stdin: Option<Vec<u8>>,
-        max_stdin_bytes: usize,
         timeout: Duration,
-        max_stdout_bytes: usize,
     ) -> DriverResult<CommandOutput> {
-        self.runner.run(&CommandSpec {
-            program: program.to_path_buf(),
-            args,
-            env_overrides: BTreeMap::new(),
-            stdin,
-            max_stdin_bytes,
-            timeout,
-            max_stdout_bytes,
-            max_stderr_bytes: DEFAULT_STDIO_LIMIT,
-        })
+        self.runner.run(&command(program, args, timeout))
     }
 
     fn probe_kvm(&self) -> bool {
@@ -1182,14 +1191,7 @@ impl AndroidDriver {
         let Ok(timeout) = remaining_budget(deadline, Duration::from_secs(3)) else {
             return (false, None);
         };
-        let Ok(out) = self.run_cmd(
-            &vulkaninfo,
-            vec!["--summary".to_owned()],
-            None,
-            0,
-            timeout,
-            DEFAULT_STDIO_LIMIT,
-        ) else {
+        let Ok(out) = self.run_cmd(&vulkaninfo, vec!["--summary".to_owned()], timeout) else {
             return (false, None);
         };
         if out.status_code != Some(0) || out.stdout_truncated {
@@ -1360,20 +1362,10 @@ impl AndroidDriver {
     fn adb_devices(&self, adb: &Path, deadline: Instant) -> DriverResult<Vec<RawAdbDevice>> {
         self.require_local_adb_server()?;
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
-        let out = self.run_cmd(
-            adb,
-            vec!["devices".to_owned(), "-l".to_owned()],
-            None,
-            0,
-            timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let out = self.run_cmd(adb, vec!["devices".to_owned(), "-l".to_owned()], timeout)?;
         if out.status_code != Some(0) || out.stdout_truncated {
             return Err(Code::CommandFailed
-                .err(format!(
-                    "adb devices -l failed: {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
-                ))
+                .err(format!("adb devices -l failed: {}", stderr_detail(&out)))
                 .hint("Verify the adb server is healthy and reachable."));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1410,20 +1402,8 @@ impl AndroidDriver {
                 });
                 continue;
             };
-            let name_out = self.run_cmd(
-                adb,
-                vec![
-                    "-s".to_owned(),
-                    dev.serial.clone(),
-                    "emu".to_owned(),
-                    "avd".to_owned(),
-                    "name".to_owned(),
-                ],
-                None,
-                0,
-                q_timeout,
-                DEFAULT_STDIO_LIMIT,
-            );
+            let args = ["-s", &dev.serial, "emu", "avd", "name"].map(str::to_owned);
+            let name_out = self.run_cmd(adb, args.into(), q_timeout);
             let mut state = "offline";
             if let Ok(out) = name_out {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1553,13 +1533,8 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<bool> {
         let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
-        let mut args = target.args();
-        args.extend([
-            "shell".to_owned(),
-            "getprop".to_owned(),
-            "sys.boot_completed".to_owned(),
-        ]);
-        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
+        let args = target.args(["shell", "getprop", "sys.boot_completed"]);
+        let out = self.run_cmd(adb, args, timeout)?;
         Ok(out.status_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "1")
     }
 
@@ -1597,21 +1572,15 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<()> {
         let timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-        let mut args = target.args();
-        args.extend([
-            "shell".to_owned(),
-            "am".to_owned(),
-            "force-stop".to_owned(),
-            pkg.to_owned(),
-        ]);
-        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
+        let args = target.args(["shell", "am", "force-stop", pkg]);
+        let out = self.run_cmd(adb, args, timeout)?;
         if out.status_code != Some(0) {
             return Err(Code::QuiescenceFailed
                 .err(format!(
                     "failed to force-stop '{}' on '{}': {}",
                     pkg,
                     target.serial,
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                    stderr_detail(&out)
                 ))
                 .hint("Ensure the device is online and the package is installed."));
         }
@@ -1626,14 +1595,8 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<()> {
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
-        let mut args = target.args();
-        args.extend([
-            "shell".to_owned(),
-            "run-as".to_owned(),
-            pkg.to_owned(),
-            "id".to_owned(),
-        ]);
-        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
+        let args = target.args(["shell", "run-as", pkg, "id"]);
+        let out = self.run_cmd(adb, args, timeout)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status_code != Some(0) || is_run_as_refusal(&stderr, &stdout) {
@@ -1670,15 +1633,12 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<CommandOutput> {
         let timeout = remaining_budget(deadline, Duration::from_secs(30))?;
-        let mut args = Vec::with_capacity(5 + subargs.len());
-        args.extend(target.args());
-        args.push("shell".to_owned());
-        args.push("run-as".to_owned());
-        args.push(pkg.to_owned());
-        for a in subargs {
-            args.push((*a).to_owned());
-        }
-        self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)
+        let args = target.args(
+            ["shell", "run-as", pkg]
+                .into_iter()
+                .chain(subargs.iter().copied()),
+        );
+        self.run_cmd(adb, args, timeout)
     }
 
     fn run_as_test_exists(
@@ -1697,7 +1657,7 @@ impl AndroidDriver {
                 "run-as test -e '{}' returned unexpected status {:?}: {}",
                 path,
                 other,
-                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                stderr_detail(&out)
             ))),
         }
     }
@@ -1715,7 +1675,7 @@ impl AndroidDriver {
             return Err(Code::CommandFailed.err(format!(
                 "run-as rm -rf '{}' failed: {}",
                 path,
-                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                stderr_detail(&out)
             )));
         }
         Ok(())
@@ -1736,7 +1696,7 @@ impl AndroidDriver {
                 "run-as mv '{}' '{}' failed: {}",
                 src,
                 dst,
-                sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                stderr_detail(&out)
             )));
         }
         Ok(())
@@ -2314,8 +2274,8 @@ impl AndroidDriver {
         self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
         self.probe_run_as(adb, dev, &req.bundle_id, deadline)?;
 
-        let mut enrolled_dirs = Vec::with_capacity(3);
-        for root in ["databases", "shared_prefs", "files"] {
+        let mut enrolled_dirs = Vec::with_capacity(ENROLLED_ROOTS.len());
+        for root in ENROLLED_ROOTS {
             if self.run_as_test_exists(adb, dev, &req.bundle_id, root, deadline)? {
                 enrolled_dirs.push(root);
             }
@@ -2324,18 +2284,13 @@ impl AndroidDriver {
             return Err(Code::ContainerViolation
                 .err("Android app container has none of the enrolled data directories"));
         }
-        let mut args = dev.args();
-        args.extend([
-            "exec-out".to_owned(),
-            "run-as".to_owned(),
-            req.bundle_id.clone(),
-            "tar".to_owned(),
-            "-cf".to_owned(),
-            "-".to_owned(),
-        ]);
-        args.extend(enrolled_dirs.into_iter().map(str::to_owned));
+        let tar = ["exec-out", "run-as", &req.bundle_id, "tar", "-cf", "-"];
+        let args = dev.args(tar.into_iter().chain(enrolled_dirs));
         let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let out = self.run_cmd(adb, args, None, 0, timeout, TAR_STREAM_LIMIT)?;
+        let out = self.runner.run(&CommandSpec {
+            max_stdout_bytes: TAR_STREAM_LIMIT,
+            ..command(adb, args, timeout)
+        })?;
         if out.stdout_truncated {
             return Err(Code::ContainerViolation
                 .err("Android app container tar stream exceeded the encoded archive limit")
@@ -2772,67 +2727,35 @@ impl AndroidDriver {
                     self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
                 return Err(Code::CommandFailed.err(format!(
                     "failed to create app-owned staging directory '{dir_name}': {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                    stderr_detail(&out)
                 )));
             }
         }
 
-        // Stream verified tar archive into app-owned staging over CommandSpec.stdin.
+        let tar_args = |mode: &[&str]| {
+            let tar = ["run-as", pkg, "tar", "-xf", "-", "-C", &stage_name];
+            dev.args(mode.iter().copied().chain(tar))
+        };
         let stream_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let exec_in_res = self.run_cmd(
-            adb,
-            {
-                let mut args = dev.args();
-                args.extend([
-                    "exec-in".to_owned(),
-                    "run-as".to_owned(),
-                    pkg.clone(),
-                    "tar".to_owned(),
-                    "-xf".to_owned(),
-                    "-".to_owned(),
-                    "-C".to_owned(),
-                    stage_name.clone(),
-                ]);
-                args
-            },
-            Some(tar_bytes.clone()),
-            TAR_STREAM_LIMIT,
-            stream_timeout,
-            DEFAULT_STDIO_LIMIT,
-        );
-        let stream_out = match exec_in_res {
+        let mut stream = CommandSpec {
+            stdin: Some(tar_bytes),
+            max_stdin_bytes: TAR_STREAM_LIMIT,
+            ..command(adb, tar_args(&["exec-in"]), stream_timeout)
+        };
+        let stream_out = match self.runner.run(&stream) {
             Ok(out)
                 if out.status_code != Some(0)
                     && String::from_utf8_lossy(&out.stderr)
                         .to_ascii_lowercase()
                         .contains("unknown command") =>
             {
-                let retry_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-                self.run_cmd(
-                    adb,
-                    {
-                        let mut args = dev.args();
-                        args.extend([
-                            "shell".to_owned(),
-                            "-T".to_owned(),
-                            "run-as".to_owned(),
-                            pkg.clone(),
-                            "tar".to_owned(),
-                            "-xf".to_owned(),
-                            "-".to_owned(),
-                            "-C".to_owned(),
-                            stage_name.clone(),
-                        ]);
-                        args
-                    },
-                    Some(tar_bytes),
-                    TAR_STREAM_LIMIT,
-                    retry_timeout,
-                    DEFAULT_STDIO_LIMIT,
-                )
+                stream.timeout = remaining_budget(deadline, Duration::from_secs(120))?;
+                stream.args = tar_args(&["shell", "-T"]);
+                self.runner.run(&stream)
             }
             other => other,
         };
+        drop(stream);
         let stream_out = match stream_out {
             Ok(out) => out,
             Err(e) => {
@@ -2968,37 +2891,29 @@ impl AndroidDriver {
     ) -> DriverResult<()> {
         // adb shell joins argv. Only the generated stage name crosses that
         // boundary. Guest find passes filenames directly to sha256sum via exec.
-        let mut args = target.args();
-        args.extend(
-            [
-                "shell",
-                "run-as",
-                pkg,
-                "find",
-                stage_name,
-                "-type",
-                "f",
-                "-exec",
-                "sha256sum",
-                "{}",
-                "+",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        let output = self.run_cmd(
-            adb,
-            args,
-            None,
-            0,
-            remaining_budget(deadline, Duration::from_secs(30))?,
+        let args = target.args([
+            "shell",
+            "run-as",
+            pkg,
+            "find",
+            stage_name,
+            "-type",
+            "f",
+            "-exec",
+            "sha256sum",
+            "{}",
+            "+",
+        ]);
+        let timeout = remaining_budget(deadline, Duration::from_secs(30))?;
+        let output = self.runner.run(&CommandSpec {
             // One digest, separators, stage prefix and validated path per file.
-            MAX_SIMSTATE_FILES * (4096 + 256),
-        )?;
+            max_stdout_bytes: MAX_SIMSTATE_FILES * (4096 + 256),
+            ..command(adb, args, timeout)
+        })?;
         if output.status_code != Some(0) || output.stdout_truncated {
             return Err(Code::CommandFailed.err(format!(
                 "failed to hash staged files: {}",
-                sanitize_single_line(&String::from_utf8_lossy(&output.stderr), 256)
+                stderr_detail(&output)
             )));
         }
         let prefix = format!("{stage_name}/");
@@ -3324,31 +3239,13 @@ impl WorldDriver for AndroidDriver {
         };
         let run_emulator = |argument: &str| {
             let timeout = remaining_budget(deadline, Duration::from_secs(5)).ok()?;
-            let arguments = vec![argument.to_owned()];
-            self.run_cmd(
-                emulator.as_ref()?,
-                arguments,
-                None,
-                0,
-                timeout,
-                DEFAULT_STDIO_LIMIT,
-            )
-            .ok()
+            self.run_cmd(emulator.as_ref()?, vec![argument.to_owned()], timeout)
+                .ok()
         };
 
         let engine_version = remaining_budget(deadline, Duration::from_secs(5))
             .ok()
-            .and_then(|t| {
-                self.run_cmd(
-                    &adb,
-                    vec!["version".to_owned()],
-                    None,
-                    0,
-                    t,
-                    DEFAULT_STDIO_LIMIT,
-                )
-                .ok()
-            })
+            .and_then(|t| self.run_cmd(&adb, vec!["version".to_owned()], t).ok())
             .filter(|o| o.status_code == Some(0) && !o.stdout_truncated)
             .and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
@@ -3600,18 +3497,11 @@ impl WorldDriver for AndroidDriver {
 
         // Verify requested AVD exists in inventory.
         let list_timeout = remaining_budget(deadline, Duration::from_secs(10))?;
-        let list_out = self.run_cmd(
-            &emulator,
-            vec!["-list-avds".to_owned()],
-            None,
-            0,
-            list_timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let list_out = self.run_cmd(&emulator, vec!["-list-avds".to_owned()], list_timeout)?;
         if list_out.status_code != Some(0) || list_out.stdout_truncated {
             return Err(Code::CommandFailed.err(format!(
                 "emulator -list-avds failed: {}",
-                sanitize_single_line(&String::from_utf8_lossy(&list_out.stderr), 256)
+                stderr_detail(&list_out)
             )));
         }
         let avds = parse_list_avds_output(&String::from_utf8_lossy(&list_out.stdout));
@@ -3658,19 +3548,12 @@ impl WorldDriver for AndroidDriver {
         let mut spawned_child: Option<Child> = None;
         if self.config.launch_via_tool_runner {
             let launch_timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-            let out = self.run_cmd(
-                &emulator,
-                emu_args,
-                None,
-                0,
-                launch_timeout,
-                DEFAULT_STDIO_LIMIT,
-            )?;
+            let out = self.run_cmd(&emulator, emu_args, launch_timeout)?;
             if out.status_code != Some(0) {
                 return Err(Code::CommandFailed.err(format!(
                     "emulator launch failed for '{}': {}",
                     req.selector.name,
-                    sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
+                    stderr_detail(&out)
                 )));
             }
         } else {
@@ -3806,16 +3689,8 @@ impl WorldDriver for AndroidDriver {
         cow::ensure_owned(&install_dir, OsStr::new("app.apk"), &staged)?;
         let install_timeout = remaining_budget(deadline, timeout)?;
         // Never pass `--` before `<abs_apk>`: `adb` forwards `--` to `pm` before `-S`.
-        let mut install_args = dev.args();
-        install_args.extend(["install".to_owned(), "-r".to_owned(), apk_arg.to_owned()]);
-        let out = self.run_cmd(
-            &adb,
-            install_args,
-            None,
-            0,
-            install_timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let install_args = dev.args(["install", "-r", apk_arg]);
+        let out = self.run_cmd(&adb, install_args, install_timeout)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let combined = format!("{stdout}\n{stderr}");
