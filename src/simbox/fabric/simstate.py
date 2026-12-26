@@ -578,17 +578,17 @@ class SimstateFixture:
         object.__setattr__(self, "synthetic_keychain", _validated_items(self.synthetic_keychain))
         if self.environment is not None and not isinstance(self.environment, SimstateEnvironment):
             raise FabricError("Invalid SimstateEnvironment")
-        version = validate_int_range(
+        validate_int_range(
             self.schema_version,
             label="SimstateFixture.schema_version",
             minimum=SIMSTATE_SCHEMA_VERSION,
             maximum=SIMSTATE_SCHEMA_VERSION,
             error_cls=FabricError,
         )
-        clean_id = validate_fabric_slug(self.state_id, "SimstateFixture.state_id")
-        clean_name = validate_fabric_slug(self.name, "SimstateFixture.name")
-        clean_bundle = validate_driver_bundle_id(self.bundle_id)
-        clean_plat = validate_fabric_slug(self.platform, "SimstateFixture.platform")
+        validate_fabric_slug(self.state_id, "SimstateFixture.state_id")
+        validate_fabric_slug(self.name, "SimstateFixture.name")
+        validate_driver_bundle_id(self.bundle_id)
+        validate_fabric_slug(self.platform, "SimstateFixture.platform")
         clean_created = _validate_iso_timestamp(self.created_at, "SimstateFixture.created_at")
         if (
             not isinstance(self.simbox_version, str)
@@ -600,16 +600,10 @@ class SimstateFixture:
             raise FabricError(f"Invalid SimstateFixture.simbox_version {self.simbox_version!r}")
         if not isinstance(self.redacted, bool):
             raise FabricError("SimstateFixture.redacted must be a bool")
-        clean_backend = (
+        if self.source_backend is not None:
             validate_fabric_slug(self.source_backend, "SimstateFixture.source_backend")
-            if self.source_backend is not None
-            else None
-        )
-        clean_device = (
+        if self.source_device is not None:
             validate_driver_device_name(self.source_device)
-            if self.source_device is not None
-            else None
-        )
         clean_defaults = _validate_defaults(self.defaults, encoded=True)
         clean_perms = validate_tcc_permissions(self.permissions)
         clean_stubs = _validate_keychain_stubs(self.keychain_stubs)
@@ -628,7 +622,7 @@ class SimstateFixture:
         paths = _MemberPaths()
         paths.add_files(cloned_hashes, "SimstateFixture.member_hashes")
         if clean_defaults:
-            paths.check_preferences(clean_bundle, "SimstateFixture")
+            paths.check_preferences(self.bundle_id, "SimstateFixture")
         if (
             not isinstance(self.notes, str)
             or "\x00" in self.notes
@@ -637,15 +631,8 @@ class SimstateFixture:
         ):
             raise FabricError("Invalid SimstateFixture.notes")
 
-        object.__setattr__(self, "schema_version", version)
-        object.__setattr__(self, "state_id", clean_id)
-        object.__setattr__(self, "name", clean_name)
-        object.__setattr__(self, "bundle_id", clean_bundle)
-        object.__setattr__(self, "platform", clean_plat)
         object.__setattr__(self, "created_at", clean_created)
         object.__setattr__(self, "simbox_version", self.simbox_version.strip())
-        object.__setattr__(self, "source_backend", clean_backend)
-        object.__setattr__(self, "source_device", clean_device)
         object.__setattr__(self, "defaults", clean_defaults)
         object.__setattr__(self, "permissions", clean_perms)
         object.__setattr__(self, "keychain_stubs", clean_stubs)

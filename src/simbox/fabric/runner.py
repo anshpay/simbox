@@ -137,17 +137,17 @@ class FabricStepRequest:
         ):
             raise FabricError(f"Invalid output_kind {self.output_kind!r}")
         if self.expected_source_rev is not None:
-            set_field("expected_source_rev", validate_source_rev(self.expected_source_rev))
+            validate_source_rev(self.expected_source_rev)
         for name in ("allow_dirty", "require_gpu", "dry_run"):
             if not isinstance(getattr(self, name), bool):
                 raise FabricError(f"{name} must be a bool")
         set_field("env", validate_step_env(self.env))
         if self.target_node_id is not None:
-            set_field("target_node_id", validate_fabric_slug(self.target_node_id, "target_node_id"))
+            validate_fabric_slug(self.target_node_id, "target_node_id")
         if self.op_id is not None:
-            set_field("op_id", validate_op_id(self.op_id))
+            validate_op_id(self.op_id)
         if self.expected_enrollment_id is not None:
-            set_field("expected_enrollment_id", validate_enrollment_id(self.expected_enrollment_id))
+            validate_enrollment_id(self.expected_enrollment_id)
         set_field(
             "timeout_seconds",
             validate_mesh_timeout(self.timeout_seconds, field_name="timeout_seconds"),

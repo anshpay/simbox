@@ -143,26 +143,24 @@ class VerifyPlan:
     timeout_seconds: float = 120.0
 
     def __post_init__(self) -> None:
-        clean_dev = validate_driver_device_name(self.device_name)
+        validate_driver_device_name(self.device_name)
         if self.bundle_id is None and self.app_path is None and self.artifact_id is None:
             raise FabricError("Verification requires --bundle-id, --app or --artifact-id")
-        clean_bundle = (
-            validate_driver_bundle_id(self.bundle_id) if self.bundle_id is not None else None
-        )
-        clean_plat = validate_fabric_slug(self.platform, "platform")
-        default_preset = "default" if clean_plat == "android" else "iphone-17-pro"
+        if self.bundle_id is not None:
+            validate_driver_bundle_id(self.bundle_id)
+        validate_fabric_slug(self.platform, "platform")
+        default_preset = "default" if self.platform == "android" else "iphone-17-pro"
         clean_preset = validate_driver_preset(
             self.preset if self.preset is not None else default_preset
         )
-        clean_args = validate_driver_launch_args(self.launch_args)
+        validate_driver_launch_args(self.launch_args)
         if self.app_path is not None and self.artifact_id is not None:
             raise FabricError("Specify either app_path or artifact_id for verification, not both")
         clean_app = (
             validate_driver_path(self.app_path, "app_path") if self.app_path is not None else None
         )
-        clean_aid = (
-            validate_cas_artifact_id(self.artifact_id) if self.artifact_id is not None else None
-        )
+        if self.artifact_id is not None:
+            validate_cas_artifact_id(self.artifact_id)
         clean_settle = validate_finite_float(
             self.settle_seconds,
             label="VerifyPlan.settle_seconds",
@@ -177,18 +175,15 @@ class VerifyPlan:
             maximum=1.0,
             error_cls=FabricError,
         )
-        clean_tol = validate_int_range(
+        validate_int_range(
             self.channel_tolerance,
             label="VerifyPlan.channel_tolerance",
             minimum=0,
             maximum=255,
             error_cls=FabricError,
         )
-        clean_baseline = (
+        if self.baseline_node_id is not None:
             validate_fabric_slug(self.baseline_node_id, "baseline_node_id")
-            if self.baseline_node_id is not None
-            else None
-        )
         clean_nodes = tuple(
             validate_fabric_slug(nid, "target_node_ids") for nid in self.target_node_ids
         )
@@ -217,17 +212,10 @@ class VerifyPlan:
         )
         clean_timeout = validate_mesh_timeout(self.timeout_seconds, field_name="timeout_seconds")
 
-        object.__setattr__(self, "device_name", clean_dev)
-        object.__setattr__(self, "bundle_id", clean_bundle)
-        object.__setattr__(self, "platform", clean_plat)
         object.__setattr__(self, "preset", clean_preset)
         object.__setattr__(self, "app_path", clean_app)
-        object.__setattr__(self, "artifact_id", clean_aid)
-        object.__setattr__(self, "launch_args", clean_args)
         object.__setattr__(self, "settle_seconds", clean_settle)
         object.__setattr__(self, "max_diff_ratio", clean_max_diff)
-        object.__setattr__(self, "channel_tolerance", clean_tol)
-        object.__setattr__(self, "baseline_node_id", clean_baseline)
         object.__setattr__(self, "target_node_ids", clean_nodes)
         object.__setattr__(self, "trace_out", clean_trace)
         object.__setattr__(self, "timeout_seconds", clean_timeout)

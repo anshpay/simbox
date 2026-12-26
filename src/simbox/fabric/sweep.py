@@ -221,9 +221,9 @@ class SweepCell:
     preferred_backend: BackendKind | None = None
 
     def __post_init__(self) -> None:
-        clean_id = validate_fabric_slug(self.cell_id, "SweepCell.cell_id")
-        clean_dev = validate_driver_device_name(self.device)
-        clean_plat = validate_fabric_slug(self.platform, "SweepCell.platform")
+        validate_fabric_slug(self.cell_id, "SweepCell.cell_id")
+        validate_driver_device_name(self.device)
+        validate_fabric_slug(self.platform, "SweepCell.platform")
         if self.preferred_backend is not None and not isinstance(
             self.preferred_backend, BackendKind
         ):
@@ -231,7 +231,7 @@ class SweepCell:
                 "SweepCell.preferred_backend must be BackendKind or None, "
                 f"got {type(self.preferred_backend).__name__}"
             )
-        clean_preset = validate_driver_preset(self.preset)
+        validate_driver_preset(self.preset)
         clean_posture = validate_ui_posture(self.posture)
         if clean_posture == "both":
             raise FabricError(
@@ -240,10 +240,6 @@ class SweepCell:
         clean_appearance = validate_ui_appearance(self.appearance)
         clean_dt = validate_dynamic_type(self.dynamic_type)
         clean_locale = validate_ui_locale(self.locale)
-        object.__setattr__(self, "cell_id", clean_id)
-        object.__setattr__(self, "device", clean_dev)
-        object.__setattr__(self, "platform", clean_plat)
-        object.__setattr__(self, "preset", clean_preset)
         object.__setattr__(self, "posture", clean_posture)
         object.__setattr__(self, "appearance", clean_appearance)
         object.__setattr__(self, "dynamic_type", clean_dt)
@@ -323,17 +319,17 @@ class SweepPlan:
             )
             set_field(name, clean)
 
-        set_field("name", validate_fabric_slug(self.name, "SweepPlan.name"))
+        validate_fabric_slug(self.name, "SweepPlan.name")
         if self.bundle_id is not None:
-            set_field("bundle_id", validate_driver_bundle_id(self.bundle_id))
+            validate_driver_bundle_id(self.bundle_id)
         if self.app_path is not None and self.artifact_id is not None:
             raise FabricError("Specify either app_path or artifact_id for sweep, not both")
         check_path("app_path", self.app_path)
         if self.artifact_id is not None:
-            set_field("artifact_id", validate_cas_artifact_id(self.artifact_id))
+            validate_cas_artifact_id(self.artifact_id)
         devices = dict.fromkeys(validate_driver_device_name(d) for d in self.devices)
         set_field("devices", tuple(devices))
-        set_field("platform", validate_fabric_slug(self.platform, "SweepPlan.platform"))
+        validate_fabric_slug(self.platform, "SweepPlan.platform")
         fallback = "default" if self.platform == "android" else "iphone-18-pro"
         set_field(
             "preset", validate_driver_preset(self.preset if self.preset is not None else fallback)
@@ -378,27 +374,25 @@ class SweepPlan:
                 requested.add(item)
             axes = requested | axes
         set_field("requested_axes", frozenset(axes))
-        set_field("launch_args", validate_driver_launch_args(self.launch_args))
+        validate_driver_launch_args(self.launch_args)
         check_path("baselines_dir", self.baselines_dir)
         check_path("diff_out_dir", self.diff_out_dir)
         check_path("a11y_baselines_dir", self.a11y_baselines_dir)
         check_path("trace_out", self.trace_out)
         check_float("max_diff_ratio", self.max_diff_ratio, 0.0, 1.0)
-        tolerance = validate_int_range(
+        validate_int_range(
             self.channel_tolerance,
             label="SweepPlan.channel_tolerance",
             minimum=0,
             maximum=255,
             error_cls=FabricError,
         )
-        set_field("channel_tolerance", tolerance)
         for name in ("launch_budget_ms", "memory_budget_mb"):
             budget = getattr(self, name)
             if budget is not None:
-                clean = validate_int_range(
+                validate_int_range(
                     budget, label=f"SweepPlan.{name}", minimum=1, error_cls=FabricError
                 )
-                set_field(name, clean)
         check_float("min_touch_target_pt", self.min_touch_target_pt, 1.0, 512.0)
         check_float("settle_seconds", self.settle_seconds, 0.0, 30.0)
         for name in (
@@ -414,8 +408,7 @@ class SweepPlan:
             if not isinstance(getattr(self, name), bool):
                 raise FabricError(f"SweepPlan.{name} must be a bool")
         if self.target_node_id is not None:
-            target = validate_fabric_slug(self.target_node_id, "SweepPlan.target_node_id")
-            set_field("target_node_id", target)
+            validate_fabric_slug(self.target_node_id, "SweepPlan.target_node_id")
         for backend in self.preferred_backends:
             if not isinstance(backend, BackendKind):
                 raise FabricError(
