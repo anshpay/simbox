@@ -10,7 +10,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -479,6 +479,32 @@ def _list_active_simlock_leases(paths: SimboxPaths, *, now: datetime) -> tuple[S
     return tuple(active)
 
 
+def _simlock_aliases(
+    aliases: Iterable[str],
+    backend: BackendKind,
+    durable_selector: str | None,
+    extra_live_aliases: Iterable[str],
+) -> Iterator[str]:
+    """Ignore stale Android serials, but keep current serials and serial-shaped AVD names."""
+    durable = durable_selector if isinstance(durable_selector, str) else None
+    durable_key = _normalize_alias_key(durable, backend=backend) if durable else None
+    for alias in aliases:
+        if not isinstance(alias, str) or not alias:
+            continue
+        if (
+            backend is BackendKind.ANDROID
+            and is_android_transient_serial(alias)
+            and alias.lower() != durable_key
+        ):
+            continue
+        yield alias
+    if durable:
+        yield durable
+    for alias in extra_live_aliases:
+        if isinstance(alias, str) and alias:
+            yield alias
+
+
 def _find_active_simlock_leases(
     paths: SimboxPaths,
     *,
@@ -489,85 +515,24 @@ def _find_active_simlock_leases(
     extra_live_aliases: Iterable[str] = (),
     durable_selector: str | None = None,
 ) -> tuple[SimlockLease, ...]:
-    """Return ALL active non-expired ``simlock`` leases matching any alias or ``backend:alias``.
-
-    Persisted/stale Android transient serials in ``aliases`` are skipped, whereas live
-    current-operation serials supplied via ``extra_live_aliases`` and an explicit
-    ``durable_selector`` (e.g. a serial-shaped AVD name) ARE checked.
-    """
+    """Match both bare simlock keys and backend-qualified resources."""
     candidate_keys: set[str] = set()
-    durable_key = (
-        _normalize_alias_key(durable_selector, backend=backend)
-        if isinstance(durable_selector, str) and durable_selector
-        else None
-    )
-    for alias in aliases:
-        if not isinstance(alias, str) or not alias:
-            continue
-        norm_alias = _normalize_alias_key(alias, backend=backend)
-        if (
-            backend is BackendKind.ANDROID
-            and is_android_transient_serial(alias)
-            and norm_alias != durable_key
-        ):
-            continue
+    for alias in _simlock_aliases(aliases, backend, durable_selector, extra_live_aliases):
         candidate_keys.add(canonical_simlock_resource_key(alias))
-        candidate_keys.add(f"{backend.value}:{norm_alias}")
-    if isinstance(durable_selector, str) and durable_selector:
-        candidate_keys.add(canonical_simlock_resource_key(durable_selector))
-        candidate_keys.add(f"{backend.value}:{durable_key}")
-    for live_alias in extra_live_aliases:
-        if not isinstance(live_alias, str) or not live_alias:
-            continue
-        norm_live = _normalize_alias_key(live_alias, backend=backend)
-        candidate_keys.add(canonical_simlock_resource_key(live_alias))
-        candidate_keys.add(f"{backend.value}:{norm_live}")
+        candidate_keys.add(f"{backend.value}:{_normalize_alias_key(alias, backend=backend)}")
     if not candidate_keys:
         return ()
     leases = (
         active_leases if active_leases is not None else _list_active_simlock_leases(paths, now=now)
     )
-    matched: list[SimlockLease] = []
-    for lease in leases:
-        if _normalize_simlock_resource_key(lease.resource, backend=backend) in candidate_keys:
-            matched.append(lease)
-    return tuple(matched)
+    return tuple(
+        lease
+        for lease in leases
+        if _normalize_simlock_resource_key(lease.resource, backend=backend) in candidate_keys
+    )
 
 
-def _is_distinct_uuid_cool_guard(
-    lease: SimlockLease,
-    *,
-    snapshot: WarmPoolSnapshot | None,
-    backend: BackendKind,
-    target_uuid: str | None,
-    ambiguous_names: frozenset[str],
-) -> bool:
-    """Return True if ``lease`` is a cool guard on a shared name for a PROVEN-DISTINCT UUID."""
-    if snapshot is None or target_uuid is None or not ambiguous_names:
-        return False
-    if not lease.owner.startswith(_COOL_GUARD_OWNER_PREFIX):
-        return False
-    res_key = _normalize_simlock_resource_key(lease.resource, backend=backend)
-    if ":" in res_key:
-        res_key = res_key.split(":", 1)[1]
-        matches_ambiguous = res_key in ambiguous_names
-    else:
-        matches_ambiguous = res_key in ambiguous_names or res_key in {
-            canonical_simlock_resource_key(name) for name in ambiguous_names
-        }
-    if not matches_ambiguous:
-        return False
-    op_id = lease.owner.removeprefix(_COOL_GUARD_OWNER_PREFIX)
-    if not op_id:
-        return False
-    for slot in snapshot.slots:
-        if slot.backend is backend and slot.pending_op == "cooling" and slot.pending_op_id == op_id:
-            slot_uuid = slot.canonical_uuid()
-            return slot_uuid is not None and slot_uuid != target_uuid
-    return False
-
-
-def _is_distinct_uuid_cool_barrier(
+def _cooling_other_uuid(
     resource: str,
     *,
     op_id: str,
@@ -576,10 +541,8 @@ def _is_distinct_uuid_cool_barrier(
     target_uuid: str | None,
     ambiguous_names: frozenset[str],
 ) -> bool:
-    """Return True if a held cooling barrier on ``resource`` is for a PROVEN-DISTINCT UUID."""
+    """Only a shared name tied to a different known UUID can be exempted."""
     if snapshot is None or target_uuid is None or not ambiguous_names or not op_id:
-        return False
-    if is_uuid_identifier(resource):
         return False
     res_key = _normalize_simlock_resource_key(resource, backend=backend)
     if ":" in res_key:
@@ -606,55 +569,18 @@ def _cool_guard_slug_resources(
     durable_selector: str | None = None,
 ) -> tuple[str, ...]:
     """Return sorted deduplicated valid fabric slugs for built-in simlock cool guarding."""
-    slugs: list[str] = []
-    seen_canonical: set[str] = set()
-
-    def _add_slug(raw_alias: object, *, allow_android_serial: bool) -> None:
-        if not isinstance(raw_alias, str) or not raw_alias:
-            return
-        if (
-            not allow_android_serial
-            and backend is BackendKind.ANDROID
-            and is_android_transient_serial(raw_alias)
-        ):
-            return
+    # One lock per canonical resource. A non-Android display name that looks like
+    # a serial keeps the spelling of its first occurrence.
+    slugs: dict[str, str] = {}
+    for alias in _simlock_aliases(aliases, backend, durable_selector, extra_live_aliases):
         try:
-            clean = validate_fabric_slug(raw_alias, "resource")
+            clean = validate_fabric_slug(alias, "resource")
         except FabricError:
-            return
-        # CodeRabbit R27 #1 & R29 #7: interop.py maps UUIDs (all backends) and emulator-<digits>
-        # serials via canonical_simlock_resource_key(); emit the single canonical slug for UUIDs
-        # and Android serials and deduplicate by canonical simlock key so cooling never acquires,
-        # verifies, or releases the same atomic lock file twice under alternate spellings!
-        is_uuid = is_uuid_identifier(clean)
-        is_serial = is_android_transient_serial(clean)
-        simlock_key = canonical_simlock_resource_key(clean)
-        if simlock_key in seen_canonical:
-            return
-        seen_canonical.add(simlock_key)
-        if is_uuid or (backend is BackendKind.ANDROID and is_serial):
-            slugs.append(simlock_key)
-        else:
-            slugs.append(clean)
-
-    durable_key = (
-        _normalize_alias_key(durable_selector, backend=backend)
-        if isinstance(durable_selector, str) and durable_selector
-        else None
-    )
-    for alias in aliases:
-        allow_serial = (
-            durable_key is not None
-            and isinstance(alias, str)
-            and bool(alias)
-            and _normalize_alias_key(alias, backend=backend) == durable_key
+            continue
+        slugs.setdefault(
+            canonical_simlock_resource_key(clean), _normalize_alias_key(clean, backend=backend)
         )
-        _add_slug(alias, allow_android_serial=allow_serial)
-    if isinstance(durable_selector, str) and durable_selector:
-        _add_slug(durable_selector, allow_android_serial=True)
-    for live_alias in extra_live_aliases:
-        _add_slug(live_alias, allow_android_serial=True)
-    return tuple(sorted(slugs))
+    return tuple(sorted(slugs.values()))
 
 
 def _check_cooling_barrier_conflict(
@@ -691,7 +617,8 @@ def _check_cooling_barrier_conflict(
         (
             res_slug
             for res_slug, barrier_op_id in held_barriers.items()
-            if not _is_distinct_uuid_cool_barrier(
+            if is_uuid_identifier(res_slug)
+            or not _cooling_other_uuid(
                 res_slug,
                 op_id=barrier_op_id,
                 snapshot=snapshot,
@@ -1464,25 +1391,21 @@ def _check_simlock_for_owner(
             data={"error_type": type(exc).__name__},
         )
 
-    # Astra P1 #5: Inspect ALL matching active simlock leases across ALL aliases; NEVER
-    # short-circuit on a same-owner match that could mask a foreign lease on another alias.
-    # CodeRabbit R3 #4: Ignore ONLY a proven-distinct-UUID cooling guard on a shared display name
-    # so direct UUID leases on sibling devices remain independent during cooling.
-    foreign_lease = next(
-        (
-            lease
-            for lease in matching_leases
-            if lease.owner != owner
-            and not _is_distinct_uuid_cool_guard(
-                lease,
-                snapshot=snapshot,
-                backend=backend,
-                target_uuid=target_uuid,
-                ambiguous_names=ambiguous_names,
-            )
-        ),
-        None,
-    )
+    def blocks(lease: SimlockLease) -> bool:
+        if lease.owner == owner:
+            return False
+        if not lease.owner.startswith(_COOL_GUARD_OWNER_PREFIX):
+            return True
+        return not _cooling_other_uuid(
+            lease.resource,
+            op_id=lease.owner.removeprefix(_COOL_GUARD_OWNER_PREFIX),
+            snapshot=snapshot,
+            backend=backend,
+            target_uuid=target_uuid,
+            ambiguous_names=ambiguous_names,
+        )
+
+    foreign_lease = next((lease for lease in matching_leases if blocks(lease)), None)
     if foreign_lease is not None:
         return reply(
             "refused_simlock",
@@ -1798,6 +1721,7 @@ class _Admission:
         request: _WarmRequest,
         snapshot: WarmPoolSnapshot,
         *,
+        matched: list[WarmPoolSlot] | None = None,
         aliases: tuple[str, ...],
         guards: tuple[str, ...],
         uuid: str | None,
@@ -1821,17 +1745,18 @@ class _Admission:
         self.live_aliases = probe.live_ephemeral_aliases if probe is not None else ()
 
         backend = request.backend
-        self.matched = _find_matching_slots(
-            snapshot, backend, guards, device_name=request.name, target_uuid=uuid
-        )
+        if matched is None:
+            matched = _find_matching_slots(
+                snapshot, backend, guards, device_name=request.name, target_uuid=uuid
+            )
+        self.matched = matched
         self.primary = self.matched[0] if self.matched else None
         self.reply = request.reply(self.primary)
         self.leased = [slot for slot in self.matched if slot.is_actively_leased(now=self.now)]
         self.renewable: list[WarmPoolSlot] = []
         self.needs_inventory = False
         self.fresh = lookup is None or all(
-            lookup.revisions.get(slot.slot_id) == slot.revision
-            and lookup.generations.get(slot.slot_id) == slot.inventory_generation
+            lookup.versions.get(slot.slot_id) == (slot.revision, slot.inventory_generation)
             for slot in self.matched
         )
 
@@ -2219,6 +2144,7 @@ class _Admission:
         ):
             return None
         slot = (self.renewable or self.matched)[0]
+        revision, generation = lookup.versions.get(slot.slot_id, (None, None))
         return self.request.reply(slot)(
             "stale_inventory",
             f"Refusing to {self.request.action} {slot.slot_id!r}: slot revision or inventory "
@@ -2230,9 +2156,9 @@ class _Admission:
             data={
                 "stale_inventory": True,
                 "retryable": True,
-                "pre_probe_revision": lookup.revisions.get(slot.slot_id),
+                "pre_probe_revision": revision,
                 "current_revision": slot.revision,
-                "pre_probe_inventory_generation": lookup.generations.get(slot.slot_id),
+                "pre_probe_inventory_generation": generation,
                 "current_inventory_generation": slot.inventory_generation,
             },
         )
@@ -2618,8 +2544,7 @@ class _WarmLookup:
 
     slot: WarmPoolSlot | None
     guards: tuple[str, ...]
-    revisions: Mapping[str, int]
-    generations: Mapping[str, int]
+    versions: Mapping[str, tuple[int, int]]
 
 
 def _lookup_warm_slot_locked(
@@ -2627,14 +2552,6 @@ def _lookup_warm_slot_locked(
 ) -> _WarmLookup | WarmPoolActionResult:
     """Handle immediate refusals and dry runs before probing inventory."""
     initial_snap = _load_snapshot_locked(request.paths)
-    pre_probe_revisions: dict[str, int] = {
-        s.slot_id: s.revision for s in initial_snap.slots if s.backend is request.backend
-    }
-    pre_probe_inventory_generations: dict[str, int] = {
-        s.slot_id: s.inventory_generation
-        for s in initial_snap.slots
-        if s.backend is request.backend
-    }
     admission = _Admission(
         request,
         initial_snap,
@@ -2676,9 +2593,7 @@ def _lookup_warm_slot_locked(
         target_dev = fast_slot.device_name if fast_slot is not None else request.name
 
         return _warm_dry_run(request, fast_slot, target_id, target_dev)
-    return _WarmLookup(
-        fast_slot, admission.guards, pre_probe_revisions, pre_probe_inventory_generations
-    )
+    return _WarmLookup(fast_slot, admission.guards, _slot_versions(initial_snap, request.backend))
 
 
 @dataclass(frozen=True)
@@ -2823,7 +2738,6 @@ def _admit_warm_slot_locked(
 ) -> _WarmTarget | WarmPoolActionResult:
     """Revalidate generations and allow cached grants with fresh inventory."""
     probe = inventory.probe
-    # Astra P1 #6: Fail closed if list_devices() failed while active leases exist.
     matched_pre = _find_matching_slots(
         snapshot,
         request.backend,
@@ -2846,10 +2760,10 @@ def _admit_warm_slot_locked(
     if probe_refusal is not None:
         return probe_refusal
 
-    # Re-evaluate admission atomically with all discovered aliases & live state!
     admission = _Admission(
         request,
         snapshot,
+        matched=matched_pre,
         aliases=inventory.persistent,
         guards=inventory.guards,
         uuid=probe.canonical_uuid,
@@ -3966,40 +3880,48 @@ def warm_pool_device(
 
 
 def _evaluate_cool_guards_locked(
-    clean_paths: SimboxPaths,
+    request: _CoolRequest,
     snapshot: WarmPoolSnapshot,
     *,
-    clean_name: str,
-    clean_backend: BackendKind,
     persistent_aliases: tuple[str, ...],
     guard_aliases: tuple[str, ...],
-    target_uuid: str | None,
-    started: float,
-    ambiguous_names: frozenset[str] = frozenset(),
-    extra_live_aliases: tuple[str, ...] = (),
-    strict_priority_limit: bool = True,
-    inventory_confirmed_uuid: str | None = None,
-    check_unanchored: bool = True,
-    preferred_slot_id: str | None = None,
+    probe: _LiveDeviceProbe | None = None,
+    selected_op: str,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
-    """Verify warm-pool leases, live pending ops, and simlock leases before cooling.
-
-    Returns ``(refusal, slot, persistent_aliases, guard_aliases)``.
-    """
-    now = datetime.now(UTC)
+    """Check one locked snapshot, including every alias discovered during the live probe."""
+    clean_name, clean_backend, started = request.name, request.backend, request.started
+    target_uuid = probe.canonical_uuid if probe is not None else request.uuid
+    # A lease active at the start of the cache check still blocks cooling if it
+    # expires during alias matching. After a probe, check again after its error guard.
+    if probe is None:
+        now = datetime.now(UTC)
     primary, matched = _select_cool_primary_slot(
         snapshot,
         _find_matching_slots(
-            snapshot,
-            clean_backend,
-            guard_aliases,
-            device_name=clean_name,
-            target_uuid=target_uuid,
+            snapshot, clean_backend, guard_aliases, device_name=clean_name, target_uuid=target_uuid
         ),
         clean_backend=clean_backend,
         clean_name=clean_name,
-        preferred_slot_id=preferred_slot_id,
+        preferred_slot_id=request.release_slot_id,
     )
+    if probe is not None:
+        refusal = _fail_closed_on_probe_error(
+            request.paths,
+            snapshot,
+            action="cool",
+            clean_name=clean_name,
+            clean_backend=clean_backend,
+            owner=None,
+            existing=primary,
+            probe=probe,
+            now=datetime.now(UTC),
+            started=started,
+        )
+        if refusal is not None:
+            refusal = replace(refusal, data={**refusal.data, "selected_op": selected_op})
+            return refusal, primary, persistent_aliases, guard_aliases
+        now = datetime.now(UTC)
+
     anchor = primary.device_name if primary is not None else clean_name
     # While a simulator's cooldown is unfinished, every UUID it stored is still a candidate, so
     # neither the alias limit nor the confirmed UUID may drop one.
@@ -4023,9 +3945,9 @@ def _evaluate_cool_guards_locked(
         ),
         backend=clean_backend,
         preserve_primary=anchor,
-        exclude_keys=ambiguous_names,
-        preferred_uuid=None if unfinished else inventory_confirmed_uuid,
-        strict_priority_limit=strict_priority_limit and not unfinished,
+        exclude_keys=probe.ambiguous_names if probe is not None else frozenset(),
+        preferred_uuid=None if unfinished or probe is None else probe.inventory_confirmed_uuid,
+        strict_priority_limit=probe is not None and not unfinished,
     )
     if unfinished and primary is not None:
         stored = _uuids(primary.all_aliases())
@@ -4057,7 +3979,7 @@ def _evaluate_cool_guards_locked(
             now=now,
             include_protected=True,
         )
-        if check_unanchored
+        if probe is not None or request.driver is None
         else None
     )
     for slot in (*related, *(() if unanchored is None else (unanchored,))):
@@ -4097,11 +4019,11 @@ def _evaluate_cool_guards_locked(
     reply = SlotReply.about("cool", clean_backend, started, clean_name, primary)
     try:
         simlocks = _find_active_simlock_leases(
-            clean_paths,
+            request.paths,
             aliases=guards,
             backend=clean_backend,
             now=now,
-            extra_live_aliases=extra_live_aliases,
+            extra_live_aliases=probe.live_ephemeral_aliases if probe is not None else (),
             durable_selector=reply.device_name,
         )
     except (SimboxError, OSError) as exc:
@@ -4358,17 +4280,11 @@ class _CoolRun:
                 return stale
             self.versions = _slot_versions(snapshot, request.backend)
             refusal, slot, _, self.known_names = _evaluate_cool_guards_locked(
-                request.paths,
+                request,
                 snapshot,
-                clean_name=request.name,
-                clean_backend=request.backend,
                 persistent_aliases=(request.name,),
                 guard_aliases=(request.name,),
-                target_uuid=request.uuid,
-                started=request.started,
-                strict_priority_limit=False,
-                check_unanchored=request.driver is None,
-                preferred_slot_id=request.release_slot_id,
+                selected_op=self.op,
             )
             if refusal is not None:
                 return refusal
@@ -4522,46 +4438,13 @@ class _CoolRun:
                 strict_priority_limit=False,
             )
         )
-        primary, _ = _select_cool_primary_slot(
-            snapshot,
-            _find_matching_slots(
-                snapshot,
-                backend,
-                names,
-                device_name=request.name,
-                target_uuid=probe.canonical_uuid,
-            ),
-            clean_backend=backend,
-            clean_name=request.name,
-            preferred_slot_id=request.release_slot_id,
-        )
-        refusal = _fail_closed_on_probe_error(
-            request.paths,
-            snapshot,
-            action="cool",
-            clean_name=request.name,
-            clean_backend=backend,
-            owner=None,
-            existing=primary,
-            probe=probe,
-            now=datetime.now(UTC),
-            started=request.started,
-        )
-        if refusal is not None:
-            return replace(refusal, data={**refusal.data, "selected_op": self.op})
         refusal, slot, persistent, self.known_names = _evaluate_cool_guards_locked(
-            request.paths,
+            request,
             snapshot,
-            clean_name=request.name,
-            clean_backend=backend,
             persistent_aliases=persistent,
             guard_aliases=names,
-            target_uuid=probe.canonical_uuid,
-            started=request.started,
-            ambiguous_names=probe.ambiguous_names,
-            extra_live_aliases=probe.live_ephemeral_aliases,
-            inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
-            preferred_slot_id=request.release_slot_id,
+            probe=probe,
+            selected_op=self.op,
         )
         if refusal is not None:
             return refusal

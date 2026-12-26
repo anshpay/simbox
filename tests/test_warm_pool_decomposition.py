@@ -54,7 +54,7 @@ def test_conflicting_probe_keeps_all_guards_without_persisting_aliases(
         identity_conflict=True,
     )
     monkeypatch.setattr(pool, "_probe_live_device", Mock(return_value=probe))
-    lookup = pool._WarmLookup(None, ("studio", "prior"), {}, {})
+    lookup = pool._WarmLookup(None, ("studio", "prior"), {})
     inventory = pool._probe_warm_inventory(request, lookup, object())
     assert inventory.persistent == ()
     assert set(inventory.guards) == {"studio", "prior", *aliases}
