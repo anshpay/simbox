@@ -25,6 +25,7 @@ from simbox.fabric.mesh_protocol import (
     DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     MAX_STEP_LOG_BYTES,
     MeshOperationError,
+    build_step_env,
     check_mandatory_step_provenance,
     generate_op_id,
     validate_enrollment_id,
@@ -68,26 +69,6 @@ from simbox.paths import SimboxPaths
 _ALLOWED_STEP_TOOLS: frozenset[str] = frozenset(
     {"swift", "xcodebuild", "xcrun", "xtool", "simbox", "gradle"}
 )
-_SAFE_LOCAL_ENV_EXACT: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "TERM",
-        "DEVELOPER_DIR",
-        "SIMBOX_HOME",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "JAVA_HOME",
-    }
-)
-_SAFE_LOCAL_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
-_SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 
 
 @dataclass(frozen=True)
@@ -428,20 +409,6 @@ def _resolve_local_step_tool(command: Sequence[str], *, workspace_root: Path) ->
             hint=f"Install {tool!r} locally or route this step to a remote node via --console.",
         )
     return [located, *clean_cmd[1:]]
-
-
-def _build_local_step_env(overrides: Mapping[str, str]) -> dict[str, str]:
-    clean_overrides = validate_step_env(overrides)
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        upper = k.upper()
-        if any(s in upper for s in _SENSITIVE_ENV_SUBSTRINGS):
-            continue
-        if k in _SAFE_LOCAL_ENV_EXACT or k.startswith(_SAFE_LOCAL_ENV_PREFIXES):
-            env[k] = v
-    env["LC_ALL"] = "C"
-    env.update(clean_overrides)
-    return env
 
 
 def validate_executor_binding(
@@ -844,7 +811,7 @@ def run_fabric_step(
         allow_dirty=request.allow_dirty,
     )
     resolved_argv = _resolve_local_step_tool(request.command, workspace_root=ws_root)
-    local_env = _build_local_step_env(request.env)
+    local_env = build_step_env(request.env, local=True)
     try:
         rc, stdout_text, stderr_text, out_trunc, err_trunc = run_process_group_bounded(
             resolved_argv,
