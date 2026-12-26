@@ -21,8 +21,13 @@ from simbox.optimize.lock import DEFAULT_Q35_CPU_FLAGS
 
 _CPU_FLAG_TOKEN_RE = re.compile(r"^(?:[+-][A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+(?:=[A-Za-z0-9_.-]+)?)\Z")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_BASIC_STRING_BODY = r'(?:\\.|[^"\\]++)*'
+_TOML_ASSIGNMENT_RE = re.compile(
+    r"""[ \t]*(?P<quote>["']?)(?P<key>\w+)(?P=quote)[ \t]*=[ \t]*"""
+    rf"""(?P<value>"{_BASIC_STRING_BODY}"|'[^']*')[ \t]*(?:#.*)?"""
+)
 _TOML_TOKEN_RE = re.compile(
-    r'#|"""|\'\'\'|"(?:\\.|[^"\\])*"?|\'[^\']*\'?|[\[\]]',
+    rf'#|"""|\'\'\'|"{_BASIC_STRING_BODY}"?|\'[^\']*\'?|[\[\]]',
     re.DOTALL,
 )
 # A closing delimiter may follow up to two quotes that belong to the string.
@@ -88,15 +93,8 @@ class _TomlTableEdit:
         self.lines: list[str] = []
         self.header: int | None = None
         self.end: int | None = None
-        self.replaced: set[str] = set()
-        patterns = {
-            key: re.compile(
-                rf'^([ \t]*(?:{key}|"{key}"|\'{key}\')[ \t]*=[ \t]*)'
-                r'(?:"(?:\\.|[^"\\])*"|\'[^\']*\')'
-                r"([ \t]*(?:#.*)?)\Z"
-            )
-            for key in literals
-        }
+        # Match the spelling used for insertion, which can differ for str-backed enums.
+        self.pending = {f"{key}": key for key in literals}
         in_table = False
         multiline_delim: str | None = None
         bracket_depth = 0
@@ -112,12 +110,11 @@ class _TomlTableEdit:
                     in_table = name == table
                     if in_table and self.header is None:
                         self.header = len(self.lines)
-                elif in_table:
-                    for key in literals.keys() - self.replaced:
-                        if match := patterns[key].match(body):
-                            line = f"{match[1]}{literals[key]}{match[2]}{line[len(body) :]}"
-                            self.replaced.add(key)
-                            break
+                elif in_table and self.pending and (match := _TOML_ASSIGNMENT_RE.fullmatch(body)):
+                    key = self.pending.pop(match["key"], None)
+                    if key is not None:
+                        start, end = match.span("value")
+                        line = line[:start] + literals[key] + line[end:]
             self.lines.append(line)
             multiline_delim, bracket_depth = _advance_toml_state(
                 body, multiline_delim, bracket_depth
@@ -207,9 +204,9 @@ def update_vm_toml_extra_env(
 
         literals = {key: json.dumps(val, ensure_ascii=False) for key, val in wanted.items()}
         edit = _TomlTableEdit(text, "extra_env", literals)
-        added = [f"{key} = {literals[key]}" for key in wanted if key not in edit.replaced]
-        for key in wanted:
-            if key in existing and key not in edit.replaced:
+        added = [f"{key} = {literals[key]}" for key in edit.pending.values()]
+        for key in edit.pending.values():
+            if key in existing:
                 raise VmError(
                     f"Could not locate single-line [extra_env].{key} assignment in {toml_path}"
                 )
@@ -272,7 +269,7 @@ def update_vm_toml_cpu_flags(vm_dir: Path, extra_flags: Sequence[str]) -> tuple[
         new_flags = ",".join([*tokens[: len(tokens) - len(check)], *added, *check])
         literal = json.dumps(new_flags)
         edit = _TomlTableEdit(text, "q35", {"cpu_flags": literal})
-        if not edit.replaced:
+        if edit.pending:
             if "cpu_flags" in q35:
                 raise VmError(
                     f"Could not locate single-line [q35].cpu_flags assignment in {toml_path}"
