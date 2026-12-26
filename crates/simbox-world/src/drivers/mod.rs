@@ -787,16 +787,21 @@ impl TeardownLeaseError {
     }
 }
 
-/// The same request with the time left since `started`, when the caller handed it over.
-fn with_time_left(req: &TeardownRequest, started: Instant) -> DriverResult<TeardownRequest> {
+fn teardown_time_left(req: &TeardownRequest, started: Instant) -> DriverResult<Duration> {
     let timeout = req.timeout.saturating_sub(started.elapsed());
     if timeout.is_zero() {
         return Err(Code::Timeout.err("no time left to start the teardown"));
     }
-    Ok(TeardownRequest {
-        timeout,
-        ..req.clone()
-    })
+    Ok(timeout)
+}
+
+fn transition_error<G>(
+    retain: impl FnOnce(G, DriverError) -> TeardownLeaseError,
+) -> impl FnOnce(LeaseOpError<G>) -> TeardownLeaseError {
+    move |failure| match failure {
+        LeaseOpError::Retained { grant, error } => retain(grant, map_lease_err(&error)),
+        LeaseOpError::Uncertain(error) => TeardownLeaseError::Uncertain(map_lease_err(&error)),
+    }
 }
 
 impl<J: Journal> LeaseCoordinator<J> {
@@ -911,6 +916,21 @@ impl<J: Journal> LeaseCoordinator<J> {
         op(driver)
     }
 
+    fn verify_teardown(
+        &self,
+        driver: &dyn WorldDriver,
+        req: &TeardownRequest,
+        hint: &'static str,
+    ) -> DriverResult<()> {
+        self.verify_binding(driver, &req.selector)?;
+        if !req.require_confirmed_identity {
+            return Err(Code::InvalidInput
+                .err("leased teardown requires require_confirmed_identity == true")
+                .hint(hint));
+        }
+        Ok(())
+    }
+
     /// Verifies slot↔(driver, device) binding and asks `WorldDriver::check_teardown` BEFORE
     /// transitioning `Active -> Released -> Cooling`.
     /// Retains and returns the live move-only grant inside `TeardownLeaseError` on pre-commit
@@ -929,54 +949,29 @@ impl<J: Journal> LeaseCoordinator<J> {
         req: &TeardownRequest,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
         let started = Instant::now();
-        if let Err(error) = self.verify_binding(driver, &req.selector) {
-            return Err(TeardownLeaseError::RetainedActive { grant, error });
-        }
-        if !req.require_confirmed_identity {
-            return Err(TeardownLeaseError::RetainedActive {
-                grant,
-                error: Code::InvalidInput
-                    .err("leased teardown requires require_confirmed_identity == true")
-                    .hint("Enable require_confirmed_identity before cooling a leased slot."),
-            });
-        }
-        if let Err(error) = driver.check_teardown(req) {
-            return Err(TeardownLeaseError::RetainedActive { grant, error });
+        let active = |grant, error| TeardownLeaseError::RetainedActive { grant, error };
+        let released = |grant, error| TeardownLeaseError::RetainedReleased { grant, error };
+        if let Err(error) = self
+            .verify_teardown(
+                driver,
+                req,
+                "Enable require_confirmed_identity before cooling a leased slot.",
+            )
+            .and_then(|()| driver.check_teardown(req))
+        {
+            return Err(active(grant, error));
         }
         let cooling_grant = {
-            let mut guard = match self.lock_table() {
-                Ok(g) => g,
-                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
-            };
+            let mut guard = self.lock_table().map_err(TeardownLeaseError::Uncertain)?;
             if let Err(error) = Self::verify_active_slot(&guard, &grant)
-                .and_then(|()| with_time_left(req, started).map(drop))
+                .and_then(|()| teardown_time_left(req, started))
             {
-                return Err(TeardownLeaseError::RetainedActive { grant, error });
+                return Err(active(grant, error));
             }
-            let released = match guard.release(grant) {
-                Ok(r) => r,
-                Err(LeaseOpError::Retained { grant, error }) => {
-                    return Err(TeardownLeaseError::RetainedActive {
-                        grant,
-                        error: map_lease_err(&error),
-                    });
-                }
-                Err(LeaseOpError::Uncertain(error)) => {
-                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
-                }
-            };
-            match guard.begin_cool(released) {
-                Ok(c) => c,
-                Err(LeaseOpError::Retained { grant, error }) => {
-                    return Err(TeardownLeaseError::RetainedReleased {
-                        grant,
-                        error: map_lease_err(&error),
-                    });
-                }
-                Err(LeaseOpError::Uncertain(error)) => {
-                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
-                }
-            }
+            let grant = guard.release(grant).map_err(transition_error(active))?;
+            guard
+                .begin_cool(grant)
+                .map_err(transition_error(released))?
         };
         self.finish_cooling(driver, cooling_grant, req, started)
     }
@@ -998,49 +993,25 @@ impl<J: Journal> LeaseCoordinator<J> {
         req: &TeardownRequest,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
         let started = Instant::now();
-        if let Err(error) = self.verify_binding(driver, &req.selector) {
-            return Err(TeardownLeaseError::RetainedReleased {
-                grant: released_grant,
-                error,
-            });
-        }
-        if !req.require_confirmed_identity {
-            return Err(TeardownLeaseError::RetainedReleased {
-                grant: released_grant,
-                error: Code::InvalidInput
-                    .err("leased teardown requires require_confirmed_identity == true")
-                    .hint("Enable require_confirmed_identity before cooling a released slot."),
-            });
-        }
-        if let Err(error) = driver.check_teardown(req) {
-            return Err(TeardownLeaseError::RetainedReleased {
-                grant: released_grant,
-                error,
-            });
+        let released = |grant, error| TeardownLeaseError::RetainedReleased { grant, error };
+        if let Err(error) = self
+            .verify_teardown(
+                driver,
+                req,
+                "Enable require_confirmed_identity before cooling a released slot.",
+            )
+            .and_then(|()| driver.check_teardown(req))
+        {
+            return Err(released(released_grant, error));
         }
         let cooling_grant = {
-            let mut guard = match self.lock_table() {
-                Ok(g) => g,
-                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
-            };
-            if let Err(error) = with_time_left(req, started) {
-                return Err(TeardownLeaseError::RetainedReleased {
-                    grant: released_grant,
-                    error,
-                });
+            let mut guard = self.lock_table().map_err(TeardownLeaseError::Uncertain)?;
+            if let Err(error) = teardown_time_left(req, started) {
+                return Err(released(released_grant, error));
             }
-            match guard.begin_cool(released_grant) {
-                Ok(c) => c,
-                Err(LeaseOpError::Retained { grant, error }) => {
-                    return Err(TeardownLeaseError::RetainedReleased {
-                        grant,
-                        error: map_lease_err(&error),
-                    });
-                }
-                Err(LeaseOpError::Uncertain(error)) => {
-                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
-                }
-            }
+            guard
+                .begin_cool(released_grant)
+                .map_err(transition_error(released))?
         };
         self.finish_cooling(driver, cooling_grant, req, started)
     }
@@ -1075,52 +1046,39 @@ impl<J: Journal> LeaseCoordinator<J> {
         req: &TeardownRequest,
         started: Instant,
     ) -> Result<TeardownOutcome, TeardownLeaseError> {
-        if let Err(error) = self.verify_binding(driver, &req.selector) {
-            return Err(TeardownLeaseError::RetainedCooling {
-                grant: cooling_grant,
-                error,
-            });
-        }
-        if !req.require_confirmed_identity {
-            return Err(TeardownLeaseError::RetainedCooling {
-                grant: cooling_grant,
-                error: Code::InvalidInput
-                    .err("leased teardown requires require_confirmed_identity == true")
-                    .hint("Enable require_confirmed_identity before completing cooling teardown."),
-            });
+        let cooling = |grant, error| TeardownLeaseError::RetainedCooling { grant, error };
+        if let Err(error) = self.verify_teardown(
+            driver,
+            req,
+            "Enable require_confirmed_identity before completing cooling teardown.",
+        ) {
+            return Err(cooling(cooling_grant, error));
         }
         let (slot, revision) = {
-            let guard = match self.lock_table() {
-                Ok(g) => g,
-                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
-            };
-            let snap = match guard.snapshot() {
-                Ok(snap) => snap,
-                Err(error) => return Err(TeardownLeaseError::Uncertain(map_lease_err(&error))),
-            };
+            let guard = self.lock_table().map_err(TeardownLeaseError::Uncertain)?;
+            let snap = guard
+                .snapshot()
+                .map_err(|e| TeardownLeaseError::Uncertain(map_lease_err(&e)))?;
             let grant_matches_cooling = snap.slot == *cooling_grant.slot()
                 && snap.generation == cooling_grant.generation()
                 && matches!(&snap.state, SlotState::Cooling(owner) if owner == cooling_grant.owner());
             if !grant_matches_cooling {
-                return Err(TeardownLeaseError::RetainedCooling {
-                    grant: cooling_grant,
-                    error: map_lease_err(&LeaseError::Fenced),
-                });
+                return Err(cooling(cooling_grant, map_lease_err(&LeaseError::Fenced)));
             }
             (snap.slot.clone(), snap.revision)
         };
         // Waiting for the lease and writing its journal count against the time limit too.
-        let outcome = match with_time_left(req, started).and_then(|req| driver.teardown(&req)) {
+        let outcome = match teardown_time_left(req, started).and_then(|timeout| {
+            driver.teardown(&TeardownRequest {
+                timeout,
+                ..req.clone()
+            })
+        }) {
             Ok(outcome) => outcome,
             Err(error) if error.ownership_unconfirmed => {
                 return Err(TeardownLeaseError::Uncertain(error));
             }
-            Err(error) => {
-                return Err(TeardownLeaseError::RetainedCooling {
-                    grant: cooling_grant,
-                    error,
-                });
-            }
+            Err(error) => return Err(cooling(cooling_grant, error)),
         };
         if outcome.ownership_unconfirmed {
             return Err(TeardownLeaseError::Uncertain(
@@ -1140,22 +1098,11 @@ impl<J: Journal> LeaseCoordinator<J> {
             revision,
             observation: outcome.observation,
         };
-        let mut guard = match self.lock_table() {
-            Ok(g) => g,
-            Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
-        };
-        match guard.finish_cool(cooling_grant, &evidence) {
-            Ok(()) => Ok(outcome),
-            Err(LeaseOpError::Retained { grant, error }) => {
-                Err(TeardownLeaseError::RetainedCooling {
-                    grant,
-                    error: map_lease_err(&error),
-                })
-            }
-            Err(LeaseOpError::Uncertain(error)) => {
-                Err(TeardownLeaseError::Uncertain(map_lease_err(&error)))
-            }
-        }
+        let mut guard = self.lock_table().map_err(TeardownLeaseError::Uncertain)?;
+        guard
+            .finish_cool(cooling_grant, &evidence)
+            .map_err(transition_error(cooling))?;
+        Ok(outcome)
     }
 
     /// Reopens the underlying journal through `LeaseFencingTable::open(slot, journal)`
