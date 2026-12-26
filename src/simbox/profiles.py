@@ -133,110 +133,79 @@ class MacDisplayPreset:
         return asdict(self)
 
 
+def _display(
+    display: tuple[str, str, str],
+    notes: str,
+    *,
+    cpus: int = 4,
+    memory_gb: int = 8,
+) -> MacDisplayPreset:
+    name, title, resolution = display
+    return MacDisplayPreset(name, title, resolution, cpus, memory_gb, notes)
+
+
 MAC_DISPLAY_PRESETS: tuple[MacDisplayPreset, ...] = (
-    MacDisplayPreset(
-        name="compact",
-        title="Compact 16:10 (Fast Default)",
-        resolution="1280x800",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Lowest framebuffer/VRAM overhead for instant headless or windowed macOS 26/27.",
+    _display(
+        ("compact", "Compact 16:10 (Fast Default)", "1280x800"),
+        "Lowest framebuffer/VRAM overhead for instant headless or windowed macOS 26/27.",
     ),
-    MacDisplayPreset(
-        name="macbook-air-13",
-        title="MacBook Air 13-inch (M4/M5 Liquid Retina)",
-        resolution="1470x956",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Logical Liquid Retina workspace matching MacBook Air 13-inch.",
+    _display(
+        ("macbook-air-13", "MacBook Air 13-inch (M4/M5 Liquid Retina)", "1470x956"),
+        "Logical Liquid Retina workspace matching MacBook Air 13-inch.",
     ),
-    MacDisplayPreset(
-        name="macbook-air-15",
-        title="MacBook Air 15-inch (M4/M5 Liquid Retina)",
-        resolution="1710x1107",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Logical Liquid Retina workspace matching MacBook Air 15-inch.",
+    _display(
+        ("macbook-air-15", "MacBook Air 15-inch (M4/M5 Liquid Retina)", "1710x1107"),
+        "Logical Liquid Retina workspace matching MacBook Air 15-inch.",
     ),
-    MacDisplayPreset(
-        name="macbook-pro-14",
-        title="MacBook Pro 14-inch (M4/M5 Liquid Retina XDR)",
-        resolution="1512x982",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Default macOS logical Retina layout for 14-inch MacBook Pro.",
+    _display(
+        ("macbook-pro-14", "MacBook Pro 14-inch (M4/M5 Liquid Retina XDR)", "1512x982"),
+        "Default macOS logical Retina layout for 14-inch MacBook Pro.",
     ),
-    MacDisplayPreset(
-        name="macbook-pro-16",
-        title="MacBook Pro 16-inch (M4/M5 Liquid Retina XDR)",
-        resolution="1728x1117",
-        recommended_cpus=6,
-        recommended_memory_gb=12,
-        notes="Spacious macOS logical Retina layout for 16-inch MacBook Pro (Xcode + Simulator).",
+    _display(
+        ("macbook-pro-16", "MacBook Pro 16-inch (M4/M5 Liquid Retina XDR)", "1728x1117"),
+        "Spacious macOS logical Retina layout for 16-inch MacBook Pro (Xcode + Simulator).",
+        cpus=6,
+        memory_gb=12,
     ),
-    MacDisplayPreset(
-        name="mac-mini",
-        title="Mac mini (1080p Desktop)",
-        resolution="1920x1080",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Crisp 60 fps 1080p desktop for daily KVM macOS 26.6 / ARM64 macOS 27.2.1.",
+    _display(
+        ("mac-mini", "Mac mini (1080p Desktop)", "1920x1080"),
+        "Crisp 60 fps 1080p desktop for daily KVM macOS 26.6 / ARM64 macOS 27.2.1.",
     ),
-    MacDisplayPreset(
-        name="imac-24",
-        title="iMac 24-inch (4.5K Retina Logical)",
-        resolution="2240x1260",
-        recommended_cpus=6,
-        recommended_memory_gb=12,
-        notes="Logical 4.5K Retina desktop workspace matching 24-inch iMac.",
+    _display(
+        ("imac-24", "iMac 24-inch (4.5K Retina Logical)", "2240x1260"),
+        "Logical 4.5K Retina desktop workspace matching 24-inch iMac.",
+        cpus=6,
+        memory_gb=12,
     ),
-    MacDisplayPreset(
-        name="mac-studio",
-        title="Mac Studio + Studio Display (5K Retina Logical)",
-        resolution="2560x1440",
-        recommended_cpus=6,
-        recommended_memory_gb=16,
-        notes="2560x1440 logical 5K workspace for Xcode, multi-simulator QA, and Metal workloads.",
+    _display(
+        ("mac-studio", "Mac Studio + Studio Display (5K Retina Logical)", "2560x1440"),
+        "2560x1440 logical 5K workspace for Xcode, multi-simulator QA, and Metal workloads.",
+        cpus=6,
+        memory_gb=16,
     ),
-    MacDisplayPreset(
-        name="studio-display",
-        title="Apple Studio Display (5K Retina Logical)",
-        resolution="2560x1440",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Apple Studio Display 5K logical 2x resolution.",
+    _display(
+        ("studio-display", "Apple Studio Display (5K Retina Logical)", "2560x1440"),
+        "Apple Studio Display 5K logical 2x resolution.",
     ),
-    MacDisplayPreset(
-        name="pro-display-xdr",
-        title="Apple Pro Display XDR (6K Retina Logical)",
-        resolution="3008x1692",
-        recommended_cpus=6,
-        recommended_memory_gb=16,
-        notes="Apple Pro Display XDR 6K logical workspace (best with discrete GPU VRAM).",
+    _display(
+        ("pro-display-xdr", "Apple Pro Display XDR (6K Retina Logical)", "3008x1692"),
+        "Apple Pro Display XDR 6K logical workspace (best with discrete GPU VRAM).",
+        cpus=6,
+        memory_gb=16,
     ),
-    MacDisplayPreset(
-        name="fhd",
-        title="Full HD 1080p",
-        resolution="1920x1080",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Standard 1920x1080 display.",
+    _display(
+        ("fhd", "Full HD 1080p", "1920x1080"),
+        "Standard 1920x1080 display.",
     ),
-    MacDisplayPreset(
-        name="qhd",
-        title="QHD 1440p",
-        resolution="2560x1440",
-        recommended_cpus=4,
-        recommended_memory_gb=8,
-        notes="Standard 2560x1440 display.",
+    _display(
+        ("qhd", "QHD 1440p", "2560x1440"),
+        "Standard 2560x1440 display.",
     ),
-    MacDisplayPreset(
-        name="4k",
-        title="4K UHD",
-        resolution="3840x2160",
-        recommended_cpus=6,
-        recommended_memory_gb=12,
-        notes="Native 3840x2160 display (best with discrete AMD/Intel/NVIDIA Vulkan GPU).",
+    _display(
+        ("4k", "4K UHD", "3840x2160"),
+        "Native 3840x2160 display (best with discrete AMD/Intel/NVIDIA Vulkan GPU).",
+        cpus=6,
+        memory_gb=12,
     ),
 )
 
