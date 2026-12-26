@@ -139,8 +139,8 @@ _SYSDIR_PKG_RE = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})[/\\]([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:[/\\]|\Z)",
     re.ASCII | re.IGNORECASE,
 )
-_SYSDIR_KEY_INDEX_RE = re.compile(r"^image\.sysdir\.([1-9][0-9]{0,2})\Z", re.ASCII)
 _MAX_SYSDIR_INDEX = 16
+_SYSDIR_KEYS = tuple(f"image.sysdir.{i}" for i in range(1, _MAX_SYSDIR_INDEX + 1))
 _EMULATOR_SERIAL_PORT_RE = re.compile(r"^emulator-([0-9]{1,5})\Z", re.ASCII)
 _PRESET_SEP_RE = re.compile(r"[\s_-]+")
 _ASCII_INT_RE = re.compile(r"^[+-]?[0-9]{1,10}\Z", re.ASCII)
@@ -1215,16 +1215,6 @@ def _parse_avd_ini_lines(raw: str) -> dict[str, str]:
     return parsed
 
 
-def _sysdir_key_sort_rank(key_l: str) -> tuple[int, int, str] | None:
-    """Return emulator search-order rank for numbered ``image.sysdir.<N>`` keys."""
-    match = _SYSDIR_KEY_INDEX_RE.match(key_l)
-    if match is not None:
-        idx = int(match.group(1))
-        if 1 <= idx <= _MAX_SYSDIR_INDEX:
-            return (0, idx, key_l)
-    return None
-
-
 @dataclass(frozen=True)
 class _SysdirCandidate:
     runtime: str | None
@@ -1455,29 +1445,22 @@ def _extract_sysdir_metadata(
     ``unverified=True`` whenever winning boot-file paths have no parsed runtime identity,
     conflict across entries, or lack a complete core boot file set under any single root.
     """
-    ordered: list[tuple[tuple[int, int, str], str]] = []
-    for key_l, val_s in entries.items():
-        rank = _sysdir_key_sort_rank(key_l)
-        if rank is None or not val_s:
-            continue
-        ordered.append((rank, val_s))
-    ordered.sort(key=lambda item: item[0])
-
     candidates: list[_SysdirCandidate] = []
-    for _, value in ordered:
-        candidate = _sysdir_candidate(value)
-        if candidate is not None:
+    for key in _SYSDIR_KEYS:
+        value = entries.get(key)
+        if value and (candidate := _sysdir_candidate(value)) is not None:
             candidates.append(candidate)
     if not candidates:
         return _SysdirRootEvaluation(has_sysdir_entries=False)
 
-    eval_roots: Sequence[Path | None] = _dedupe_sdk_roots(sdk_roots) if sdk_roots else (None,)
-    evaluations = [_evaluate_sysdir_candidates_for_root(candidates, root) for root in eval_roots]
-
-    # Incomplete or conflicting boot files outrank metadata-only fallbacks.
-    for ev in evaluations:
+    evaluations = []
+    for root in _dedupe_sdk_roots(sdk_roots) or (None,):
+        ev = _evaluate_sysdir_candidates_for_root(candidates, root)
         if ev.has_complete_boot_files and not ev.unverified:
             return ev
+        evaluations.append(ev)
+
+    # Incomplete or conflicting boot files outrank metadata-only fallbacks.
     for ev in evaluations:
         if ev.has_boot_files:
             return ev
@@ -1554,7 +1537,6 @@ def _read_avd_metadata_from_disk(
 
         config_entries: dict[str, str] = config or {}
         cfg_eval = _extract_sysdir_metadata(config_entries, sdk_roots=effective_sdk_roots)
-        ptr_eval = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
         target_val = pointer_entries.get("target") or config_entries.get("target")
         target_rt: str | None = None
         if target_val and _is_valid_android_runtime_token(target_val):
@@ -1562,7 +1544,9 @@ def _read_avd_metadata_from_disk(
 
         # A pointer may supply runtime identity, but only config.ini can establish
         # bootability or a launch root. Conflicting files block target fallback.
-        source = cfg_eval if cfg_eval.unverified or cfg_eval.runtime is not None else ptr_eval
+        source = cfg_eval
+        if not cfg_eval.unverified and cfg_eval.runtime is None:
+            source = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
         runtime = source.runtime
         if runtime is None and not source.unverified:
             runtime = target_rt
