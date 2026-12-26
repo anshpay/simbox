@@ -7,7 +7,6 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass
-from itertools import accumulate
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -17,6 +16,8 @@ from simbox._png import (
     ParsedPng,
     parse_and_validate_png_bytes,
     parse_and_validate_png_file,
+    png_up_masks,
+    unfilter_scanline,
 )
 from simbox.core.validate import (
     has_control_chars,
@@ -110,56 +111,6 @@ def _validate_png_path(path: Path | str, label: str) -> Path:
         raise FabricError(f"Failed to expand {label} {raw!r}: {exc}") from exc
 
 
-def _unfilter_scanline(
-    filter_type: int, raw: bytes, prev: bytes, bpp: int, masks: tuple[int, int]
-) -> bytes:
-    """Reconstruct a single PNG scanline for filter types 0 (None) through 4 (Paeth)."""
-    if filter_type == 0:
-        return raw
-    length = len(raw)
-    blank = bytes(length)
-    # A blank row filtered by Up or Paeth repeats the row above it, and below a blank row
-    # Up changes nothing and Paeth is the same as Sub.
-    if filter_type in (2, 4) and raw == blank:
-        return prev
-    if filter_type == 1 or (filter_type == 4 and prev == blank):  # Sub
-        out = bytearray(length)
-        for channel in range(min(bpp, length)):
-            out[channel::bpp] = bytes([v & 0xFF for v in accumulate(raw[channel::bpp])])
-        return bytes(out)
-    if filter_type == 2:  # Up, adding every byte at once inside one large integer
-        low7, high1 = masks
-        a = int.from_bytes(raw, "little")
-        b = int.from_bytes(prev, "little")
-        return (((a & low7) + (b & low7)) ^ ((a ^ b) & high1)).to_bytes(length, "little")
-
-    # ``bpp`` zero bytes stand in for the pixel to the left of the first one.
-    out = bytearray(bpp + length)
-    if filter_type == 3:  # Average
-        for i, (value, up) in enumerate(zip(raw, prev, strict=True)):
-            out[i + bpp] = (value + ((out[i] + up) >> 1)) & 0xFF
-    elif filter_type == 4:  # Paeth
-        for i, (value, up, up_left) in enumerate(zip(raw, prev, bytes(bpp) + prev, strict=False)):
-            left = out[i]
-            pa = up - up_left
-            pb = left - up_left
-            pc = pa + pb
-            if pa < 0:
-                pa = -pa
-            if pb < 0:
-                pb = -pb
-            if pc < 0:
-                pc = -pc
-            if pa <= pb and pa <= pc:
-                value += left
-            else:
-                value += up if pb <= pc else up_left
-            out[i + bpp] = value & 0xFF
-    else:
-        raise FabricError(f"Unsupported PNG filter type {filter_type}")
-    return bytes(out[bpp:])
-
-
 def _lookup_colors(parsed: ParsedPng) -> list[tuple[int, int, int, int]] | None:
     """Return the 8-bit RGBA color of every sample if a pixel is one sample of up to 8 bits."""
     if parsed.color_type == 3:
@@ -219,16 +170,20 @@ def decode_parsed_png_rgba16(
         if pw <= 0:
             continue
         stride = (pw * bits_per_pixel + 7) // 8
-        masks = (
-            int.from_bytes(b"\x7f" * stride, "little"),
-            int.from_bytes(b"\x80" * stride, "little"),
-        )
-        row = bytes(stride)
+        masks = png_up_masks(stride)
+        bpp = max(1, bits_per_pixel // 8)
+        row = zero_row = bytes(stride)
+        zero_tail = bytes(stride - bpp)
         for y in range(y0, height, dy):
             filter_type = parsed.raw_pixels[cursor]
             raw = parsed.raw_pixels[cursor + 1 : cursor + 1 + stride]
             cursor += 1 + stride
-            row = _unfilter_scanline(filter_type, raw, row, max(1, bits_per_pixel // 8), masks)
+            try:
+                row = unfilter_scanline(
+                    filter_type, raw, row, bpp, zero_row, zero_tail=zero_tail, swar_masks=masks
+                )
+            except ValueError as exc:
+                raise FabricError(str(exc)) from exc
             if colors is None:
                 channels = _split_direct_channels(row, parsed)
             else:

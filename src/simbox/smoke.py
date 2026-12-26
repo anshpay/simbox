@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
-from simbox._png import ADAM7_PASSES, ParsedPng, parse_and_validate_png_file
+from simbox._png import ADAM7_PASSES, ParsedPng, parse_and_validate_png_file, png_up_masks
+from simbox._png import unfilter_scanline as _unfilter_scanline
 from simbox.core.fs import (
     fsync_dir,
     read_bounded_regular_bytes,
@@ -190,92 +191,6 @@ class SmokeTestResult:
         }
 
 
-def _unfilter_scanline(
-    filter_type: int,
-    raw: bytes,
-    prev: bytes,
-    bpp: int,
-    zero_row: bytes,
-    *,
-    zero_tail: bytes | None = None,
-    prev_uniform_px: bytes | None = None,
-    swar_masks: tuple[int, int] | None = None,
-) -> bytes:
-    if filter_type == 0:
-        return raw
-
-    length = len(raw)
-    if filter_type == 4 and raw == zero_row:
-        return prev
-    # With no preceding row, Paeth predicts the left byte just like Sub.
-    if filter_type == 1 or (filter_type == 4 and prev == zero_row):
-        if length <= bpp:
-            return raw
-        zt = zero_tail if zero_tail is not None else b"\x00" * (length - bpp)
-        if length % bpp == 0 and raw[bpp:] == zt:
-            return raw[:bpp] * (length // bpp)
-        out = bytearray(raw)
-        for i in range(bpp, length):
-            out[i] = (out[i] + out[i - bpp]) & 0xFF
-        return bytes(out)
-
-    if filter_type == 2:  # Up
-        if raw == zero_row:
-            return prev
-        if prev == zero_row:
-            return raw
-        if swar_masks is not None:
-            mask7f, mask80 = swar_masks
-        else:
-            mask7f = int.from_bytes(b"\x7f" * length, "little")
-            mask80 = int.from_bytes(b"\x80" * length, "little")
-        a = int.from_bytes(raw, "little")
-        b = int.from_bytes(prev, "little")
-        return (((a & mask7f) + (b & mask7f)) ^ ((a ^ b) & mask80)).to_bytes(length, "little")
-
-    if filter_type == 3:  # Average
-        if raw == zero_row and prev == zero_row:
-            return zero_row
-        if prev_uniform_px is not None and length > bpp and length % bpp == 0:
-            zt = zero_tail if zero_tail is not None else b"\x00" * (length - bpp)
-            if (
-                raw[bpp:] == zt
-                and bytes((raw[i] + (prev[i] >> 1)) & 0xFF for i in range(bpp)) == prev_uniform_px
-            ):
-                return prev
-        out = bytearray(length)
-        limit = min(bpp, length)
-        for i in range(limit):
-            out[i] = (raw[i] + (prev[i] >> 1)) & 0xFF
-        for i in range(bpp, length):
-            out[i] = (raw[i] + ((out[i - bpp] + prev[i]) >> 1)) & 0xFF
-        return bytes(out)
-
-    if filter_type == 4:  # Paeth
-        out = bytearray(length)
-        limit = min(bpp, length)
-        for i in range(limit):
-            out[i] = (raw[i] + prev[i]) & 0xFF
-        for i in range(bpp, length):
-            left = out[i - bpp]
-            up = prev[i]
-            up_left = prev[i - bpp]
-            p = left + up - up_left
-            pa = abs(p - left)
-            pb = abs(p - up)
-            pc = abs(p - up_left)
-            if pa <= pb and pa <= pc:
-                pred = left
-            elif pb <= pc:
-                pred = up
-            else:
-                pred = up_left
-            out[i] = (raw[i] + pred) & 0xFF
-        return bytes(out)
-
-    raise ValueError(f"Unsupported PNG filter type {filter_type}")
-
-
 class _FrameColors:
     def __init__(self, bit_depth: int) -> None:
         self.opaque = 65535 if bit_depth == 16 else 255
@@ -414,19 +329,13 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
             row_raw = raw_pixels[cursor + 1 : cursor + row_step]
             cursor += row_step
 
-            if filter_type not in (0, 1, 2, 3, 4):
-                return False, {**meta, "reason": f"Unsupported PNG filter type {filter_type}"}
-
             if (
                 filter_type == 2
                 and swar_masks is None
                 and row_raw != zero_row
                 and prev_row != zero_row
             ):
-                swar_masks = (
-                    int.from_bytes(b"\x7f" * stride, "little"),
-                    int.from_bytes(b"\x80" * stride, "little"),
-                )
+                swar_masks = png_up_masks(stride)
 
             try:
                 cur_row = _unfilter_scanline(
