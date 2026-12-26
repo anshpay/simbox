@@ -61,6 +61,14 @@ from simbox.turbo.freeze import FrozenDeviceRecord
 from simbox.vm import VmWakeResult
 
 
+def _write_pool_snapshot(paths: SimboxPaths, snapshot: WarmPoolSnapshot) -> Path:
+    path = warm_pool_state_path(paths)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(json.dumps(snapshot.to_dict()), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
 def _running_pixel() -> _FakeDriver:
     return _FakeDriver(
         BackendKind.ANDROID,
@@ -4965,31 +4973,26 @@ class TestWarmPoolRound5Regressions:
         future_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
 
         def _seed_b_lease_under_phone(target_paths: SimboxPaths) -> None:
-            st = warm_pool_state_path(target_paths)
-            st.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            st.write_text(
-                json.dumps(
-                    WarmPoolSnapshot(
-                        schema_version=WARM_POOL_SCHEMA_VERSION,
-                        updated_at=utc_now_iso(),
-                        slots=(
-                            WarmPoolSlot(
-                                slot_id="mac-native:phone",
-                                device_name="phone",
-                                backend=BackendKind.MAC_NATIVE,
-                                state="leased",
-                                lease_owner="owner-b",
-                                lease_id="wpl-uuidb001",
-                                lease_expires_at=future_exp,
-                                aliases=("phone", udid_b),
-                                revision=1,
-                            ),
+            _write_pool_snapshot(
+                target_paths,
+                WarmPoolSnapshot(
+                    schema_version=WARM_POOL_SCHEMA_VERSION,
+                    updated_at=utc_now_iso(),
+                    slots=(
+                        WarmPoolSlot(
+                            slot_id="mac-native:phone",
+                            device_name="phone",
+                            backend=BackendKind.MAC_NATIVE,
+                            state="leased",
+                            lease_owner="owner-b",
+                            lease_id="wpl-uuidb001",
+                            lease_expires_at=future_exp,
+                            aliases=("phone", udid_b),
+                            revision=1,
                         ),
-                    ).to_dict()
+                    ),
                 ),
-                encoding="utf-8",
             )
-            os.chmod(st, 0o600)
 
         # Subcase A: Cooling path rename race (probe sees A as "phone", then B takes "phone"!).
         paths_cool = SimboxPaths(home=tmp_path / "simbox-cool-race")
@@ -5290,10 +5293,7 @@ class TestWarmPoolRound6Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        state_file = warm_pool_state_path(paths)
-        state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        state_file.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(state_file, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         sim_state = ["Shutdown"]
 
@@ -5404,10 +5404,7 @@ class TestWarmPoolRound6Regressions:
                 ),
                 updated_at=utc_now_iso(),
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Subcase A: Inventory cannot resolve which UUID identifies "phone" -> refuse without
@@ -5600,10 +5597,7 @@ class TestWarmPoolRound6Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_leased = warm_pool_state_path(paths_leased)
-        sf_leased.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_leased.write_text(json.dumps(leased_snap.to_dict()), encoding="utf-8")
-        os.chmod(sf_leased, 0o600)
+        _write_pool_snapshot(paths_leased, leased_snap)
 
         drv_leased = _NonSequenceListDriver(None)
         res_leased = cool_pool_device(
@@ -5633,10 +5627,7 @@ class TestWarmPoolRound6Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_stored = warm_pool_state_path(paths_stored)
-        sf_stored.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_stored.write_text(json.dumps(stored_snap.to_dict()), encoding="utf-8")
-        os.chmod(sf_stored, 0o600)
+        _write_pool_snapshot(paths_stored, stored_snap)
 
         drv_stored = _NoListDevicesDriver()
         res_stored = cool_pool_device(
@@ -5690,10 +5681,7 @@ class TestWarmPoolRound7Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, snap)
 
         installed_during_probe = [False]
 
@@ -5780,10 +5768,7 @@ class TestWarmPoolRound7Regressions:
                 ),
                 updated_at=utc_now_iso(),
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _BootDataMacDriver(_FakeDriver):
@@ -6056,10 +6041,7 @@ class TestWarmPoolRound7Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         live_entries: list[dict[str, Any]] = [
             {"name": "renamed-1", "udid": udid_1, "state": "Booted"},
@@ -6186,10 +6168,7 @@ class TestWarmPoolRound8Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, snap)
 
         live_entries: list[dict[str, Any]] = []
         boot_data: dict[str, Any] = {
@@ -6354,10 +6333,7 @@ class TestWarmPoolRound8Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_leased = warm_pool_state_path(paths_leased)
-        sf_leased.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_leased.write_text(json.dumps(seeded_leased.to_dict()), encoding="utf-8")
-        os.chmod(sf_leased, 0o600)
+        _write_pool_snapshot(paths_leased, seeded_leased)
 
         drv_a = _BootUuid32Driver(
             BackendKind.MAC_NATIVE,
@@ -6418,10 +6394,7 @@ class TestWarmPoolRound8Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_busy = warm_pool_state_path(paths_busy)
-        sf_busy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_busy.write_text(json.dumps(seeded_busy.to_dict()), encoding="utf-8")
-        os.chmod(sf_busy, 0o600)
+        _write_pool_snapshot(paths_busy, seeded_busy)
 
         drv_b = _BootUuid32Driver(
             BackendKind.MAC_NATIVE,
@@ -6474,10 +6447,7 @@ class TestWarmPoolRound8Regressions:
                 ),
                 updated_at=utc_now_iso(),
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         def _run_aborted_cool(p: SimboxPaths, drv: Any) -> WarmPoolActionResult:
@@ -6621,10 +6591,7 @@ class TestWarmPoolRound9Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         live_entries: list[dict[str, Any]] = [
             {"name": "sim-b", "udid": uuid_b, "state": "Booted"},
@@ -6696,10 +6663,7 @@ class TestWarmPoolRound9Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_ver = warm_pool_state_path(paths_verified)
-        sf_ver.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_ver.write_text(json.dumps(seeded_verified.to_dict()), encoding="utf-8")
-        os.chmod(sf_ver, 0o600)
+        _write_pool_snapshot(paths_verified, seeded_verified)
 
         live_entries[:] = [{"name": "sim-b", "udid": uuid_b, "state": "Booted"}]
         res_ok = acquire_warm_slot(
@@ -6735,10 +6699,7 @@ class TestWarmPoolRound9Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         acquire_simlock_lease(
             paths,
@@ -6807,10 +6768,7 @@ class TestWarmPoolRound9Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         should_fail = [True]
         other_uuid = uuids_31[1]
@@ -7040,13 +6998,7 @@ class TestWarmPoolRound10Regressions:
             identity_unresolved=True,
             updated_at=now,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=now).to_dict()),
-            encoding="utf-8",
-        )
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=now))
 
         drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -7129,10 +7081,7 @@ class TestWarmPoolRound10Regressions:
                 ),
                 updated_at=utc_now_iso(),
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Subcase A: Owner calls warm_pool_device(..., lease_owner="owner-a") while inventory
@@ -7211,10 +7160,7 @@ class TestWarmPoolRound10Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_fit = warm_pool_state_path(paths_fit)
-        sf_fit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_fit.write_text(json.dumps(snap_fit.to_dict()), encoding="utf-8")
-        os.chmod(sf_fit, 0o600)
+        _write_pool_snapshot(paths_fit, snap_fit)
 
         drv_fit = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -7611,10 +7557,7 @@ class TestWarmPoolRound11Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv_fail = _FailSecondProbeAndroidDriver(fail_second_probe=True)
         res_fail = cool_pool_device(
@@ -7758,10 +7701,7 @@ class TestWarmPoolRound11Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_multi = warm_pool_state_path(paths_multi)
-        sf_multi.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_multi.write_text(json.dumps(seeded_multi.to_dict()), encoding="utf-8")
-        os.chmod(sf_multi, 0o600)
+        _write_pool_snapshot(paths_multi, seeded_multi)
 
         drv_multi = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -7814,10 +7754,7 @@ class TestWarmPoolRound11Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_single = warm_pool_state_path(paths_single)
-        sf_single.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_single.write_text(json.dumps(seeded_single.to_dict()), encoding="utf-8")
-        os.chmod(sf_single, 0o600)
+        _write_pool_snapshot(paths_single, seeded_single)
 
         drv_single = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -7951,10 +7888,7 @@ class TestWarmPoolRound11Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv = _SerialBoundAndroidDriver()
         res = cool_pool_device(
@@ -8025,10 +7959,7 @@ class TestWarmPoolRound12Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv_fail = _FailFinalProbeAndroidDriver(fail_second=True)
         res_cool = cool_pool_device(
@@ -8107,10 +8038,7 @@ class TestWarmPoolRound12Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         class _FailingMacCoolDriver(_FakeDriver):
             def __init__(self) -> None:
@@ -8169,10 +8097,7 @@ class TestWarmPoolRound12Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_single = warm_pool_state_path(paths_single)
-        sf_single.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_single.write_text(json.dumps(seeded_single.to_dict()), encoding="utf-8")
-        os.chmod(sf_single, 0o600)
+        _write_pool_snapshot(paths_single, seeded_single)
 
         drv_single = _FailingMacCoolDriver()
         res_single = cool_pool_device(
@@ -8271,10 +8196,7 @@ class TestWarmPoolRound12Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv: _NameOnlyAndroidDriver | _VarKwargsAndroidDriver = (
             _NameOnlyAndroidDriver() if driver_kind == "name_only" else _VarKwargsAndroidDriver()
@@ -8356,10 +8278,7 @@ class TestWarmPoolRound13Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         def _assert_both_unmodified(p: SimboxPaths) -> None:
@@ -8506,10 +8425,7 @@ class TestWarmPoolRound13Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Subcase A: AndroidDriver-style data["action"] == "serial_mismatch" invalidates cache
@@ -8712,10 +8628,7 @@ class TestWarmPoolRound13Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(paths)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(paths, snap)
 
             reconciled = reconcile_warm_pool(paths, drivers={BackendKind.MAC_NATIVE: drv})
             slot = reconciled.get_slot(BackendKind.MAC_NATIVE, "phone")
@@ -8791,10 +8704,7 @@ class TestWarmPoolRound13Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_no = warm_pool_state_path(paths_nameonly)
-        sf_no.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_no.write_text(json.dumps(snap_nameonly.to_dict()), encoding="utf-8")
-        os.chmod(sf_no, 0o600)
+        _write_pool_snapshot(paths_nameonly, snap_nameonly)
 
         rec_nameonly = reconcile_warm_pool(paths_nameonly, drivers={BackendKind.MAC_NATIVE: drv})
         slot_no = rec_nameonly.get_slot(BackendKind.MAC_NATIVE, "phone")
@@ -8845,10 +8755,7 @@ class TestWarmPoolRound14Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _AmbiguousPhoneMacDriver(_FakeDriver):
@@ -8967,10 +8874,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # 1. Two matching pixel9 entries -> reconcile marks cold + identity_unresolved=True.
         rec_ambig = reconcile_warm_pool(paths, drivers={BackendKind.ANDROID: drv})
@@ -9032,10 +8936,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_d = warm_pool_state_path(paths_direct)
-        sf_d.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_d.write_text(json.dumps(seeded_unresolved.to_dict()), encoding="utf-8")
-        os.chmod(sf_d, 0o600)
+        _write_pool_snapshot(paths_direct, seeded_unresolved)
 
         acq_direct = acquire_warm_slot(
             paths_direct,
@@ -9108,10 +9009,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_a = warm_pool_state_path(paths_a)
-        sf_a.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_a.write_text(json.dumps(seeded_warm.to_dict()), encoding="utf-8")
-        os.chmod(sf_a, 0o600)
+        _write_pool_snapshot(paths_a, seeded_warm)
 
         drv_a = _MutableMacDriver(live_a)
         acq_1 = acquire_warm_slot(
@@ -9201,10 +9099,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_c = warm_pool_state_path(paths_c)
-        sf_c.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_c.write_text(json.dumps(snap_legacy.to_dict()), encoding="utf-8")
-        os.chmod(sf_c, 0o600)
+        _write_pool_snapshot(paths_c, snap_legacy)
 
         # Subcase C: Pre-existing legacy active name-only lease (zero UUIDs) whose simulator A was
         # renamed to 'phone-renamed' while simulator B took 'phone' STILL blocks UUID acquire AND
@@ -9253,10 +9148,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_d = warm_pool_state_path(paths_d)
-        sf_d.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_d.write_text(json.dumps(snap_bound_b.to_dict()), encoding="utf-8")
-        os.chmod(sf_d, 0o600)
+        _write_pool_snapshot(paths_d, snap_bound_b)
 
         drv_d = _MutableMacDriver(
             [
@@ -9315,10 +9207,7 @@ class TestWarmPoolRound14Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv_serial_less = _SerialLessFailStopDriver()
         res = cool_pool_device(
@@ -9372,10 +9261,7 @@ class TestWarmPoolRound14Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _StaticMacDriver(_FakeDriver):
@@ -9461,10 +9347,7 @@ class TestWarmPoolRound15Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -9550,10 +9433,7 @@ class TestWarmPoolRound15Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _AndroidListDriver(_FakeDriver):
@@ -9656,10 +9536,7 @@ class TestWarmPoolRound15Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _PostBootAndroidDriver(_FakeDriver):
@@ -9818,10 +9695,7 @@ class TestWarmPoolRound15Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # 1. Release with cool_after=True and empty registry (no Android driver): cooling refuses
         # pre-dispatch with 'unsupported', leaving state='cold' and last_error=None, BUT sets
@@ -9912,10 +9786,7 @@ class TestWarmPoolRound15Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _StaticMacDriver(_FakeDriver):
@@ -9997,10 +9868,7 @@ class TestWarmPoolRound16Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # 1. UUID-less 'phone' row with cooling_pending=True; simulator renamed while running!
@@ -10082,10 +9950,7 @@ class TestWarmPoolRound16Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Simulator A renamed to 'phone-new'; Simulator B now holds 'phone' (Booted).
@@ -10197,10 +10062,7 @@ class TestWarmPoolRound16Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _PostBootProbeAndroidDriver(_FakeDriver):
@@ -10357,10 +10219,7 @@ class TestWarmPoolRound16Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # 1. Release by display name 'phone' + lease_id with empty registry -> releases UUID row,
         # records cooling_pending=True and last_released_lease_id='wpl-uuid01', and fails cooling.
@@ -10496,10 +10355,7 @@ class TestWarmPoolRound16Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_l = warm_pool_state_path(paths_leg)
-        sf_l.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_l.write_text(json.dumps(snap_leg.to_dict()), encoding="utf-8")
-        os.chmod(sf_l, 0o600)
+        _write_pool_snapshot(paths_leg, snap_leg)
 
         drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -10537,10 +10393,7 @@ class TestWarmPoolRound16Regressions:
             ),
             updated_at=utc_now_iso(),
         )
-        sf_b = warm_pool_state_path(paths_bound)
-        sf_b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_b.write_text(json.dumps(snap_bound.to_dict()), encoding="utf-8")
-        os.chmod(sf_b, 0o600)
+        _write_pool_snapshot(paths_bound, snap_bound)
 
         drv.devices[uuid_a]["state"] = "Shutdown"
         rec_bound = reconcile_warm_pool(paths_bound, drivers={BackendKind.MAC_NATIVE: drv})
@@ -10583,10 +10436,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths_unanchored)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths_unanchored, snap)
 
         drv_reused = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -10645,10 +10495,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_b = warm_pool_state_path(paths_bound)
-        sf_b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_b.write_text(json.dumps(snap_bound.to_dict()), encoding="utf-8")
-        os.chmod(sf_b, 0o600)
+        _write_pool_snapshot(paths_bound, snap_bound)
 
         drv_bound = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -10792,10 +10639,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # 1. Initial release(cool_after=True) with empty registry releases UUID row and leaves
         # cooling_pending=True on uuid_f.
@@ -10892,10 +10736,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_c = warm_pool_state_path(paths_conflict)
-        sf_c.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_c.write_text(json.dumps(seeded_conflict.to_dict()), encoding="utf-8")
-        os.chmod(sf_c, 0o600)
+        _write_pool_snapshot(paths_conflict, seeded_conflict)
 
         drv_conflict = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -10945,10 +10786,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_a = warm_pool_state_path(paths_a)
-        sf_a.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_a.write_text(json.dumps(snap_a.to_dict()), encoding="utf-8")
-        os.chmod(sf_a, 0o600)
+        _write_pool_snapshot(paths_a, snap_a)
 
         drv_a = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -10993,10 +10831,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_b = warm_pool_state_path(paths_b)
-        sf_b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_b.write_text(json.dumps(snap_b.to_dict()), encoding="utf-8")
-        os.chmod(sf_b, 0o600)
+        _write_pool_snapshot(paths_b, snap_b)
 
         drv_b = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -11030,10 +10865,7 @@ class TestWarmPoolRound17Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_c = warm_pool_state_path(paths_c)
-        sf_c.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_c.write_text(json.dumps(snap_c.to_dict()), encoding="utf-8")
-        os.chmod(sf_c, 0o600)
+        _write_pool_snapshot(paths_c, snap_c)
 
         rec_c = reconcile_warm_pool(paths_c, drivers={BackendKind.MAC_NATIVE: drv_b})
         sc = rec_c.get_slot(BackendKind.MAC_NATIVE, "phone")
@@ -11069,10 +10901,7 @@ class TestWarmPoolRound18Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _PostBootLeaseAndroidDriver(_FakeDriver):
@@ -11217,10 +11046,7 @@ class TestWarmPoolRound18Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_l = warm_pool_state_path(paths_leg)
-        sf_l.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_l.write_text(json.dumps(snap_leg.to_dict()), encoding="utf-8")
-        os.chmod(sf_l, 0o600)
+        _write_pool_snapshot(paths_leg, snap_leg)
 
         rel1 = release_warm_slot(
             paths_leg,
@@ -11288,10 +11114,7 @@ class TestWarmPoolRound18Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_b = warm_pool_state_path(paths_bnd)
-        sf_b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_b.write_text(json.dumps(snap_bnd.to_dict()), encoding="utf-8")
-        os.chmod(sf_b, 0o600)
+        _write_pool_snapshot(paths_bnd, snap_bnd)
 
         rel_b1 = release_warm_slot(
             paths_bnd,
@@ -11370,10 +11193,7 @@ class TestWarmPoolRound18Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_d = warm_pool_state_path(paths_direct)
-        sf_d.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_d.write_text(json.dumps(snap_direct.to_dict()), encoding="utf-8")
-        os.chmod(sf_d, 0o600)
+        _write_pool_snapshot(paths_direct, snap_direct)
 
         drv_reused = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -11419,10 +11239,7 @@ class TestWarmPoolRound18Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_b = warm_pool_state_path(paths_bound)
-        sf_b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_b.write_text(json.dumps(snap_bound.to_dict()), encoding="utf-8")
-        os.chmod(sf_b, 0o600)
+        _write_pool_snapshot(paths_bound, snap_bound)
 
         drv_bound = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -11469,10 +11286,7 @@ class TestWarmPoolRound19Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _TransientThenSingleRowAndroidDriver(_FakeDriver):
@@ -11632,10 +11446,7 @@ class TestWarmPoolRound19Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Subcase A: cool_after=True with default allow_stop=False -> completes keep_warm no-op!
@@ -11718,10 +11529,7 @@ class TestWarmPoolRound19Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_m = warm_pool_state_path(paths_multi)
-        sf_m.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_m.write_text(json.dumps(snap_multi.to_dict()), encoding="utf-8")
-        os.chmod(sf_m, 0o600)
+        _write_pool_snapshot(paths_multi, snap_multi)
 
         drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -11787,10 +11595,7 @@ class TestWarmPoolRound19Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_s = warm_pool_state_path(paths_single)
-        sf_s.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_s.write_text(json.dumps(snap_single.to_dict()), encoding="utf-8")
-        os.chmod(sf_s, 0o600)
+        _write_pool_snapshot(paths_single, snap_single)
 
         rec_s = reconcile_warm_pool(paths_single, drivers={BackendKind.MAC_NATIVE: drv})
         slot_s = rec_s.get_slot(BackendKind.MAC_NATIVE, uuid_a)
@@ -11848,10 +11653,7 @@ class TestWarmPoolRound20Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _DuplicateBootAndroidDriver(_FakeDriver):
@@ -12006,10 +11808,7 @@ class TestWarmPoolRound20Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_m = warm_pool_state_path(paths_multi)
-        sf_m.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_m.write_text(json.dumps(snap_multi.to_dict()), encoding="utf-8")
-        os.chmod(sf_m, 0o600)
+        _write_pool_snapshot(paths_multi, snap_multi)
 
         drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -12085,10 +11884,7 @@ class TestWarmPoolRound20Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_s = warm_pool_state_path(paths_solo)
-        sf_s.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_s.write_text(json.dumps(snap_solo.to_dict()), encoding="utf-8")
-        os.chmod(sf_s, 0o600)
+        _write_pool_snapshot(paths_solo, snap_solo)
 
         drv_solo = _FakeDriver(
             BackendKind.MAC_NATIVE,
@@ -12161,10 +11957,7 @@ class TestWarmPoolRound20Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, snap)
 
         drv_ambig = _StaticAndroidDriver(
             [
@@ -12210,10 +12003,7 @@ class TestWarmPoolRound20Regressions:
         # 2. Inverse control: actively leased pixel9 reconciled against ONE running serial ->
         # keeps state="leased" and identity_unresolved=False, and lease release is cacheable!
         paths_ok = SimboxPaths(home=tmp_path / "simbox-r20-rec-ok")
-        sf_ok = warm_pool_state_path(paths_ok)
-        sf_ok.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_ok.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf_ok, 0o600)
+        _write_pool_snapshot(paths_ok, snap)
 
         drv_single = _StaticAndroidDriver(
             [{"name": "pixel9", "state": "running", "serial": "emulator-5554"}]
@@ -12279,10 +12069,7 @@ class TestWarmPoolRound21Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _BootTimeDupAndroidDriver(_FakeDriver):
@@ -12464,10 +12251,7 @@ class TestWarmPoolRound21Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         mid_stop_aliases: list[tuple[str, ...]] = []
 
@@ -12554,10 +12338,7 @@ class TestWarmPoolRound21Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_s = warm_pool_state_path(paths_solo)
-        sf_s.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_s.write_text(json.dumps(seeded_solo.to_dict()), encoding="utf-8")
-        os.chmod(sf_s, 0o600)
+        _write_pool_snapshot(paths_solo, seeded_solo)
         drv_solo = _FakeDriver(
             BackendKind.MAC_NATIVE,
             provenance=HardwareProvenance.APPLE_HARDWARE,
@@ -12607,10 +12388,7 @@ class TestWarmPoolRound21Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _AdmitDupThenPostAndroidDriver(_FakeDriver):
@@ -12704,10 +12482,7 @@ class TestWarmPoolRound21Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _ProbeOnlyAndroidDriver(_FakeDriver):
@@ -12868,10 +12643,7 @@ class TestWarmPoolRound22Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         class _StaticAndroidDriver(_FakeDriver):
@@ -12999,10 +12771,7 @@ class TestWarmPoolRound22Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_a = warm_pool_state_path(paths_abnd)
-        sf_a.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_a.write_text(json.dumps(snap_abnd.to_dict()), encoding="utf-8")
-        os.chmod(sf_a, 0o600)
+        _write_pool_snapshot(paths_abnd, snap_abnd)
 
         drv = _SingleAndroidDriver()
         res = acquire_warm_slot(
@@ -13054,10 +12823,7 @@ class TestWarmPoolRound22Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_l = warm_pool_state_path(paths_live)
-        sf_l.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_l.write_text(json.dumps(snap_live.to_dict()), encoding="utf-8")
-        os.chmod(sf_l, 0o600)
+        _write_pool_snapshot(paths_live, snap_live)
 
         wp_mod._register_local_op(live_op_id)
         try:
@@ -13179,10 +12945,7 @@ class TestWarmPoolRound22Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # Inventory shows ONLY running B (not A), so inventory_confirmed_uuid is None!
         drv = _FakeDriver(
@@ -13234,10 +12997,7 @@ class TestWarmPoolRound22Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, seeded)
 
         # Pass 1: Inventory shows ONLY A running -> preserves BOTH A & B + interrupted error!
         drv_p1 = _FakeDriver(
@@ -13329,10 +13089,7 @@ class TestWarmPoolRound23Regressions:
             ),
             updated_at=now_iso,
         )
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, snap)
 
         class _StaticAndroidDriver(_FakeDriver):
             def __init__(self, rows: list[dict[str, Any]]) -> None:
@@ -13435,10 +13192,7 @@ class TestWarmPoolRound23Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_a = warm_pool_state_path(paths_acq)
-        sf_a.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_a.write_text(json.dumps(snap_acq.to_dict()), encoding="utf-8")
-        os.chmod(sf_a, 0o600)
+        _write_pool_snapshot(paths_acq, snap_acq)
 
         class _ReplacementRaceDriver(_FakeDriver):
             def __init__(self, target_paths: SimboxPaths) -> None:
@@ -13505,10 +13259,7 @@ class TestWarmPoolRound23Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_r = warm_pool_state_path(paths_ren)
-        sf_r.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_r.write_text(json.dumps(snap_ren.to_dict()), encoding="utf-8")
-        os.chmod(sf_r, 0o600)
+        _write_pool_snapshot(paths_ren, snap_ren)
 
         drv_ren = _ReplacementRaceDriver(paths_ren)
         res_ren = acquire_warm_slot(
@@ -13526,10 +13277,7 @@ class TestWarmPoolRound23Regressions:
 
         # Subcase C (Control): unchanged revision + 1 running serial -> direct warm acquire grants!
         paths_ok = SimboxPaths(home=tmp_path / "simbox-r23-fresh-acq")
-        sf_o = warm_pool_state_path(paths_ok)
-        sf_o.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_o.write_text(json.dumps(snap_acq.to_dict()), encoding="utf-8")
-        os.chmod(sf_o, 0o600)
+        _write_pool_snapshot(paths_ok, snap_acq)
 
         drv_ok = _StaticAndroidDriver(
             [{"name": "pixel9", "state": "running", "serial": "emulator-5554"}]
@@ -13573,10 +13321,7 @@ class TestWarmPoolRound23Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         paths = _seed_uuid_keyed_abandoned_cool(tmp_path / "simbox-r23-uuid-cool")
@@ -13842,10 +13587,7 @@ class TestWarmPoolRound24Regressions:
                 ),
                 updated_at=now_iso,
             )
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # (a) Exact R24 #1 race: pixel9 starts warm (identity_unresolved=False, rev=7, inv_gen=0);
@@ -13938,10 +13680,7 @@ class TestWarmPoolRound24Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_renew = warm_pool_state_path(paths_renew)
-        sf_renew.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_renew.write_text(json.dumps(snap_renew.to_dict()), encoding="utf-8")
-        os.chmod(sf_renew, 0o600)
+        _write_pool_snapshot(paths_renew, snap_renew)
         acquire_simlock_lease(
             paths_renew,
             "emulator-5556",
@@ -14046,10 +13785,7 @@ class TestWarmPoolRound24Regressions:
         def _seed_slot(home: Path, slot: WarmPoolSlot) -> SimboxPaths:
             p = SimboxPaths(home=home)
             snap = WarmPoolSnapshot(slots=(slot,), updated_at=now_iso)
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # Case 1: No cooldown pending, A=Booted, B=Shutdown -> reconciles A as warm (NOT cold!),
@@ -14472,10 +14208,7 @@ class TestWarmPoolRound25Regressions:
         def _seed_pool(home: Path, slots: tuple[WarmPoolSlot, ...]) -> SimboxPaths:
             p = SimboxPaths(home=home)
             snap = WarmPoolSnapshot(slots=slots, updated_at=now_iso)
-            sf = warm_pool_state_path(p)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(p, snap)
             return p
 
         # (a) Exact overlapping-reconcile race: warm pixel9 + sibling warm mac-native sim-a.
@@ -15019,10 +14752,7 @@ class TestWarmPoolRound27Regressions:
             updated_at=now_iso,
         )
         snap = WarmPoolSnapshot(slots=(warm_upper, cold_lower), updated_at=now_iso)
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
-        os.chmod(sf, 0o600)
+        _write_pool_snapshot(paths, snap)
 
         # (a) Cached acquire without driver for "emulator-5556" on LINUX_KVM_VM MUST NOT lease
         # the warm "EMULATOR-5556" slot!
@@ -15117,10 +14847,7 @@ class TestWarmPoolRound27Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_q = warm_pool_state_path(paths_qual)
-        sf_q.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_q.write_text(json.dumps(snap_q.to_dict()), encoding="utf-8")
-        os.chmod(sf_q, 0o600)
+        _write_pool_snapshot(paths_qual, snap_q)
         res_q = acquire_warm_slot(
             paths_qual,
             device_name="emulator-5556",
@@ -15150,10 +14877,7 @@ class TestWarmPoolRound27Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_u = warm_pool_state_path(paths_uuid)
-        sf_u.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_u.write_text(json.dumps(snap_u.to_dict()), encoding="utf-8")
-        os.chmod(sf_u, 0o600)
+        _write_pool_snapshot(paths_uuid, snap_u)
         mac_drv = _FakeDriver(
             BackendKind.MAC_NATIVE,
             provenance=HardwareProvenance.APPLE_HARDWARE,
@@ -15199,10 +14923,7 @@ class TestWarmPoolRound27Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_live = warm_pool_state_path(paths_live)
-        sf_live.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_live.write_text(json.dumps(snap_cold.to_dict()), encoding="utf-8")
-        os.chmod(sf_live, 0o600)
+        _write_pool_snapshot(paths_live, snap_cold)
 
         live_kvm_drv = _FakeDriver(
             BackendKind.LINUX_KVM_VM,
@@ -15261,10 +14982,7 @@ class TestWarmPoolRound27Regressions:
             ),
             updated_at=now_iso,
         )
-        sf_br = warm_pool_state_path(paths_bare_renew)
-        sf_br.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_br.write_text(json.dumps(snap_br.to_dict()), encoding="utf-8")
-        os.chmod(sf_br, 0o600)
+        _write_pool_snapshot(paths_bare_renew, snap_br)
 
         bare_first = acquire_simlock_lease(
             paths_bare_renew,
@@ -15348,13 +15066,7 @@ class TestWarmPoolRound27Regressions:
                         updated_at=now,
                     )
                 )
-            sf = warm_pool_state_path(paths)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(
-                json.dumps(WarmPoolSnapshot(slots=tuple(rows), updated_at=now).to_dict()),
-                encoding="utf-8",
-            )
-            os.chmod(sf, 0o600)
+            _write_pool_snapshot(paths, WarmPoolSnapshot(slots=tuple(rows), updated_at=now))
 
         # (a) Original retry without replacement lease still stops A cleanly.
         paths_orig = SimboxPaths(home=tmp_path / "r33-orig")
@@ -15486,27 +15198,22 @@ class TestWarmPoolRound27Regressions:
         #     `lease_id` with `cool_after=True`!
         paths_unrel = SimboxPaths(home=tmp_path / "r33-stale-fallback-noop")
         now_u = utc_now_iso()
-        sf_u = warm_pool_state_path(paths_unrel)
-        sf_u.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf_u.write_text(
-            json.dumps(
-                WarmPoolSnapshot(
-                    slots=(
-                        WarmPoolSlot(
-                            slot_id=canonical_slot_id(backend, uuid_late),
-                            device_name=uuid_late,
-                            backend=backend,
-                            state="warm",
-                            aliases=(uuid_late, name),
-                            updated_at=now_u,
-                        ),
+        _write_pool_snapshot(
+            paths_unrel,
+            WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(backend, uuid_late),
+                        device_name=uuid_late,
+                        backend=backend,
+                        state="warm",
+                        aliases=(uuid_late, name),
+                        updated_at=now_u,
                     ),
-                    updated_at=now_u,
-                ).to_dict()
+                ),
+                updated_at=now_u,
             ),
-            encoding="utf-8",
         )
-        os.chmod(sf_u, 0o600)
         drv_u = _FakeDriver(
             backend,
             provenance=HardwareProvenance.APPLE_HARDWARE,
@@ -15634,27 +15341,22 @@ class TestWarmPoolRound27Regressions:
         os.chmod(unrelated_file, 0o600)
 
         now = fixed_now.isoformat().replace("+00:00", "Z")
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(
-            json.dumps(
-                WarmPoolSnapshot(
-                    slots=(
-                        WarmPoolSlot(
-                            slot_id=canonical_slot_id(backend, uuid_a),
-                            device_name=uuid_a,
-                            backend=backend,
-                            state="warm",
-                            aliases=(uuid_a, "sim-a"),
-                            updated_at=now,
-                        ),
+        _write_pool_snapshot(
+            paths,
+            WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(backend, uuid_a),
+                        device_name=uuid_a,
+                        backend=backend,
+                        state="warm",
+                        aliases=(uuid_a, "sim-a"),
+                        updated_at=now,
                     ),
-                    updated_at=now,
-                ).to_dict()
+                ),
+                updated_at=now,
             ),
-            encoding="utf-8",
         )
-        os.chmod(sf, 0o600)
 
         inject_eio = False
         real_read = interop_mod.read_bounded_regular_bytes
@@ -15728,27 +15430,22 @@ class TestWarmPoolRound27Regressions:
         uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
         paths = SimboxPaths(home=tmp_path / "r35-cool-expired-no-orphan")
         now_iso = clock[0].isoformat().replace("+00:00", "Z")
-        sf = warm_pool_state_path(paths)
-        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sf.write_text(
-            json.dumps(
-                WarmPoolSnapshot(
-                    slots=(
-                        WarmPoolSlot(
-                            slot_id=canonical_slot_id(backend, uuid_a),
-                            device_name=uuid_a,
-                            backend=backend,
-                            state="warm",
-                            aliases=(uuid_a, "sim-a"),
-                            updated_at=now_iso,
-                        ),
+        _write_pool_snapshot(
+            paths,
+            WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(backend, uuid_a),
+                        device_name=uuid_a,
+                        backend=backend,
+                        state="warm",
+                        aliases=(uuid_a, "sim-a"),
+                        updated_at=now_iso,
                     ),
-                    updated_at=now_iso,
-                ).to_dict()
+                ),
+                updated_at=now_iso,
             ),
-            encoding="utf-8",
         )
-        os.chmod(sf, 0o600)
 
         initial_expiry = clock[0] + timedelta(seconds=wp_mod._COOL_GUARD_TTL_SECONDS)
         heartbeat_attempted = threading.Event()
@@ -16095,41 +15792,36 @@ class TestWarmPoolRound27Regressions:
         for op in ("acquire", "warm", "cool"):
             paths_cand = SimboxPaths(home=tmp_path / f"r39-cand-{op}")
             now_iso = utc_now_iso()
-            sf = warm_pool_state_path(paths_cand)
-            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            sf.write_text(
-                json.dumps(
-                    WarmPoolSnapshot(
-                        slots=(
-                            WarmPoolSlot(
-                                slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
-                                device_name="phone",
-                                backend=BackendKind.MAC_NATIVE,
-                                state="warm",
-                                aliases=("phone", uuid_a, uuid_b),
-                                identity_unresolved=True,
-                                updated_at=now_iso,
-                            ),
-                            WarmPoolSlot(
-                                slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, uuid_b),
-                                device_name=uuid_b,
-                                backend=BackendKind.LINUX_X86SIM,
-                                state="leased",
-                                aliases=(uuid_b,),
-                                lease_owner="x86-holder",
-                                lease_id="wpl-x86-b",
-                                lease_expires_at=(
-                                    datetime.now(UTC) + timedelta(minutes=10)
-                                ).isoformat(),
-                                updated_at=now_iso,
-                            ),
+            _write_pool_snapshot(
+                paths_cand,
+                WarmPoolSnapshot(
+                    slots=(
+                        WarmPoolSlot(
+                            slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                            device_name="phone",
+                            backend=BackendKind.MAC_NATIVE,
+                            state="warm",
+                            aliases=("phone", uuid_a, uuid_b),
+                            identity_unresolved=True,
+                            updated_at=now_iso,
                         ),
-                        updated_at=now_iso,
-                    ).to_dict()
+                        WarmPoolSlot(
+                            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, uuid_b),
+                            device_name=uuid_b,
+                            backend=BackendKind.LINUX_X86SIM,
+                            state="leased",
+                            aliases=(uuid_b,),
+                            lease_owner="x86-holder",
+                            lease_id="wpl-x86-b",
+                            lease_expires_at=(
+                                datetime.now(UTC) + timedelta(minutes=10)
+                            ).isoformat(),
+                            updated_at=now_iso,
+                        ),
+                    ),
+                    updated_at=now_iso,
                 ),
-                encoding="utf-8",
             )
-            os.chmod(sf, 0o600)
             cand_drv = _FakeDriver(
                 BackendKind.MAC_NATIVE,
                 provenance=HardwareProvenance.APPLE_HARDWARE,
@@ -17007,13 +16699,7 @@ class TestWarmPoolRound27Regressions:
             updated_at=utc_now_iso(),
         )
         rows = (uuid_row, name_row) if reverse else (name_row, uuid_row)
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=rows, updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=rows, updated_at=utc_now_iso()))
 
         drv = _FakeDriver(
             backend,
@@ -17288,17 +16974,9 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(
-                WarmPoolSnapshot(
-                    slots=(foreign_row, pending_row), updated_at=utc_now_iso()
-                ).to_dict()
-            ),
-            encoding="utf-8",
+        _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=(foreign_row, pending_row), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
 
         drv = _FakeDriver(
             backend,
@@ -17398,18 +17076,13 @@ class TestWarmPoolRound27Regressions:
             last_released_owner="alice",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(
-                WarmPoolSnapshot(
-                    slots=(primary_row, sibling_a, sibling_b, unresolved_a),
-                    updated_at=utc_now_iso(),
-                ).to_dict()
+        _write_pool_snapshot(
+            paths,
+            WarmPoolSnapshot(
+                slots=(primary_row, sibling_a, sibling_b, unresolved_a),
+                updated_at=utc_now_iso(),
             ),
-            encoding="utf-8",
         )
-        state_path.chmod(0o600)
 
         drv = _FakeDriver(
             backend,
@@ -17525,13 +17198,9 @@ class TestWarmPoolRound27Regressions:
                     updated_at=utc_now_iso(),
                 ),
             )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=tuple(rows), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
+        state_path = _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=tuple(rows), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
 
         drv = _FakeDriver(
             backend,
@@ -17769,15 +17438,9 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_b,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(
-                WarmPoolSnapshot(slots=(x86_row, mac_a, mac_b), updated_at=utc_now_iso()).to_dict()
-            ),
-            encoding="utf-8",
+        _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=(x86_row, mac_a, mac_b), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
 
         x86_drv = _X86FreezeDriver(freeze_mode)
         cool_res = cool_pool_device(
@@ -17838,13 +17501,7 @@ class TestWarmPoolRound27Regressions:
             updated_at=utc_now_iso(),
         )
         rows = (legacy_row, owned_row) if reverse else (owned_row, legacy_row)
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=rows, updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=rows, updated_at=utc_now_iso()))
 
         drv = _FakeDriver(
             backend,
@@ -17936,13 +17593,9 @@ class TestWarmPoolRound27Regressions:
                     updated_at=utc_now_iso(),
                 ),
             )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=tuple(rows), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
+        state_path = _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=tuple(rows), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
         # Lock only UUID A in simlock so arbitrary row selection would diverge by row order.
         lock = acquire_simlock_lease(
             paths, udid_a, owner="outsider", ttl_seconds=300, prefer_builtin=True
@@ -18041,13 +17694,7 @@ class TestWarmPoolRound27Regressions:
                 last_released_owner="alice",
                 updated_at=utc_now_iso(),
             )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(primary,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(primary,), updated_at=utc_now_iso()))
 
         class _ConfirmFreezeDriver(_FakeX86SimDriverWithThaw):
             def __init__(self, mode_key: str) -> None:
@@ -18187,15 +17834,9 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_b,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(
-                WarmPoolSnapshot(slots=(primary, mac_a, mac_b), updated_at=utc_now_iso()).to_dict()
-            ),
-            encoding="utf-8",
+        _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=(primary, mac_a, mac_b), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
 
         payload_map: dict[str, dict[str, Any]] = {
             "none": {},
@@ -18281,13 +17922,7 @@ class TestWarmPoolRound27Regressions:
             last_released_owner="alice",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         fake_bin = tmp_path / "x86sim"
         fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -18449,13 +18084,7 @@ class TestWarmPoolRound27Regressions:
                 last_released_owner="alice",
                 updated_at=utc_now_iso(),
             )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
         drv = _FakeDriver(
             backend,
             provenance=HardwareProvenance.APPLE_HARDWARE,
@@ -18493,13 +18122,9 @@ class TestWarmPoolRound27Regressions:
             last_released_owner="alice",
             updated_at=utc_now_iso(),
         )
-        x86_path = warm_pool_state_path(paths_x86)
-        x86_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        x86_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(x86_row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
+        _write_pool_snapshot(
+            paths_x86, WarmPoolSnapshot(slots=(x86_row,), updated_at=utc_now_iso())
         )
-        x86_path.chmod(0o600)
 
         class _UnverifiedFreezeDriver(_FakeX86SimDriverWithThaw):
             def freeze_device(
@@ -18556,13 +18181,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id=None if marker == "none" else "wpl-r57-marker",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
         drv = _FakeX86SimDriverWithThaw(
             devices={"phone": {"name": "phone", "udid": udid_a, "state": "Running"}}
         )
@@ -18613,13 +18232,7 @@ class TestWarmPoolRound27Regressions:
             last_released_owner="alice",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         if mode != "absent":
             paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -18688,13 +18301,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r58-size",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -18746,13 +18353,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r58-name",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         if rec_uuid != "absent":
             paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -18816,13 +18417,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r58-abs",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         rec_path = paths.native_freeze_dir / f"{absent_uuid}.json"
         if record_mode != "absent":
@@ -18953,13 +18548,9 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
+        state_path = _write_pool_snapshot(
+            paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso())
         )
-        state_path.chmod(0o600)
 
         if record_kind != "absent":
             paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -19065,13 +18656,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r58-multi",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         if with_unverified_file:
             paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -19161,13 +18746,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r58-ren",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -19244,13 +18823,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r59-target",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         base = FrozenDeviceRecord(
@@ -19311,13 +18884,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r59-scan",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -19403,13 +18970,7 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         class _SpoofingStopDriver(_FakeDriver):
             def stop_device(
@@ -19480,13 +19041,7 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         if record_mode != "absent":
             paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -19544,13 +19099,7 @@ class TestWarmPoolRound27Regressions:
             )
             for uid in slot_ids
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=slots, updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=slots, updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_paths: list[Path] = []
@@ -19627,13 +19176,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r59-split",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={
@@ -19675,13 +19218,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone",),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_path = paths.native_freeze_dir / "phone.json"
@@ -19761,13 +19298,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a,),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_file = paths.native_freeze_dir / ".freeze.lock"
         lock_file.touch(mode=0o600)
@@ -19962,13 +19493,7 @@ class TestWarmPoolRound27Regressions:
                 updated_at=utc_now_iso(),
             )
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_uid = {"foreign": udid_b, "same": udid_a, "unbound": None}[record_uuid_mode]
@@ -20097,13 +19622,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r60-dmg",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -20201,13 +19720,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a,),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -20280,13 +19793,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("new", udid_a),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={"new": {"name": "new", "id": udid_a, "state": "Running"}}
@@ -20420,13 +19927,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a, "phone"),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         assert turbo.freeze_device("phone").device_uuid == udid_a
         assert write_mock.call_count == 1
@@ -20481,13 +19982,7 @@ class TestWarmPoolRound27Regressions:
             freeze_record_name="phone",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         (paths.native_freeze_dir / "phone.json").write_text("{", encoding="utf-8")
 
@@ -20588,13 +20083,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone", udid_a),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         if start_mode == "thawed":
             assert turbo.freeze_device("phone").device_uuid == udid_a
@@ -20680,13 +20169,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a, "phone"),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -20760,13 +20243,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone", udid_a) if with_uuid else ("phone",),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
         if not lock_available:
             (paths.native_freeze_dir / ".freeze.lock").mkdir(parents=True)
 
@@ -20802,13 +20279,7 @@ class TestWarmPoolRound27Regressions:
             freeze_record_basename="phone.json",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -20882,13 +20353,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone", udid_a),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         class _SpoofStopDriver(_FakeDriver):
             def stop_device(
@@ -20962,13 +20427,7 @@ class TestWarmPoolRound27Regressions:
             last_error=interrupted_err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={"phone": {"name": "phone", "id": udid_a, "state": "Stopped"}}
@@ -21174,13 +20633,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a, "phone"),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_path = paths.native_freeze_dir / record_file
@@ -21260,13 +20713,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a,),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -21326,13 +20773,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a,),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -21408,13 +20849,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a, "phone"),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec = FrozenDeviceRecord(
@@ -21524,13 +20959,7 @@ class TestWarmPoolRound27Regressions:
             last_error=err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={"phone": {"name": "phone", "id": udid_a, "state": "Frozen"}}
@@ -21594,13 +21023,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone", udid_a),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         class _SpoofControlStopDriver(_FakeDriver):
             def stop_device(
@@ -21726,13 +21149,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(uid, "phone"),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         running_dev = {"name": "phone", "id": uid, "state": "Running"}
         reconcile_warm_pool(
@@ -21851,13 +21268,7 @@ class TestWarmPoolRound27Regressions:
             last_error=err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_b = FrozenDeviceRecord(
@@ -21946,13 +21357,7 @@ class TestWarmPoolRound27Regressions:
             updated_at=utc_now_iso(),
             **attrs,
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_a = FrozenDeviceRecord(
@@ -22133,13 +21538,7 @@ class TestWarmPoolRound27Regressions:
             last_error=err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={"phone": {"name": "phone", "id": udid_a, "state": "Frozen"}}
@@ -22225,13 +21624,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone", udid_a),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         dev_a = X86SimDevice(
             id=udid_a,
@@ -22402,13 +21795,7 @@ class TestWarmPoolRound27Regressions:
             last_error=err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         orig_unlink = Path.unlink
         orig_open = os.open
@@ -22500,13 +21887,7 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         owner_uid = udid_a if mode == "primary" else udid_b
         old_rec = FrozenDeviceRecord(
@@ -22592,13 +21973,7 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         old_b = paths.native_freeze_dir / "old-b.json"
         old_b.write_text(
@@ -22965,13 +22340,7 @@ class TestWarmPoolRound27Regressions:
             last_error=err,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         orig_unlink = Path.unlink
 
@@ -23128,13 +22497,7 @@ class TestWarmPoolRound27Regressions:
             aliases=(udid_a, dev_name),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={dev_name: {"name": dev_name, "id": udid_a, "state": "Running"}}
@@ -23180,13 +22543,7 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         stem = "phone" if mode in {"collision", "reassigned"} else "old"
         rec_file = paths.native_freeze_dir / f"{stem}.json"
@@ -23318,13 +22675,7 @@ class TestWarmPoolRound27Regressions:
             lease_expires_at="2099-01-01T00:00:00Z",
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         orig_boot = driver.boot_device
 
@@ -23420,13 +22771,7 @@ class TestWarmPoolRound27Regressions:
             else (),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         drv = _FakeX86SimDriverWithThaw(
             devices={name: {"name": name, "id": udid_a, "state": "Running"}}
@@ -23506,13 +22851,9 @@ class TestWarmPoolRound27Regressions:
                 lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]},
             )
             assert isinstance(ctrl_turbo.freeze_device(name), FrozenDeviceRecord)
-            ctrl_state = warm_pool_state_path(ctrl_paths)
-            ctrl_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            ctrl_state.write_text(
-                json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-                encoding="utf-8",
+            _write_pool_snapshot(
+                ctrl_paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso())
             )
-            ctrl_state.chmod(0o600)
             reconcile_warm_pool(ctrl_paths, drivers={backend: drv})
             ctrl_cur = get_warm_pool_status(ctrl_paths).get_slot(backend, name)
             assert ctrl_cur is not None and ctrl_cur.state == "frozen"
@@ -23666,13 +23007,7 @@ class TestWarmPoolRound27Regressions:
             assert dict(refs.tracked_owners).get("old.json") == udid_a
             return
 
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         _write_rec("phone", udid_b)
         if mode == "reassign":
@@ -23847,13 +23182,7 @@ class TestWarmPoolRound27Regressions:
             tracked_freeze_record_owners=(("phone.json", prior_uid),) if prior_uid else (),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
 
         cool_res = cool_pool_device(paths, backend=backend, device_name="phone", driver=drv)
         assert cool_res.ok is True
@@ -23896,13 +23225,7 @@ class TestWarmPoolRound27Regressions:
             tracked_freeze_record_owners=(("old.json", udid_b),),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()))
         (paths.native_freeze_dir / "old.json").write_text("{", encoding="utf-8")
         for idx in range(copies):
             rec = FrozenDeviceRecord(
@@ -23969,13 +23292,9 @@ class TestWarmPoolRound27Regressions:
                 tracked_freeze_record_owners=(("old.json", udid_a),),
                 updated_at=utc_now_iso(),
             )
-            m_state = warm_pool_state_path(m_paths)
-            m_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            m_state.write_text(
-                json.dumps(WarmPoolSnapshot(slots=(m_slot,), updated_at=utc_now_iso()).to_dict()),
-                encoding="utf-8",
+            _write_pool_snapshot(
+                m_paths, WarmPoolSnapshot(slots=(m_slot,), updated_at=utc_now_iso())
             )
-            m_state.chmod(0o600)
             orig_boot = real_drv.boot_device
 
             def _swap_and_damage(name: str, *a: Any, **kw: Any) -> Any:
@@ -24224,13 +23543,7 @@ class TestWarmPoolRound27Regressions:
             aliases=("phone",),
             updated_at=utc_now_iso(),
         )
-        state_path = warm_pool_state_path(paths)
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        state_path.write_text(
-            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
-            encoding="utf-8",
-        )
-        state_path.chmod(0o600)
+        _write_pool_snapshot(paths, WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()))
 
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         rec_path = paths.native_freeze_dir / "phone.json"
