@@ -304,111 +304,6 @@ _DOC_CALLS: dict[str, Callable[[NativeTurboClient, argparse.Namespace], dict[str
     ),
 }
 
-# key -> (call, "extra_keys[->msg_key]", fallback_tpl)
-_MSG_CALLS: dict[str, tuple[Callable[[NativeTurboClient, argparse.Namespace], str], str, str]] = {
-    "saved save": (
-        lambda client, args: client.saved_save(args.device, args.state_name, replace=args.replace),
-        "action",
-        "Saved state {sub} complete.",
-    ),
-    "saved restore": (
-        lambda client, args: client.saved_restore(
-            args.state_name, args.new_device, replace=args.replace
-        ),
-        "action",
-        "Saved state {sub} complete.",
-    ),
-    "saved delete": (
-        lambda client, args: client.saved_delete(args.state_name),
-        "action",
-        "Saved state {sub} complete.",
-    ),
-    "limits device": (
-        lambda client, args: client.limits_device(
-            args.device,
-            mem_max=args.mem_max,
-            cpu_quota=args.cpu_quota,
-            cpu_weight=args.cpu_weight,
-            io_max=args.io_max,
-            io_iops=args.io_iops,
-        ),
-        "device",
-        "Updated resource caps for {device}.",
-    ),
-    "tap": (lambda client, args: client.tap(args.device, args.target, args.y), "device", "Tapped."),
-    "type": (
-        lambda client, args: client.type_text(
-            args.device,
-            args.text,
-            into=args.into,
-            clear=args.clear,
-            submit=args.submit,
-            keys=args.keys,
-        ),
-        "device",
-        "Typed.",
-    ),
-    "logs": (
-        lambda client, args: client.logs(args.device, args.target, lines=args.lines),
-        "device ->logs",
-        "",
-    ),
-    "fidelity": (lambda client, args: client.fidelity(args.device, args.mode), "device mode", ""),
-    "serve start": (
-        lambda client, args: client.serve_start(
-            listen=args.listen,
-            tailscale=args.tailscale,
-            funnel=args.funnel,
-            cloudflared=args.cloudflared,
-            ttl=args.ttl,
-        ),
-        "action",
-        "",
-    ),
-    "serve status": (lambda client, args: client.serve_status(), "action", ""),
-    "serve stop": (lambda client, args: client.serve_stop(), "action", ""),
-    "translator show": (
-        lambda client, args: client.translator_show(args.device),
-        "device ->output",
-        "",
-    ),
-    "translator clear": (
-        lambda client, args: client.translator_clear(args.device),
-        "device",
-        "Cleared translator overrides on {device}",
-    ),
-    "aot-features preset": (
-        lambda client, args: client.aot_features_preset(args.device, args.preset),
-        "device",
-        "Updated AOT features.",
-    ),
-    "net log": (
-        lambda client, args: client.net_log(
-            args.device, bundle_id=args.app, filter_text=args.filter
-        ),
-        "device action",
-        "",
-    ),
-    "net mock-add": (
-        lambda client, args: client.net_mock_add(
-            args.device,
-            args.url,
-            status_code=args.status,
-            body=args.body,
-            latency_ms=args.latency,
-            fail_kind=args.fail,
-        ),
-        "device action",
-        "",
-    ),
-    "net mock-list": (lambda client, args: client.net_mock_list(args.device), "device action", ""),
-    "net mock-clear": (
-        lambda client, args: client.net_mock_clear(args.device),
-        "device action",
-        "",
-    ),
-}
-
 
 def register_turbo_parsers(
     subparsers: argparse._SubParsersAction[Any],
@@ -433,11 +328,6 @@ def _emit_doc(use_json: bool, doc: dict[str, Any]) -> int:
 def _emit_check(use_json: bool, passed: bool, doc: dict[str, Any]) -> int:
     print_json({**doc, "passed": passed, "ok": passed} if use_json else doc)
     return 0 if passed else 1
-
-
-def _emit_msg(use_json: bool, payload: dict[str, Any], msg: str, fallback: str = "") -> int:
-    emit_result(use_json, payload, msg or fallback, output=True)
-    return 0
 
 
 def handle_host_command(
@@ -550,20 +440,6 @@ def handle_turbo_command(
     if key in _DOC_CALLS:
         return _emit_doc(args.json, _DOC_CALLS[key](client, args))
 
-    if key in _MSG_CALLS:
-        call, key_spec, fb_tpl = _MSG_CALLS[key]
-        extra_str, sep, msg_key = key_spec.partition("->")
-        msg = call(client, args)
-        payload = {
-            "ok": True,
-            **{k: sub if k == "action" else getattr(args, k) for k in extra_str.split()},
-            (msg_key if sep else "message"): msg,
-        }
-        emit_result(
-            args.json, payload, lambda: msg or fb_tpl.format(sub=sub, **vars(args)), output=True
-        )
-        return 0
-
     if key == "pool up":
         doc = client.pool_up(
             args.count,
@@ -633,35 +509,6 @@ def handle_turbo_command(
             print_output(snap)
         return 0
 
-    if cmd == "wait-for":
-        msg = client.wait_for(
-            args.device,
-            args.target,
-            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=15.0),
-            gone=args.gone,
-            value=args.value,
-        )
-        return _emit_msg(
-            args.json, {"ok": True, "device": args.device, "message": msg}, msg, "Matched."
-        )
-
-    if cmd == "expect":
-        passed, msg = client.expect(
-            args.device,
-            args.target,
-            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=10.0),
-            gone=args.gone,
-            contains=args.contains,
-            value=args.value,
-        )
-        _emit_msg(
-            args.json,
-            {"ok": passed, "passed": passed, "device": args.device, "message": msg},
-            msg,
-            "PASS" if passed else "FAIL",
-        )
-        return 0 if passed else 1
-
     if cmd == "ax-audit":
         passed, doc = client.ax_audit(
             args.device, dynamic_type=args.dynamic_type, all_rules=args.all
@@ -683,6 +530,112 @@ def handle_turbo_command(
         doc = client.record_start(args.device, _req_path(args.out, "--out"), max_seconds=args.max)
         return _emit_doc(args.json, doc)
 
+    if key == "translator preset":
+        res = client.translator_apply_preset(args.device, args.preset)
+        emit_result(
+            args.json,
+            lambda: {**res, "ok": True},
+            f"Applied translator preset '{args.preset}' to {args.device}",
+        )
+        return 0
+
+    if cmd == "app-cache":
+        rc = _handle_app_cache(paths, client, args, config)
+        if rc is not None:
+            return rc
+
+    return _handle_message(client, args, key, sub, config)
+
+
+def _handle_message(
+    client: NativeTurboClient,
+    args: argparse.Namespace,
+    key: str,
+    sub: str,
+    config: SimboxConfig | None,
+) -> int:
+    def emit(
+        msg: str, fallback: str = "", *, field: str = "message", ok: bool = True, **extra: Any
+    ) -> int:
+        if args.json:
+            print_json({"ok": ok, **extra, field: msg})
+        else:
+            print_output(msg or fallback.format(**extra))
+        return 0 if ok else 1
+
+    cmd = args.turbo_cmd
+    saved = "Saved state {action} complete."
+    if key == "saved save":
+        msg = client.saved_save(args.device, args.state_name, replace=args.replace)
+        return emit(msg, saved, action=sub)
+    if key == "saved restore":
+        msg = client.saved_restore(args.state_name, args.new_device, replace=args.replace)
+        return emit(msg, saved, action=sub)
+    if key == "saved delete":
+        return emit(client.saved_delete(args.state_name), saved, action=sub)
+
+    if key == "limits device":
+        msg = client.limits_device(
+            args.device,
+            mem_max=args.mem_max,
+            cpu_quota=args.cpu_quota,
+            cpu_weight=args.cpu_weight,
+            io_max=args.io_max,
+            io_iops=args.io_iops,
+        )
+        return emit(msg, "Updated resource caps for {device}.", device=args.device)
+    if key == "tap":
+        msg = client.tap(args.device, args.target, args.y)
+        return emit(msg, "Tapped.", device=args.device)
+    if key == "type":
+        msg = client.type_text(
+            args.device,
+            args.text,
+            into=args.into,
+            clear=args.clear,
+            submit=args.submit,
+            keys=args.keys,
+        )
+        return emit(msg, "Typed.", device=args.device)
+    if key == "logs":
+        msg = client.logs(args.device, args.target, lines=args.lines)
+        return emit(msg, field="logs", device=args.device)
+    if key == "fidelity":
+        msg = client.fidelity(args.device, args.mode)
+        return emit(msg, device=args.device, mode=args.mode)
+    if cmd == "wait-for":
+        msg = client.wait_for(
+            args.device,
+            args.target,
+            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=15.0),
+            gone=args.gone,
+            value=args.value,
+        )
+        return emit(msg, "Matched.", device=args.device)
+    if cmd == "expect":
+        passed, msg = client.expect(
+            args.device,
+            args.target,
+            wait_seconds=resolve_timeout_arg(args.timeout, config=config, default=10.0),
+            gone=args.gone,
+            contains=args.contains,
+            value=args.value,
+        )
+        return emit(msg, "PASS" if passed else "FAIL", ok=passed, passed=passed, device=args.device)
+
+    if key == "serve start":
+        msg = client.serve_start(
+            listen=args.listen,
+            tailscale=args.tailscale,
+            funnel=args.funnel,
+            cloudflared=args.cloudflared,
+            ttl=args.ttl,
+        )
+        return emit(msg, action=sub)
+    if key == "serve status":
+        return emit(client.serve_status(), action=sub)
+    if key == "serve stop":
+        return emit(client.serve_stop(), action=sub)
     if key == "serve link":
         if args.control:
             from simbox.config import resolve_option
@@ -698,35 +651,22 @@ def handle_turbo_command(
         else:
             eff_device = resolve_native_device_arg(args.device, config=config)
         msg = client.serve_link(device=eff_device, control=args.control, ttl=args.ttl)
-        return _emit_msg(args.json, {"ok": True, "action": "link", "message": msg}, msg)
+        return emit(msg, action="link")
 
-    if key == "translator preset":
-        res = client.translator_apply_preset(args.device, args.preset)
-        emit_result(
-            args.json,
-            lambda: {**res, "ok": True},
-            f"Applied translator preset '{args.preset}' to {args.device}",
-        )
-        return 0
-
+    if key == "translator show":
+        return emit(client.translator_show(args.device), field="output", device=args.device)
+    if key == "translator clear":
+        msg = client.translator_clear(args.device)
+        return emit(msg, "Cleared translator overrides on {device}", device=args.device)
     if key == "translator set":
         msg = client.translator_set(args.device, parse_kv_pairs(args.pairs), program=args.program)
-        return _emit_msg(
-            args.json,
-            {"ok": True, "device": args.device, "message": msg},
-            msg,
-            f"Updated translator settings on {args.device}",
-        )
-
+        return emit(msg, "Updated translator settings on {device}", device=args.device)
+    if key == "aot-features preset":
+        msg = client.aot_features_preset(args.device, args.preset)
+        return emit(msg, "Updated AOT features.", device=args.device)
     if key == "aot-features set":
         msg = client.aot_features_set(args.device, args.feature, args.state == "on")
-        return _emit_msg(
-            args.json,
-            {"ok": True, "device": args.device, "message": msg},
-            msg,
-            "Updated AOT features.",
-        )
-
+        return emit(msg, "Updated AOT features.", device=args.device)
     if cmd == "profile":
         msg = client.profile_app(
             args.device,
@@ -735,25 +675,29 @@ def handle_turbo_command(
             out_path=_opt_path(args.out, "--out"),
             fmt=args.format,
         )
-        return _emit_msg(
-            args.json,
-            {"ok": True, "device": args.device, "target": args.target, "output": msg},
-            msg,
-        )
-
-    if cmd == "app-cache":
-        rc = _handle_app_cache(paths, client, args, config)
-        if rc is not None:
-            return rc
+        return emit(msg, field="output", device=args.device, target=args.target)
 
     if key == "net capture":
         msg = client.net_capture(
             args.device, args.bundle_id, args.state == "on", relaunch=args.relaunch
         )
-        return _emit_msg(
-            args.json, {"ok": True, "device": args.device, "action": "capture", "message": msg}, msg
+    elif key == "net log":
+        msg = client.net_log(args.device, bundle_id=args.app, filter_text=args.filter)
+    elif key == "net mock-add":
+        msg = client.net_mock_add(
+            args.device,
+            args.url,
+            status_code=args.status,
+            body=args.body,
+            latency_ms=args.latency,
+            fail_kind=args.fail,
         )
-
-    if cmd in _STRICT_SUB_GROUPS:
+    elif key == "net mock-list":
+        msg = client.net_mock_list(args.device)
+    elif key == "net mock-clear":
+        msg = client.net_mock_clear(args.device)
+    elif cmd in _STRICT_SUB_GROUPS:
         raise SimboxError(f"Unhandled {cmd} subcommand: {sub!r}")
-    raise SimboxError(f"Unhandled turbo subcommand: {cmd!r}")
+    else:
+        raise SimboxError(f"Unhandled turbo subcommand: {cmd!r}")
+    return emit(msg, device=args.device, action=sub)
