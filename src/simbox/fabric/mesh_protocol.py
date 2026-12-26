@@ -110,6 +110,24 @@ _GIT_REV_RE = re.compile(r"^[0-9a-f]{7,40}\Z", re.ASCII)
 _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}\Z", re.ASCII)
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\[\]:-]+/?\Z", re.ASCII)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+_INHERITED_STEP_ENV: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "DEVELOPER_DIR",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "JAVA_HOME",
+    }
+)
+_SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 _BLOCKED_STEP_ENV_EXACT: frozenset[str] = frozenset(
     {
         "PATH",
@@ -622,6 +640,24 @@ def validate_step_env(raw_env: object) -> dict[str, str]:
             raise FabricError(f"env[{k!r}] contains invalid characters or exceeds max length")
         out[k] = v
     return out
+
+
+def build_step_env(overrides: Mapping[str, str], *, local: bool) -> dict[str, str]:
+    clean = validate_step_env(overrides)
+    env: dict[str, str] = {}
+    for name, value in os.environ.items():
+        if not (
+            name in _INHERITED_STEP_ENV
+            or name.startswith(("XDG_", "SWIFT_"))
+            or (local and name == "SIMBOX_HOME")
+        ):
+            continue
+        upper = name.upper()
+        if not any(part in upper for part in _SENSITIVE_ENV_SUBSTRINGS):
+            env[name] = value
+    env["LC_ALL"] = "C"
+    env.update(clean)
+    return env
 
 
 def validate_mesh_timeout(
@@ -1460,6 +1496,7 @@ __all__ = [
     "MeshNodeRecord",
     "MeshOperationError",
     "WorkerCompletionPayload",
+    "build_step_env",
     "check_mandatory_step_provenance",
     "compute_request_digest",
     "decode_and_validate_mesh_png",

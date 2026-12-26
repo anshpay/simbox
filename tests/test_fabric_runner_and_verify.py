@@ -350,6 +350,7 @@ class TestHybridRunnerPolicyAndExecution:
         gradlew.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
+            'if [ -z "${SIMBOX_HOME:-}" ] || [ -n "${XDG_TOKEN:-}" ]; then exit 6; fi\n'
             'if [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then exit 7; fi\n'
             "mkdir -p build/Local.app\n"
             'printf "<plist><dict><key>CFBundleIdentifier</key>'
@@ -361,6 +362,8 @@ class TestHybridRunnerPolicyAndExecution:
             encoding="utf-8",
         )
         os.chmod(gradlew, 0o700)
+        monkeypatch.setenv("SIMBOX_HOME", str(paths.home))
+        monkeypatch.setenv("XDG_TOKEN", "private")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "top-secret-must-scrub")
 
         local_m = _manifest(

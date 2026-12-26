@@ -66,6 +66,7 @@ from simbox.fabric.mesh_protocol import (
     MeshJobRequest,
     MeshJobResult,
     MeshOperationError,
+    build_step_env,
     check_mandatory_step_provenance,
     decode_and_validate_mesh_png,
     normalize_console_origin,
@@ -86,7 +87,6 @@ from simbox.fabric.mesh_protocol import (
     validate_request_digest,
     validate_session_id,
     validate_step_command,
-    validate_step_env,
     validate_worker_token,
     verify_git_source_rev,
 )
@@ -140,25 +140,6 @@ _CAS_STREAM_CHUNK_BYTES = 64 * 1024
 _ALLOWED_REMOTE_TOOLS: frozenset[str] = frozenset(
     {"swift", "xcodebuild", "xcrun", "xtool", "simbox", "gradle"}
 )
-_SAFE_PASSTHROUGH_ENV_EXACT: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "TERM",
-        "DEVELOPER_DIR",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "JAVA_HOME",
-    }
-)
-_SAFE_PASSTHROUGH_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
-_SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 
 
 def compute_worker_mesh_features(
@@ -1008,21 +989,6 @@ def _resolve_allowlisted_tool(command: Sequence[str], *, exec_root: Path) -> lis
     return [located, *clean_cmd[1:]]
 
 
-def _build_scrubbed_step_env(overrides: Mapping[str, str]) -> dict[str, str]:
-    clean_overrides = validate_step_env(overrides)
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        if any(s in k.upper() for s in _SENSITIVE_ENV_SUBSTRINGS):
-            continue
-        if k in _SAFE_PASSTHROUGH_ENV_EXACT or any(
-            k.startswith(p) for p in _SAFE_PASSTHROUGH_ENV_PREFIXES
-        ):
-            env[k] = v
-    env["LC_ALL"] = "C"
-    env.update(clean_overrides)
-    return env
-
-
 def _run_bounded_subprocess_group(
     argv: list[str],
     *,
@@ -1505,7 +1471,7 @@ def _run_build_step(
         root, expected_rev=expected_rev, allow_dirty=bool(params.get("allow_dirty", False))
     )
     argv = _resolve_allowlisted_tool(params["command"], exec_root=root)
-    env = _build_scrubbed_step_env(params.get("env", {}))
+    env = build_step_env(params.get("env", {}), local=False)
     rc, stdout, stderr, out_truncated, err_truncated = _run_bounded_subprocess_group(
         argv,
         cwd=cwd,

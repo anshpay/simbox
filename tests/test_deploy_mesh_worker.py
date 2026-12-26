@@ -38,6 +38,7 @@ from simbox.fabric.mesh_protocol import (
     VALID_MESH_OPS,
     MeshJobRequest,
     MeshJobResult,
+    build_step_env,
     decode_and_validate_mesh_png,
 )
 from simbox.fabric.models import (
@@ -1583,9 +1584,9 @@ def test_step_dispatchers_preserve_build_commands_and_scrub_worker_env(
         "GRADLE_HOME",
     ):
         monkeypatch.setenv(name, "/tmp/worker-only")
-        assert name not in mesh_worker._build_scrubbed_step_env({})
+        assert name not in build_step_env({}, local=False)
         with pytest.raises(FabricError, match="disallowed"):
-            mesh_worker._build_scrubbed_step_env({name: "override"})
+            build_step_env({name: "override"}, local=False)
 
 
 def test_worker_journal_preserves_pending_work_at_byte_limit(
