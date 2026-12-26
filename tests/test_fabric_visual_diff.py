@@ -269,10 +269,14 @@ class TestDecodeAllRfc2083Formats:
             for x in range(width):
                 assert _pixel_at(decoded, x, y) == expected[y][x]
 
-    @pytest.mark.parametrize("filter_type", [0, 1, 2, 3, 4])
-    def test_each_png_filter_type_individually(self, filter_type: int) -> None:
+    @pytest.mark.parametrize(
+        ("filter_type", "width", "height"),
+        [(kind, 11, 9) for kind in range(5)] + [(1, 16_385, 2), (2, 16_385, 2)],
+    )
+    def test_each_png_filter_type_individually(
+        self, filter_type: int, width: int, height: int
+    ) -> None:
         rng = random.Random(42 + filter_type)
-        width, height = 11, 9
         pixels = [
             [
                 (rng.randrange(256), rng.randrange(256), rng.randrange(256), rng.randrange(256))

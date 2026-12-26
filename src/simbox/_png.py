@@ -73,9 +73,20 @@ def png_pass_dimensions(width: int, height: int, interlace: int) -> list[tuple[i
     return specs
 
 
+_FILTER_BLOCK_BYTES = 64 * 1024
+
+
 def png_up_masks(stride: int) -> tuple[int, int]:
     """Split off the high bits to add bytes in parallel without carries between them."""
+    stride = min(stride, _FILTER_BLOCK_BYTES)
     return int.from_bytes(b"\x7f" * stride, "little"), int.from_bytes(b"\x80" * stride, "little")
+
+
+def _add_up(raw: bytes, prev: bytes, masks: tuple[int, int]) -> bytes:
+    low7, high1 = masks
+    a = int.from_bytes(raw, "little")
+    b = int.from_bytes(prev, "little")
+    return (((a & low7) + (b & low7)) ^ ((a ^ b) & high1)).to_bytes(len(raw), "little")
 
 
 def unfilter_scanline(
@@ -103,7 +114,7 @@ def unfilter_scanline(
             return raw[:bpp] * (length // bpp)
         out = bytearray(length)
         # Avoid a list of millions of samples for very wide screenshots.
-        if length > 65_536:
+        if length > _FILTER_BLOCK_BYTES:
             out[:bpp] = raw[:bpp]
             for i in range(bpp, length):
                 out[i] = (raw[i] + out[i - bpp]) & 0xFF
@@ -114,10 +125,13 @@ def unfilter_scanline(
     if filter_type == 2:
         if prev == zero_row:
             return raw
-        low7, high1 = swar_masks or png_up_masks(length)
-        a = int.from_bytes(raw, "little")
-        b = int.from_bytes(prev, "little")
-        return (((a & low7) + (b & low7)) ^ ((a ^ b) & high1)).to_bytes(length, "little")
+        masks = swar_masks or png_up_masks(length)
+        block = _FILTER_BLOCK_BYTES
+        if length <= block:
+            return _add_up(raw, prev, masks)
+        return b"".join(
+            _add_up(raw[i : i + block], prev[i : i + block], masks) for i in range(0, length, block)
+        )
 
     if filter_type == 3 and raw == zero_row and prev == zero_row:
         return zero_row
