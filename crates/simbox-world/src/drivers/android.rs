@@ -1624,108 +1624,6 @@ impl AndroidDriver {
         Ok(())
     }
 
-    fn run_as_cmd(
-        &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        subargs: &[&str],
-        deadline: Instant,
-    ) -> DriverResult<CommandOutput> {
-        let timeout = remaining_budget(deadline, Duration::from_secs(30))?;
-        let args = target.args(
-            ["shell", "run-as", pkg]
-                .into_iter()
-                .chain(subargs.iter().copied()),
-        );
-        self.run_cmd(adb, args, timeout)
-    }
-
-    fn run_as_test_exists(
-        &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        path: &str,
-        deadline: Instant,
-    ) -> DriverResult<bool> {
-        let out = self.run_as_cmd(adb, target, pkg, &["test", "-e", path], deadline)?;
-        match out.status_code {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            other => Err(Code::CommandFailed.err(format!(
-                "run-as test -e '{}' returned unexpected status {:?}: {}",
-                path,
-                other,
-                stderr_detail(&out)
-            ))),
-        }
-    }
-
-    fn run_as_rm_rf(
-        &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        path: &str,
-        deadline: Instant,
-    ) -> DriverResult<()> {
-        let out = self.run_as_cmd(adb, target, pkg, &["rm", "-rf", path], deadline)?;
-        if out.status_code != Some(0) {
-            return Err(Code::CommandFailed.err(format!(
-                "run-as rm -rf '{}' failed: {}",
-                path,
-                stderr_detail(&out)
-            )));
-        }
-        Ok(())
-    }
-
-    fn run_as_mv(
-        &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        src: &str,
-        dst: &str,
-        deadline: Instant,
-    ) -> DriverResult<()> {
-        let out = self.run_as_cmd(adb, target, pkg, &["mv", src, dst], deadline)?;
-        if out.status_code != Some(0) {
-            return Err(Code::CommandFailed.err(format!(
-                "run-as mv '{}' '{}' failed: {}",
-                src,
-                dst,
-                stderr_detail(&out)
-            )));
-        }
-        Ok(())
-    }
-
-    fn cleanup_remote_staging(
-        &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        stage_name: &str,
-        bak_name: &str,
-        deadline: Instant,
-    ) -> Vec<String> {
-        // Cleanup must remain possible after cancellation, within the supplied deadline.
-        crate::cancellation::scope(None, || {
-            let mut warnings = Vec::new();
-            for dir in [stage_name, bak_name] {
-                if let Err(e) = self.run_as_rm_rf(adb, target, pkg, dir, deadline) {
-                    warnings.push(format!(
-                        "leftover remote staging directory '{dir}' could not be removed: {}",
-                        e.message
-                    ));
-                }
-            }
-            warnings
-        })
-    }
-
     fn spawn_emulator_detached(
         &self,
         emulator: &Path,
@@ -2274,9 +2172,16 @@ impl AndroidDriver {
         self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
         self.probe_run_as(adb, dev, &req.bundle_id, deadline)?;
 
+        let app = RunAs {
+            driver: self,
+            adb,
+            target: dev,
+            pkg: &req.bundle_id,
+            deadline,
+        };
         let mut enrolled_dirs = Vec::with_capacity(ENROLLED_ROOTS.len());
         for root in ENROLLED_ROOTS {
-            if self.run_as_test_exists(adb, dev, &req.bundle_id, root, deadline)? {
+            if app.exists(root)? {
                 enrolled_dirs.push(root);
             }
         }
@@ -2675,6 +2580,13 @@ impl AndroidDriver {
         self.force_stop_app(adb, dev, pkg, quiesce_deadline.min(deadline))?;
         self.probe_run_as(adb, dev, pkg, deadline)?;
 
+        let app = RunAs {
+            driver: self,
+            adb,
+            target: dev,
+            pkg,
+            deadline,
+        };
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
 
         let suffix = format!("{:016x}", rand::random::<u64>());
@@ -2682,11 +2594,9 @@ impl AndroidDriver {
         let bak_name = format!(".simbox-bak-{suffix}");
 
         for dir_name in [&stage_name, &bak_name] {
-            let out =
-                self.run_as_cmd(adb, dev, pkg, &["mkdir", "-m", "0700", dir_name], deadline)?;
+            let out = app.run(&["mkdir", "-m", "0700", dir_name])?;
             if out.status_code != Some(0) {
-                let _ =
-                    self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
+                let _ = app.cleanup(&stage_name, &bak_name);
                 return Err(Code::CommandFailed.err(format!(
                     "failed to create app-owned staging directory '{dir_name}': {}",
                     stderr_detail(&out)
@@ -2718,16 +2628,12 @@ impl AndroidDriver {
             other => other,
         };
         drop(stream);
-        let stream_out = match stream_out {
-            Ok(out) => out,
-            Err(e) => {
-                let _ =
-                    self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
-                return Err(e);
-            }
+        let discard_stage = |_: &DriverError| {
+            let _ = app.cleanup(&stage_name, &bak_name);
         };
+        let stream_out = stream_out.inspect_err(discard_stage)?;
         if stream_out.status_code != Some(0) {
-            let _ = self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
+            let _ = app.cleanup(&stage_name, &bak_name);
             let stderr = String::from_utf8_lossy(&stream_out.stderr);
             let stdout = String::from_utf8_lossy(&stream_out.stdout);
             if is_run_as_refusal(&stderr, &stdout) {
@@ -2746,90 +2652,35 @@ impl AndroidDriver {
             )));
         }
 
-        // Verify exact staged file inventory & SHA-256 digests BEFORE touching live roots.
-        if let Err(e) =
-            self.verify_remote_staging(adb, dev, pkg, &stage_name, &expected_digests, deadline)
-        {
-            let _ = self.cleanup_remote_staging(adb, dev, pkg, &stage_name, &bak_name, deadline);
-            return Err(e);
-        }
-
-        // Probe initial existence of every enrolled root before any swap.
-        let mut initial_exists = BTreeMap::new();
+        app.verify_staging(&stage_name, &expected_digests)
+            .inspect_err(discard_stage)?;
+        // Observe every root before changing any of them.
+        let mut roots = Vec::with_capacity(ENROLLED_ROOTS.len());
         for root in ENROLLED_ROOTS {
-            match self.run_as_test_exists(adb, dev, pkg, root, deadline) {
-                Ok(exists) => {
-                    initial_exists.insert(root, exists);
+            roots.push((root, app.exists(root).inspect_err(discard_stage)?));
+        }
+        for (index, &(root, existed)) in roots.iter().enumerate() {
+            let swap = || {
+                if existed {
+                    app.rename(root, &format!("{bak_name}/{root}"))?;
                 }
-                Err(e) => {
-                    let _ = self.cleanup_remote_staging(
-                        adb,
-                        dev,
-                        pkg,
-                        &stage_name,
-                        &bak_name,
-                        deadline,
-                    );
-                    return Err(e);
-                }
+                app.rename(&format!("{stage_name}/{root}"), root)
+            };
+            if let Err(primary) = swap() {
+                // A failed move may already have committed. Reconcile the current
+                // root too, even after cancellation or exhaustion of the forward budget.
+                let recovery = RunAs {
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    ..app
+                };
+                crate::cancellation::scope(None, || {
+                    recovery.rollback(&roots[..=index], &stage_name, &bak_name)
+                })?;
+                let _ = recovery.cleanup(&stage_name, &bak_name);
+                return Err(primary);
             }
         }
-
-        // Pre-dispatch intent & per-root swap with guest-state-reconciled rollback.
-        let mut dispatched_roots: Vec<&str> = Vec::with_capacity(ENROLLED_ROOTS.len());
-        let mut swap_error: Option<DriverError> = None;
-        for root in ENROLLED_ROOTS {
-            // Record intent BEFORE sending either mv over ADB.
-            dispatched_roots.push(root);
-            if initial_exists.get(root).copied().unwrap_or(false) {
-                let bak_target = format!("{bak_name}/{root}");
-                if let Err(e) = self.run_as_mv(adb, dev, pkg, root, &bak_target, deadline) {
-                    swap_error = Some(e);
-                    break;
-                }
-            }
-            let staged_src = format!("{stage_name}/{root}");
-            if let Err(e) = self.run_as_mv(adb, dev, pkg, &staged_src, root, deadline) {
-                swap_error = Some(e);
-                break;
-            }
-        }
-
-        if let Some(primary_err) = swap_error {
-            let rollback_deadline = Instant::now() + Duration::from_secs(30);
-            // Once a move was attempted the guest may have no live root.
-            // Use the recovery budget even if the forward request was cancelled.
-            crate::cancellation::scope(None, || {
-                self.reconcile_restore_rollback(
-                    adb,
-                    dev,
-                    pkg,
-                    &dispatched_roots,
-                    &initial_exists,
-                    &stage_name,
-                    &bak_name,
-                    rollback_deadline,
-                )
-            })?;
-            let _ = self.cleanup_remote_staging(
-                adb,
-                dev,
-                pkg,
-                &stage_name,
-                &bak_name,
-                rollback_deadline,
-            );
-            return Err(primary_err);
-        }
-
-        warnings.extend(self.cleanup_remote_staging(
-            adb,
-            dev,
-            pkg,
-            &stage_name,
-            &bak_name,
-            deadline,
-        ));
+        warnings.extend(app.cleanup(&stage_name, &bak_name));
         Ok(RestoreOutcome {
             identity: dev.identity(),
             files_restored: stats.files,
@@ -2841,22 +2692,93 @@ impl AndroidDriver {
             warnings,
         })
     }
+}
 
-    fn verify_remote_staging(
+struct RunAs<'a> {
+    driver: &'a AndroidDriver,
+    adb: &'a Path,
+    target: &'a ResolvedEmulator,
+    pkg: &'a str,
+    deadline: Instant,
+}
+
+impl RunAs<'_> {
+    fn run(&self, subargs: &[&str]) -> DriverResult<CommandOutput> {
+        let timeout = remaining_budget(self.deadline, Duration::from_secs(30))?;
+        let args = self.target.args(
+            ["shell", "run-as", self.pkg]
+                .into_iter()
+                .chain(subargs.iter().copied()),
+        );
+        self.driver.run_cmd(self.adb, args, timeout)
+    }
+
+    fn exists(&self, path: &str) -> DriverResult<bool> {
+        let out = self.run(&["test", "-e", path])?;
+        match out.status_code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            other => Err(Code::CommandFailed.err(format!(
+                "run-as test -e '{}' returned unexpected status {:?}: {}",
+                path,
+                other,
+                stderr_detail(&out)
+            ))),
+        }
+    }
+
+    fn remove(&self, path: &str) -> DriverResult<()> {
+        let out = self.run(&["rm", "-rf", path])?;
+        if out.status_code != Some(0) {
+            return Err(Code::CommandFailed.err(format!(
+                "run-as rm -rf '{}' failed: {}",
+                path,
+                stderr_detail(&out)
+            )));
+        }
+        Ok(())
+    }
+
+    fn rename(&self, src: &str, dst: &str) -> DriverResult<()> {
+        let out = self.run(&["mv", src, dst])?;
+        if out.status_code != Some(0) {
+            return Err(Code::CommandFailed.err(format!(
+                "run-as mv '{}' '{}' failed: {}",
+                src,
+                dst,
+                stderr_detail(&out)
+            )));
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self, stage_name: &str, bak_name: &str) -> Vec<String> {
+        // Cleanup must remain possible after cancellation, within the supplied deadline.
+        crate::cancellation::scope(None, || {
+            let mut warnings = Vec::new();
+            for dir in [stage_name, bak_name] {
+                if let Err(e) = self.remove(dir) {
+                    warnings.push(format!(
+                        "leftover remote staging directory '{dir}' could not be removed: {}",
+                        e.message
+                    ));
+                }
+            }
+            warnings
+        })
+    }
+
+    fn verify_staging(
         &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
         stage_name: &str,
         expected: &BTreeMap<String, String>,
-        deadline: Instant,
     ) -> DriverResult<()> {
         // adb shell joins argv. Only the generated stage name crosses that
         // boundary. Guest find passes filenames directly to sha256sum via exec.
-        let args = target.args([
+        let args = self.target.args([
             "shell",
             "run-as",
-            pkg,
+            self.pkg,
             "find",
             stage_name,
             "-type",
@@ -2866,11 +2788,11 @@ impl AndroidDriver {
             "{}",
             "+",
         ]);
-        let timeout = remaining_budget(deadline, Duration::from_secs(30))?;
-        let output = self.runner.run(&CommandSpec {
+        let timeout = remaining_budget(self.deadline, Duration::from_secs(30))?;
+        let output = self.driver.runner.run(&CommandSpec {
             // One digest, separators, stage prefix and validated path per file.
             max_stdout_bytes: MAX_SIMSTATE_FILES * (4096 + 256),
-            ..command(adb, args, timeout)
+            ..command(self.adb, args, timeout)
         })?;
         if output.status_code != Some(0) || output.stdout_truncated {
             return Err(Code::CommandFailed.err(format!(
@@ -2900,25 +2822,19 @@ impl AndroidDriver {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn reconcile_restore_rollback(
+    fn rollback(
         &self,
-        adb: &Path,
-        target: &ResolvedEmulator,
-        pkg: &str,
-        dispatched_roots: &[&str],
-        initial_exists: &BTreeMap<&str, bool>,
+        attempted: &[(&str, bool)],
         stage_name: &str,
         bak_name: &str,
-        deadline: Instant,
     ) -> DriverResult<()> {
-        for &root in dispatched_roots.iter().rev() {
+        for &(root, existed) in attempted.iter().rev() {
             let bak_path = format!("{bak_name}/{root}");
             let stage_path = format!("{stage_name}/{root}");
             let probe = (
-                self.run_as_test_exists(adb, target, pkg, root, deadline),
-                self.run_as_test_exists(adb, target, pkg, &bak_path, deadline),
-                self.run_as_test_exists(adb, target, pkg, &stage_path, deadline),
+                self.exists(root),
+                self.exists(&bak_path),
+                self.exists(&stage_path),
             );
             let (live, backup, staging) = match probe {
                 (Ok(l), Ok(b), Ok(s)) => (l, b, s),
@@ -2932,14 +2848,10 @@ impl AndroidDriver {
                         .unconfirmed());
                 }
             };
-            let existed = initial_exists.get(root).copied().unwrap_or(false);
             match (existed, live, backup, staging) {
                 // Step A backed up live -> backup, Step B did not install live.
                 (_, false, true, _) => {
-                    if self
-                        .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
-                        .is_err()
-                    {
+                    if self.rename(&bak_path, root).is_err() {
                         return Err(Code::UnconfirmedEffect.err(format!(
                                 "failed to restore backup '{bak_path}' -> '{root}'; preserving '{bak_name}' and '{stage_name}'"
                             )).unconfirmed());
@@ -2947,11 +2859,7 @@ impl AndroidDriver {
                 }
                 // Step B installed staged -> live, original intact in backup.
                 (_, true, true, false) => {
-                    if self.run_as_rm_rf(adb, target, pkg, root, deadline).is_err()
-                        || self
-                            .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
-                            .is_err()
-                    {
+                    if self.remove(root).is_err() || self.rename(&bak_path, root).is_err() {
                         return Err(Code::UnconfirmedEffect.err(format!(
                                 "failed to roll back installed root '{root}' from '{bak_path}'; preserving remaining backup paths"
                             )).unconfirmed());
@@ -2959,7 +2867,7 @@ impl AndroidDriver {
                 }
                 // Initially-absent root was installed: remove live to return to absent.
                 (false, true, false, false) => {
-                    if self.run_as_rm_rf(adb, target, pkg, root, deadline).is_err() {
+                    if self.remove(root).is_err() {
                         return Err(Code::UnconfirmedEffect
                             .err(format!(
                                 "failed to remove newly installed root '{root}' during rollback"

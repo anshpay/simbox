@@ -29,7 +29,7 @@ crates/simbox-kernel/src/lib.rs suppression fbfa486fa3
 crates/simbox-kernel/tests/stateful.rs suppression 15e08b4aef
 crates/simbox-verify/src/runner.rs sleep 7311f97a08
 crates/simbox-world/src/drivers/android.rs sleep f04b8e25e8
-crates/simbox-world/src/drivers/android.rs suppression acc8eedb6d acc8eedb6d
+crates/simbox-world/src/drivers/android.rs suppression acc8eedb6d
 crates/simbox-world/src/drivers/android/quick_boot_tests.rs sleep d9fb70093b
 crates/simbox-world/src/multi.rs sleep 8db47006cd
 crates/simbox-world/src/world/gates.rs sleep df6ece1136 aaaa63e86f
