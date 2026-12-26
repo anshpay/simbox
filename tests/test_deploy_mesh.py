@@ -450,7 +450,7 @@ class TestPersistenceAndRestartSafety:
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise OSError("No space left on device")
 
-        monkeypatch.setattr(mesh_mod, "atomic_write_json", _boom)
+        monkeypatch.setattr(mesh_mod, "atomic_write_bytes", _boom)
         with pytest.raises(FabricError, match="Failed to persist") as exc_info:
             broker.pair(
                 issued["code"],
@@ -476,7 +476,7 @@ class TestPersistenceAndRestartSafety:
         assert len(broker.list_nodes()) == 1
 
         # Persistence error on revoke keeps node enrolled in memory.
-        monkeypatch.setattr(mesh_mod, "atomic_write_json", _boom)
+        monkeypatch.setattr(mesh_mod, "atomic_write_bytes", _boom)
         with pytest.raises(FabricError, match="Failed to persist"):
             broker.revoke_node("mac-mini-1")
         assert len(broker.list_nodes()) == 1

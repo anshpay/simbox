@@ -1342,7 +1342,7 @@ def test_scenario_14_disk_failure_at_each_persistence_boundary(
 
     try:
         # 1. Disk failure during submit_job admission -> 507, zero queued op in memory!
-        monkeypatch.setattr(mesh_mod, "atomic_write_json", _fail_disk)
+        monkeypatch.setattr(mesh_mod, "atomic_write_bytes", _fail_disk)
         with pytest.raises(MeshOperationError) as admit_err:
             broker.submit_job({"node_id": "worker-1", "op": "probe", "timeout_seconds": 2.0})
         assert admit_err.value.http_status == 507
@@ -1361,7 +1361,7 @@ def test_scenario_14_disk_failure_at_each_persistence_boundary(
             while time.monotonic() < deadline and broker.list_nodes()[0]["active_jobs"] < 1:
                 time.sleep(0.01)
 
-            monkeypatch.setattr(mesh_mod, "atomic_write_json", _fail_disk)
+            monkeypatch.setattr(mesh_mod, "atomic_write_bytes", _fail_disk)
             with pytest.raises(MeshOperationError) as lease_err:
                 broker.poll(
                     worker["key"],
@@ -1394,7 +1394,7 @@ def test_scenario_14_disk_failure_at_each_persistence_boundary(
                 work_dir=tmp_path,
                 node_id="worker-1",
             )
-            monkeypatch.setattr(mesh_mod, "atomic_write_json", _fail_disk)
+            monkeypatch.setattr(mesh_mod, "atomic_write_bytes", _fail_disk)
             with pytest.raises(MeshOperationError) as comp_err:
                 broker.poll(worker["key"], _complete_msg(worker, leased, res))
             assert comp_err.value.code == "journal_unavailable"
@@ -3005,10 +3005,10 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
     d_p = _PhysicalFakeDriver(node_id="n-pair-fs")
     try:
         inv_pre = b_p.issue_join_code(node_id="n-pair-pre")
-        orig_atomic = mesh_mod.atomic_write_json
+        orig_atomic = mesh_mod.atomic_write_bytes
         monkeypatch.setattr(
             mesh_mod,
-            "atomic_write_json",
+            "atomic_write_bytes",
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC before replace")),
         )
         with pytest.raises(MeshOperationError) as pre_err:
@@ -3022,7 +3022,7 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
                 },
             )
         assert pre_err.value.http_status == 507
-        monkeypatch.setattr(mesh_mod, "atomic_write_json", orig_atomic)
+        monkeypatch.setattr(mesh_mod, "atomic_write_bytes", orig_atomic)
         # Pre-replace failure left code usable and node unenrolled!
         assert b_p.list_nodes() == []
         ok_pre = b_p.pair(

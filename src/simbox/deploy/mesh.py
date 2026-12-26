@@ -22,7 +22,7 @@ from typing import Any
 from simbox.core.fs import (
     LockFileTypeError,
     atomic_write_bytes,
-    atomic_write_json,
+    json_file_bytes,
     open_locked,
     read_bounded_regular_bytes,
     unlock_and_close,
@@ -425,22 +425,20 @@ class _PostReplaceFsyncError(MeshOperationError):
     """Raised when ``os.replace`` succeeded on disk but directory fsync failed afterwards."""
 
 
-def _persist_json_strict(
-    path: Path, payload: Mapping[str, Any], *, max_bytes: int, label: str
-) -> None:
-    """Atomically write and fsync a bounded ``0o600`` JSON state file."""
+def _encode_state(payload: dict[str, Any], label: str) -> bytes:
     try:
-        encoded = json.dumps(dict(payload), indent=None, sort_keys=True, allow_nan=False).encode(
-            "utf-8"
-        )
+        return json_file_bytes(payload, indent=None)
     except (TypeError, ValueError) as exc:
         raise MeshOperationError(
             f"Failed to serialize {label}: {exc}",
             code="journal_unavailable",
         ) from exc
-    if len(encoded) + 1 > max_bytes:
+
+
+def _persist_json_strict(path: Path, encoded: bytes, *, max_bytes: int, label: str) -> None:
+    if len(encoded) > max_bytes:
         raise MeshOperationError(
-            f"{label} size ({len(encoded)} bytes) exceeds {max_bytes} byte journal cap",
+            f"{label} size ({len(encoded) - 1} bytes) exceeds {max_bytes} byte journal cap",
             code="journal_unavailable",
             hint="Wait for active mesh operations to complete before submitting more work.",
         )
@@ -450,7 +448,7 @@ def _persist_json_strict(
                 f"Refusing non-regular mesh state path {path}",
                 code="journal_unavailable",
             )
-        atomic_write_json(path, dict(payload), indent=None, mode=0o600)
+        atomic_write_bytes(path, encoded, mode=0o600)
     except MeshOperationError:
         raise
     except OSError as exc:
@@ -961,15 +959,14 @@ class MeshBroker:
             "nodes": {
                 node_id: {name: getattr(node, name) for name in _SAVED_NODE_FIELDS}
                 | {"retired_sessions": node.retired_sessions[-MAX_RETIRED_SESSIONS_PER_NODE:]}
-                for node_id, node in sorted(nodes.items())
+                for node_id, node in nodes.items()
             },
         }
+        label = "mesh node registry"
+        encoded = _encode_state(payload, label)
         try:
             _persist_json_strict(
-                self.registry_path,
-                payload,
-                max_bytes=MAX_REGISTRY_BYTES,
-                label="mesh node registry",
+                self.registry_path, encoded, max_bytes=MAX_REGISTRY_BYTES, label=label
             )
         except _PostReplaceFsyncError:
             self._nodes_dir_fsync_needed = True
@@ -994,21 +991,13 @@ class MeshBroker:
         self._nodes_dir_fsync_needed = False
         self._pending_revocations.clear()
 
-    def _build_ops_payload(
-        self,
-        ops: Mapping[str, _OpRecord],
-        tombstones: Mapping[str, _OpTombstone],
-        session_receipts: Mapping[str, _SessionReceipt],
-    ) -> dict[str, Any]:
+    def _build_ops_payload(self) -> dict[str, Any]:
         return {
             "schema_version": MESH_OPS_SCHEMA_VERSION,
-            "ops": {op_id: rec.to_persisted_dict() for op_id, rec in sorted(ops.items())},
-            "tombstones": {
-                op_id: tomb.to_persisted_dict() for op_id, tomb in sorted(tombstones.items())
-            },
+            "ops": {key: rec.to_persisted_dict() for key, rec in self._ops.items()},
+            "tombstones": {key: rec.to_persisted_dict() for key, rec in self._tombstones.items()},
             "session_receipts": {
-                node_id: receipt.to_persisted_dict()
-                for node_id, receipt in sorted(session_receipts.items())
+                key: rec.to_persisted_dict() for key, rec in self._session_receipts.items()
             },
         }
 
@@ -1088,14 +1077,36 @@ class MeshBroker:
         self._verify_mesh_dir(create=True)
         self._ensure_broker_lock_unlocked()
 
-        ops_copy = dict(self._ops)
-        tombs_copy = dict(self._tombstones)
-        receipts_copy = dict(self._session_receipts)
+        label = "mesh op journal"
+        payload = self._build_ops_payload()
+        encoded = _encode_state(payload, label)
+        trimmed = None
+        if len(self._ops) > MAX_BROKER_OPS or len(encoded) > MAX_OPS_JOURNAL_BYTES:
+            trimmed = self._trim_ops(payload, len(encoded), protect_op_id)
+            encoded = _encode_state(payload, label)
+
+        unsynced: _PostReplaceFsyncError | None = None
+        try:
+            _persist_json_strict(
+                self.ops_path, encoded, max_bytes=MAX_OPS_JOURNAL_BYTES, label=label
+            )
+        except _PostReplaceFsyncError as exc:
+            unsynced = exc
+        # The file was replaced either way, so memory must follow it.
+        self._ops_dir_fsync_needed = unsynced is not None
+        if trimmed is not None:
+            self._ops, self._tombstones, evicted_frames = trimmed
+            self._pending_frame_cleanup.update(evicted_frames)
+        if unsynced is not None:
+            raise unsynced
+        self._cleanup_frames_unlocked()
+
+    def _trim_ops(
+        self, payload: dict[str, Any], size: int, protect_op_id: str | None
+    ) -> tuple[dict[str, _OpRecord], dict[str, _OpTombstone], set[str]]:
+        ops_copy = self._ops.copy()
+        tombs_copy = self._tombstones.copy()
         evicted_frames: set[str] = set()
-        payload = self._build_ops_payload(ops_copy, tombs_copy, receipts_copy)
-        # JSON with indent=None uses ", " between entries. Count each changed
-        # entry once instead of rebuilding the entire journal for every eviction.
-        size = len(json.dumps(payload, allow_nan=False)) + 1
         terminal = iter(
             sorted(
                 (r for r in ops_copy.values() if r.is_terminal and r.op_id != protect_op_id),
@@ -1105,6 +1116,7 @@ class MeshBroker:
         tomb_order = [(t.created_seq, t.op_id) for t in tombs_copy.values()]
         heapq.heapify(tomb_order)
 
+        # With indent=None the two braces around one entry cost as much as the ", " separator.
         def remove_entry(section: str, key: str) -> None:
             nonlocal size
             items = payload[section]
@@ -1145,26 +1157,7 @@ class MeshBroker:
                 evicted_frames.add(key)
             while len(tombs_copy) > MAX_OP_TOMBSTONES:
                 evict_tombstone()
-
-        unsynced: _PostReplaceFsyncError | None = None
-        try:
-            _persist_json_strict(
-                self.ops_path,
-                payload,
-                max_bytes=MAX_OPS_JOURNAL_BYTES,
-                label="mesh op journal",
-            )
-        except _PostReplaceFsyncError as exc:
-            unsynced = exc
-        # The file was replaced either way, so memory must follow it.
-        self._ops_dir_fsync_needed = unsynced is not None
-        self._ops = ops_copy
-        self._tombstones = tombs_copy
-        self._session_receipts = receipts_copy
-        self._pending_frame_cleanup.update(evicted_frames)
-        if unsynced is not None:
-            raise unsynced
-        self._cleanup_frames_unlocked()
+        return ops_copy, tombs_copy, evicted_frames
 
     def _sync_ops_dir_unlocked(self) -> None:
         """Retry directory fsync after an earlier post-replace ops.json fsync failure."""
