@@ -33,6 +33,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    ProbeHost,
     capture_app_preferences_defaults,
     copy_contained_regular_files,
     host_cpu_cores,
@@ -53,6 +54,7 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_driver_preset,
     validate_dynamic_type,
+    validate_probe_target,
     validate_tcc_permissions,
     validate_ui_appearance,
     validate_ui_locale,
@@ -916,19 +918,18 @@ class LinuxX86SimDriver:
     def probe_capabilities(
         self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
     ) -> NodeCapabilityManifest:
-        effective_node_id = (
-            validate_fabric_slug(node_id, "node_id") if node_id is not None else self._node_id
-        )
-        if not isinstance(labels, tuple):
-            raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        caller_labels = merge_labels(labels)
+        effective_node_id, caller_labels = validate_probe_target(self._node_id, node_id, labels)
 
         host_os = normalize_host_os()
         raw_arch = str(platform.machine()).strip().lower()
-        host_arch = normalize_host_arch()
-        cpu_cores = host_cpu_cores()
-        memory_gb = host_memory_gb()
-        probed_at = utc_now_iso()
+        host = ProbeHost(
+            node_id=effective_node_id,
+            host_os=host_os,
+            host_arch=normalize_host_arch(),
+            cpu_cores=host_cpu_cores(),
+            memory_gb=host_memory_gb(),
+            probed_at=utc_now_iso(),
+        )
 
         if sys.platform != "linux" or raw_arch not in _SUPPORTED_ARCHES:
             reason = (
@@ -937,71 +938,31 @@ class LinuxX86SimDriver:
             )
             base_labels = ("local", "linux") if sys.platform == "linux" else ("local",)
             return NodeCapabilityManifest(
-                node_id=effective_node_id,
+                **host,
                 backend=self.backend,
                 provenance=self.provenance,
                 status=NodeStatus.UNSUPPORTED,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
                 labels=merge_labels(base_labels, caller_labels),
                 warnings=(sanitize_warning(reason),),
-                probed_at=probed_at,
+            )
+
+        def offline(warning: str) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                **host,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.OFFLINE,
+                labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
+                warnings=(warning,),
             )
 
         try:
             install_status = get_x86sim_status(self.paths)
         except (SimboxError, OSError) as exc:
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=self.provenance,
-                status=NodeStatus.OFFLINE,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
-                warnings=(sanitize_warning(f"Failed to inspect x86sim installation: {exc}"),),
-                probed_at=probed_at,
-            )
+            return offline(sanitize_warning(f"Failed to inspect x86sim installation: {exc}"))
 
         if not install_status.installed:
-            return NodeCapabilityManifest(
-                node_id=effective_node_id,
-                backend=self.backend,
-                provenance=self.provenance,
-                status=NodeStatus.OFFLINE,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
-                labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
-                warnings=("x86sim binary is not installed; run 'simbox setup' to enable it.",),
-                probed_at=probed_at,
-            )
+            return offline("x86sim binary is not installed; run 'simbox setup' to enable it.")
 
         binary_path = self._binary_path or install_status.binary_path
         env_overrides = self._effective_env_overrides()
@@ -1129,24 +1090,18 @@ class LinuxX86SimDriver:
         status = NodeStatus.DEGRADED if degraded else NodeStatus.READY
         gpu_label = "gpu" if gpu_available else "cpu-only"
         return NodeCapabilityManifest(
-            node_id=effective_node_id,
+            **host,
             backend=self.backend,
             provenance=self.provenance,
             status=status,
-            host_os=host_os,
-            host_arch=host_arch,
-            cpu_cores=cpu_cores,
-            memory_gb=memory_gb,
             gpu_available=gpu_available,
             gpu_name=gpu_name,
-            kvm_available=False,
             engine_version=engine_version,
             supported_platforms=supported_platforms,
             supported_runtimes=tuple(supported_runtimes),
             supported_steps=supported_steps,
             labels=merge_labels(("local", "linux", gpu_label), caller_labels),
             warnings=tuple(warnings),
-            probed_at=probed_at,
         )
 
     def list_devices(self) -> list[dict[str, Any]]:

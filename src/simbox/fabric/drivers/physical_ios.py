@@ -64,6 +64,7 @@ from simbox.fabric.protocol import (
     validate_driver_bundle_id,
     validate_driver_launch_args,
     validate_driver_preset,
+    validate_probe_target,
 )
 from simbox.fabric.router import runtime_matches
 from simbox.paths import SimboxPaths
@@ -763,12 +764,7 @@ class PhysicalIosDriver:
         deadline: float | None = None,
     ) -> NodeCapabilityManifest:
         """Probe genuine Apple Darwin host and attached paired physical iOS devices."""
-        effective_node_id = (
-            self._node_id if node_id is None else validate_fabric_slug(node_id, "node_id")
-        )
-        if not isinstance(labels, tuple):
-            raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        caller_labels = merge_labels(labels)
+        effective_node_id, caller_labels = validate_probe_target(self._node_id, node_id, labels)
 
         effective_deadline: float | None = None
         if deadline is not None:

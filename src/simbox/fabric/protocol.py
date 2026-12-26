@@ -24,7 +24,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 
 from simbox.core.fs import (
     atomic_write_bytes,
@@ -246,6 +246,24 @@ def merge_labels(*groups: Iterable[str]) -> tuple[str, ...]:
         for idx, item in enumerate(group):
             merged[validate_driver_label(item, f"labels[{idx}]")] = None
     return tuple(merged)
+
+
+class ProbeHost(TypedDict):
+    node_id: str
+    host_os: str
+    host_arch: str
+    cpu_cores: int
+    memory_gb: float
+    probed_at: str
+
+
+def validate_probe_target(
+    default_node_id: str, node_id: str | None, labels: tuple[str, ...]
+) -> tuple[str, tuple[str, ...]]:
+    target = default_node_id if node_id is None else validate_fabric_slug(node_id, "node_id")
+    if not isinstance(labels, tuple):
+        raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
+    return target, merge_labels(labels)
 
 
 def validate_driver_device_name(device_name: object) -> str:

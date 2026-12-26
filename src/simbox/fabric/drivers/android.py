@@ -59,6 +59,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    ProbeHost,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -72,6 +73,7 @@ from simbox.fabric.protocol import (
     validate_driver_launch_args,
     validate_driver_path,
     validate_driver_preset,
+    validate_probe_target,
 )
 from simbox.fabric.router import normalize_android_api_level
 from simbox.paths import SimboxPaths, is_generic_system_root
@@ -2892,40 +2894,28 @@ class AndroidDriver:
         deadline: float | None = None,
     ) -> NodeCapabilityManifest:
         """Probe Android SDK tools, CPU acceleration, GPU rendering, AVDs, and system images."""
-        effective_node_id = (
-            validate_fabric_slug(node_id, "node_id") if node_id is not None else self._node_id
-        )
-        if not isinstance(labels, tuple):
-            raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        caller_labels = merge_labels(labels)
+        effective_node_id, caller_labels = validate_probe_target(self._node_id, node_id, labels)
         clean_deadline = _validate_deadline(deadline)
 
         host_os = normalize_host_os()
         host_arch = normalize_host_arch()
-        cpu_cores = host_cpu_cores()
-        memory_gb = host_memory_gb()
-        probed_at = utc_now_iso()
+        host = ProbeHost(
+            node_id=effective_node_id,
+            host_os=host_os,
+            host_arch=host_arch,
+            cpu_cores=host_cpu_cores(),
+            memory_gb=host_memory_gb(),
+            probed_at=utc_now_iso(),
+        )
 
         def unavailable(status: NodeStatus, message: str) -> NodeCapabilityManifest:
             return NodeCapabilityManifest(
-                node_id=effective_node_id,
+                **host,
                 backend=self.backend,
                 provenance=self.provenance,
                 status=status,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
                 labels=merge_labels(("local", host_os, "android"), caller_labels),
                 warnings=(sanitize_warning(message),),
-                probed_at=probed_at,
             )
 
         try:
@@ -3129,24 +3119,18 @@ class AndroidDriver:
             )
 
             return NodeCapabilityManifest(
-                node_id=effective_node_id,
+                **host,
                 backend=self.backend,
                 provenance=self.provenance,
                 status=status,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
                 gpu_available=gpu_available,
                 gpu_name=gpu_name,
                 kvm_available=kvm_available,
-                engine_version=None,
                 supported_platforms=ANDROID_SUPPORTED_PLATFORMS,
                 supported_runtimes=supported_runtimes,
                 supported_steps=supported_steps,
                 labels=all_labels,
                 warnings=tuple(warnings),
-                probed_at=probed_at,
             )
         except _DeadlineExpired as exc:
             return unavailable(NodeStatus.OFFLINE, str(exc))
