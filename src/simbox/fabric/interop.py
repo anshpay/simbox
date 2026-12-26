@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from subprocess import CompletedProcess
 from typing import Any, Literal, Never
 
 from simbox.core.fs import (
@@ -251,6 +252,24 @@ def _validate_safe_arg(value: object, label: str, *, max_len: int = 512) -> str:
     if len(value) > max_len:
         raise FabricError(f"{label} exceeds maximum length of {max_len} characters")
     return value
+
+
+def _report_command[T](
+    report: partial[T], proc: CompletedProcess[str], label: str, success_suffix: str = ""
+) -> T:
+    ok = proc.returncode == 0
+    return report(
+        ok=ok,
+        exit_code=proc.returncode,
+        stdout=sanitize_detail(proc.stdout),
+        stderr=sanitize_detail(proc.stderr),
+        dry_run=False,
+        detail=(
+            f"{label} succeeded{success_suffix}."
+            if ok
+            else f"{label} failed (exit {proc.returncode})."
+        ),
+    )
 
 
 def _interop_candidates(
@@ -3295,19 +3314,7 @@ def run_agent_device_command(
             hint="Install agent-device or pass --dry-run to inspect the generated argv.",
         )
     proc = run_argv(argv, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-    ok = proc.returncode == 0
-    return report(
-        ok=ok,
-        exit_code=proc.returncode,
-        stdout=sanitize_detail(proc.stdout),
-        stderr=sanitize_detail(proc.stderr),
-        dry_run=False,
-        detail=(
-            f"agent-device {action} succeeded."
-            if ok
-            else f"agent-device {action} failed (exit {proc.returncode})."
-        ),
-    )
+    return _report_command(report, proc, f"agent-device {action}")
 
 
 # ---------------------------------------------------------------------------
@@ -4614,20 +4621,9 @@ def run_maestro_flow(
                 flow_arg = os.path.abspath(flow_arg)
             cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-        ok = proc.returncode == 0
-        return report(
-            ok=ok,
-            exit_code=proc.returncode,
-            steps_executed=len(flow.steps),
-            step_results=(),
-            stdout=sanitize_detail(proc.stdout),
-            stderr=sanitize_detail(proc.stderr),
-            detail=(
-                f"External maestro flow succeeded ({len(flow.steps)} steps)."
-                if ok
-                else f"External maestro flow failed (exit {proc.returncode})."
-            ),
-        )
+        count = len(flow.steps)
+        external = partial(report, steps_executed=count, step_results=())
+        return _report_command(external, proc, "External maestro flow", f" ({count} steps)")
 
     step_results: list[MaestroRunStepResult] = []
     for step in flow.steps:
@@ -4976,19 +4972,7 @@ def run_xtool_command(
             detail=sanitize_detail(exc.message),
         )
 
-    ok = proc.returncode == 0
-    return report(
-        ok=ok,
-        dry_run=False,
-        exit_code=proc.returncode,
-        stdout=sanitize_detail(proc.stdout),
-        stderr=sanitize_detail(proc.stderr),
-        detail=(
-            f"xtool {subcommand} succeeded on {selected.node_id}."
-            if ok
-            else f"xtool {subcommand} failed (exit {proc.returncode})."
-        ),
-    )
+    return _report_command(report, proc, f"xtool {subcommand}", f" on {selected.node_id}")
 
 
 __all__ = [
