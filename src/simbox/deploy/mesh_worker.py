@@ -477,42 +477,43 @@ class WorkerOpJournal:
         entries_copy = dict(self._entries)
         evicted_frames: list[str] = []
 
-        def _evict_one_acked() -> bool:
-            evictable = [
-                e
-                for e in entries_copy.values()
-                if (e.acked or e.delivery_abandoned) and e.state != "running"
-            ]
-            if not evictable:
-                return False
-            oldest = min(evictable, key=lambda e: e.seq)
-            del entries_copy[oldest.op_id]
-            if oldest.frame_stored:
-                evicted_frames.append(oldest.op_id)
-            return True
+        evictable = (
+            entry
+            for entry in entries_copy.values()
+            if (entry.acked or entry.delivery_abandoned) and entry.state != "running"
+        )
+        oldest = iter(sorted(evictable, key=lambda entry: entry.seq))
 
-        while True:
-            if len(entries_copy) > MAX_WORKER_OPS:
-                problem = f"is full ({MAX_WORKER_OPS} active/unacked entries)"
-            else:
-                payload = {
-                    "schema_version": WORKER_JOURNAL_SCHEMA_VERSION,
-                    "origin": self.origin,
-                    "node_id": self.node_id,
-                    "enrollment_id": self.enrollment_id,
-                    "last_lease_generation": self.last_lease_generation,
-                    "pending_session_id": self.pending_session_id,
-                    "entries": {
-                        op_id: entry.to_persisted_dict()
-                        for op_id, entry in sorted(entries_copy.items())
-                    },
-                }
-                encoded = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
-                if len(encoded) + 1 <= MAX_OPS_JOURNAL_BYTES:
-                    break
-                problem = f"exceeds {MAX_OPS_JOURNAL_BYTES} byte cap"
-            if not _evict_one_acked():
+        def evict(problem: str) -> str:
+            entry = next(oldest, None)
+            if entry is None:
                 raise _journal_error(f"Worker operation journal {problem}")
+            del entries_copy[entry.op_id]
+            if entry.frame_stored:
+                evicted_frames.append(entry.op_id)
+            return entry.op_id
+
+        while len(entries_copy) > MAX_WORKER_OPS:
+            evict(f"is full ({MAX_WORKER_OPS} active/unacked entries)")
+
+        entries = {key: entry.to_persisted_dict() for key, entry in sorted(entries_copy.items())}
+        payload = {
+            "schema_version": WORKER_JOURNAL_SCHEMA_VERSION,
+            "origin": self.origin,
+            "node_id": self.node_id,
+            "enrollment_id": self.enrollment_id,
+            "last_lease_generation": self.last_lease_generation,
+            "pending_session_id": self.pending_session_id,
+            "entries": entries,
+        }
+        size = len(json.dumps(payload, sort_keys=True, allow_nan=False)) + 1
+        while size > MAX_OPS_JOURNAL_BYTES:
+            key = evict(f"exceeds {MAX_OPS_JOURNAL_BYTES} byte cap")
+            # With default ASCII JSON the two braces count as the ", " separator,
+            # except when the empty object keeps both braces.
+            size -= len(json.dumps({key: entries.pop(key)}, allow_nan=False))
+            if not entries:
+                size += 2
 
         try:
             if os.path.lexists(self.journal_path) and not stat.S_ISREG(

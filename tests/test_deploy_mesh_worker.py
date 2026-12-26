@@ -1588,6 +1588,41 @@ def test_step_dispatchers_preserve_build_commands_and_scrub_worker_env(
             mesh_worker._build_scrubbed_step_env({name: "override"})
 
 
+def test_worker_journal_preserves_pending_work_at_byte_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _make_paths(tmp_path)
+    origin = "https://console.example.org"
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id="worker")) as journal:
+
+        def start(op_id: str) -> None:
+            journal.record_running(
+                op_id=op_id,
+                job_id=_VALID_JOB_ID,
+                op="list_devices",
+                request_digest="a" * 64,
+                session_id="previous",
+                lease_generation=3,
+            )
+
+        start("op-first-01")
+        limit = journal.journal_path.stat().st_size
+        result = MeshJobResult(ok=True, op="list_devices", data={"name": "📱"})
+        journal.record_finished("op-first-01", result=result, exec_ms=1)
+        journal.mark_acked("op-first-01")
+        before = journal.journal_path.read_bytes()
+        monkeypatch.setattr(mesh_worker, "MAX_OPS_JOURNAL_BYTES", limit - 1)
+        with pytest.raises(FabricError, match="byte cap"):
+            start("op-later-02")
+        assert journal.journal_path.read_bytes() == before
+        monkeypatch.setattr(mesh_worker, "MAX_OPS_JOURNAL_BYTES", limit)
+        start("op-later-02")
+
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id="worker")) as reopened:
+        assert reopened.get("op-first-01") is None
+        assert reopened.get("op-later-02") is not None
+
+
 def test_resume_flushes_completed_inventory_with_offline_backend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
