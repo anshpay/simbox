@@ -3288,7 +3288,12 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
             let phone = f.env.device_dir("phone");
             let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
                 if spec.args[1] == "list" {
-                    return ok_json(inventory(&phone, "running"));
+                    let state = if proc.join("46001").try_exists().unwrap() {
+                        "running"
+                    } else {
+                        "stopped"
+                    };
+                    return ok_json(inventory(&phone, state));
                 }
                 match mode {
                     TeardownMode::Stop => assert_eq!(spec.args, ["stop", phone.to_str().unwrap()]),
@@ -3344,8 +3349,20 @@ fn failed_teardown_reaps_reparented_workers_even_after_command_timeout() {
                     .recorded()
                     .contains(&(46002, ProcessSignal::Kill))
             );
-            assert!(!f.env.proc_root.join("46002").exists());
-            assert!(!f.record_path().with_extension("stopping").exists());
+            assert!(!f.env.proc_root.join("46002").try_exists().unwrap());
+            // The kill can finish before the cleanup deadline but exit confirmation can miss it.
+            let journal = f.record_path().with_extension("stopping");
+            let expired = err
+                .message
+                .ends_with("; teardown cleanup unconfirmed: Timeout: operation deadline expired");
+            assert_eq!(journal.try_exists().unwrap(), expired, "{err}");
+            let signals = f.signaler.recorded();
+            let evidence = driver
+                .observe_lease_state(&req.selector, &seg("slot"), MonotonicGen::ZERO, deadline())
+                .unwrap();
+            assert_eq!(evidence.observation, Observation::AllEffectsCleared);
+            assert_eq!(f.signaler.recorded(), signals);
+            assert!(!journal.try_exists().unwrap());
         }
     };
     thread::scope(|scope| {
