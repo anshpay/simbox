@@ -258,65 +258,51 @@ class _RootParser(_SimboxArgumentParser):
         super().error(_command_choice_error(message))
 
     def format_help(self) -> str:
-        helps: Mapping[str, str] = TOP_HELP
+        helps = TOP_HELP.copy()
         for action in self._actions:
             if isinstance(action, argparse._SubParsersAction):
-                helps = {choice.dest: choice.help or "" for choice in action._choices_actions}
+                helps.update((choice.dest, choice.help or "") for choice in action._choices_actions)
         return _format_root_help(helps)
 
 
-_REGISTRATIONS: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (EVERYDAY_COMMANDS, "everyday", "register_everyday_parsers"),
-    (("version",), "", ""),
-    (("completion",), "completion", "register_completion_parser"),
-    (("doctor",), "doctor", "register_doctor_parser"),
-    (("profiles",), "profiles", "register_profiles_parsers"),
-    (("engine",), "engine", "register_engine_parsers"),
-    (("vm",), "vm", "register_vm_parsers"),
-    (("snapshot",), "vm", "register_snapshot_parsers"),
-    (("iphone",), "iphone", "register_iphone_parsers"),
-    (("physical-ios",), "physical_ios", "register_physical_ios_parsers"),
-    (("acceptance",), "acceptance", "register_acceptance"),
-    (("native",), "native", "register_native_parsers"),
-    (("host", "turbo"), "turbo", "register_turbo_parsers"),
-    (("dev",), "dev", "register_dev_parsers"),
-    (("drivers",), "drivers", "register_drivers_parsers"),
-    (("serve",), "serve", "register_serve_parsers"),
-    (("fabric",), "fabric", "register_fabric_parsers"),
-    (("up", "down"), "fabric", "register_topology_parsers"),
-    (("join", "mesh"), "mesh", "register_mesh_parsers"),
-    (("workflow", "build", "test", "verify", "replay"), "workflow", "register_workflow_parsers"),
-    (("sweep",), "sweep", "register_sweep_parsers"),
-    (("state",), "state", "register_state_parsers"),
-    (("interop",), "interop", "register_interop_parsers"),
+_REGISTRATIONS: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+    (EVERYDAY_COMMANDS, "everyday", "register_everyday_parsers", "handle_everyday_command"),
+    (("version",), "", "", ""),
+    (("completion",), "completion", "register_completion_parser", ""),
+    (("doctor",), "doctor", "register_doctor_parser", "handle_doctor_command"),
+    (("profiles",), "profiles", "register_profiles_parsers", ""),
+    (("engine",), "engine", "register_engine_parsers", "handle_engine_command"),
+    (("vm",), "vm", "register_vm_parsers", "handle_vm_command"),
+    (("snapshot",), "vm", "register_snapshot_parsers", "handle_snapshot_command"),
+    (("iphone",), "iphone", "register_iphone_parsers", "handle_iphone_command"),
+    (("physical-ios",), "physical_ios", "register_physical_ios_parsers", ""),
+    (("acceptance",), "acceptance", "register_acceptance", ""),
+    (("native",), "native", "register_native_parsers", "handle_native_command"),
+    (("host", "turbo"), "turbo", "register_turbo_parsers", "handle_turbo_command"),
+    (("dev",), "dev", "register_dev_parsers", "handle_dev_command"),
+    (("drivers",), "drivers", "register_drivers_parsers", "handle_drivers_command"),
+    (("serve",), "serve", "register_serve_parsers", "handle_serve_command"),
+    (("fabric",), "fabric", "register_fabric_parsers", "handle_fabric_command"),
+    (("up", "down"), "fabric", "register_topology_parsers", "handle_topology_command"),
+    (("join", "mesh"), "mesh", "register_mesh_parsers", "handle_mesh_command"),
+    (
+        ("workflow", "build", "test", "verify", "replay"),
+        "workflow",
+        "register_workflow_parsers",
+        "handle_workflow_command",
+    ),
+    (("sweep",), "sweep", "register_sweep_parsers", "handle_sweep_command"),
+    (("state",), "state", "register_state_parsers", "handle_state_command"),
+    (("interop",), "interop", "register_interop_parsers", "handle_interop_command"),
 )
 
-_HANDLERS: dict[str, tuple[str, str]] = {
-    **dict.fromkeys(EVERYDAY_COMMANDS, ("everyday", "handle_everyday_command")),
-    "host": ("turbo", "handle_host_command"),
-    "turbo": ("turbo", "handle_turbo_command"),
-    "dev": ("dev", "handle_dev_command"),
-    "drivers": ("drivers", "handle_drivers_command"),
-    "serve": ("serve", "handle_serve_command"),
-    "fabric": ("fabric", "handle_fabric_command"),
-    "up": ("fabric", "handle_topology_command"),
-    "down": ("fabric", "handle_topology_command"),
-    "join": ("mesh", "handle_mesh_command"),
-    "mesh": ("mesh", "handle_mesh_command"),
-    **dict.fromkeys(
-        ("workflow", "build", "test", "verify", "replay"),
-        ("workflow", "handle_workflow_command"),
-    ),
-    "sweep": ("sweep", "handle_sweep_command"),
-    "state": ("state", "handle_state_command"),
-    "interop": ("interop", "handle_interop_command"),
-    "doctor": ("doctor", "handle_doctor_command"),
-    "engine": ("engine", "handle_engine_command"),
-    "vm": ("vm", "handle_vm_command"),
-    "snapshot": ("vm", "handle_snapshot_command"),
-    "iphone": ("iphone", "handle_iphone_command"),
-    "native": ("native", "handle_native_command"),
+_HANDLERS = {
+    name: (module, handler)
+    for names, module, _, handler in _REGISTRATIONS
+    if handler
+    for name in names
 }
+_HANDLERS["host"] = ("turbo", "handle_host_command")
 
 _STRUCTURED_EXIT: dict[str, ExitCode] = {
     "doctor": ExitCode.HOST_UNREADY,
@@ -348,10 +334,11 @@ def _build_parser(*, only: str | None = None) -> argparse.ArgumentParser:
     parser_class: type[argparse.ArgumentParser] = _SimboxArgumentParser
     subparsers = parser.add_subparsers(dest="command", prog="simbox", parser_class=parser_class)
 
-    for names, mod_name, reg_name in _REGISTRATIONS:
-        if only is not None and only not in names:
-            for name in names:
-                subparsers.add_parser(name, help=TOP_HELP[name])
+    # Keep every name in usage errors, without building a parser for each unrelated command.
+    placeholder = _SimboxArgumentParser(prog="simbox") if only is not None else None
+    for names, mod_name, reg_name, _ in _REGISTRATIONS:
+        if placeholder is not None and only not in names:
+            subparsers.choices.update(dict.fromkeys(names, placeholder))
             continue
         if not mod_name:
             subparsers.add_parser("version", help=TOP_HELP["version"])
