@@ -238,7 +238,7 @@ LAZY_ATTRS: dict[str, tuple[str, str]] = {
 }
 
 
-def resolve_attr(name: str) -> Any:
+def resolve_attr(name: str, *, if_unloaded: Callable[..., Any] | None = None) -> Any:
     """Resolve a lazy CLI dependency, honoring monkeypatches on ``simbox.cli`` first."""
     cli_pkg = sys.modules.get("simbox.cli")
     if cli_pkg is not None and name in cli_pkg.__dict__:
@@ -247,6 +247,8 @@ def resolve_attr(name: str) -> Any:
     if target is None:
         raise AttributeError(f"module 'simbox.cli' has no attribute {name!r}")
     module_name, attr_name = target
+    if if_unloaded is not None and module_name not in sys.modules:
+        return if_unloaded
     module = importlib.import_module(module_name)
     return getattr(module, attr_name)
 

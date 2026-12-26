@@ -157,9 +157,11 @@ from simbox.fabric.warm_pool_models import parse_iso_utc as _parse_iso_utc
 from simbox.fabric.warm_pool_models import validate_backend as _validate_backend
 from simbox.fabric.warm_pool_models import validate_bool as _validate_bool
 from simbox.fabric.warm_pool_persistence import (
+    MAX_WARM_POOL_STATE_BYTES,
     WARM_POOL_LOCK_FILENAME,
     WARM_POOL_STATE_FILENAME,
     load_snapshot_locked,
+    read_pool_status,
     save_snapshot_locked,
     warm_pool_lock,
     warm_pool_lock_path,
@@ -199,7 +201,6 @@ from simbox.turbo.freeze import (
 )
 from simbox.vm import VmManager
 
-MAX_WARM_POOL_STATE_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_LEASE_TTL_SECONDS = 300
 MIN_LEASE_TTL_SECONDS = 5
 MAX_LEASE_TTL_SECONDS = 86_400
@@ -5333,19 +5334,7 @@ def get_warm_pool_status(
     backend: BackendKind | None = None,
 ) -> WarmPoolSnapshot:
     """Return the persisted :class:`WarmPoolSnapshot` (optionally filtered by backend)."""
-    clean_paths = _validate_paths(paths)
-    clean_backend = _validate_backend(backend) if backend is not None else None
-    with warm_pool_lock(clean_paths):
-        snapshot = _load_snapshot_locked(clean_paths)
-    if clean_backend is None:
-        return snapshot
-    filtered = tuple(slot for slot in snapshot.slots if slot.backend is clean_backend)
-    return WarmPoolSnapshot(
-        schema_version=snapshot.schema_version,
-        updated_at=snapshot.updated_at,
-        slots=filtered,
-        warnings=snapshot.warnings,
-    )
+    return read_pool_status(paths, backend=backend, max_bytes=MAX_WARM_POOL_STATE_BYTES)
 
 
 def _probe_reconcile_slot(

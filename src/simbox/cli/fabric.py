@@ -694,9 +694,11 @@ def _handle_fabric_pool(paths: SimboxPaths, args: argparse.Namespace) -> int:
             backend = (
                 _parse_cli_backend(args.backend, "--backend") if args.backend is not None else None
             )
-            snapshot: WarmPoolSnapshot = resolve_attr("get_warm_pool_status")(
-                paths, backend=backend
-            )
+            from simbox.fabric.warm_pool_persistence import read_pool_status
+
+            # Honor the scheduler's configured size limit if the caller already loaded it.
+            status = resolve_attr("get_warm_pool_status", if_unloaded=read_pool_status)
+            snapshot: WarmPoolSnapshot = status(paths, backend=backend)
         else:
             raw_backends = args.backend or ()
             backends = (

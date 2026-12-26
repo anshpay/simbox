@@ -8,6 +8,7 @@ import json
 import os
 import stat
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from simbox.core.fs import (
@@ -18,19 +19,19 @@ from simbox.core.fs import (
     read_bounded_regular_bytes,
     unlock_and_close,
 )
-from simbox.core.validate import (
-    strict_json_loads,
-)
+from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError
-from simbox.fabric.protocol import (
-    utc_now_iso,
+from simbox.fabric.models import BackendKind
+from simbox.fabric.protocol import utc_now_iso
+from simbox.fabric.warm_pool_models import (
+    WARM_POOL_SCHEMA_VERSION,
+    WarmPoolSnapshot,
+    validate_backend,
 )
-from simbox.fabric.warm_pool_models import WARM_POOL_SCHEMA_VERSION, WarmPoolSnapshot
 from simbox.paths import SimboxPaths
 
+MAX_WARM_POOL_STATE_BYTES = 2 * 1024 * 1024
 WARM_POOL_STATE_FILENAME = "warm_pool.json"
-
-
 WARM_POOL_LOCK_FILENAME = "warm_pool.lock"
 
 
@@ -149,6 +150,23 @@ def load_snapshot_locked(paths: SimboxPaths, *, max_bytes: int) -> WarmPoolSnaps
             hint="Repair or remove SIMBOX_HOME/fabric/warm_pool.json and retry.",
         )
     return WarmPoolSnapshot.from_dict(parsed)
+
+
+def read_pool_status(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind | None = None,
+    max_bytes: int = MAX_WARM_POOL_STATE_BYTES,
+) -> WarmPoolSnapshot:
+    clean_paths = validate_paths(paths)
+    selected = validate_backend(backend) if backend is not None else None
+    with warm_pool_lock(clean_paths):
+        snapshot = load_snapshot_locked(clean_paths, max_bytes=max_bytes)
+    if selected is None:
+        return snapshot
+    return replace(
+        snapshot, slots=tuple(slot for slot in snapshot.slots if slot.backend is selected)
+    )
 
 
 def save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot, *, max_bytes: int) -> None:
