@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,7 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     NodeStatus,
     StepKind,
+    clone_json_value,
     validate_android_serials,
     validate_fabric_slug,
 )
@@ -2042,6 +2043,16 @@ class _Action:
             data=data,
         )
 
+    def boot_refusal(self, prior: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "device_id": self.device,
+            **fields,
+            "prior_state": prior,
+            "lifecycle_transition": "noop",
+            "partial_boot": False,
+            "did_transition": False,
+        }
+
     def error(self, exc: Exception, **data: Any) -> DriverActionResult:
         return self.result(
             sanitize_detail(str(exc)),
@@ -3813,12 +3824,7 @@ class AndroidDriver:
                 f"Ambiguous pre-existing Android emulator serials for AVD "
                 f"{clean_name!r}: {serials}",
                 ok=False,
-                device_id=clean_name,
-                serials=[m.serial for m in matches],
-                prior_state="running",
-                lifecycle_transition="noop",
-                partial_boot=False,
-                did_transition=False,
+                **action.boot_refusal("running", serials=[m.serial for m in matches]),
             )
 
         pre_entry = matches[0]
@@ -3826,16 +3832,7 @@ class AndroidDriver:
         if pre_entry.adb_state != "device":
             state, detail, _ = pre_entry.refusal(clean_name)
             record(state, serial=serial)
-            return action.result(
-                detail,
-                ok=False,
-                device_id=clean_name,
-                serial=serial,
-                prior_state=state,
-                lifecycle_transition="noop",
-                partial_boot=False,
-                did_transition=False,
-            )
+            return action.result(detail, ok=False, **action.boot_refusal(state, serial=serial))
 
         expected_tid = pre_entry.properties.get("transport_id")
         record("running", serial=serial)
@@ -3845,16 +3842,9 @@ class AndroidDriver:
             *,
             actual_transport_id: str | None = None,
         ) -> DriverActionResult:
-            rebound_data: dict[str, Any] = {
-                "device_id": clean_name,
-                "serial": serial,
-                "actual_avd": actual_avd,
-                "serial_rebound": True,
-                "prior_state": "running",
-                "lifecycle_transition": "noop",
-                "partial_boot": False,
-                "did_transition": False,
-            }
+            rebound_data = action.boot_refusal(
+                "running", serial=serial, actual_avd=actual_avd, serial_rebound=True
+            )
             if expected_tid is not None:
                 rebound_data["expected_transport_id"] = expected_tid
             if actual_transport_id is not None:
@@ -3871,11 +3861,7 @@ class AndroidDriver:
                     f"Pre-existing serial {serial} attachment changed for AVD "
                     f"{clean_name!r} (transport_id {expected_tid!r} -> {actual_transport_id!r})"
                 )
-            return action.result(
-                detail_msg,
-                ok=False,
-                **rebound_data,
-            )
+            return action.result(detail_msg, ok=False, **rebound_data)
 
         booted = False
         for _ in self._poll_until(wait_deadline):
@@ -3987,10 +3973,10 @@ class AndroidDriver:
 
         def _finalize_boot_result(result: DriverActionResult) -> DriverActionResult:
             snapshot = self._finish_boot_transition(boot_op_id)
-            data = dict(result.data)
-            data["boot_op_id"] = boot_op_id
-            data["boot_transition"] = snapshot
-            return replace(result, data=data)
+            # The action owns a freshly validated result. Clone just the new evidence.
+            evidence = {"boot_op_id": boot_op_id, "boot_transition": snapshot}
+            result.data.update(clone_json_value(evidence, "DriverActionResult.data"))
+            return result
 
         action = _Action(self, "boot-device", clean_name)
         if dry_run:
@@ -4016,6 +4002,18 @@ class AndroidDriver:
         spawned_proc: subprocess.Popen[bytes] | None = None
         matched_serial: str | None = None
         log_path: Path | None = None
+
+        def refused(detail: str, **evidence: Any) -> DriverActionResult:
+            self._update_boot_transition(
+                boot_op_id,
+                prior_state=prior_state,
+                did_transition=False,
+                attempted=False,
+                partial_boot=False,
+            )
+            return _finalize_boot_result(
+                action.result(detail, ok=False, **action.boot_refusal(prior_state), **evidence)
+            )
 
         def _cleanup_spawned() -> bool:
             nonlocal spawned_proc
@@ -4074,24 +4072,9 @@ class AndroidDriver:
             avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
             if clean_name not in avds:
                 prior_state = "absent"
-                self._update_boot_transition(
-                    boot_op_id,
-                    prior_state="absent",
-                    did_transition=False,
-                    attempted=False,
-                    partial_boot=False,
-                )
-                return _finalize_boot_result(
-                    action.result(
-                        f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
-                        "Create it first via ensure_device() or avdmanager.",
-                        ok=False,
-                        device_id=clean_name,
-                        prior_state="absent",
-                        lifecycle_transition="noop",
-                        partial_boot=False,
-                        did_transition=False,
-                    )
+                return refused(
+                    f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
+                    "Create it first via ensure_device() or avdmanager."
                 )
 
             prior_state = "stopped"
@@ -4104,25 +4087,10 @@ class AndroidDriver:
             )
             if boot_failure is not None:
                 failure_field, failure_detail = boot_failure
-                self._update_boot_transition(
-                    boot_op_id,
-                    prior_state="stopped",
-                    did_transition=False,
-                    attempted=False,
-                    partial_boot=False,
-                )
-                return _finalize_boot_result(
-                    action.result(
-                        failure_detail,
-                        ok=False,
-                        device_id=clean_name,
-                        prior_state="stopped",
-                        lifecycle_transition="noop",
-                        partial_boot=False,
-                        did_transition=False,
-                        conflict_field=failure_field,
-                        missing_config_sysdir=failure_field == "image.sysdir",
-                    )
+                return refused(
+                    failure_detail,
+                    conflict_field=failure_field,
+                    missing_config_sysdir=failure_field == "image.sysdir",
                 )
 
             effective_gpu_mode = self._resolve_gpu_mode_for_boot(clean_gpu_mode)
@@ -4236,13 +4204,9 @@ class AndroidDriver:
                     if not redundant_cleaned:
                         pid_desc = f" (pid={dup_pid})" if dup_pid is not None else ""
                         fail_data: dict[str, Any] = {
-                            "device_id": clean_name,
-                            "serial": pre_serial,
-                            "preexisting_serial": pre_serial,
-                            "prior_state": "running",
-                            "lifecycle_transition": "noop",
-                            "partial_boot": False,
-                            "did_transition": False,
+                            **action.boot_refusal(
+                                "running", serial=pre_serial, preexisting_serial=pre_serial
+                            ),
                             "cleanup_attempted": True,
                             "cleanup_succeeded": False,
                             "redundant_spawn_cleaned": False,
@@ -4328,13 +4292,7 @@ class AndroidDriver:
                 if boot_sdk_root is not None:
                     boot_data["sdk_root"] = str(boot_sdk_root)
                 detail_msg = f"Booted Android AVD {clean_name!r} ({matched_serial})"
-                return _finalize_boot_result(
-                    action.result(
-                        detail_msg,
-                        ok=True,
-                        **boot_data,
-                    )
-                )
+                return _finalize_boot_result(action.result(detail_msg, ok=True, **boot_data))
 
             if failure_reason is None:
                 timed_out = True
@@ -4391,12 +4349,7 @@ class AndroidDriver:
                 action.result(
                     sanitize_detail(str(exc)),
                     ok=False,
-                    device_id=clean_name,
-                    error_type=type(exc).__name__,
-                    prior_state=prior_state,
-                    lifecycle_transition="noop",
-                    partial_boot=False,
-                    did_transition=False,
+                    **action.boot_refusal(prior_state, error_type=type(exc).__name__),
                 )
             )
         except BaseException:
