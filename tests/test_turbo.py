@@ -4799,13 +4799,13 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         lambda *_a, **_kw: thaw_invoked.__setitem__(0, True) or True,
     )
     strict_called = [False]
-    real_strict_loads = turbo_pool.strict_json_loads
+    real_strict_loads = turbo_freeze._strict_json_loads
 
     def _spy_strict_loads(text: str) -> Any:
         strict_called[0] = True
         return real_strict_loads(text)
 
-    monkeypatch.setattr(turbo_pool, "strict_json_loads", _spy_strict_loads)
+    monkeypatch.setattr(turbo_freeze, "_strict_json_loads", _spy_strict_loads)
     client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
     assert strict_called == [False]
     assert thaw_invoked == [False]
@@ -4813,13 +4813,13 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     # Direct RecursionError from strict_json_loads is also caught in the same branch.
     rb_state.write_text('{"device": "phone"}', encoding="utf-8")
     monkeypatch.setattr(
-        turbo_pool,
-        "strict_json_loads",
+        turbo_freeze,
+        "_strict_json_loads",
         lambda _text: (_ for _ in ()).throw(RecursionError("nested")),
     )
     client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
     assert thaw_invoked == [False]
-    monkeypatch.setattr(turbo_pool, "strict_json_loads", real_strict_loads)
+    monkeypatch.setattr(turbo_freeze, "_strict_json_loads", real_strict_loads)
 
     # 4. Outside #1 (Turbo layer): pre-lock validation failure preserves last_thaw_left_running.
     client3.last_thaw_left_running = True
