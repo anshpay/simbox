@@ -16,7 +16,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-import simbox.core.net as net
 import simbox.native.models as m
 from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.core.archive import parse_sha256sums, verify_sha256
@@ -40,9 +39,6 @@ from simbox.native.models import (
 from simbox.paths import SimboxPaths, find_x86sim_binary
 
 logger = logging.getLogger("simbox.native")
-
-# Kept as module attribute because tests monkeypatch it directly.
-_build_url_opener = net.build_url_opener
 
 
 @contextlib.contextmanager
@@ -197,8 +193,10 @@ def _fetch_x86sim_releases(
     import urllib.parse
     import urllib.request
 
+    from simbox.core import net
+
     clean_timeout = m.validate_timeout(timeout)
-    opener = _build_url_opener(net.ALLOWED_API_HOSTS)
+    opener = net.build_url_opener(net.ALLOWED_API_HOSTS)
     deadline = time.monotonic() + clean_timeout
 
     def _fetch_json(url: str) -> Any:
@@ -275,13 +273,14 @@ def _download_x86sim_file(
     timeout: float,
     progress: Callable[[int, int | None], None] | None = None,
 ) -> Path:
+    from simbox.core import net
+
     return net.download_https_file(
         url,
         dest,
         timeout=m.validate_timeout(timeout),
         max_bytes=max_bytes,
         allowed_hosts=net.ALLOWED_DOWNLOAD_HOSTS,
-        opener_factory=_build_url_opener,
         progress=progress,
     )
 
@@ -444,6 +443,8 @@ def install_x86sim(
     ``tag`` picks the newest release of any kind. ``before_activate`` runs after the download,
     while no other install can run, and stops the switch by raising.
     """
+    from simbox.core.net import MAX_CHECKSUMS_BYTES
+
     if tag is None and not include_prerelease:
         tag = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
     clean_timeout = m.validate_timeout(timeout)
@@ -507,7 +508,7 @@ def install_x86sim(
             _download_x86sim_file(
                 selected.checksums_asset.download_url,
                 sums_path,
-                max_bytes=net.MAX_CHECKSUMS_BYTES,
+                max_bytes=MAX_CHECKSUMS_BYTES,
                 timeout=min(clean_timeout, 60.0),
             )
             with _install_step(

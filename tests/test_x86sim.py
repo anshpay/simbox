@@ -1054,7 +1054,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         def open(self, *_a: object, **_kw: object) -> object:
             raise ValueError("malformed redirect header")
 
-    monkeypatch.setattr("simbox.native.installer._build_url_opener", lambda _hosts: BadOpener())
+    monkeypatch.setattr("simbox.core.net.build_url_opener", lambda _hosts: BadOpener())
     with pytest.raises(EngineInstallError, match="malformed redirect header"):
         _fetch_x86sim_releases(timeout=5.0)
     with pytest.raises(EngineInstallError, match="malformed redirect header"):
@@ -1090,7 +1090,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
 
     x86_dest = tmp_path / "x86sim-trunc.txt"
     monkeypatch.setattr(
-        "simbox.native.installer._build_url_opener",
+        "simbox.core.net.build_url_opener",
         lambda _hosts: _X86SimOpener(b"short", {"Content-Length": "64"}),
     )
     with pytest.raises(EngineInstallError, match="truncated"):
@@ -1103,7 +1103,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
     assert not x86_dest.exists()
 
     monkeypatch.setattr(
-        "simbox.native.installer._build_url_opener",
+        "simbox.core.net.build_url_opener",
         lambda _hosts: _X86SimOpener(b'[{"tag_name": "v0.12.6"}]', {"Content-Length": "bogus"}),
     )
     with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
@@ -4097,7 +4097,7 @@ def test_install_x86sim_resumes_persistent_download_across_retries(
             return appimage_responses.pop(0)
 
     monkeypatch.setattr("simbox.native.installer._fetch_x86sim_releases", lambda **_kw: releases)
-    monkeypatch.setattr("simbox.native.installer._build_url_opener", lambda _hosts: _Opener())
+    monkeypatch.setattr("simbox.core.net.build_url_opener", lambda _hosts: _Opener())
 
     paths = SimboxPaths(tmp_path / "simbox-home")
     with pytest.raises(EngineInstallError, match="truncated"):
