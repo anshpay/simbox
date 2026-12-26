@@ -52,7 +52,15 @@ from simbox.fabric.models import (
     BackendKind,
     DivergenceKind,
     HardwareProvenance,
+    clone_json_value,
+    parse_enum,
+    require_mapping,
+    require_sequence_items,
+    validate_bool,
     validate_fabric_slug,
+    validate_safe_token,
+    validate_sha256,
+    validate_str,
 )
 from simbox.fabric.redaction import REDACTED_PLACEHOLDER, is_sensitive_key, redact_sensitive_text
 from simbox.fabric.visual_diff import DEFAULT_MAX_DIFF_RATIO
@@ -68,7 +76,6 @@ _NETWORK_MEMBER = "network/summary.json"
 _DIAGNOSTIC_MANIFEST = "manifest.json"
 MAX_SIMTRACE_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB
 
-_MAX_JSON_DEPTH = 32
 _MAX_REDACT_DEPTH = 64
 _MAX_PATH_LEN = 4096
 _MAX_SUMMARY_LEN = 16384
@@ -79,14 +86,12 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 _TAR_HEADER_OVERHEAD_PER_MEMBER = 4096
 _TAR_TRAILER_OVERHEAD = 65536
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 _SAFE_TOKEN_FORBIDDEN = frozenset({";", "|", "&", "$", "`", "<", ">"})
 
 _CLI_FLAG_ONLY_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _REPLAY_TARGET_SCOPES: frozenset[str] = frozenset({"auto", "explicit"})
-_MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class _ArchiveLimitError(FabricError):
@@ -235,73 +240,27 @@ def _redact_spec_toml_text(spec_toml_text: str) -> str:
     return emitted
 
 
-def _validate_str(
-    value: object,
-    field_name: str,
-    *,
-    allow_empty: bool = False,
-    allow_newlines: bool = False,
-    max_len: int = _MAX_TOKEN_LEN,
-) -> str:
-    if not isinstance(value, str):
-        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not allow_empty and not value:
-        raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain NUL or surrogate characters")
-    if allow_newlines:
-        if _MULTILINE_CONTROL_RE.search(value):
-            raise FabricError(f"{field_name} contains disallowed control characters")
-    elif has_control_chars(value):
-        raise FabricError(f"{field_name} must not contain control characters")
-    if len(value) > max_len:
-        raise FabricError(f"{field_name} exceeds maximum length of {max_len} characters")
-    return value
-
-
-def _validate_safe_token(value: object, field_name: str, *, max_len: int = _MAX_TOKEN_LEN) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=max_len)
-    if text != text.strip():
-        raise FabricError(f"{field_name} must not have leading or trailing whitespace")
-    if text.startswith("-"):
-        raise FabricError(f"{field_name} must not start with '-'")
-    if ".." in text or "/" in text or "\\" in text:
-        raise FabricError(f"{field_name} must not contain path traversal or path separators")
+def _validate_trace_token(value: object, field_name: str, *, max_len: int = _MAX_TOKEN_LEN) -> str:
+    text = validate_safe_token(value, field_name, max_len=max_len)
     if any(ch in _SAFE_TOKEN_FORBIDDEN for ch in text):
         raise FabricError(f"{field_name} contains disallowed shell metacharacters")
     return text
 
 
 def _validate_bundle_id(value: object, field_name: str) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=_MAX_BUNDLE_ID_LEN)
+    text = validate_str(value, field_name, allow_empty=False, max_len=_MAX_BUNDLE_ID_LEN)
     if ".." in text or not _BUNDLE_ID_RE.match(text):
         raise FabricError(f"Invalid {field_name} {text!r}")
     return text
 
 
-def _validate_sha256(value: object, field_name: str) -> str:
-    if not isinstance(value, str):
-        raise FabricError(
-            f"{field_name} must be a 64-hex SHA-256 string, got {type(value).__name__}"
-        )
-    if not _SHA256_HEX_RE.match(value):
-        raise FabricError(f"{field_name} must be a 64-character lowercase hex SHA-256 digest")
-    return value
-
-
 def _validate_iso_timestamp(value: object, field_name: str) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=64)
+    text = validate_str(value, field_name, allow_empty=False, max_len=64)
     try:
         datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
         raise FabricError(f"{field_name} must be a valid ISO-8601 timestamp, got {text!r}") from exc
     return text
-
-
-def _validate_bool(value: object, field_name: str) -> bool:
-    if not isinstance(value, bool):
-        raise FabricError(f"{field_name} must be a bool, got {type(value).__name__}")
-    return value
 
 
 def _validate_target_scope(value: object, field_name: str) -> str:
@@ -318,7 +277,7 @@ def _validate_member_relpath(
     allow_trace_json: bool = False,
     require_png_suffix: bool = False,
 ) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=_MAX_PATH_LEN)
+    text = validate_str(value, field_name, allow_empty=False, max_len=_MAX_PATH_LEN)
     if "\\" in text:
         raise FabricError(f"{field_name} must not contain backslashes: {text!r}")
     if text.startswith("/") or text.endswith("/"):
@@ -361,69 +320,9 @@ def _normalize_archive_member_name(name: str) -> str:
     return normalized
 
 
-def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any:
-    if _depth > _MAX_JSON_DEPTH:
-        raise FabricError(f"{field_name} exceeds maximum nesting depth of {_MAX_JSON_DEPTH}")
-    if value is None or isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise FabricError(f"{field_name} must not contain non-finite float {value!r}")
-        return value
-    if isinstance(value, str):
-        if "\x00" in value or has_surrogates(value):
-            raise FabricError(f"{field_name} must not contain NUL or surrogate characters")
-        return value
-    if isinstance(value, (list, tuple)):
-        return [
-            _clone_json_value(item, f"{field_name}[{idx}]", _depth=_depth + 1)
-            for idx, item in enumerate(value)
-        ]
-    if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise FabricError(f"{field_name} keys must be strings, got {type(k).__name__}")
-            if "\x00" in k or has_surrogates(k):
-                raise FabricError(f"{field_name} key must not contain NUL or surrogate characters")
-            out[k] = _clone_json_value(v, f"{field_name}.{k}", _depth=_depth + 1)
-        return out
-    raise FabricError(f"{field_name} contains unsupported JSON value type {type(value).__name__}")
-
-
-def _require_mapping(data: object, label: str, *, noun: str = " data") -> Mapping[str, Any]:
-    if not isinstance(data, Mapping):
-        raise FabricError(f"{label}{noun} must be a mapping, got {type(data).__name__}")
-    return data
-
-
 def _require_type(value: object, expected: type, label: str) -> None:
     if not isinstance(value, expected):
         raise FabricError(f"{label} must be a {expected.__name__}, got {type(value).__name__}")
-
-
-def _parse_enum[E: (BackendKind, HardwareProvenance, DivergenceKind)](
-    enum_cls: type[E],
-    value: object,
-    field_name: str,
-) -> E:
-    if isinstance(value, enum_cls):
-        return value
-    if not isinstance(value, str):
-        raise FabricError(
-            f"{field_name} must be a {enum_cls.__name__} string, got {type(value).__name__}"
-        )
-    try:
-        return enum_cls(value)
-    except ValueError as exc:
-        allowed = ", ".join(member.value for member in enum_cls)
-        raise FabricError(f"Invalid {field_name} {value!r}; expected one of: {allowed}") from exc
-
-
-def _require_sequence_items(value: object, field_name: str) -> tuple[Any, ...]:
-    if isinstance(value, (list, tuple)):
-        return tuple(value)
-    raise FabricError(f"{field_name} must be a list or tuple, got {type(value).__name__}")
 
 
 def _validate_local_path(path: Path | str, label: str) -> Path:
@@ -475,7 +374,7 @@ class _Manifest:
     @classmethod
     def _known_fields(cls, data: Mapping[str, Any]) -> Mapping[str, Any]:
         model = cls.__name__
-        mapping = _require_mapping(data, model)
+        mapping = require_mapping(data, model)
         known = cls._manifest_keys()
         unknown = sorted(str(k) for k in mapping if k not in known)
         if unknown:
@@ -488,7 +387,7 @@ class _Manifest:
 
     @classmethod
     def _coerce(cls, item: object, label: str) -> Self:
-        return item if isinstance(item, cls) else cls.from_dict(_require_mapping(item, label))
+        return item if isinstance(item, cls) else cls.from_dict(require_mapping(item, label))
 
     def _set(self, key: str, value: object) -> None:
         object.__setattr__(self, key, value)
@@ -501,7 +400,7 @@ def _to_json(value: Any, label: str) -> Any:
         return value.to_dict()
     if isinstance(value, tuple):
         return [_to_json(item, label) for item in value]
-    return _clone_json_value(value, label) if isinstance(value, dict) else value
+    return clone_json_value(value, label) if isinstance(value, dict) else value
 
 
 def _required(data: Mapping[str, Any], model: str, key: str) -> Any:
@@ -520,7 +419,7 @@ def _scalars(
         label = f"{model}.{key}"
         if isinstance(rule, type):
             if from_json:
-                value = _parse_enum(rule, value, label)
+                value = parse_enum(rule, value, label)
             else:
                 _require_type(value, rule, label)
             result[key] = value
@@ -534,19 +433,19 @@ _RUN_FIELDS: dict[str, _Rule] = {
     "node_id": validate_fabric_slug,
     "backend": BackendKind,
     "provenance": HardwareProvenance,
-    "ok": _validate_bool,
-    "status": partial(_validate_str, max_len=_MAX_STATUS_LEN),
+    "ok": validate_bool,
+    "status": partial(validate_str, max_len=_MAX_STATUS_LEN),
 }
 _DIFF_FIELDS: dict[str, _Rule] = {
     "pair_id": validate_fabric_slug,
     "baseline_run_id": validate_fabric_slug,
     "candidate_run_id": validate_fabric_slug,
-    "comparable": _validate_bool,
+    "comparable": validate_bool,
     "diff_ratio": partial(_number, maximum=1.0),
     "max_channel_delta_8bit": partial(_number, maximum=255.0),
     "mean_abs_error_8bit": partial(_number, maximum=255.0),
-    "passed": _validate_bool,
-    "reason": _validate_str,
+    "passed": validate_bool,
+    "reason": validate_str,
 }
 _BUNDLE_FIELDS: dict[str, _Rule] = {
     "schema_version": partial(
@@ -554,25 +453,25 @@ _BUNDLE_FIELDS: dict[str, _Rule] = {
     ),
     "trace_id": validate_fabric_slug,
     "created_at": _validate_iso_timestamp,
-    "simbox_version": partial(_validate_str, max_len=64),
+    "simbox_version": partial(validate_str, max_len=64),
     "classification": DivergenceKind,
-    "summary": partial(_validate_str, allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
-    "redacted": _validate_bool,
+    "summary": partial(validate_str, allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
+    "redacted": validate_bool,
 }
 _SPEC_FIELDS: dict[str, _FieldRule] = {
-    "spec_sha256": _validate_sha256,
+    "spec_sha256": validate_sha256,
     "spec_member": _validate_member_relpath,
 }
 _DEVICE_FIELDS: dict[str, _FieldRule] = {
-    "device_name": _validate_safe_token,
+    "device_name": _validate_trace_token,
     "platform": validate_fabric_slug,
-    "preset": _validate_safe_token,
-    "runtime": _validate_safe_token,
+    "preset": _validate_trace_token,
+    "runtime": _validate_trace_token,
 }
 _REPLAY_FIELDS: dict[str, _FieldRule] = {
     **_DEVICE_FIELDS,
     "bundle_id": _validate_bundle_id,
-    "artifact_id": _validate_sha256,
+    "artifact_id": validate_sha256,
 }
 _png_member = partial(_validate_member_relpath, require_png_suffix=True)
 
@@ -632,18 +531,18 @@ class SimtraceRun(_Manifest):
         _optional_fields(values, model, {**_DEVICE_FIELDS, **slugs})
         _require_type(self.warnings, tuple, "SimtraceRun.warnings")
         for idx, warning in enumerate(self.warnings):
-            _validate_str(
+            validate_str(
                 warning,
                 f"SimtraceRun.warnings[{idx}]",
                 allow_newlines=True,
                 max_len=_MAX_SUMMARY_LEN,
             )
         _require_type(self.data, dict, "SimtraceRun.data")
-        self._set("data", _clone_json_value(self.data, "SimtraceRun.data"))
+        self._set("data", clone_json_value(self.data, "SimtraceRun.data"))
         members: dict[str, _FieldRule] = {
             "log_member": _validate_member_relpath,
             "screenshot_member": _png_member,
-            "screenshot_sha256": _validate_sha256,
+            "screenshot_sha256": validate_sha256,
         }
         _optional_fields(values, model, members)
 
@@ -652,10 +551,10 @@ class SimtraceRun(_Manifest):
         mapping = cls._known_fields(data)
         rest = {key: value for key, value in mapping.items() if key not in _RUN_FIELDS}
         if "warnings" in rest:
-            rest["warnings"] = _require_sequence_items(rest["warnings"], "SimtraceRun.warnings")
+            rest["warnings"] = require_sequence_items(rest["warnings"], "SimtraceRun.warnings")
         if "data" in rest:
-            rest["data"] = _clone_json_value(
-                _require_mapping(rest["data"], "SimtraceRun.data", noun=""), "SimtraceRun.data"
+            rest["data"] = clone_json_value(
+                require_mapping(rest["data"], "SimtraceRun.data", noun=""), "SimtraceRun.data"
             )
         return cls(**_scalars(mapping, "SimtraceRun", _RUN_FIELDS, from_json=True), **rest)
 
@@ -726,7 +625,7 @@ class SimtraceReplayMetadata(_Manifest):
             "settle_seconds": partial(_number, maximum=30.0),
         }
         self._set("settle_seconds", _optional_fields(values, model, limits)["settle_seconds"])
-        _validate_bool(self.launch_args_omitted, f"{model}.launch_args_omitted")
+        validate_bool(self.launch_args_omitted, f"{model}.launch_args_omitted")
         _optional_fields(values, model, {"target_scope": _validate_target_scope})
 
     @classmethod
@@ -735,12 +634,12 @@ class SimtraceReplayMetadata(_Manifest):
         mapping = cls._known_fields(data)
         rest = {key: value for key, value in mapping.items() if key not in _REPLAY_FIELDS}
         for key in ("target_backends", "target_nodes"):
-            rest[key] = _require_sequence_items(mapping.get(key, ()), f"{model}.{key}")
+            rest[key] = require_sequence_items(mapping.get(key, ()), f"{model}.{key}")
         checked = _optional_fields(mapping, model, _REPLAY_FIELDS)
         if "max_diff_ratio" in rest:
             _number(rest["max_diff_ratio"], f"{model}.max_diff_ratio", maximum=1.0)
         rest["target_backends"] = tuple(
-            _parse_enum(BackendKind, item, f"{model}.target_backends[{idx}]")
+            parse_enum(BackendKind, item, f"{model}.target_backends[{idx}]")
             for idx, item in enumerate(rest["target_backends"])
         )
         return cls(**checked, **rest)
@@ -791,7 +690,7 @@ class SimtraceCrashLog:
     def __post_init__(self) -> None:
         validate_fabric_slug(self.run_id, "SimtraceCrashLog.run_id")
         validate_fabric_slug(self.name, "SimtraceCrashLog.name")
-        _validate_bool(self.truncated, "SimtraceCrashLog.truncated")
+        validate_bool(self.truncated, "SimtraceCrashLog.truncated")
         if self.original_bytes is not None:
             _byte_count(self.original_bytes, "original_bytes")
         if not isinstance(self.content, str) or has_surrogates(self.content):
@@ -802,7 +701,7 @@ class SimtraceCrashLog:
             len(self.content[i : i + limit].encode()) for i in range(0, len(self.content), limit)
         )
         prefix = self.content[:limit]
-        _validate_str(prefix, "crash content", allow_empty=True, allow_newlines=True, max_len=limit)
+        validate_str(prefix, "crash content", allow_empty=True, allow_newlines=True, max_len=limit)
         clean = _diagnostic_text(prefix).encode()
         if size > limit or len(clean) > limit:
             object.__setattr__(self, "truncated", True)
@@ -817,7 +716,7 @@ class SimtraceCrashLog:
 
 def _http_origin(url: str) -> str:
     """Discard the entire path because even an ordinary-looking segment can be a token."""
-    _validate_str(url, "network URL", max_len=_MAX_SUMMARY_LEN)
+    validate_str(url, "network URL", max_len=_MAX_SUMMARY_LEN)
     try:
         parts = urlsplit(url)
         host, port = parts.hostname, parts.port
@@ -860,7 +759,7 @@ class SimtraceNetworkEntry:
         _byte_count(self.request_bytes, "request_bytes")
         _byte_count(self.response_bytes, "response_bytes")
         if self.error is not None:
-            _validate_str(self.error, "network error", allow_newlines=True, max_len=2048)
+            validate_str(self.error, "network error", allow_newlines=True, max_len=2048)
             clean = redact_sensitive_text(self.error)
             if not _NETWORK_ERROR.fullmatch(clean):
                 clean = REDACTED_PLACEHOLDER
@@ -938,7 +837,7 @@ def _member_hashes(items: Iterable[tuple[str, str]]) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for key, digest in items:
         member = _validate_member_relpath(key, "SimtraceBundle.member_hashes key")
-        hashes[member] = _validate_sha256(digest, f"SimtraceBundle.member_hashes[{member!r}]")
+        hashes[member] = validate_sha256(digest, f"SimtraceBundle.member_hashes[{member!r}]")
     return hashes
 
 
@@ -1024,9 +923,9 @@ class SimtraceBundle(_Manifest):
         model = "SimtraceBundle"
         mapping = cls._known_fields(data)
         raw_replay = _required(mapping, model, "replay")
-        raw_runs = _require_sequence_items(_required(mapping, model, "runs"), f"{model}.runs")
-        raw_diffs = _require_sequence_items(_required(mapping, model, "diffs"), f"{model}.diffs")
-        raw_hashes = _require_mapping(
+        raw_runs = require_sequence_items(_required(mapping, model, "runs"), f"{model}.runs")
+        raw_diffs = require_sequence_items(_required(mapping, model, "diffs"), f"{model}.diffs")
+        raw_hashes = require_mapping(
             _required(mapping, model, "member_hashes"), f"{model}.member_hashes"
         )
         member_hashes = _member_hashes(raw_hashes.items())
@@ -1101,7 +1000,7 @@ def create_simtrace(
 
     _require_type(classification, DivergenceKind, "classification")
     clean_summary = _redact_bounded_text(
-        _validate_str(summary, "summary", allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
+        validate_str(summary, "summary", allow_newlines=True, max_len=_MAX_SUMMARY_LEN),
         max_len=_MAX_SUMMARY_LEN,
     )
 
@@ -1112,9 +1011,9 @@ def create_simtrace(
     logs_map: Mapping[str, str] = {} if run_logs is None else run_logs
     shots_map: Mapping[str, bytes] = {} if run_screenshots is None else run_screenshots
     diff_png_map: Mapping[str, bytes] = {} if diff_pngs is None else diff_pngs
-    _require_mapping(logs_map, "run_logs", noun="")
-    _require_mapping(shots_map, "run_screenshots", noun="")
-    _require_mapping(diff_png_map, "diff_pngs", noun="")
+    require_mapping(logs_map, "run_logs", noun="")
+    require_mapping(shots_map, "run_screenshots", noun="")
+    require_mapping(diff_png_map, "diff_pngs", noun="")
 
     effective_trace_id = (
         f"trace-{secrets.token_hex(12)}"
@@ -1556,14 +1455,14 @@ def _read_diagnostics(
     logs: list[SimtraceCrashLog] = []
     entries: list[SimtraceNetworkEntry] = []
     try:
-        manifest = _require_mapping(
+        manifest = require_mapping(
             strict_json_loads(members[_DIAGNOSTIC_MANIFEST].decode()), "diagnostic manifest"
         )
-        reports = _require_sequence_items(manifest.get("crash_logs", ()), "crash_logs")
+        reports = require_sequence_items(manifest.get("crash_logs", ()), "crash_logs")
         if len(reports) > MAX_SIMTRACE_CRASH_LOGS:
             raise FabricError("Too many crash logs")
         for report in reports:
-            item = _require_mapping(report, "crash log")
+            item = require_mapping(report, "crash log")
             run_id = validate_fabric_slug(item.get("run_id"), "crash run_id")
             name = validate_fabric_slug(item.get("name"), "crash name")
             path = f"crashes/{run_id}/{name}.log"
@@ -1583,7 +1482,7 @@ def _read_diagnostics(
             if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SIMTRACE_NETWORK_ENTRIES:
                 raise FabricError("Invalid network entry count")
             for row in rows:
-                fields = _require_mapping(row, "network entry")
+                fields = require_mapping(row, "network entry")
                 entries.append(SimtraceNetworkEntry(**fields))
     except (ValueError, TypeError, RecursionError):
         raise FabricError("Invalid simtrace diagnostic payload") from None
@@ -1675,7 +1574,7 @@ def _stream_verify_simtrace(
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise FabricError(f"Invalid trace.json in simtrace archive: {exc}") from exc
 
-    bundle = SimtraceBundle.from_dict(_require_mapping(parsed_obj, "trace.json"))
+    bundle = SimtraceBundle.from_dict(require_mapping(parsed_obj, "trace.json"))
 
     for problem, names in (
         ("contains unhashed extra", actual_hashes.keys() - bundle.member_hashes.keys()),
@@ -1735,7 +1634,7 @@ def extract_simtrace(
     force: bool = False,
 ) -> tuple[SimtraceBundle, Path]:
     """Verify and atomically extract a ``.simtrace`` bundle into ``dest_dir``."""
-    _validate_bool(force, "force")
+    validate_bool(force, "force")
     clean_bundle = _validate_local_path(bundle_path, "bundle_path")
     clean_dest = _validate_local_path(dest_dir, "dest_dir")
 

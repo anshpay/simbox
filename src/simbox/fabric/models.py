@@ -257,7 +257,7 @@ def canonical_simlock_resource_key(resource: str) -> str:
     return resource
 
 
-def _validate_str(
+def validate_str(
     value: object,
     field_name: str,
     *,
@@ -293,14 +293,14 @@ def validate_bundle_identifier(value: object, field_name: str = "bundle_id") -> 
     return value
 
 
-def _validate_safe_token(
+def validate_safe_token(
     value: object,
     field_name: str,
     *,
     max_len: int = 128,
 ) -> str:
     """Validate a safe non-empty single-line token (allows internal spaces, blocks traversal)."""
-    text = _validate_str(value, field_name, allow_empty=False, max_len=max_len)
+    text = validate_str(value, field_name, allow_empty=False, max_len=max_len)
     if text != text.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
     if text.startswith("-"):
@@ -325,7 +325,7 @@ def _validate_label(value: object, field_name: str) -> str:
 
 
 def _validate_ssh_host(value: object, field_name: str) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=253)
+    text = validate_str(value, field_name, allow_empty=False, max_len=253)
     if text.startswith("-"):
         raise FabricError(f"{field_name} must not start with '-'")
     if not _SSH_HOST_RE.match(text):
@@ -333,7 +333,7 @@ def _validate_ssh_host(value: object, field_name: str) -> str:
     return text
 
 
-def _validate_sha256(value: object, field_name: str) -> str:
+def validate_sha256(value: object, field_name: str) -> str:
     if not isinstance(value, str):
         raise FabricError(
             f"{field_name} must be a 64-hex SHA-256 string, got {type(value).__name__}"
@@ -344,7 +344,7 @@ def _validate_sha256(value: object, field_name: str) -> str:
 
 
 def _validate_rel_path(value: object, field_name: str) -> str:
-    text = _validate_str(value, field_name, allow_empty=False, max_len=MAX_PATH_LENGTH)
+    text = validate_str(value, field_name, allow_empty=False, max_len=MAX_PATH_LENGTH)
     if "\\" in text:
         raise FabricError(f"{field_name} must not contain backslashes")
     if text.startswith("/"):
@@ -355,7 +355,7 @@ def _validate_rel_path(value: object, field_name: str) -> str:
     return text
 
 
-def _validate_bool(value: object, field_name: str) -> bool:
+def validate_bool(value: object, field_name: str) -> bool:
     if not isinstance(value, bool):
         raise FabricError(f"{field_name} must be a bool, got {type(value).__name__}")
     return value
@@ -387,7 +387,7 @@ def _validate_float(
     )
 
 
-def _parse_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str) -> E:
+def parse_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str) -> E:
     if isinstance(value, enum_cls):
         return value
     if not isinstance(value, str):
@@ -407,9 +407,9 @@ def _require_enum[E: StrEnum](enum_cls: type[E], value: object, field_name: str)
     return value
 
 
-def _require_mapping(data: object, model_name: str) -> Mapping[str, Any]:
+def require_mapping(data: object, label: str, *, noun: str = " data") -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
-        raise FabricError(f"{model_name} data must be a mapping, got {type(data).__name__}")
+        raise FabricError(f"{label}{noun} must be a mapping, got {type(data).__name__}")
     return data
 
 
@@ -419,13 +419,13 @@ def _require_tuple(value: object, field_name: str) -> tuple[Any, ...]:
     return value
 
 
-def _require_sequence_items(value: object, field_name: str) -> tuple[Any, ...]:
+def require_sequence_items(value: object, field_name: str) -> tuple[Any, ...]:
     if isinstance(value, (list, tuple)):
         return tuple(value)
     raise FabricError(f"{field_name} must be a list or tuple, got {type(value).__name__}")
 
 
-def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any:
+def clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any:
     if _depth > MAX_JSON_DEPTH:
         raise FabricError(f"{field_name} exceeds maximum nesting depth of {MAX_JSON_DEPTH}")
     if value is None or isinstance(value, int):
@@ -440,7 +440,7 @@ def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any
         return value
     if isinstance(value, (list, tuple)):
         return [
-            _clone_json_value(item, f"{field_name}[{idx}]", _depth=_depth + 1)
+            clone_json_value(item, f"{field_name}[{idx}]", _depth=_depth + 1)
             for idx, item in enumerate(value)
         ]
     if isinstance(value, Mapping):
@@ -450,7 +450,7 @@ def _clone_json_value(value: object, field_name: str, *, _depth: int = 0) -> Any
                 raise FabricError(f"{field_name} keys must be strings, got {type(k).__name__}")
             if "\x00" in k or has_surrogates(k):
                 raise FabricError(f"{field_name} key must not contain NUL or surrogate characters")
-            out[k] = _clone_json_value(v, f"{field_name}.{k}", _depth=_depth + 1)
+            out[k] = clone_json_value(v, f"{field_name}.{k}", _depth=_depth + 1)
         return out
     raise FabricError(f"{field_name} contains unsupported JSON value type {type(value).__name__}")
 
@@ -518,7 +518,7 @@ class _Model:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
-        mapping = _require_mapping(data, cls.__name__)
+        mapping = require_mapping(data, cls.__name__)
         values: dict[str, Any] = {}
         for name, label, rule, required in _model_rules(cls):
             if name in mapping:
@@ -548,7 +548,7 @@ def _tuple_of(inner: _FieldRule) -> _FieldRule:
             rule.check(item, f"{label}[{idx}]")
 
     def read(value: object, label: str) -> tuple[Any, ...]:
-        items = _require_sequence_items(value, label)
+        items = require_sequence_items(value, label)
         if parse is None:
             return items
         return tuple(parse(item, f"{label}[{idx}]") for idx, item in enumerate(items))
@@ -585,8 +585,8 @@ def _pairs(
                 for idx, (k, v) in enumerate(raw.items())
             )
         pairs = []
-        for idx, item in enumerate(_require_sequence_items(raw, label)):
-            pair = _require_sequence_items(item, f"{label}[{idx}]")
+        for idx, item in enumerate(require_sequence_items(raw, label)):
+            pair = require_sequence_items(item, f"{label}[{idx}]")
             if len(pair) != 2:
                 raise FabricError(f"{label}[{idx}] must have exactly 2 elements")
             pairs.append(
@@ -600,7 +600,7 @@ def _pairs(
 def _text(max_len: int, *, allow_empty: bool = False, allow_newlines: bool = False) -> _FieldRule:
     return _rule(
         partial(
-            _validate_str, max_len=max_len, allow_empty=allow_empty, allow_newlines=allow_newlines
+            validate_str, max_len=max_len, allow_empty=allow_empty, allow_newlines=allow_newlines
         )
     )
 
@@ -620,7 +620,7 @@ def _number(check: Callable[[object, str], float]) -> _FieldRule:
 def _enum(enum_cls: type[StrEnum]) -> _FieldRule:
     return _rule(
         partial(_require_enum, enum_cls),
-        partial(_parse_enum, enum_cls),
+        partial(parse_enum, enum_cls),
         lambda member: member.value,
     )
 
@@ -656,7 +656,7 @@ def _models(model: type[_Model]) -> _FieldRule:
         _rule(
             item.check,
             lambda v, label: (
-                v if isinstance(v, model) else model.from_dict(_require_mapping(v, label))
+                v if isinstance(v, model) else model.from_dict(require_mapping(v, label))
             ),
             item.dump,
         )
@@ -664,12 +664,12 @@ def _models(model: type[_Model]) -> _FieldRule:
 
 
 def _env_key(value: object, label: str) -> None:
-    if "=" in _validate_str(value, label):
+    if "=" in validate_str(value, label):
         raise FabricError(f"{label} must not contain '='")
 
 
 def _link_target(value: object, label: str) -> None:
-    if "\\" in _validate_str(value, label, max_len=MAX_PATH_LENGTH):
+    if "\\" in validate_str(value, label, max_len=MAX_PATH_LENGTH):
         raise FabricError(f"{label} must not contain backslashes")
 
 
@@ -685,9 +685,9 @@ def _parse_data(value: object, label: str) -> dict[Any, Any]:
 
 
 _SLUG = _rule(validate_fabric_slug)
-_TOKEN = _rule(_validate_safe_token)
-_BOOL = _rule(_validate_bool)
-_SHA256 = _rule(_validate_sha256)
+_TOKEN = _rule(validate_safe_token)
+_BOOL = _rule(validate_bool)
+_SHA256 = _rule(validate_sha256)
 _OPTIONAL_SLUG = _optional(_SLUG)
 _OPTIONAL_TOKEN = _optional(_TOKEN)
 _OPTIONAL_TEXT_128 = _optional(_text(128))
@@ -706,7 +706,7 @@ _POSITIVE_INT = _integer(1)
 _NON_NEGATIVE_NUMBER = _number(partial(_validate_float, minimum=0.0))
 _TIMESTAMP = _text(64, allow_empty=True)
 _ENV = _pairs(
-    _rule(_env_key, _validate_str),
+    _rule(_env_key, validate_str),
     _LONG_TEXT,
     "(key, value) 2-tuple",
     dict,
@@ -881,7 +881,7 @@ class SimboxProjectSpec(_Model):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
-        mapping = _require_mapping(data, cls.__name__)
+        mapping = require_mapping(data, cls.__name__)
         if "policy" in mapping and mapping["policy"] is None:
             mapping = {**mapping, "policy": PolicyConfig()}
         return super().from_dict(mapping)
@@ -951,7 +951,7 @@ class ArtifactManifest(_Model):
     artifact_id: str = field(metadata=_SHA256)
     kind: str = field(metadata=_one_of(VALID_ARTIFACT_KINDS))
     name: str = field(
-        metadata=_rule(partial(_validate_safe_token, max_len=MAX_ARTIFACT_NAME_LENGTH))
+        metadata=_rule(partial(validate_safe_token, max_len=MAX_ARTIFACT_NAME_LENGTH))
     )
     bundle_id: str | None = field(metadata=_optional(_rule(validate_bundle_identifier)))
     arch: str | None = field(metadata=_OPTIONAL_SLUG)
@@ -975,7 +975,7 @@ class ArtifactManifest(_Model):
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
         # Manifests written without these two keys mean "none"; new code must still name them.
         return super().from_dict(
-            {"bundle_id": None, "arch": None, **_require_mapping(data, cls.__name__)}
+            {"bundle_id": None, "arch": None, **require_mapping(data, cls.__name__)}
         )
 
 
@@ -1013,7 +1013,7 @@ class ProvenanceRecord(_Model):
         default="",
         metadata=_rule(
             lambda v, label: v if v == "" else validate_fabric_slug(v, label),
-            partial(_validate_str, allow_empty=True, max_len=MAX_SLUG_LENGTH),
+            partial(validate_str, allow_empty=True, max_len=MAX_SLUG_LENGTH),
         ),
     )
     engine_version: str | None = field(default=None, metadata=_OPTIONAL_TEXT_128)
@@ -1049,13 +1049,13 @@ class DriverActionResult(_Model):
         metadata=_rule(
             _require_dict,
             _parse_data,
-            partial(_clone_json_value, field_name="DriverActionResult.data"),
+            partial(clone_json_value, field_name="DriverActionResult.data"),
         ),
     )
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        object.__setattr__(self, "data", _clone_json_value(self.data, "DriverActionResult.data"))
+        object.__setattr__(self, "data", clone_json_value(self.data, "DriverActionResult.data"))
 
 
 @dataclass(frozen=True)
