@@ -17,7 +17,8 @@ from typing import Any
 
 from simbox.core.fs import (
     LockFileTypeError,
-    atomic_write_json,
+    atomic_write_bytes,
+    json_file_bytes,
     open_locked,
     read_bounded_regular_bytes,
     unlock_and_close,
@@ -1510,33 +1511,33 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
         ) from exc
 
 
-def _check_state_capacity(paths: SimboxPaths, payload: dict[str, Any]) -> None:
+def _encode_topology_state(paths: SimboxPaths, payload: dict[str, Any]) -> bytes:
     state_path = _topology_state_path(paths)
     try:
-        serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        serialized_size = len(serialized.encode("utf-8"))
+        encoded = json_file_bytes(payload)
     except (ValueError, TypeError) as exc:
         raise FabricError(
             f"Failed to serialize topology state for {state_path}: {exc}",
             hint="Check topology state payload for non-JSON or non-finite values.",
         ) from exc
-    if serialized_size > MAX_TOPOLOGY_STATE_BYTES:
+    if len(encoded) > MAX_TOPOLOGY_STATE_BYTES:
         raise FabricError(
-            f"Serialized topology state ({serialized_size} bytes) exceeds maximum size of "
+            f"Serialized topology state ({len(encoded)} bytes) exceeds maximum size of "
             f"{MAX_TOPOLOGY_STATE_BYTES} bytes: {state_path}",
             hint=(
                 "Prune or remove stale project entries from topology-state.json "
                 "(e.g. via 'simbox down') before retrying."
             ),
         )
+    return encoded
 
 
 def _write_topology_state_unlocked(paths: SimboxPaths, payload: dict[str, Any]) -> None:
     """Persist topology state atomically while the topology lock is held."""
-    _check_state_capacity(paths, payload)
+    encoded = _encode_topology_state(paths, payload)
     state_path = _topology_state_path(paths)
     try:
-        atomic_write_json(state_path, payload, mode=0o600)
+        atomic_write_bytes(state_path, encoded, mode=0o600)
     except (OSError, ValueError, TypeError) as exc:
         raise FabricError(
             f"Failed to persist topology state to {state_path}: {exc}",
@@ -1635,7 +1636,7 @@ def _check_recovery_capacity(
     projected[spec.project_name] = _project_state(
         spec.project_name, spec.source_path, [*run.prior.values(), *planned], "degraded", stamp
     )
-    _check_state_capacity(run.paths, _state_payload(projected, stamp))
+    _encode_topology_state(run.paths, _state_payload(projected, stamp))
 
 
 def _boot_stop_pins(

@@ -1347,7 +1347,7 @@ class TestApplyAndTeardownTopology:
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise OSError("simulated disk full")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _boom)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _boom)
 
         spec = _iphone_project("persist-fail", "dev1")
         res = apply_topology(
@@ -2102,7 +2102,7 @@ class TestRound2RegressionFixes:
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise OSError("disk full during interrupt cleanup")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _boom)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _boom)
         with pytest.raises(KeyboardInterrupt, match="ctrl-c with stop failure"):
             apply_topology(
                 spec,
@@ -2899,7 +2899,7 @@ class TestRound3RegressionFixes:
     def test_transient_state_write_failure_still_persists_degraded_state_after_failed_rollback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.core.fs import atomic_write_json as real_atomic_write_json
+        from simbox.core.fs import atomic_write_bytes as real_atomic_write_bytes
 
         paths = _make_paths(tmp_path)
         udid = "99999999-1111-2222-3333-444444444444"
@@ -2915,14 +2915,14 @@ class TestRound3RegressionFixes:
 
         write_attempts = 0
 
-        def _transient_fail_write(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _transient_fail_write(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal write_attempts
             write_attempts += 1
             if write_attempts == 1:
                 raise OSError("simulated transient write failure")
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _transient_fail_write)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _transient_fail_write)
 
         spec = _iphone_project("transient-write-proj", "dev1")
         res = apply_topology(
@@ -3468,9 +3468,9 @@ class TestRound4RegressionFixes:
     def test_keyboard_interrupt_after_state_replace_rewrites_state_removing_rolled_back_devices(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.core.fs import atomic_write_json as real_atomic_write_json
+        from simbox.core.fs import atomic_write_bytes as real_atomic_write_bytes
 
-        # 1. Fresh project: atomic_write_json completes replacement on disk, then raises
+        # 1. Fresh project: atomic_write_bytes completes replacement on disk, then raises
         # KeyboardInterrupt -> rollback stops newly started device AND rewrites
         # topology-state.json so the stopped device is NOT left as stale active ownership!
         paths_fresh = _make_paths(tmp_path / "fresh-pub-kb")
@@ -3486,15 +3486,15 @@ class TestRound4RegressionFixes:
 
         fresh_writes = 0
 
-        def _interrupt_after_first_replace(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _interrupt_after_first_replace(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal fresh_writes
             fresh_writes += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
             if fresh_writes == 1:
                 raise KeyboardInterrupt("ctrl-c immediately after atomic replace")
 
         monkeypatch.setattr(
-            "simbox.fabric.topology.atomic_write_json", _interrupt_after_first_replace
+            "simbox.fabric.topology.atomic_write_bytes", _interrupt_after_first_replace
         )
 
         spec_fresh = _iphone_project("fresh-pub-proj", "dev1")
@@ -3515,7 +3515,7 @@ class TestRound4RegressionFixes:
 
         # 2. Existing project + unrelated project: KeyboardInterrupt immediately after
         # atomic replacement rolls back newly added dev2 and restores prior active ownership!
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", real_atomic_write_json)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", real_atomic_write_bytes)
         paths_prior = _make_paths(tmp_path / "prior-pub-kb")
         udid_other = "66666666-1111-2222-3333-444444444444"
         udid_prior = "77777777-1111-2222-3333-444444444444"
@@ -3575,14 +3575,14 @@ class TestRound4RegressionFixes:
 
         prior_writes = 0
 
-        def _interrupt_prior_replace(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _interrupt_prior_replace(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal prior_writes
             prior_writes += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
             if prior_writes == 1:
                 raise KeyboardInterrupt("ctrl-c after reapply replace")
 
-        monkeypatch.setattr("simbox.fabric.topology.atomic_write_json", _interrupt_prior_replace)
+        monkeypatch.setattr("simbox.fabric.topology.atomic_write_bytes", _interrupt_prior_replace)
         with pytest.raises(KeyboardInterrupt, match="after reapply replace"):
             apply_topology(
                 expanded_spec,
@@ -4232,14 +4232,14 @@ class TestCodeRabbitTopologyFixes:
         initial_bytes = state_path.read_bytes()
 
         write_calls = 0
-        real_atomic_write_json = topology_mod.atomic_write_json
+        real_atomic_write_bytes = topology_mod.atomic_write_bytes
 
-        def _spy_write(path: Path, payload: Any, **kwargs: Any) -> None:
+        def _spy_write(path: Path, payload: bytes, **kwargs: Any) -> None:
             nonlocal write_calls
             write_calls += 1
-            real_atomic_write_json(path, payload, **kwargs)
+            real_atomic_write_bytes(path, payload, **kwargs)
 
-        monkeypatch.setattr(topology_mod, "atomic_write_json", _spy_write)
+        monkeypatch.setattr(topology_mod, "atomic_write_bytes", _spy_write)
         monkeypatch.setattr(topology_mod, "MAX_TOPOLOGY_STATE_BYTES", 128)
 
         oversized_payload = {
@@ -5397,7 +5397,7 @@ class TestAstraReviewFixes:
         def _fail_write(*_args: object, **_kwargs: object) -> None:
             raise OSError("ENOSPC persisting teardown state")
 
-        monkeypatch.setattr(topo_mod, "atomic_write_json", _fail_write)
+        monkeypatch.setattr(topo_mod, "atomic_write_bytes", _fail_write)
         down_res = teardown_topology(
             spec,
             paths=paths,
