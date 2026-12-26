@@ -4,77 +4,181 @@ from __future__ import annotations
 
 import simbox.native.models as m
 from simbox.errors import HostCheckError
+from simbox.native.models import (
+    DEFAULT_IOS_RUNTIME_BUILD,
+    DEFAULT_TVOS_RUNTIME_BUILD,
+    DEFAULT_VISIONOS_RUNTIME_BUILD,
+    DEFAULT_WATCHOS_RUNTIME_BUILD,
+    DUO_RUNTIME_BUILD,
+    NativeDevicePreset,
+)
 
-_RUNTIMES = {
-    "ios": m.DEFAULT_IOS_RUNTIME_BUILD,
-    "duo": m.DUO_RUNTIME_BUILD,
-    "watch": m.DEFAULT_WATCHOS_RUNTIME_BUILD,
-    "tv": m.DEFAULT_TVOS_RUNTIME_BUILD,
-    "vision": m.DEFAULT_VISIONOS_RUNTIME_BUILD,
-}
+NATIVE_DEVICE_PRESETS: tuple[NativeDevicePreset, ...] = (
+    NativeDevicePreset(
+        alias="iphone-18-pro",
+        model="iPhone 18 Pro",
+        identifier="iPhone19,2",
+        platform="ios",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1206x2622",
+        scale=3,
+        notes="Flagship 6.3-inch iPhone (iOS 27.2, shared 24B8117 AOT image).",
+    ),
+    NativeDevicePreset(
+        alias="iphone-18-pro-max",
+        model="iPhone 18 Pro Max",
+        identifier="iPhone19,3",
+        platform="ios",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1320x2868",
+        scale=3,
+        notes="Large 6.9-inch flagship iPhone (iOS 27.2, shared 24B8117 AOT image).",
+    ),
+    NativeDevicePreset(
+        alias="iphone-duo",
+        model="iPhone Duo",
+        identifier="iPhone19,4",
+        platform="ios",
+        recommended_runtime=DUO_RUNTIME_BUILD,
+        resolution="1398x2034",
+        scale=3,
+        dual_display=True,
+        requires_3d_model="V68.usdz",
+        notes="Dual-display foldable iPhone (0-180 deg hinge + V68.usdz 3D model, 24B91016s).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-pro-13",
+        model="iPad Pro 13-inch (M5)",
+        identifier="iPad17,4",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="2064x2752",
+        scale=2,
+        notes="Flagship M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-pro-11",
+        model="iPad Pro 11-inch (M5)",
+        identifier="iPad17,2",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1668x2420",
+        scale=2,
+        notes="Compact M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-air",
+        model="iPad Air 13-inch (M4)",
+        identifier="iPad16,11",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="2048x2732",
+        scale=2,
+        notes="13-inch M4 iPad Air (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-air-11",
+        model="iPad Air 11-inch (M4)",
+        identifier="iPad16,9",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1640x2360",
+        scale=2,
+        notes="11-inch M4 iPad Air (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="ipad-mini",
+        model="iPad mini (A20 Pro)",
+        identifier="iPad19,2",
+        platform="ipados",
+        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
+        resolution="1512x2316",
+        scale=2,
+        notes="Compact A20 Pro iPad mini (shares 24B8117 runtime).",
+    ),
+    NativeDevicePreset(
+        alias="watch-ultra-4",
+        model="Apple Watch Ultra 4 (49mm)",
+        identifier="Watch8,1",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="422x514",
+        scale=2,
+        notes="49mm watchOS 27.2 flagship (Digital Crown, Action button, iPhone pairing).",
+    ),
+    NativeDevicePreset(
+        alias="watch-12-46",
+        model="Apple Watch Series 12 (46mm)",
+        identifier="Watch8,3",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="416x496",
+        scale=2,
+        notes="46mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    ),
+    NativeDevicePreset(
+        alias="watch-12-42",
+        model="Apple Watch Series 12 (42mm)",
+        identifier="Watch8,4",
+        platform="watchos",
+        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
+        resolution="374x446",
+        scale=2,
+        notes="42mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k",
+        model="Apple TV 4K (4th generation)",
+        identifier="AppleTV18,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="4K tvOS 27.2 flagship (Siri Remote buttons, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k-1080p",
+        model="Apple TV 4K (4th generation) (at 1080p)",
+        identifier="AppleTV18,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="1920x1080",
+        scale=1,
+        notes="1080p low-VRAM tvOS 27.2 preset (Siri Remote buttons, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="apple-tv-4k-3rd",
+        model="Apple TV 4K (3rd generation)",
+        identifier="AppleTV14,1",
+        platform="tvos",
+        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="3rd-gen 4K Apple TV (tvOS 27.2, 24K150).",
+    ),
+    NativeDevicePreset(
+        alias="vision-pro",
+        model="Apple Vision Pro",
+        identifier="RealityDevice14,1",
+        platform="visionos",
+        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
+        resolution="3840x2160",
+        scale=2,
+        notes="Full 4K visionOS 27.2 spatial simulator (pointer, Digital Crown, Optic ID, 24N120).",
+    ),
+    NativeDevicePreset(
+        alias="vision-pro-1080p",
+        model="Apple Vision Pro (at 1080p)",
+        identifier="RealityDevice14,1",
+        platform="visionos",
+        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
+        resolution="1920x1080",
+        scale=1,
+        notes="1080p fast visionOS 27.2 spatial simulator (lower VRAM/GPU load, 24N120).",
+    ),
+)
 
-# Each preset is two lines: "alias|model|identifier|platform|rt|res|scale[|3d_model]" then notes.
-_PRESET_SPEC = """\
-iphone-18-pro|iPhone 18 Pro|iPhone19,2|ios|ios|1206x2622|3
-Flagship 6.3-inch iPhone (iOS 27.2, shared 24B8117 AOT image).
-iphone-18-pro-max|iPhone 18 Pro Max|iPhone19,3|ios|ios|1320x2868|3
-Large 6.9-inch flagship iPhone (iOS 27.2, shared 24B8117 AOT image).
-iphone-duo|iPhone Duo|iPhone19,4|ios|duo|1398x2034|3|V68.usdz
-Dual-display foldable iPhone (0-180 deg hinge + V68.usdz 3D model, 24B91016s).
-ipad-pro-13|iPad Pro 13-inch (M5)|iPad17,4|ipados|ios|2064x2752|2
-Flagship M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).
-ipad-pro-11|iPad Pro 11-inch (M5)|iPad17,2|ipados|ios|1668x2420|2
-Compact M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).
-ipad-air|iPad Air 13-inch (M4)|iPad16,11|ipados|ios|2048x2732|2
-13-inch M4 iPad Air (shares 24B8117 runtime).
-ipad-air-11|iPad Air 11-inch (M4)|iPad16,9|ipados|ios|1640x2360|2
-11-inch M4 iPad Air (shares 24B8117 runtime).
-ipad-mini|iPad mini (A20 Pro)|iPad19,2|ipados|ios|1512x2316|2
-Compact A20 Pro iPad mini (shares 24B8117 runtime).
-watch-ultra-4|Apple Watch Ultra 4 (49mm)|Watch8,1|watchos|watch|422x514|2
-49mm watchOS 27.2 flagship (Digital Crown, Action button, iPhone pairing).
-watch-12-46|Apple Watch Series 12 (46mm)|Watch8,3|watchos|watch|416x496|2
-46mm Apple Watch Series 12 (watchOS 27.2, 24S118).
-watch-12-42|Apple Watch Series 12 (42mm)|Watch8,4|watchos|watch|374x446|2
-42mm Apple Watch Series 12 (watchOS 27.2, 24S118).
-apple-tv-4k|Apple TV 4K (4th generation)|AppleTV18,1|tvos|tv|3840x2160|2
-4K tvOS 27.2 flagship (Siri Remote buttons, 24K150).
-apple-tv-4k-1080p|Apple TV 4K (4th generation) (at 1080p)|AppleTV18,1|tvos|tv|1920x1080|1
-1080p low-VRAM tvOS 27.2 preset (Siri Remote buttons, 24K150).
-apple-tv-4k-3rd|Apple TV 4K (3rd generation)|AppleTV14,1|tvos|tv|3840x2160|2
-3rd-gen 4K Apple TV (tvOS 27.2, 24K150).
-vision-pro|Apple Vision Pro|RealityDevice14,1|visionos|vision|3840x2160|2
-Full 4K visionOS 27.2 spatial simulator (pointer, Digital Crown, Optic ID, 24N120).
-vision-pro-1080p|Apple Vision Pro (at 1080p)|RealityDevice14,1|visionos|vision|1920x1080|1
-1080p fast visionOS 27.2 spatial simulator (lower VRAM/GPU load, 24N120).
-"""
-
-
-def _build_presets() -> tuple[m.NativeDevicePreset, ...]:
-    lines = _PRESET_SPEC.splitlines()
-    out: list[m.NativeDevicePreset] = []
-    for i in range(0, len(lines), 2):
-        parts = lines[i].split("|")
-        model_3d = parts[7] if len(parts) > 7 else None
-        out.append(
-            m.NativeDevicePreset(
-                alias=parts[0],
-                model=parts[1],
-                identifier=parts[2],
-                platform=parts[3],
-                recommended_runtime=_RUNTIMES[parts[4]],
-                resolution=parts[5],
-                scale=int(parts[6]),
-                notes=lines[i + 1],
-                dual_display=model_3d is not None,
-                requires_3d_model=model_3d,
-            )
-        )
-    return tuple(out)
-
-
-NATIVE_DEVICE_PRESETS: tuple[m.NativeDevicePreset, ...] = _build_presets()
-_PRESETS_BY_KEY: dict[str, m.NativeDevicePreset] = {p.alias: p for p in NATIVE_DEVICE_PRESETS}
+_PRESETS_BY_KEY: dict[str, NativeDevicePreset] = {p.alias: p for p in NATIVE_DEVICE_PRESETS}
 _ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "iphone-18-pro": ("iphone", "iphone18", "iphone18pro"),
     "iphone-18-pro-max": ("iphone18promax", "iphone-max", "promax"),
@@ -96,7 +200,7 @@ NATIVE_PRESET_ALIASES: dict[str, str] = {
 }
 
 
-def list_native_device_presets(platform_filter: str | None = None) -> list[m.NativeDevicePreset]:
+def list_native_device_presets(platform_filter: str | None = None) -> list[NativeDevicePreset]:
     if platform_filter is None:
         return list(NATIVE_DEVICE_PRESETS)
     key = m.validate_choice(
@@ -111,19 +215,20 @@ def list_native_device_presets(platform_filter: str | None = None) -> list[m.Nat
     return [p for p in NATIVE_DEVICE_PRESETS if p.platform == target]
 
 
-def resolve_native_device_preset(name_or_alias: str) -> m.NativeDevicePreset | None:
+def resolve_native_device_preset(name_or_alias: str) -> NativeDevicePreset | None:
     if not isinstance(name_or_alias, str) or not (
         norm := name_or_alias.strip().lower().replace("_", "-")
     ):
         return None
     if direct := _PRESETS_BY_KEY.get(norm):
         return direct
-    compact = norm.replace("-", "").replace(" ", "")
-    mapped = NATIVE_PRESET_ALIASES.get(norm) or NATIVE_PRESET_ALIASES.get(compact)
+    mapped = NATIVE_PRESET_ALIASES.get(norm)
+    if mapped is None:
+        mapped = NATIVE_PRESET_ALIASES.get(norm.replace("-", "").replace(" ", ""))
     return _PRESETS_BY_KEY.get(mapped) if mapped is not None else None
 
 
-def resolve_model_or_preset(value: str) -> tuple[str, m.NativeDevicePreset | None]:
+def resolve_model_or_preset(value: str) -> tuple[str, NativeDevicePreset | None]:
     if preset := resolve_native_device_preset(value):
         return preset.model, preset
     return m.validate_model_name(value), None
