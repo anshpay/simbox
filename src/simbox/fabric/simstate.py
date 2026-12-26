@@ -231,22 +231,22 @@ class _MemberPaths:
                 )
         self.files[folded] = path
 
-    def check_preferences(self, bundle_id: str, label: str) -> str:
+    def preferences_member(self, bundle_id: str, *, reserve_for: str | None = None) -> str | None:
         # Restore can replace an existing preferences file, including a case variant.
         path = f"files/Library/Preferences/{bundle_id}.plist"
         folded = path.casefold()
-        if folded not in self.files:
-            self.add(path, label)
-        return folded
+        if reserve_for is not None and folded not in self.files:
+            self.add(path, reserve_for)
+        return self.files.get(folded)
 
     def check_restore(
         self, fixture: SimstateFixture, sizes: Iterable[tuple[str, int]], label: str
     ) -> None:
         if not fixture.defaults:
             return
-        prefs = self.check_preferences(fixture.bundle_id, label)
+        prefs = self.preferences_member(fixture.bundle_id, reserve_for=label)
         generated = len(serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH))
-        restore_bytes = generated + sum(size for path, size in sizes if path.casefold() != prefs)
+        restore_bytes = generated + sum(size for path, size in sizes if path != prefs)
         if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
             raise FabricError(
                 f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
@@ -622,7 +622,7 @@ class SimstateFixture:
         paths = _MemberPaths()
         paths.add_files(cloned_hashes, "SimstateFixture.member_hashes")
         if clean_defaults:
-            paths.check_preferences(self.bundle_id, "SimstateFixture")
+            paths.preferences_member(self.bundle_id, reserve_for="SimstateFixture")
         if (
             not isinstance(self.notes, str)
             or "\x00" in self.notes
@@ -953,18 +953,9 @@ def create_simstate(
     paths = _MemberPaths()
     paths.add_files(embedded, "Simstate files")
 
-    prefs_member = f"files/Library/Preferences/{clean_bundle}.plist"
-    prefs_member_cf = prefs_member.casefold()
     if redact:
-        matching_prefs = sorted(key for key in embedded if key.casefold() == prefs_member_cf)
-        if len(matching_prefs) > 1:
-            raise FabricError(
-                f"Ambiguous preferences plist entries for {clean_bundle!r}: "
-                f"{', '.join(matching_prefs)}",
-                hint="Include at most one preferences plist matching the bundle_id.",
-            )
-        if len(matching_prefs) == 1:
-            actual_prefs_member = matching_prefs[0]
+        actual_prefs_member = paths.preferences_member(clean_bundle)
+        if actual_prefs_member is not None:
             raw_plist = embedded[actual_prefs_member]
             try:
                 parsed_plist = plistlib.loads(raw_plist)
