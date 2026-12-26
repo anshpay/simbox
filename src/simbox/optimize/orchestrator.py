@@ -15,11 +15,14 @@ from simbox.core.fs import vm_config_lock, vm_lifecycle_lock
 from simbox.core.host import detect_btrfs_nocomp, read_host_cpuinfo_flags
 from simbox.core.validate import (
     MAX_VM_CPUS,
-    MAX_VM_MEMORY_GB,
-    VALID_DISK_CONTROLLERS,
-    validate_bounded_int,
+    validate_disk_controller,
+    validate_vm_cpus,
+    validate_vm_memory,
     validate_vm_name,
 )
+from simbox.core.validate import MAX_VM_MEMORY_GB as MAX_VM_MEMORY_GB
+from simbox.core.validate import VALID_DISK_CONTROLLERS as VALID_DISK_CONTROLLERS
+from simbox.core.validate import validate_bounded_int as validate_bounded_int
 from simbox.errors import DiskSpaceError, VmError
 from simbox.iphone import IphoneBridge
 from simbox.optimize.guest import parse_guest_optimize_summary, resolve_debloat_script
@@ -78,40 +81,6 @@ class _VmOptimizeContext:
 def _table(doc: Mapping[str, Any], key: str) -> dict[str, Any]:
     value = doc.get(key)
     return value if isinstance(value, dict) else {}
-
-
-def _validate_optimize_args(
-    *,
-    cpus: int | None,
-    memory_gb: int | None,
-    disk_controller: str | None,
-    enable_jemalloc: bool,
-    disable_legacy_hda: bool,
-    guest: bool,
-    guest_args: list[str],
-) -> None:
-    for label, flag in (
-        ("enable_jemalloc", enable_jemalloc),
-        ("disable_legacy_hda", disable_legacy_hda),
-    ):
-        if not isinstance(flag, bool):
-            raise VmError(f"{label} must be a bool, got {type(flag).__name__}")
-    if cpus is not None:
-        validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
-    if memory_gb is not None:
-        validate_bounded_int(memory_gb, "memory_gb", minimum=1, maximum=MAX_VM_MEMORY_GB)
-    if disk_controller is not None and (
-        not isinstance(disk_controller, str) or disk_controller not in VALID_DISK_CONTROLLERS
-    ):
-        raise VmError(
-            f"Invalid disk_controller {disk_controller!r}; "
-            f"expected one of {sorted(VALID_DISK_CONTROLLERS)}"
-        )
-    if guest_args and not guest:
-        raise VmError(
-            f"{', '.join(guest_args)} can only be used with --guest",
-            hint="Pass --guest to apply macOS guest optimization options.",
-        )
 
 
 def _load_vm_optimize_context(
@@ -649,26 +618,32 @@ def optimize_vm(
     guest_args = ["--minimal-ui"] if minimal_ui else []
     if not sim_tune:
         guest_args.append("--no-sim-tune")
-    _validate_optimize_args(
-        cpus=cpus,
-        memory_gb=memory_gb,
-        disk_controller=disk_controller,
-        enable_jemalloc=enable_jemalloc,
-        disable_legacy_hda=disable_legacy_hda,
-        guest=guest,
-        guest_args=guest_args,
-    )
-    ctx = _load_vm_optimize_context(vm_manager, clean_name, proc_root)
-    offline_flags = [
-        flag
-        for flag, requested in (
-            ("--defrag", defrag),
-            ("--cpus", cpus is not None),
-            ("--memory", memory_gb is not None),
-            ("--disk-controller", disk_controller is not None),
+    for label, flag in (
+        ("enable_jemalloc", enable_jemalloc),
+        ("disable_legacy_hda", disable_legacy_hda),
+    ):
+        if not isinstance(flag, bool):
+            raise VmError(f"{label} must be a bool, got {type(flag).__name__}")
+
+    offline_flags = []
+    if cpus is not None:
+        validate_vm_cpus(cpus)
+        offline_flags.append("--cpus")
+    if memory_gb is not None:
+        validate_vm_memory(memory_gb)
+        offline_flags.append("--memory")
+    if disk_controller is not None:
+        validate_disk_controller(disk_controller)
+        offline_flags.append("--disk-controller")
+    if guest_args and not guest:
+        raise VmError(
+            f"{', '.join(guest_args)} can only be used with --guest",
+            hint="Pass --guest to apply macOS guest optimization options.",
         )
-        if requested
-    ]
+
+    ctx = _load_vm_optimize_context(vm_manager, clean_name, proc_root)
+    if defrag:
+        offline_flags.insert(0, "--defrag")
     _check_vm_state(
         ctx,
         offline_flags=offline_flags,

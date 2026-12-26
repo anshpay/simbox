@@ -26,18 +26,21 @@ from simbox.core.fs import (
     vm_config_lock,
     vm_lifecycle_lock,
 )
+from simbox.core.validate import MAX_VM_CPUS as MAX_VM_CPUS
+from simbox.core.validate import MAX_VM_MEMORY_GB as MAX_VM_MEMORY_GB
+from simbox.core.validate import VALID_DISK_CONTROLLERS as VALID_DISK_CONTROLLERS
 from simbox.core.validate import (
-    MAX_VM_CPUS,
-    MAX_VM_MEMORY_GB,
-    VALID_DISK_CONTROLLERS,
     has_control_chars,
-    validate_bounded_int,
+    validate_disk_controller,
     validate_port,
     validate_positive_timeout,
     validate_snapshot_name,
     validate_ssh_user,
+    validate_vm_cpus,
+    validate_vm_memory,
     validate_vm_name,
 )
+from simbox.core.validate import validate_bounded_int as validate_bounded_int
 from simbox.errors import DiskSpaceError, ProfileError, QmpError, VmError
 from simbox.optimize import (
     PinResult,
@@ -155,7 +158,6 @@ _MAX_TOML_BYTES = MAX_TOML_BYTES
 _read_bounded_regular_bytes = read_bounded_regular_bytes
 _has_control_chars = has_control_chars
 _validate_port = validate_port
-_validate_bounded_int = validate_bounded_int
 _validate_positive_timeout = validate_positive_timeout
 
 
@@ -636,16 +638,8 @@ def build_create_argv(
     clean_name = validate_vm_name(name)
     validate_profile_ports(profile)
 
-    eff_cpus = (
-        profile.cpus
-        if cpus is None
-        else _validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
-    )
-    eff_memory = (
-        profile.memory_gb
-        if memory_gb is None
-        else _validate_bounded_int(memory_gb, "memory_gb", minimum=1, maximum=MAX_VM_MEMORY_GB)
-    )
+    eff_cpus = profile.cpus if cpus is None else validate_vm_cpus(cpus)
+    eff_memory = profile.memory_gb if memory_gb is None else validate_vm_memory(memory_gb)
     eff_resolution = _validate_resolution(profile.resolution if resolution is None else resolution)
     eff_ssh_port = profile.ssh_port if ssh_port is None else _validate_port(ssh_port, "ssh_port")
 
@@ -1363,25 +1357,11 @@ class VmManager:
         opt_args: list[str] = []
 
         if cpus is not None:
-            clean_cpus = _validate_bounded_int(cpus, "cpus", minimum=1, maximum=MAX_VM_CPUS)
-            opt_args.extend(["--cpus", str(clean_cpus)])
-
+            opt_args.extend(["--cpus", str(validate_vm_cpus(cpus))])
         if memory_gb is not None:
-            clean_mem = _validate_bounded_int(
-                memory_gb, "memory_gb", minimum=1, maximum=MAX_VM_MEMORY_GB
-            )
-            opt_args.extend(["--memory", f"{clean_mem}G"])
-
+            opt_args.extend(["--memory", f"{validate_vm_memory(memory_gb)}G"])
         if disk_controller is not None:
-            if (
-                not isinstance(disk_controller, str)
-                or disk_controller not in VALID_DISK_CONTROLLERS
-            ):
-                raise VmError(
-                    f"Invalid disk_controller {disk_controller!r}; "
-                    f"expected one of {sorted(VALID_DISK_CONTROLLERS)}"
-                )
-            opt_args.extend(["--disk-controller", disk_controller])
+            opt_args.extend(["--disk-controller", validate_disk_controller(disk_controller)])
 
         if log_level is not None:
             clean_log_level = _validate_cli_value(log_level, "log_level")

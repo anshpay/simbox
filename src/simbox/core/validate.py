@@ -182,6 +182,23 @@ def validate_bounded_int(
     return value
 
 
+def validate_vm_cpus(cpus: int) -> int:
+    return validate_bounded_int(cpus, "cpus", maximum=MAX_VM_CPUS)
+
+
+def validate_vm_memory(memory_gb: int) -> int:
+    return validate_bounded_int(memory_gb, "memory_gb", maximum=MAX_VM_MEMORY_GB)
+
+
+def validate_disk_controller(controller: str) -> str:
+    if not isinstance(controller, str) or controller not in VALID_DISK_CONTROLLERS:
+        raise VmError(
+            f"Invalid disk_controller {controller!r}; "
+            f"expected one of {sorted(VALID_DISK_CONTROLLERS)}"
+        )
+    return controller
+
+
 def validate_positive_timeout(
     value: float,
     label: str,
