@@ -498,6 +498,30 @@ def _check_pattern(value: str, pattern: re.Pattern[str], label: str, hint: str) 
     return value
 
 
+def validate_choice(
+    value: object,
+    valid: frozenset[str] | Mapping[str, Any],
+    label: str,
+    *,
+    normalize: Literal["lower", "strip", "none"] = "lower",
+    prefix: str = "Invalid",
+    strict_str: bool = False,
+    non_str_sep: str = " ",
+    error_cls: type[SimboxError] = IphoneBridgeError,
+) -> str:
+    if not isinstance(value, str):
+        if strict_str:
+            raise error_cls(f"{prefix} {label}{non_str_sep}{value!r}")
+        cleaned = ""
+    elif normalize == "lower":
+        cleaned = value.strip().lower()
+    else:
+        cleaned = value.strip() if normalize == "strip" else value
+    if cleaned not in valid:
+        raise error_cls(f"{prefix} {label} {value!r}; expected one of: {', '.join(sorted(valid))}")
+    return cleaned
+
+
 def _validate_pair_id(pair_id: str) -> str:
     return _check_pattern(
         pair_id,

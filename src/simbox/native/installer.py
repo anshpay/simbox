@@ -16,6 +16,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import simbox.core.net as net
+import simbox.native.models as m
 from simbox.compat import UPSTREAM_COMPAT_BASELINES
 from simbox.core.archive import parse_sha256sums, verify_sha256
 from simbox.core.dirswap import dir_swap
@@ -27,60 +29,31 @@ from simbox.core.fs import (
     read_bounded_regular_bytes,
     unlock_and_close,
 )
-from simbox.core.net import (
-    ALLOWED_API_HOSTS,
-    ALLOWED_DOWNLOAD_HOSTS,
-    MAX_CHECKSUMS_BYTES,
-    MAX_RELEASES_JSON_BYTES,
-    USER_AGENT,
-    build_url_opener,
-    download_https_file,
-    read_bounded_stream,
-    validate_https_url,
-)
 from simbox.core.validate import strict_json_loads, validate_safe_segment
 from simbox.errors import DiskSpaceError, EngineInstallError
 from simbox.native.models import (
-    MAX_MANIFEST_BYTES,
-    MAX_RELEASE_PAGES,
-    MAX_X86SIM_APPIMAGE_BYTES,
-    MIN_X86SIM_INSTALL_FREE_BYTES,
-    X86SIM_RELEASES_API,
     X86SimInstallStatus,
     X86SimReleaseAsset,
     X86SimReleaseInfo,
     check_x86sim_host_supported,
-    validate_timeout,
 )
 from simbox.paths import SimboxPaths, find_x86sim_binary
 
 logger = logging.getLogger("simbox.native")
 
-_ELF_MAGIC = b"\x7fELF"
-_ELFCLASS64 = 2
-_ELFDATA2LSB = 1
-_EV_CURRENT = 1
-_ET_EXEC = 2
-_ET_DYN = 3
-_EM_X86_64 = 62
-_ELF64_EHDR_SIZE = 64
-_ELF64_PHDR_MIN_SIZE = 56
-_ELF64_SHDR_MIN_SIZE = 64
+# Kept as module attribute because tests monkeypatch it directly.
+_build_url_opener = net.build_url_opener
 
-_ALLOWED_API_HOSTS = ALLOWED_API_HOSTS
-_ALLOWED_DOWNLOAD_HOSTS = ALLOWED_DOWNLOAD_HOSTS
-_MAX_MANIFEST_BYTES = MAX_MANIFEST_BYTES
-_MAX_RELEASE_PAGES = MAX_RELEASE_PAGES
-_strict_json_loads = strict_json_loads
-_validate_safe_segment = validate_safe_segment
-_validate_https_url = validate_https_url
-_validate_timeout = validate_timeout
-_build_url_opener = build_url_opener
-_read_bounded_stream = read_bounded_stream
+
+@contextlib.contextmanager
+def _install_step(msg: str, *, catch: tuple[type[Exception], ...] = (OSError,)) -> Iterator[None]:
+    try:
+        yield
+    except catch as exc:
+        raise EngineInstallError(f"{msg}: {exc}") from exc
 
 
 def _verify_elf64_x86_64(file_path: Path) -> None:
-    """Verify downloaded AppImage has a complete, structurally valid 64-bit x86-64 ELF header."""
     try:
         with file_path.open("rb") as handle:
             st = os.fstat(handle.fileno())
@@ -89,122 +62,83 @@ def _verify_elf64_x86_64(file_path: Path) -> None:
                     f"Downloaded file {file_path.name} is not a regular file",
                     hint="Verify the release asset is a Linux x86-64 AppImage.",
                 )
-            hdr = handle.read(_ELF64_EHDR_SIZE)
+            hdr = handle.read(64)
     except EngineInstallError:
         raise
     except OSError as exc:
         raise EngineInstallError(f"Failed to read downloaded binary header: {exc}") from exc
 
-    if st.st_size < _ELF64_EHDR_SIZE or len(hdr) < _ELF64_EHDR_SIZE or hdr[:4] != _ELF_MAGIC:
+    if st.st_size < 64 or len(hdr) < 64 or hdr[:4] != b"\x7fELF":
         raise EngineInstallError(
             f"Downloaded file {file_path.name} is not a valid ELF64 executable "
             "(complete 64-byte header required)",
             hint="Verify the release asset is a complete Linux x86-64 AppImage.",
         )
-    ei_class = hdr[4]
-    ei_data = hdr[5]
-    ei_version = hdr[6]
-    if ei_class != _ELFCLASS64 or ei_data != _ELFDATA2LSB or ei_version != _EV_CURRENT:
+    if hdr[4:7] != b"\x02\x01\x01":
         raise EngineInstallError(
             f"Downloaded file {file_path.name} is not a 64-bit little-endian ELF binary"
         )
-    (
-        e_type,
-        e_machine,
-        e_version,
-        _e_entry,
-        e_phoff,
-        e_shoff,
-        _e_flags,
-        e_ehsize,
-        e_phentsize,
-        e_phnum,
-        e_shentsize,
-        e_shnum,
-        _e_shstrndx,
-    ) = struct.unpack_from("<HHIQQQIHHHHHH", hdr, 16)
-    if e_type not in (_ET_EXEC, _ET_DYN):
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has unexpected ELF type {e_type} "
-            "(expected ET_EXEC or ET_DYN)"
-        )
-    if e_machine != _EM_X86_64:
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has unexpected ELF machine {e_machine} "
-            f"(expected x86-64 / {_EM_X86_64})"
-        )
-    if e_version != _EV_CURRENT:
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has invalid ELF version {e_version}"
-        )
-    if e_ehsize < _ELF64_EHDR_SIZE or e_ehsize > st.st_size:
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has truncated or invalid ELF header size {e_ehsize}"
-        )
-    if (
-        e_phnum == 0
-        or e_phentsize < _ELF64_PHDR_MIN_SIZE
-        or e_phoff < _ELF64_EHDR_SIZE
-        or e_phoff + e_phnum * e_phentsize > st.st_size
+    vals = struct.unpack_from("<HHIQQQIHHHHHH", hdr, 16)
+    e_type, e_mach, e_ver, e_phoff, e_shoff = vals[0], vals[1], vals[2], vals[4], vals[5]
+    e_ehsize, e_phent, e_phnum, e_shent, e_shnum = vals[7], vals[8], vals[9], vals[10], vals[11]
+    bad_ph = (
+        e_phnum == 0 or e_phent < 56 or e_phoff < 64 or e_phoff + e_phnum * e_phent > st.st_size
+    )
+    bad_sh = e_shnum > 0 and (
+        e_shent < 64 or e_shoff < 64 or e_shoff + e_shnum * e_shent > st.st_size
+    )
+    for failed, detail in (
+        (e_type not in (2, 3), f"unexpected ELF type {e_type} (expected ET_EXEC or ET_DYN)"),
+        (e_mach != 62, f"unexpected ELF machine {e_mach} (expected x86-64 / 62)"),
+        (e_ver != 1, f"invalid ELF version {e_ver}"),
+        (
+            e_ehsize < 64 or e_ehsize > st.st_size,
+            f"truncated or invalid ELF header size {e_ehsize}",
+        ),
+        (bad_ph, "truncated or invalid ELF program header table"),
+        (bad_sh, "truncated or invalid ELF section header table"),
     ):
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has truncated or invalid ELF program header table"
-        )
-    if e_shnum > 0 and (
-        e_shentsize < _ELF64_SHDR_MIN_SIZE
-        or e_shoff < _ELF64_EHDR_SIZE
-        or e_shoff + e_shnum * e_shentsize > st.st_size
-    ):
-        raise EngineInstallError(
-            f"Downloaded file {file_path.name} has truncated or invalid ELF section header table"
-        )
+        if failed:
+            raise EngineInstallError(f"Downloaded file {file_path.name} has {detail}")
 
 
-def _extract_x86sim_release_assets(
+def _extract_release_assets(
     release: dict[str, Any],
 ) -> tuple[X86SimReleaseAsset | None, X86SimReleaseAsset | None]:
     raw_assets = release.get("assets")
     if not isinstance(raw_assets, list):
         return None, None
-    version = str(release.get("tag_name") or "").strip().lstrip("v")
-    appimage_asset: X86SimReleaseAsset | None = None
-    checksums_asset: X86SimReleaseAsset | None = None
+    ver = str(release.get("tag_name") or "").strip().lstrip("v")
+    expected_app = f"x86sim-{ver}-x86_64.AppImage"
+    app_asset: X86SimReleaseAsset | None = None
+    sums_asset: X86SimReleaseAsset | None = None
     for asset in raw_assets:
         if not isinstance(asset, dict):
             continue
-        name = str(asset.get("name", ""))
-        url = str(asset.get("browser_download_url", ""))
-        raw_size = asset.get("size", 0)
-        size = 0 if isinstance(raw_size, bool) or not isinstance(raw_size, int) else raw_size
+        name, url = str(asset.get("name", "")), str(asset.get("browser_download_url", ""))
         if not name or not url:
             continue
-        if name == f"x86sim-{version}-x86_64.AppImage":
-            appimage_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
+        raw_sz = asset.get("size", 0)
+        size = 0 if isinstance(raw_sz, bool) or not isinstance(raw_sz, int) else raw_sz
+        if name == expected_app:
+            app_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
         elif name == "SHA256SUMS":
-            checksums_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
-    return appimage_asset, checksums_asset
+            sums_asset = X86SimReleaseAsset(name=name, download_url=url, size=size)
+    return app_asset, sums_asset
 
 
 def select_x86sim_release(
-    releases: list[dict[str, Any]],
-    tag: str | None = None,
-    *,
-    include_prerelease: bool = False,
+    releases: list[dict[str, Any]], tag: str | None = None, *, include_prerelease: bool = False
 ) -> X86SimReleaseInfo:
-    """Select the requested tag or newest x86sim x86_64 AppImage release with SHA256SUMS."""
-
     if not releases:
         raise EngineInstallError("No releases returned from x86sim GitHub API")
 
     def _build(
-        rel: dict[str, Any],
-        rel_tag: str,
-        app: X86SimReleaseAsset,
-        sums: X86SimReleaseAsset,
+        rel: dict[str, Any], rel_tag: str, app: X86SimReleaseAsset, sums: X86SimReleaseAsset
     ) -> X86SimReleaseInfo:
         version = rel_tag.lstrip("v") or rel_tag
-        _validate_safe_segment(version, label="x86sim release version")
-        _validate_safe_segment(app.name, label="x86sim AppImage filename")
+        validate_safe_segment(version, label="x86sim release version")
+        validate_safe_segment(app.name, label="x86sim AppImage filename")
         return X86SimReleaseInfo(
             tag=rel_tag,
             version=version,
@@ -215,39 +149,35 @@ def select_x86sim_release(
         )
 
     if tag is not None:
-        for release in releases:
-            if not isinstance(release, dict):
-                continue
-            if release.get("tag_name") == tag:
-                app_asset, sums_asset = _extract_x86sim_release_assets(release)
-                if app_asset is None or sums_asset is None:
+        for rel in releases:
+            if isinstance(rel, dict) and rel.get("tag_name") == tag:
+                app, sums = _extract_release_assets(rel)
+                if app is None or sums is None:
                     raise EngineInstallError(
                         f"x86sim release {tag!r} is missing "
                         f"x86sim-{tag.lstrip('v')}-x86_64.AppImage or SHA256SUMS"
                     )
-                return _build(release, tag, app_asset, sums_asset)
+                return _build(rel, tag, app, sums)
         raise EngineInstallError(f"x86sim release tag {tag!r} not found")
 
     candidates: list[X86SimReleaseInfo] = []
-    skipped_prerelease = False
-    for release in releases:
-        if not isinstance(release, dict):
+    skipped_pre = False
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
             continue
-        if release.get("draft"):
-            continue
-        rel_tag = str(release.get("tag_name") or "").strip()
+        rel_tag = str(rel.get("tag_name") or "").strip()
         if not rel_tag:
             continue
-        app_asset, sums_asset = _extract_x86sim_release_assets(release)
-        if app_asset is None or sums_asset is None:
+        app, sums = _extract_release_assets(rel)
+        if app is None or sums is None:
             continue
-        if release.get("prerelease") and not include_prerelease:
-            skipped_prerelease = True
+        if rel.get("prerelease") and not include_prerelease:
+            skipped_pre = True
             continue
-        candidates.append(_build(release, rel_tag, app_asset, sums_asset))
+        candidates.append(_build(rel, rel_tag, app, sums))
 
     if not candidates:
-        if skipped_prerelease and not include_prerelease:
+        if skipped_pre and not include_prerelease:
             raise EngineInstallError(
                 "No stable x86sim release found (only pre-releases matched).",
                 hint="Pass --prerelease or --tag <TAG> to install a specific release.",
@@ -255,48 +185,37 @@ def select_x86sim_release(
         raise EngineInstallError(
             "No published x86sim release found with x86sim-*-x86_64.AppImage and SHA256SUMS."
         )
-
     candidates.sort(key=lambda item: item.published_at or "", reverse=True)
     return candidates[0]
 
 
 def _fetch_x86sim_releases(
-    *,
-    tag: str | None = None,
-    timeout: float = 30.0,
-    include_prerelease: bool = False,
+    *, tag: str | None = None, timeout: float = 30.0, include_prerelease: bool = False
 ) -> list[dict[str, Any]]:
     import http.client
     import urllib.error
     import urllib.parse
     import urllib.request
 
-    clean_timeout = _validate_timeout(timeout)
-    opener = _build_url_opener(_ALLOWED_API_HOSTS)
+    clean_timeout = m.validate_timeout(timeout)
+    opener = _build_url_opener(net.ALLOWED_API_HOSTS)
     deadline = time.monotonic() + clean_timeout
 
     def _fetch_json(url: str) -> Any:
-        _validate_https_url(url, allowed_hosts=_ALLOWED_API_HOSTS)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        net.validate_https_url(url, allowed_hosts=net.ALLOWED_API_HOSTS)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
             raise EngineInstallError(
                 f"Timed out querying x86sim GitHub releases after {clean_timeout:.1f}s",
                 hint="Retry or pass --tag <TAG>.",
             )
         req = urllib.request.Request(  # noqa: S310  # HTTPS URL/host validated above
-            url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": USER_AGENT,
-            },
+            url, headers={"Accept": "application/vnd.github+json", "User-Agent": net.USER_AGENT}
         )
         try:
-            with opener.open(req, timeout=remaining) as resp:
-                raw = _read_bounded_stream(
-                    resp,
-                    max_bytes=MAX_RELEASES_JSON_BYTES,
-                    deadline=deadline,
-                    url=url,
+            with opener.open(req, timeout=rem) as resp:
+                raw = net.read_bounded_stream(
+                    resp, max_bytes=net.MAX_RELEASES_JSON_BYTES, deadline=deadline, url=url
                 )
         except EngineInstallError:
             raise
@@ -318,37 +237,31 @@ def _fetch_x86sim_releases(
                 hint="Check internet connectivity and TLS certificates.",
             ) from exc
         try:
-            return _strict_json_loads(raw.decode("utf-8"))
+            return strict_json_loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise EngineInstallError(f"Invalid JSON returned by x86sim GitHub API: {exc}") from exc
 
     if tag is not None:
-        clean_tag = _validate_safe_segment(tag, label="release tag")
-        url = f"{X86SIM_RELEASES_API}/tags/{urllib.parse.quote(clean_tag, safe='')}"
-        data = _fetch_json(url)
+        clean_tag = validate_safe_segment(tag, label="release tag")
+        data = _fetch_json(f"{m.X86SIM_RELEASES_API}/tags/{urllib.parse.quote(clean_tag, safe='')}")
         if not isinstance(data, dict):
             raise EngineInstallError("Unexpected GitHub release object for pinned x86sim tag")
         return [data]
 
     per_page = 30
     collected: list[dict[str, Any]] = []
-    for page in range(1, _MAX_RELEASE_PAGES + 1):
-        url = f"{X86SIM_RELEASES_API}?per_page={per_page}&page={page}"
-        data = _fetch_json(url)
+    for page in range(1, m.MAX_RELEASE_PAGES + 1):
+        data = _fetch_json(f"{m.X86SIM_RELEASES_API}?per_page={per_page}&page={page}")
         if not isinstance(data, list):
             raise EngineInstallError("Unexpected GitHub releases list payload for x86sim")
-        page_entries = [entry for entry in data if isinstance(entry, dict)]
-        collected.extend(page_entries)
-        has_eligible = False
-        for rel in page_entries:
-            if rel.get("draft"):
-                continue
-            if not include_prerelease and rel.get("prerelease"):
-                continue
-            app_asset, sums_asset = _extract_x86sim_release_assets(rel)
-            if app_asset is not None and sums_asset is not None:
-                has_eligible = True
-                break
+        entries = [entry for entry in data if isinstance(entry, dict)]
+        collected.extend(entries)
+        has_eligible = any(
+            not rel.get("draft")
+            and (include_prerelease or not rel.get("prerelease"))
+            and all(_extract_release_assets(rel))
+            for rel in entries
+        )
         if has_eligible or len(data) < per_page:
             break
     return collected
@@ -362,38 +275,60 @@ def _download_x86sim_file(
     timeout: float,
     progress: Callable[[int, int | None], None] | None = None,
 ) -> Path:
-    clean_timeout = _validate_timeout(timeout)
-    return download_https_file(
+    return net.download_https_file(
         url,
         dest,
-        timeout=clean_timeout,
+        timeout=m.validate_timeout(timeout),
         max_bytes=max_bytes,
-        allowed_hosts=_ALLOWED_DOWNLOAD_HOSTS,
+        allowed_hosts=net.ALLOWED_DOWNLOAD_HOSTS,
         opener_factory=_build_url_opener,
         progress=progress,
     )
 
 
-def _read_bounded_manifest_json_optional(path: Path) -> dict[str, Any] | None:
-    """Read a small regular JSON manifest, or None when it is missing, unsafe or invalid."""
+def _read_manifest(path: Path) -> dict[str, Any]:
     try:
-        parsed = _strict_json_loads(
-            read_bounded_regular_bytes(path, _MAX_MANIFEST_BYTES).decode("utf-8")
+        parsed = strict_json_loads(
+            read_bounded_regular_bytes(path, m.MAX_MANIFEST_BYTES).decode("utf-8")
         )
     except (OSError, ValueError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
-def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
-    """Read a small regular JSON manifest, returning {} when missing or invalid."""
-    parsed = _read_bounded_manifest_json_optional(path)
-    return parsed if parsed is not None else {}
+def _link_points_to(link: Path, target_dir: Path) -> bool:
+    try:
+        return link.exists() and link.resolve(strict=True) == target_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _status_from_manifest(
+    binary_path: Path,
+    manifest: dict[str, Any],
+    *,
+    manifest_path: Path | None,
+    host_supported: bool,
+    host_note: str,
+    default_version: str | None = None,
+    default_tag: str | None = None,
+) -> X86SimInstallStatus:
+    return X86SimInstallStatus(
+        installed=True,
+        binary_path=binary_path,
+        version=str(manifest["version"]) if manifest.get("version") else default_version,
+        tag=str(manifest["tag"]) if manifest.get("tag") else default_tag,
+        source=str(manifest["source"]) if manifest.get("source") else "github-release",
+        sha256=str(manifest["sha256"]) if manifest.get("sha256") else None,
+        installed_at=str(manifest["installed_at"]) if manifest.get("installed_at") else None,
+        manifest_path=manifest_path,
+        host_supported=host_supported,
+        host_note=host_note,
+    )
 
 
 @contextlib.contextmanager
 def _x86sim_install_lock(x86sim_dir: Path) -> Iterator[None]:
-    """Serialize concurrent x86sim installations under SIMBOX_HOME/engine/x86sim."""
     lock_path = x86sim_dir / ".install.lock"
     fd = -1
     try:
@@ -414,69 +349,37 @@ def _x86sim_install_lock(x86sim_dir: Path) -> Iterator[None]:
 
 
 def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
-    """Inspect managed or system x86sim installation status without making network calls."""
     resolved_paths = paths or SimboxPaths()
     supported, host_note, hint = check_x86sim_host_supported()
     note = host_note if supported else f"{host_note}. {hint}"
 
     binary = find_x86sim_binary(resolved_paths)
-    manifest_path = resolved_paths.x86sim_manifest_file
-
     if binary is None:
         return X86SimInstallStatus(
-            installed=False,
-            binary_path=None,
-            host_supported=supported,
-            host_note=note,
+            installed=False, binary_path=None, host_supported=supported, host_note=note
         )
 
-    managed_root = resolved_paths.x86sim_dir
+    resolved_bin: Path | None = None
     is_managed = False
-    resolved_binary: Path | None = None
-    try:
-        resolved_binary = binary.resolve(strict=True)
-        is_managed = resolved_binary.is_relative_to(managed_root.resolve())
-    except (OSError, RuntimeError):
-        is_managed = False
+    with contextlib.suppress(OSError, RuntimeError):
+        resolved_bin = binary.resolve(strict=True)
+        is_managed = resolved_bin.is_relative_to(resolved_paths.x86sim_dir.resolve())
 
-    if is_managed and resolved_binary is not None:
-        # Bind metadata strictly to the resolved release directory of the selected binary.
-        selected_manifest_path = resolved_binary.parent / "install-manifest.json"
-        manifest = _read_bounded_manifest_json(selected_manifest_path)
-        effective_manifest_path: Path | None = (
-            selected_manifest_path if selected_manifest_path.is_file() else None
-        )
-        is_current_target = False
-        try:
-            if resolved_paths.x86sim_current_link.exists():
-                is_current_target = (
-                    resolved_paths.x86sim_current_link.resolve(strict=True)
-                    == resolved_binary.parent
-                )
-        except (OSError, RuntimeError):
-            is_current_target = False
-
-        if not manifest and is_current_target:
-            manifest = _read_bounded_manifest_json(manifest_path)
-            if manifest and manifest_path.is_file():
-                effective_manifest_path = manifest_path
-        elif manifest and is_current_target and manifest_path.is_file():
-            effective_manifest_path = manifest_path
-
+    if is_managed and resolved_bin is not None:
+        top_mf = resolved_paths.x86sim_manifest_file
+        rel_mf = resolved_bin.parent / "install-manifest.json"
+        manifest = _read_manifest(rel_mf)
+        eff_mf: Path | None = rel_mf if rel_mf.is_file() else None
+        is_cur = _link_points_to(resolved_paths.x86sim_current_link, resolved_bin.parent)
+        if not manifest and is_cur:
+            manifest = _read_manifest(top_mf)
+            if manifest and top_mf.is_file():
+                eff_mf = top_mf
+        elif manifest and is_cur and top_mf.is_file():
+            eff_mf = top_mf
         if manifest:
-            return X86SimInstallStatus(
-                installed=True,
-                binary_path=binary,
-                version=str(manifest.get("version")) if manifest.get("version") else None,
-                tag=str(manifest.get("tag")) if manifest.get("tag") else None,
-                source=str(manifest.get("source")) if manifest.get("source") else "github-release",
-                sha256=str(manifest.get("sha256")) if manifest.get("sha256") else None,
-                installed_at=(
-                    str(manifest.get("installed_at")) if manifest.get("installed_at") else None
-                ),
-                manifest_path=effective_manifest_path,
-                host_supported=supported,
-                host_note=note,
+            return _status_from_manifest(
+                binary, manifest, manifest_path=eff_mf, host_supported=supported, host_note=note
             )
 
     return X86SimInstallStatus(
@@ -492,7 +395,6 @@ def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
 def _rollback_x86sim_manifest(
     path: Path, previous_stat: os.stat_result | None, previous: bytes | None
 ) -> None:
-    """Restore or remove install-manifest.json if this install actually changed it."""
     with contextlib.suppress(OSError):
         try:
             current_stat = os.lstat(path)
@@ -502,6 +404,27 @@ def _rollback_x86sim_manifest(
             path.unlink(missing_ok=True)
         elif previous is not None and not os.path.samestat(previous_stat, current_stat):
             atomic_write_bytes(path, previous)
+
+
+def _validate_release_dir(releases_root: Path, version: str) -> Path:
+    release_dir = releases_root / version
+    try:
+        root_res = releases_root.resolve(strict=True)
+        if (
+            release_dir.parent != releases_root
+            or release_dir.parent.resolve(strict=True) != root_res
+            or not (root_res / version).is_relative_to(root_res)
+        ):
+            raise EngineInstallError(
+                f"Refusing x86sim release path outside {releases_root}: {release_dir}"
+            )
+    except EngineInstallError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise EngineInstallError(
+            f"Failed to validate x86sim release directory {release_dir}: {exc}"
+        ) from exc
+    return release_dir
 
 
 def install_x86sim(
@@ -521,111 +444,59 @@ def install_x86sim(
     ``tag`` picks the newest release of any kind. ``before_activate`` runs after the download,
     while no other install can run, and stops the switch by raising.
     """
-
     if tag is None and not include_prerelease:
         tag = UPSTREAM_COMPAT_BASELINES["x86sim"].verified_tag
-    clean_timeout = _validate_timeout(timeout)
+    clean_timeout = m.validate_timeout(timeout)
     supported, reason, hint = check_x86sim_host_supported()
     if not supported:
         raise EngineInstallError(reason, hint=hint)
 
-    try:
+    with _install_step(f"Failed to prepare x86sim install directory {paths.x86sim_releases_dir}"):
         paths.ensure_dirs()
         paths.x86sim_releases_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise EngineInstallError(
-            f"Failed to prepare x86sim install directory {paths.x86sim_releases_dir}: {exc}"
-        ) from exc
 
     with _x86sim_install_lock(paths.x86sim_dir):
-        try:
+        with _install_step("Failed to inspect free disk space"):
             usage = shutil.disk_usage(paths.x86sim_releases_dir)
-        except OSError as exc:
-            raise EngineInstallError(f"Failed to inspect free disk space: {exc}") from exc
-        if usage.free < MIN_X86SIM_INSTALL_FREE_BYTES:
+        if usage.free < m.MIN_X86SIM_INSTALL_FREE_BYTES:
             raise DiskSpaceError(
                 f"Insufficient free disk space for x86sim install in {paths.x86sim_releases_dir} "
                 f"({usage.free / (1024**3):.2f} GiB free, need >= 1.00 GiB)",
                 path=paths.x86sim_releases_dir,
-                required_bytes=MIN_X86SIM_INSTALL_FREE_BYTES,
+                required_bytes=m.MIN_X86SIM_INSTALL_FREE_BYTES,
                 available_bytes=usage.free,
                 hint="Free at least 1 GiB in SIMBOX_HOME before installing x86sim.",
             )
 
         releases = _fetch_x86sim_releases(
-            tag=tag,
-            timeout=min(clean_timeout, 60.0),
-            include_prerelease=include_prerelease,
+            tag=tag, timeout=min(clean_timeout, 60.0), include_prerelease=include_prerelease
         )
         selected = select_x86sim_release(releases, tag=tag, include_prerelease=include_prerelease)
-
         releases_root = paths.x86sim_releases_dir
-        release_dir = releases_root / selected.version
-        try:
-            resolved_releases_root = releases_root.resolve(strict=True)
-            resolved_release_parent = release_dir.parent.resolve(strict=True)
-            if (
-                release_dir.parent != releases_root
-                or resolved_release_parent != resolved_releases_root
-                or not (resolved_releases_root / selected.version).is_relative_to(
-                    resolved_releases_root
-                )
-            ):
-                raise EngineInstallError(
-                    f"Refusing x86sim release path outside {releases_root}: {release_dir}"
-                )
-        except EngineInstallError:
-            raise
-        except (OSError, RuntimeError) as exc:
-            raise EngineInstallError(
-                f"Failed to validate x86sim release directory {release_dir}: {exc}"
-            ) from exc
+        release_dir = _validate_release_dir(releases_root, selected.version)
 
-        installed_appimage = release_dir / "x86sim.AppImage"
-        # Check reuse strictly against the managed `current` target, independent of
+        installed_app = release_dir / "x86sim.AppImage"
+        # Reuse is checked against the managed `current` target only, never against
         # SIMBOX_X86SIM_BIN or PATH discovery overrides.
-        if not force and installed_appimage.is_file() and os.access(installed_appimage, os.X_OK):
-            managed_current_points_here = False
-            try:
-                if paths.x86sim_current_link.exists():
-                    managed_current_points_here = paths.x86sim_current_link.resolve(
-                        strict=True
-                    ) == release_dir.resolve(strict=True)
-            except (OSError, RuntimeError):
-                managed_current_points_here = False
-            release_manifest = _read_bounded_manifest_json(release_dir / "install-manifest.json")
-            if managed_current_points_here and release_manifest.get("tag") == selected.tag:
-                return X86SimInstallStatus(
-                    installed=True,
-                    binary_path=paths.x86sim_current_link / "x86sim.AppImage",
-                    version=(
-                        str(release_manifest.get("version"))
-                        if release_manifest.get("version")
-                        else selected.version
-                    ),
-                    tag=selected.tag,
-                    source=(
-                        str(release_manifest.get("source"))
-                        if release_manifest.get("source")
-                        else "github-release"
-                    ),
-                    sha256=(
-                        str(release_manifest.get("sha256"))
-                        if release_manifest.get("sha256")
-                        else None
-                    ),
-                    installed_at=(
-                        str(release_manifest.get("installed_at"))
-                        if release_manifest.get("installed_at")
-                        else None
-                    ),
-                    manifest_path=(
-                        paths.x86sim_manifest_file
-                        if paths.x86sim_manifest_file.is_file()
-                        else release_dir / "install-manifest.json"
-                    ),
+        if not force and installed_app.is_file() and os.access(installed_app, os.X_OK):
+            rel_mf = _read_manifest(release_dir / "install-manifest.json")
+            if (
+                _link_points_to(paths.x86sim_current_link, release_dir)
+                and rel_mf.get("tag") == selected.tag
+            ):
+                eff_mf = (
+                    paths.x86sim_manifest_file
+                    if paths.x86sim_manifest_file.is_file()
+                    else release_dir / "install-manifest.json"
+                )
+                return _status_from_manifest(
+                    paths.x86sim_current_link / "x86sim.AppImage",
+                    rel_mf,
+                    manifest_path=eff_mf,
                     host_supported=True,
                     host_note=reason,
+                    default_version=selected.version,
+                    default_tag=selected.tag,
                 )
 
         with dir_swap(
@@ -636,14 +507,13 @@ def install_x86sim(
             _download_x86sim_file(
                 selected.checksums_asset.download_url,
                 sums_path,
-                max_bytes=MAX_CHECKSUMS_BYTES,
+                max_bytes=net.MAX_CHECKSUMS_BYTES,
                 timeout=min(clean_timeout, 60.0),
             )
-            try:
+            with _install_step(
+                "Failed to read downloaded SHA256SUMS", catch=(OSError, UnicodeDecodeError)
+            ):
                 checksums = parse_sha256sums(sums_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError) as exc:
-                raise EngineInstallError(f"Failed to read downloaded SHA256SUMS: {exc}") from exc
-
             expected_sha = checksums.get(selected.appimage_asset.name)
             if not expected_sha:
                 raise EngineInstallError(
@@ -651,50 +521,35 @@ def install_x86sim(
                 )
 
             downloads_dir = paths.x86sim_dir / ".downloads"
-            try:
+            with _install_step(f"Failed to prepare x86sim download directory {downloads_dir}"):
                 downloads_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
+            cached_app = downloads_dir / selected.appimage_asset.name
+            if cached_app.parent != downloads_dir:
                 raise EngineInstallError(
-                    f"Failed to prepare x86sim download directory {downloads_dir}: {exc}"
-                ) from exc
-            cached_appimage = downloads_dir / selected.appimage_asset.name
-            if cached_appimage.parent != downloads_dir:
-                raise EngineInstallError(
-                    f"Refusing x86sim download path outside {downloads_dir}: {cached_appimage}"
+                    f"Refusing x86sim download path outside {downloads_dir}: {cached_app}"
                 )
 
-            staged_appimage = stage_dir / "x86sim.AppImage"
+            staged_app = stage_dir / "x86sim.AppImage"
+            dl_kw: dict[str, Any] = {
+                "max_bytes": m.MAX_X86SIM_APPIMAGE_BYTES,
+                "timeout": clean_timeout,
+            }
             if progress is not None:
-                _download_x86sim_file(
-                    selected.appimage_asset.download_url,
-                    cached_appimage,
-                    max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
-                    timeout=clean_timeout,
-                    progress=progress,
-                )
-            else:
-                _download_x86sim_file(
-                    selected.appimage_asset.download_url,
-                    cached_appimage,
-                    max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
-                    timeout=clean_timeout,
-                )
+                dl_kw["progress"] = progress
+            _download_x86sim_file(selected.appimage_asset.download_url, cached_app, **dl_kw)
             try:
-                os.replace(cached_appimage, staged_appimage)
+                os.replace(cached_app, staged_app)
             except OSError as exc:
                 with contextlib.suppress(OSError):
-                    cached_appimage.unlink(missing_ok=True)
+                    cached_app.unlink(missing_ok=True)
                 raise EngineInstallError(
-                    f"Failed to stage downloaded x86sim binary into {staged_appimage}: {exc}"
+                    f"Failed to stage downloaded x86sim binary into {staged_app}: {exc}"
                 ) from exc
-            actual_sha = verify_sha256(staged_appimage, expected_sha)
-            _verify_elf64_x86_64(staged_appimage)
-            try:
-                os.chmod(staged_appimage, 0o755)  # noqa: S103  # executable permission for AppImage binary
-            except OSError as exc:
-                raise EngineInstallError(
-                    f"Failed to mark staged x86sim binary executable: {exc}"
-                ) from exc
+
+            actual_sha = verify_sha256(staged_app, expected_sha)
+            _verify_elf64_x86_64(staged_app)
+            with _install_step("Failed to mark staged x86sim binary executable"):
+                os.chmod(staged_app, 0o755)  # noqa: S103  # executable permission for AppImage binary
 
             now_iso = datetime.now(UTC).isoformat()
             manifest_payload = {
@@ -706,49 +561,33 @@ def install_x86sim(
                 "sha256": actual_sha,
                 "installed_at": now_iso,
             }
-            try:
+            with _install_step("Failed to write staged x86sim release manifest"):
                 atomic_write_json(stage_dir / "install-manifest.json", manifest_payload)
-            except OSError as exc:
-                raise EngineInstallError(
-                    f"Failed to write staged x86sim release manifest: {exc}"
-                ) from exc
 
             if before_activate is not None:
                 before_activate()
 
-            prev_manifest_stat: os.stat_result | None = None
-            prev_manifest: bytes | None = None
+            prev_stat: os.stat_result | None = None
+            prev_bytes: bytes | None = None
             with contextlib.suppress(FileNotFoundError):
-                prev_manifest_stat = os.lstat(paths.x86sim_manifest_file)
+                prev_stat = os.lstat(paths.x86sim_manifest_file)
             with contextlib.suppress(OSError):
-                prev_manifest = read_bounded_regular_bytes(
-                    paths.x86sim_manifest_file, _MAX_MANIFEST_BYTES
+                prev_bytes = read_bounded_regular_bytes(
+                    paths.x86sim_manifest_file, m.MAX_MANIFEST_BYTES
                 )
 
             swap.activate(stage_dir, release_dir)
             # A link-parent-relative target keeps relative SIMBOX_HOME paths working.
             swap.point(paths.x86sim_current_link, Path("releases") / release_dir.name)
             swap.undo_after_link = partial(
-                _rollback_x86sim_manifest,
-                paths.x86sim_manifest_file,
-                prev_manifest_stat,
-                prev_manifest,
+                _rollback_x86sim_manifest, paths.x86sim_manifest_file, prev_stat, prev_bytes
             )
-            try:
+            with _install_step(f"Failed to write x86sim manifest {paths.x86sim_manifest_file}"):
                 atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
-            except OSError as exc:
-                raise EngineInstallError(
-                    f"Failed to write x86sim manifest {paths.x86sim_manifest_file}: {exc}"
-                ) from exc
 
-            return X86SimInstallStatus(
-                installed=True,
-                binary_path=paths.x86sim_current_link / "x86sim.AppImage",
-                version=selected.version,
-                tag=selected.tag,
-                source="github-release",
-                sha256=actual_sha,
-                installed_at=now_iso,
+            return _status_from_manifest(
+                paths.x86sim_current_link / "x86sim.AppImage",
+                manifest_payload,
                 manifest_path=paths.x86sim_manifest_file,
                 host_supported=True,
                 host_note=reason,

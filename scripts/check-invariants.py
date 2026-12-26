@@ -61,7 +61,6 @@ src/simbox/fabric/visual_diff.py unused-definition compare_png_files
 src/simbox/fabric/warm_pool_models.py unused-definition get_slot_by_id
 src/simbox/logging_setup.py suppression 9f8b3c7708
 src/simbox/native/client.py missing-timeout 60693a6c70
-src/simbox/native/client.py suppression 1ac2e002d6
 src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
