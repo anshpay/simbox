@@ -22,10 +22,16 @@ from simbox.optimize.lock import DEFAULT_Q35_CPU_FLAGS
 _CPU_FLAG_TOKEN_RE = re.compile(r"^(?:[+-][A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+(?:=[A-Za-z0-9_.-]+)?)\Z")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _BASIC_STRING_BODY = r'(?:\\.|[^"\\]++)*'
-_TOML_ASSIGNMENT_RE = re.compile(
-    r"""[ \t]*(?P<quote>["']?)(?P<key>\w+)(?P=quote)[ \t]*=[ \t]*"""
-    rf"""(?P<value>"{_BASIC_STRING_BODY}"|'[^']*')[ \t]*(?:#.*)?"""
-)
+
+
+def _assignment_pattern(key: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"""[ \t]*(?P<quote>["']?)(?P<key>{key})(?P=quote)[ \t]*=[ \t]*"""
+        rf"""(?P<value>"{_BASIC_STRING_BODY}"|'[^']*')[ \t]*(?:#.*)?"""
+    )
+
+
+_TOML_ASSIGNMENT_RE = _assignment_pattern(r"\w+")
 _TOML_TOKEN_RE = re.compile(
     rf'#|"""|\'\'\'|"{_BASIC_STRING_BODY}"?|\'[^\']*\'?|[\[\]]',
     re.DOTALL,
@@ -93,8 +99,14 @@ class _TomlTableEdit:
         self.lines: list[str] = []
         self.header: int | None = None
         self.end: int | None = None
-        # Match the spelling used for insertion, which can differ for str-backed enums.
         self.pending = {f"{key}": key for key in literals}
+        # Legacy str enums format as APP.MODE. The original matcher allowed one
+        # character at the dot (e.g. APP_MODE), even in a quoted assignment.
+        self._dotted = {
+            name: _assignment_pattern(re.escape(name).replace(r"\.", "."))
+            for name in self.pending
+            if "." in name
+        }
         in_table = False
         multiline_delim: str | None = None
         bracket_depth = 0
@@ -110,15 +122,22 @@ class _TomlTableEdit:
                     in_table = name == table
                     if in_table and self.header is None:
                         self.header = len(self.lines)
-                elif in_table and self.pending and (match := _TOML_ASSIGNMENT_RE.fullmatch(body)):
-                    key = self.pending.pop(match["key"], None)
-                    if key is not None:
-                        start, end = match.span("value")
-                        line = line[:start] + literals[key] + line[end:]
+                elif in_table and self.pending and (assignment := self._match(body)):
+                    name, match = assignment
+                    start, end = match.span("value")
+                    line = line[:start] + literals[self.pending.pop(name)] + line[end:]
             self.lines.append(line)
             multiline_delim, bracket_depth = _advance_toml_state(
                 body, multiline_delim, bracket_depth
             )
+
+    def _match(self, body: str) -> tuple[str, re.Match[str]] | None:
+        if (match := _TOML_ASSIGNMENT_RE.fullmatch(body)) and match["key"] in self.pending:
+            return match["key"], match
+        for name, pattern in self._dotted.items():
+            if name in self.pending and (match := pattern.fullmatch(body)):
+                return name, match
+        return None
 
     def insert(self, at: int, entries: Sequence[str]) -> None:
         if at and not self.lines[at - 1].endswith("\n"):
