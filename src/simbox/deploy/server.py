@@ -1083,33 +1083,28 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
-    def _send_security_headers(self, *, is_html: bool = False, is_api: bool = False) -> None:
+    def _respond(
+        self,
+        status: int,
+        headers: list[tuple[str, str]],
+        body: bytes | None = None,
+        *,
+        reason: str | None = None,
+        close_delimited: bool = False,
+        is_api: bool = False,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self.send_response(status, reason)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         if is_api:
             self.send_header("Cache-Control", "no-store")
-        if is_html:
-            self.send_header("Content-Security-Policy", _CSP_HEADER)
-
-    def _must_close_connection(self) -> bool:
-        return not getattr(self, "_body_consumed", True)
-
-    def _respond(
-        self,
-        status: int,
-        headers: list[tuple[str, str]],
-        body: bytes = b"",
-        *,
-        extra_headers: list[tuple[str, str]] | None = None,
-        is_html: bool = False,
-        is_api: bool = False,
-    ) -> None:
-        self.send_response(status)
-        self._send_security_headers(is_html=is_html, is_api=is_api)
         for name, value in headers:
             self.send_header(name, value)
-        if self._must_close_connection():
+        if body is not None:
+            self.send_header("Content-Length", str(len(body)))
+        if not getattr(self, "_body_consumed", True) or close_delimited:
             self.send_header("Connection", "close")
         for name, value in extra_headers or ():
             self.send_header(name, value)
@@ -1125,10 +1120,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
-        headers = [
-            ("Content-Type", "application/json; charset=utf-8"),
-            ("Content-Length", str(len(body))),
-        ]
+        headers = [("Content-Type", "application/json; charset=utf-8")]
         self._respond(status, headers, body, extra_headers=extra_headers, is_api=True)
 
     def _refuse(self, status: int, error: str, *, close: bool = False, **fields: Any) -> None:
@@ -1152,17 +1144,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _stopping(self) -> bool:
         return self.server._shutdown_signaled or self.server.manager.stop_event.is_set()
-
-    def _send_html(self, status: int, html: str) -> None:
-        body = html.encode("utf-8")
-        headers = [
-            ("Content-Type", "text/html; charset=utf-8"),
-            ("Content-Length", str(len(body))),
-        ]
-        self._respond(status, headers, body, is_html=True)
-
-    def _send_redirect(self, status: int, location: str) -> None:
-        self._respond(status, [("Location", location), ("Content-Length", "0")])
 
     def _read_exact_body(self, *, max_bytes: int, required: bool = False) -> bytes:
         length = getattr(self, "_declared_body_len", 0)
@@ -1217,7 +1198,11 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
         elif path in {"/", "/index.html"}:
-            self._send_html(200, CONSOLE_HTML)
+            headers = [
+                ("Content-Security-Policy", _CSP_HEADER),
+                ("Content-Type", "text/html; charset=utf-8"),
+            ]
+            self._respond(200, headers, CONSOLE_HTML.encode("utf-8"))
         elif path == "/api/worker/status":
             if self._check_auth():
                 relay = self.server.relay
@@ -1230,7 +1215,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/api/mesh/artifacts/"):
             self._handle_operator_cas(path, upload=False)
         elif path.startswith("/mesh/artifacts/"):
-            self._handle_worker_cas_get(path)
+            self._handle_worker_cas(path, upload=False)
         elif path == "/api/status":
             if self._check_auth():
                 self._send_json(200, self.server.manager.snapshot_state())
@@ -1239,7 +1224,8 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 if has_control_chars(parsed.query):
                     self._refuse(400, "Invalid query string")
                 else:
-                    self._send_redirect(308, "/sim/" + (f"?{parsed.query}" if parsed.query else ""))
+                    location = "/sim/" + (f"?{parsed.query}" if parsed.query else "")
+                    self._respond(308, [("Location", location)], b"")
         elif not self._serve_simulator(parsed):
             self._refuse(404, "Not found")
 
@@ -1282,7 +1268,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._handle_operator_cas(path, upload=True)
         elif path.startswith("/mesh/artifacts/"):
             if self._validate_request_framing():
-                self._handle_worker_cas_put(path)
+                self._handle_worker_cas(path, upload=True)
         else:
             self._handle_upstream_mutation()
 
@@ -1492,8 +1478,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         ):
             self._respond(304, headers)
         else:
-            size = ("Content-Length", str(len(frame.raw)))
-            self._respond(200, [("Content-Type", "image/png"), *headers, size], frame.raw)
+            self._respond(200, [("Content-Type", "image/png"), *headers], frame.raw)
 
     def _worker_exchange(self, path: str) -> None:
         relay = self.server.relay
@@ -1607,19 +1592,18 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             self._refuse(400, _MESH_NEEDS_AUTH)
         return False
 
-    def _worker_artifact_request(self, path: str) -> tuple[MeshBroker, str, str, _Lease] | None:
-        """Read a worker's artifact id, credential and lease, or refuse and return None."""
+    def _handle_worker_cas(self, path: str, *, upload: bool) -> None:
         mesh = self._worker_mesh()
         if mesh is None:
-            return None
+            return
         raw_aid = path.removeprefix("/mesh/artifacts/")
         if "/" in raw_aid:
             self._refuse(404, "Not found")
-            return None
+            return
         token = self._mesh_token()
         if not token:
             self._refuse(401, "Invalid or revoked mesh credential", close=True)
-            return None
+            return
         raw_gen = self.headers.get("X-Simbox-Lease-Generation", "")
         try:
             session_id = validate_session_id(self.headers.get("X-Simbox-Session-Id", ""))
@@ -1629,9 +1613,15 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             op_id = validate_op_id(self.headers.get("X-Simbox-Op-Id", ""))
         except FabricError as exc:
             self._refuse(400, exc.message, code="invalid_cas_headers")
-            return None
+            return
         lease = _Lease(session_id=session_id, lease_generation=generation, op_id=op_id)
-        return mesh, raw_aid, token, lease
+        if upload:
+            self._upload_worker_artifact(mesh, raw_aid, token, lease)
+        else:
+            with self._cas_errors("CAS artifact download failed", explain=False):
+                aid = validate_cas_artifact_id(raw_aid)
+                mesh.authorize_worker_artifact_download(token, artifact_id=aid, **lease)
+                self._stream_cas_download(aid)
 
     @contextlib.contextmanager
     def _cas_errors(self, failure: str, *, explain: bool = True) -> Iterator[None]:
@@ -1787,21 +1777,9 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._stream_cas_download(aid)
 
-    def _handle_worker_cas_get(self, path: str) -> None:
-        request = self._worker_artifact_request(path)
-        if request is None:
-            return
-        mesh, raw_aid, token, lease = request
-        with self._cas_errors("CAS artifact download failed", explain=False):
-            aid = validate_cas_artifact_id(raw_aid)
-            mesh.authorize_worker_artifact_download(token, artifact_id=aid, **lease)
-            self._stream_cas_download(aid)
-
-    def _handle_worker_cas_put(self, path: str) -> None:
-        request = self._worker_artifact_request(path)
-        if request is None:
-            return
-        mesh, raw_aid, token, lease = request
+    def _upload_worker_artifact(
+        self, mesh: MeshBroker, raw_aid: str, token: str, lease: _Lease
+    ) -> None:
         slot_reserved = False
         try:
             with self._cas_errors("CAS artifact upload failed"):
@@ -2161,13 +2139,9 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 out_headers.append(("Content-Length", str(length)))
 
             headers_sent = True
-            self.send_response(resp.status, resp.reason)
-            self._send_security_headers()
-            for k, v in out_headers:
-                self.send_header(k, v)
-            if self._must_close_connection() or length is None:
-                self.send_header("Connection", "close")
-            self.end_headers()
+            self._respond(
+                resp.status, out_headers, reason=resp.reason, close_delimited=length is None
+            )
             if self.command == "HEAD":
                 return
             sent = 0

@@ -20,7 +20,7 @@ import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from simbox.core.fs import open_locked, unlock_and_close
 from simbox.core.net import MAX_REDIRECTS, USER_AGENT, read_bounded_stream
@@ -299,14 +299,14 @@ def _parse_response_content_length(resp: http.client.HTTPResponse, hostname: str
     """Safely parse Content-Length across all response headers without int-overflow risk."""
     if resp.headers.get_all("Transfer-Encoding"):
         return None
-    raw_values = resp.headers.get_all("Content-Length") or []
+    raw_values = resp.headers.get_all("Content-Length")
     if not raw_values:
         return None
     parsed_values: set[int] = set()
     for raw in raw_values:
         for part in raw.split(","):
             token = part.strip(" \t")
-            if not token or not token.isascii() or not token.isdigit():
+            if not token.isascii() or not token.isdigit():
                 raise HostCheckError(f"Invalid Content-Length header received from {hostname!r}")
             normalized = token.lstrip("0") or "0"
             if len(normalized) > _MAX_CONTENT_LENGTH_DIGITS:
@@ -327,14 +327,6 @@ def _has_free_bytes(directory: Path, needed: int) -> bool:
 def _check_not_stopping(stop_event: threading.Event | None) -> None:
     if stop_event is not None and stop_event.is_set():
         raise HostCheckError("BYO download cancelled during server shutdown")
-
-
-def _download_time_left(deadline: float, stop_event: threading.Event | None) -> float:
-    _check_not_stopping(stop_event)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
-    return remaining
 
 
 class _DiskGuardedSink:
@@ -362,35 +354,6 @@ class _DiskGuardedSink:
                     f"(< {_MIN_HEADROOM_BYTES // (1024**2)} MiB headroom remaining)"
                 )
         return n
-
-
-def _connect_pinned(
-    hostname: str,
-    port: int,
-    pinned_ips: list[str],
-    *,
-    deadline: float,
-    stop_event: threading.Event | None,
-    context: ssl.SSLContext,
-) -> _PinnedHttpsConnection:
-    """Connect to the first checked address that answers."""
-    last_error: OSError | None = None
-    for ip_addr in pinned_ips:
-        conn = _PinnedHttpsConnection(
-            connect_ip=ip_addr,
-            server_hostname=hostname,
-            port=port,
-            timeout=min(_CONNECT_TIMEOUT, _download_time_left(deadline, stop_event)),
-            context=context,
-        )
-        try:
-            conn.connect()
-            return conn
-        except OSError as exc:
-            last_error = exc
-            with contextlib.suppress(Exception):
-                conn.close()
-    raise HostCheckError(f"Failed to connect to {hostname!r}: {last_error}")
 
 
 @contextlib.contextmanager
@@ -495,17 +458,42 @@ def download_user_xcode_url(
     ssl_ctx = ssl.create_default_context()
     current_url = url.strip()
 
+    def time_left() -> float:
+        _check_not_stopping(stop_event)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
+        return remaining
+
+    def connect_pinned(hostname: str, port: int, pinned_ips: list[str]) -> _PinnedHttpsConnection:
+        """Connect to the first checked address that answers."""
+        last_error: OSError | None = None
+        for ip_addr in pinned_ips:
+            conn = _PinnedHttpsConnection(
+                connect_ip=ip_addr,
+                server_hostname=hostname,
+                port=port,
+                timeout=min(_CONNECT_TIMEOUT, time_left()),
+                context=ssl_ctx,
+            )
+            try:
+                conn.connect()
+                return conn
+            except OSError as exc:
+                last_error = exc
+                with contextlib.suppress(Exception):
+                    conn.close()
+        raise HostCheckError(f"Failed to connect to {hostname!r}: {last_error}")
+
     for hop in range(MAX_REDIRECTS + 1):
-        _download_time_left(deadline, stop_event)
+        time_left()
         parsed, hostname, port, pinned_ips = validate_public_https_url(current_url)
-        conn = _connect_pinned(
-            hostname, port, pinned_ips, deadline=deadline, stop_event=stop_event, context=ssl_ctx
-        )
+        conn = connect_pinned(hostname, port, pinned_ips)
         try:
             with _tracked_connection(conn, on_socket_open, on_socket_close):
-                time_left = _download_time_left(deadline, stop_event)
+                remaining = time_left()
                 if conn.sock is not None:
-                    conn.sock.settimeout(min(_SOCKET_READ_TIMEOUT, time_left))
+                    conn.sock.settimeout(min(_SOCKET_READ_TIMEOUT, remaining))
                 conn.request(
                     "GET",
                     (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else ""),
@@ -819,21 +807,21 @@ class OnboardingManager:
             ),
         )
 
-    def _require_simulator_host(self, *, boot: bool = False) -> HostCapabilityReport:
+    def _simulator_host(self, action: Literal["boot", "fetch", "startup"]) -> HostCapabilityReport:
         caps = self.capabilities
         if can_check_nonroot_darling(caps):
             state = self._probe_native_state()
             caps = self._effective_capabilities(state)
             if (
                 caps.mode == "native"
-                and boot
+                and action == "boot"
                 and not (state["native_ready"] and state["can_boot_now"])
             ):
                 raise HostCheckError(
                     "Simulator boot checks have not passed",
                     hint="Check simulator setup and resource limits.",
                 )
-        if caps.mode not in _SIMULATOR_MODES:
+        if action != "startup" and caps.mode not in _SIMULATOR_MODES:
             raise HostCheckError(
                 "Local simulators are unavailable in dev-only mode", hint=caps.mode_reason
             )
@@ -939,15 +927,9 @@ class OnboardingManager:
             self._worker_threads.append(thread)
             return job.to_dict()
 
-    def _startup_capabilities(self) -> HostCapabilityReport:
-        caps = self.capabilities
-        if can_check_nonroot_darling(caps):
-            return self._effective_capabilities(self._probe_native_state())
-        return caps
-
     def _ensure_upstream_serve(self, caps: HostCapabilityReport | None = None) -> bool:
         """Start ``x86sim serve`` bound strictly to loopback if not already listening."""
-        if (caps or self._startup_capabilities()).mode not in _SIMULATOR_MODES:
+        if (caps or self._simulator_host("startup")).mode not in _SIMULATOR_MODES:
             return False
         if check_tcp_loopback_open(self.config.upstream_port):
             return True
@@ -997,7 +979,7 @@ class OnboardingManager:
         )
 
     def trigger_fetch_runtime(self, build_id: str) -> dict[str, Any]:
-        self._require_simulator_host()
+        self._simulator_host("fetch")
         clean_build = validate_build_id(build_id)
 
         def _work() -> dict[str, Any]:
@@ -1091,7 +1073,7 @@ class OnboardingManager:
         gpu: str | None = None,
         start_proxy: bool = True,
     ) -> dict[str, Any]:
-        caps = self._require_simulator_host(boot=True)
+        caps = self._simulator_host("boot")
         clean_name = validate_device_name(name or self.config.default_device)
         clean_preset = validate_preset_slug(preset or self.config.default_preset)
         clean_gpu = validate_gpu_selector(gpu or self.config.gpu)
@@ -1147,7 +1129,7 @@ class OnboardingManager:
                 self.invalidate_state_cache()
                 steps.append("installed x86sim")
 
-            caps = self._startup_capabilities()
+            caps = self._simulator_host("startup")
             if caps.mode in _SIMULATOR_MODES and get_x86sim_status(self.paths).installed:
                 client = self._native_client()
                 if self.config.auto_fetch_runtime:
