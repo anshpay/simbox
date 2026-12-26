@@ -1122,89 +1122,6 @@ def _execute_backend_warm(
     return False, "cold", "unsupported", f"Unsupported warm pool backend {backend.value!r}", {}
 
 
-def _confirm_post_boot_android_identity(
-    paths: SimboxPaths,
-    *,
-    backend: BackendKind,
-    device_name: str,
-    driver: Any | None,
-    boot_ok: bool,
-    pre_probe: _LiveDeviceProbe,
-    post_boot_serials: tuple[str, ...],
-    reserved_guard_aliases: tuple[str, ...],
-    had_unresolved_identity: bool,
-    boot_reported_ambiguity: bool = False,
-) -> tuple[str, tuple[str, ...], bool]:
-    """Verify post-boot Android readiness/identity using ONLY post-boot evidence (R15 #10, R16 #8).
-
-    Returns ``(status, effective_serials, serial_from_inventory)`` where ``status`` is one of:
-    - ``"confirmed_running"``: single running Android instance confirmed with a verified serial.
-    - ``"confirmed_not_running"``: fresh post-boot inventory affirmatively reported a non-running
-      state (``cold``/``frozen``/``standby``).
-    - ``"confirmed_ambiguous"``: fresh post-boot inventory reported multiple matching instances.
-    - ``"unverified"``: inventory could not be queried (e.g. probe error or driver without
-      ``list_devices``) or a single running entry omitted a serial.
-
-    ``serial_from_inventory`` is ``True`` ONLY when the fresh follow-up inventory probe itself
-    ran without error, was unambiguous, reported ``live_state == "running"``, and returned a
-    single live serial in ``post_probe.live_ephemeral_aliases`` (CodeRabbit R25 #1).
-    """
-    if not boot_ok or backend is not BackendKind.ANDROID:
-        return "unverified", post_boot_serials, False
-    pre_serial_set = {
-        s.lower() for s in pre_probe.live_ephemeral_aliases if is_android_transient_serial(s)
-    }
-    boot_serial_set = {s.lower() for s in post_boot_serials if is_android_transient_serial(s)}
-    need_probe = (
-        pre_probe.ambiguous_display_name
-        or pre_probe.probe_error is not None
-        or len(boot_serial_set) != 1
-        or had_unresolved_identity
-        or boot_reported_ambiguity
-        or (bool(pre_serial_set) and boot_serial_set != pre_serial_set)
-    )
-    if need_probe and driver is not None:
-        post_probe = _probe_live_device(
-            paths,
-            backend,
-            device_name,
-            driver,
-            match_aliases=reserved_guard_aliases,
-        )
-        if post_probe.probe_error is None:
-            effective_serials = post_probe.live_ephemeral_aliases or post_boot_serials
-            if post_probe.ambiguous_display_name:
-                return "confirmed_ambiguous", effective_serials, False
-            if post_probe.live_state in _COOLED_STATES:
-                return "confirmed_not_running", effective_serials, False
-            if _probe_uniquely_confirms_android_running(
-                backend,
-                probe_error=post_probe.probe_error,
-                ambiguous_display_name=post_probe.ambiguous_display_name,
-                live_state=post_probe.live_state,
-                live_ephemeral_aliases=post_probe.live_ephemeral_aliases,
-            ):
-                return "confirmed_running", post_probe.live_ephemeral_aliases, True
-            if (
-                post_probe.live_state == "running"
-                and not post_probe.live_ephemeral_aliases
-                and len(boot_serial_set) == 1
-                and not boot_reported_ambiguity
-            ):
-                return "confirmed_running", effective_serials, False
-            return "unverified", effective_serials, False
-        if (
-            len(boot_serial_set) == 1
-            and not pre_probe.ambiguous_display_name
-            and not boot_reported_ambiguity
-        ):
-            return "confirmed_running", post_boot_serials, False
-        return "unverified", post_boot_serials, False
-    if len(boot_serial_set) == 1 and not boot_reported_ambiguity:
-        return "confirmed_running", post_boot_serials, False
-    return "unverified", post_boot_serials, False
-
-
 def _execute_backend_cool(
     paths: SimboxPaths,
     *,
@@ -1698,6 +1615,16 @@ def _check_x86sim_post_warm_freeze_locked(
     return check_prior_freeze(paths, names, frozenset(uuids), prior)
 
 
+def _confirms_running_android(backend: BackendKind, probe: _LiveDeviceProbe) -> bool:
+    return _probe_uniquely_confirms_android_running(
+        backend,
+        probe_error=probe.probe_error,
+        ambiguous_display_name=probe.ambiguous_display_name,
+        live_state=probe.live_state,
+        live_ephemeral_aliases=probe.live_ephemeral_aliases,
+    )
+
+
 @dataclass(frozen=True)
 class _Admitted:
     """Nothing stands in the way: probe live inventory next, or reserve this slot."""
@@ -1757,15 +1684,7 @@ class _Admission:
         )
 
         self.android_confirmed = (
-            probe is not None
-            and self.fresh
-            and _probe_uniquely_confirms_android_running(
-                backend,
-                probe_error=probe.probe_error,
-                ambiguous_display_name=probe.ambiguous_display_name,
-                live_state=probe.live_state,
-                live_ephemeral_aliases=probe.live_ephemeral_aliases,
-            )
+            probe is not None and self.fresh and _confirms_running_android(backend, probe)
         )
         live_state = probe.live_state if probe is not None else None
         if live_state == "unready":
@@ -2339,103 +2258,6 @@ class _Admission:
         )
 
 
-def _reconcile_post_boot_probe_identity(
-    clean_paths: SimboxPaths,
-    *,
-    clean_backend: BackendKind,
-    clean_owner: str | None,
-    ok: bool,
-    existing_slot: WarmPoolSlot | None,
-    direct_uuid: str | None,
-    preserve_legacy_unanchored_sim: bool,
-    boot_action_identity_conflict: bool,
-    probe: _LiveDeviceProbe,
-    dispatch_device_name: str,
-    target_device_name: str,
-    resolved_driver: Any,
-    reserved_guard_aliases: tuple[str, ...],
-    post_aliases: tuple[str, ...],
-    boot_verified_uuid: str | None,
-) -> tuple[bool, tuple[str, ...], str | None]:
-    """Run optional post-boot live inventory probe for fresh/unanchored simulator grants."""
-    if (
-        ok
-        and clean_owner is not None
-        and clean_backend is BackendKind.LINUX_X86SIM
-        and existing_slot is None
-        and direct_uuid is None
-        and not boot_action_identity_conflict
-        and probe.inventory_confirmed_uuid is None
-        and not probe.ambiguous_display_name
-        and callable(getattr(resolved_driver, "list_devices", None))
-    ):
-        post_boot_probe = _probe_live_device(
-            clean_paths,
-            clean_backend,
-            dispatch_device_name,
-            resolved_driver,
-            match_aliases=reserved_guard_aliases,
-        )
-        post_boot_uuid = post_boot_probe.inventory_confirmed_uuid
-        if (
-            post_boot_probe.probe_error is not None
-            or post_boot_probe.identity_conflict
-            or post_boot_probe.ambiguous_display_name
-            or post_boot_probe.live_state != "running"
-            or (
-                boot_verified_uuid is not None
-                and post_boot_uuid is not None
-                and boot_verified_uuid != post_boot_uuid
-            )
-        ):
-            return True, (), None
-        if post_boot_uuid is not None:
-            merged = _merge_aliases(
-                post_aliases,
-                post_boot_probe.persistent_aliases,
-                backend=clean_backend,
-                preserve_primary=target_device_name,
-                exclude_keys=post_boot_probe.ambiguous_names,
-                preferred_uuid=post_boot_uuid,
-            )
-            return False, merged, post_boot_uuid
-        return False, post_aliases, boot_verified_uuid
-
-    if (
-        ok
-        and clean_owner is not None
-        and clean_backend in _UUID_SIMULATOR_BACKENDS
-        and not preserve_legacy_unanchored_sim
-        and not boot_action_identity_conflict
-        and probe.inventory_confirmed_uuid is None
-        and boot_verified_uuid is None
-        and not probe.ambiguous_display_name
-    ):
-        post_boot_probe = _probe_live_device(
-            clean_paths,
-            clean_backend,
-            dispatch_device_name,
-            resolved_driver,
-            match_aliases=reserved_guard_aliases,
-        )
-        if (
-            post_boot_probe.probe_error is None
-            and not post_boot_probe.ambiguous_display_name
-            and post_boot_probe.inventory_confirmed_uuid is not None
-        ):
-            found_uuid = post_boot_probe.inventory_confirmed_uuid
-            merged = _merge_aliases(
-                post_aliases,
-                post_boot_probe.persistent_aliases,
-                backend=clean_backend,
-                preserve_primary=target_device_name,
-                exclude_keys=post_boot_probe.ambiguous_names,
-                preferred_uuid=found_uuid,
-            )
-            return False, merged, found_uuid
-    return boot_action_identity_conflict, post_aliases, boot_verified_uuid
-
-
 @dataclass(frozen=True)
 class _WarmRequest:
     """Validated inputs shared by both admission checks and the final commit."""
@@ -2842,13 +2664,7 @@ def _plan_warm_reservation_locked(
                 probe.inventory_confirmed_uuid,
                 ambiguous_display_name=probe.ambiguous_display_name,
             )
-            or _probe_uniquely_confirms_android_running(
-                request.backend,
-                probe_error=probe.probe_error,
-                ambiguous_display_name=probe.ambiguous_display_name,
-                live_state=probe.live_state,
-                live_ephemeral_aliases=probe.live_ephemeral_aliases,
-            )
+            or _confirms_running_android(request.backend, probe)
         )
     else:
         unresolved = False
@@ -2915,51 +2731,128 @@ def _dispatch_warm_boot(
     is_default_builtin: bool,
 ) -> tuple[bool, str, str, str, dict[str, Any]]:
     """Bind boot to the selected UUID and translate only expected driver failures."""
-    effective_pre_probed_live_state = (
-        "frozen"
-        if (request.backend is BackendKind.LINUX_X86SIM and reservation.previous_state == "frozen")
-        else (
-            None
-            if (
-                request.backend is BackendKind.LINUX_X86SIM
-                and reservation.previous_state == "cold"
-                and reservation.probe.live_state == "warm"
-            )
-            else reservation.probe.live_state
-        )
-    )
-    expected_boot_uuid = (
-        reservation.probe.inventory_confirmed_uuid
-        or (
-            reservation.existing.canonical_uuid()
-            if reservation.existing is not None and not reservation.existing.identity_unresolved
-            else None
-        )
-        or (direct_uuid if request.backend is BackendKind.LINUX_X86SIM else None)
-    )
+    linux = request.backend is BackendKind.LINUX_X86SIM
+    previous = reservation.previous_state
+    live: str | None = reservation.probe.live_state
+    if linux and previous == "frozen":
+        live = "frozen"
+    elif linux and previous == "cold" and live == "warm":
+        live = None
+    expected = reservation.probe.inventory_confirmed_uuid
+    existing = reservation.existing
+    if not expected and existing is not None and not existing.identity_unresolved:
+        expected = existing.canonical_uuid()
     try:
-        ok, final_state, warm_transition, detail, extra_data = _execute_backend_warm(
+        return _execute_backend_warm(
             request.paths,
             backend=request.backend,
             device_name=reservation.dispatch_name,
             preset=reservation.pending.preset,
             driver=resolved_driver,
             is_default_builtin=is_default_builtin,
-            pre_probed_live_state=effective_pre_probed_live_state,
-            expected_uuid=expected_boot_uuid,
+            pre_probed_live_state=live,
+            expected_uuid=expected or (direct_uuid if linux else None),
         )
     except (SimboxError, OSError, subprocess.TimeoutExpired) as exc:
-        ok = False
-        final_state = (
-            reservation.previous_state
-            if reservation.previous_state in {"cold", "frozen", "standby"}
-            else "cold"
-        )
-        warm_transition = "failed"
+        state = previous if previous in {"cold", "frozen", "standby"} else "cold"
         detail = sanitize_detail(str(exc)) or f"Failed to warm {request.name!r}"
-        extra_data = {"error_type": type(exc).__name__}
+        return False, state, "failed", detail, {"error_type": type(exc).__name__}
 
-    return ok, final_state, warm_transition, detail, extra_data
+
+def _android_boot_identity(
+    request: _WarmRequest,
+    reservation: _WarmReservation,
+    driver: Any,
+    serials: tuple[str, ...],
+    reported_ambiguity: bool,
+) -> tuple[Literal["running", "cold", "ambiguous", "unverified"], tuple[str, ...]]:
+    probe = reservation.probe
+    prior = probe.live_ephemeral_aliases
+    guards = (*prior, *serials)
+    single = len(serials) == 1 and not reported_ambiguity
+    if driver is not None and (
+        not single
+        or probe.ambiguous_display_name
+        or probe.probe_error is not None
+        or (reservation.existing is not None and reservation.existing.identity_unresolved)
+        or any(old.lower() != serials[0].lower() for old in prior)
+    ):
+        post = _probe_live_device(
+            request.paths,
+            request.backend,
+            request.name,
+            driver,
+            match_aliases=reservation.guard_aliases,
+        )
+        if post.probe_error is not None:
+            single = single and not probe.ambiguous_display_name
+        else:
+            fresh = post.live_ephemeral_aliases
+            guards = (*guards, *fresh)
+            if post.ambiguous_display_name:
+                return "ambiguous", guards
+            if post.live_state in _COOLED_STATES:
+                return "cold", guards
+            # Only a fresh, unique running serial may replace the prior simlock guards.
+            if _confirms_running_android(request.backend, post):
+                return "running", fresh
+            single = single and post.live_state == "running" and not fresh
+    return ("running" if single else "unverified"), guards
+
+
+def _verify_boot_uuid(
+    request: _WarmRequest,
+    reservation: _WarmReservation,
+    driver: Any,
+    direct_uuid: str | None,
+    aliases: tuple[str, ...],
+    boot_uuid: str | None,
+) -> tuple[bool, tuple[str, ...], str | None]:
+    backend = request.backend
+    linux = backend is BackendKind.LINUX_X86SIM
+    unchanged = False, aliases, boot_uuid
+    if linux:
+        if (
+            reservation.existing is not None
+            or direct_uuid is not None
+            or not callable(getattr(driver, "list_devices", None))
+        ):
+            return unchanged
+    elif (
+        backend not in _UUID_SIMULATOR_BACKENDS
+        or reservation.preserve_legacy
+        or boot_uuid is not None
+    ):
+        return unchanged
+
+    post = _probe_live_device(
+        request.paths,
+        backend,
+        reservation.dispatch_name,
+        driver,
+        match_aliases=reservation.guard_aliases,
+    )
+    found = post.inventory_confirmed_uuid
+    # Linux requires a running, consistent device. Mac inventory only fills a missing UUID.
+    if post.probe_error is not None or post.ambiguous_display_name:
+        return (True, (), None) if linux else unchanged
+    if linux and (
+        post.identity_conflict
+        or post.live_state != "running"
+        or (boot_uuid is not None and found is not None and boot_uuid != found)
+    ):
+        return True, (), None
+    if found is None:
+        return unchanged
+    merged = _merge_aliases(
+        aliases,
+        post.persistent_aliases,
+        backend=backend,
+        preserve_primary=reservation.pending.device_name,
+        exclude_keys=post.ambiguous_names,
+        preferred_uuid=found,
+    )
+    return False, merged, found
 
 
 def _boot_and_verify_warm_slot(
@@ -2971,7 +2864,6 @@ def _boot_and_verify_warm_slot(
 ) -> _WarmBoot:
     """Inspect boot evidence and obtain any required follow-up inventory."""
     backend, probe = request.backend, reservation.probe
-    is_android = backend is BackendKind.ANDROID
     ok, state, transition, detail, data = _dispatch_warm_boot(
         request, reservation, direct_uuid, resolved_driver, is_default_builtin
     )
@@ -2984,54 +2876,37 @@ def _boot_and_verify_warm_slot(
     )
     if probe.ambiguous_display_name:
         aliases = ()
-    boot_serials = _extract_live_android_serials(data) if is_android else ()
-    reports = (data, *(data.get(key) for key in ("device", "vm", "simulator")))
-    reported_ambiguity = is_android and (
-        any(isinstance(m, Mapping) and m.get("ambiguous") is True for m in reports)
-        or len({serial.lower() for serial in boot_serials}) > 1
-    )
-    android_status, serials, serial_from_inventory = _confirm_post_boot_android_identity(
-        request.paths,
-        backend=backend,
-        device_name=request.name,
-        driver=resolved_driver,
-        boot_ok=ok,
-        pre_probe=probe,
-        post_boot_serials=boot_serials,
-        reserved_guard_aliases=reservation.guard_aliases,
-        had_unresolved_identity=bool(
-            reservation.existing is not None and reservation.existing.identity_unresolved
-        ),
-        boot_reported_ambiguity=reported_ambiguity,
-    )
-    confirmed = android_status == "confirmed_running"
-    not_running = android_status == "confirmed_not_running"
-    ambiguous = android_status == "confirmed_ambiguous"
-    if not_running or ambiguous or (reported_ambiguity and not (ok and confirmed)):
-        state = "cold"
-    # Only a fresh inventory that names the one running serial may narrow the simlock check.
-    if not (is_android and confirmed and serial_from_inventory and serials):
-        serials = (*probe.live_ephemeral_aliases, *boot_serials, *serials)
-
-    uuids = set() if is_android else _uuids(aliases)
-    # A device created by this boot may not have named its UUID yet. A lease must record it.
-    identity_conflict, aliases, verified_uuid = _reconcile_post_boot_probe_identity(
-        request.paths,
-        clean_backend=backend,
-        clean_owner=request.owner,
-        ok=ok,
-        existing_slot=reservation.existing,
-        direct_uuid=direct_uuid,
-        preserve_legacy_unanchored_sim=reservation.preserve_legacy,
-        boot_action_identity_conflict=identity_conflict,
-        probe=probe,
-        dispatch_device_name=reservation.dispatch_name,
-        target_device_name=reservation.pending.device_name,
-        resolved_driver=resolved_driver,
-        reserved_guard_aliases=reservation.guard_aliases,
-        post_aliases=aliases,
-        boot_verified_uuid=uuids.pop() if len(uuids) == 1 else None,
-    )
+    serials = probe.live_ephemeral_aliases
+    reported_ambiguity = False
+    status = "unverified"
+    verified_uuid = None
+    if backend is BackendKind.ANDROID:
+        boot_serials = _extract_live_android_serials(data)
+        reports = (data, *(data.get(key) for key in ("device", "vm", "simulator")))
+        reported_ambiguity = len(boot_serials) > 1 or any(
+            isinstance(m, Mapping) and m.get("ambiguous") is True for m in reports
+        )
+        if ok:
+            status, serials = _android_boot_identity(
+                request, reservation, resolved_driver, boot_serials, reported_ambiguity
+            )
+        else:
+            serials = (*serials, *boot_serials)
+        if status in {"cold", "ambiguous"} or (reported_ambiguity and status != "running"):
+            state = "cold"
+    else:
+        uuids = _uuids(aliases)
+        verified_uuid = uuids.pop() if len(uuids) == 1 else None
+        if (
+            ok
+            and request.owner is not None
+            and not identity_conflict
+            and probe.inventory_confirmed_uuid is None
+            and not probe.ambiguous_display_name
+        ):
+            identity_conflict, aliases, verified_uuid = _verify_boot_uuid(
+                request, reservation, resolved_driver, direct_uuid, aliases, verified_uuid
+            )
     return _WarmBoot(
         ok=ok,
         state=state,
@@ -3045,9 +2920,9 @@ def _boot_and_verify_warm_slot(
         verified_uuid=verified_uuid,
         identity_conflict=identity_conflict,
         android_ambiguity=reported_ambiguity,
-        android_ambiguous=ambiguous,
-        android_confirmed=confirmed,
-        android_not_running=not_running,
+        android_ambiguous=status == "ambiguous",
+        android_confirmed=status == "running",
+        android_not_running=status == "cold",
     )
 
 
