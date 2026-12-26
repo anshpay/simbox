@@ -13,26 +13,37 @@ from simbox.native.models import (
     NativeDevicePreset,
 )
 
+_IOS = ("ios", DEFAULT_IOS_RUNTIME_BUILD)
+_IPADOS = ("ipados", DEFAULT_IOS_RUNTIME_BUILD)
+_WATCHOS = ("watchos", DEFAULT_WATCHOS_RUNTIME_BUILD)
+_TVOS = ("tvos", DEFAULT_TVOS_RUNTIME_BUILD)
+_VISIONOS = ("visionos", DEFAULT_VISIONOS_RUNTIME_BUILD)
+
+
+def _preset(
+    platform_build: tuple[str, str],
+    device: tuple[str, str, str, str],
+    notes: str,
+    *,
+    scale: int = 2,
+) -> NativeDevicePreset:
+    platform, runtime = platform_build
+    alias, model, identifier, resolution = device
+    return NativeDevicePreset(alias, model, identifier, platform, runtime, resolution, scale, notes)
+
+
 NATIVE_DEVICE_PRESETS: tuple[NativeDevicePreset, ...] = (
-    NativeDevicePreset(
-        alias="iphone-18-pro",
-        model="iPhone 18 Pro",
-        identifier="iPhone19,2",
-        platform="ios",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="1206x2622",
+    _preset(
+        _IOS,
+        ("iphone-18-pro", "iPhone 18 Pro", "iPhone19,2", "1206x2622"),
+        "Flagship 6.3-inch iPhone (iOS 27.2, shared 24B8117 AOT image).",
         scale=3,
-        notes="Flagship 6.3-inch iPhone (iOS 27.2, shared 24B8117 AOT image).",
     ),
-    NativeDevicePreset(
-        alias="iphone-18-pro-max",
-        model="iPhone 18 Pro Max",
-        identifier="iPhone19,3",
-        platform="ios",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="1320x2868",
+    _preset(
+        _IOS,
+        ("iphone-18-pro-max", "iPhone 18 Pro Max", "iPhone19,3", "1320x2868"),
+        "Large 6.9-inch flagship iPhone (iOS 27.2, shared 24B8117 AOT image).",
         scale=3,
-        notes="Large 6.9-inch flagship iPhone (iOS 27.2, shared 24B8117 AOT image).",
     ),
     NativeDevicePreset(
         alias="iphone-duo",
@@ -46,135 +57,77 @@ NATIVE_DEVICE_PRESETS: tuple[NativeDevicePreset, ...] = (
         requires_3d_model="V68.usdz",
         notes="Dual-display foldable iPhone (0-180 deg hinge + V68.usdz 3D model, 24B91016s).",
     ),
-    NativeDevicePreset(
-        alias="ipad-pro-13",
-        model="iPad Pro 13-inch (M5)",
-        identifier="iPad17,4",
-        platform="ipados",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="2064x2752",
-        scale=2,
-        notes="Flagship M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    _preset(
+        _IPADOS,
+        ("ipad-pro-13", "iPad Pro 13-inch (M5)", "iPad17,4", "2064x2752"),
+        "Flagship M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
     ),
-    NativeDevicePreset(
-        alias="ipad-pro-11",
-        model="iPad Pro 11-inch (M5)",
-        identifier="iPad17,2",
-        platform="ipados",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="1668x2420",
-        scale=2,
-        notes="Compact M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
+    _preset(
+        _IPADOS,
+        ("ipad-pro-11", "iPad Pro 11-inch (M5)", "iPad17,2", "1668x2420"),
+        "Compact M5 iPadOS 27.2 tablet (shares 24B8117 runtime; pointer & trackpad ready).",
     ),
-    NativeDevicePreset(
-        alias="ipad-air",
-        model="iPad Air 13-inch (M4)",
-        identifier="iPad16,11",
-        platform="ipados",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="2048x2732",
-        scale=2,
-        notes="13-inch M4 iPad Air (shares 24B8117 runtime).",
+    _preset(
+        _IPADOS,
+        ("ipad-air", "iPad Air 13-inch (M4)", "iPad16,11", "2048x2732"),
+        "13-inch M4 iPad Air (shares 24B8117 runtime).",
     ),
-    NativeDevicePreset(
-        alias="ipad-air-11",
-        model="iPad Air 11-inch (M4)",
-        identifier="iPad16,9",
-        platform="ipados",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="1640x2360",
-        scale=2,
-        notes="11-inch M4 iPad Air (shares 24B8117 runtime).",
+    _preset(
+        _IPADOS,
+        ("ipad-air-11", "iPad Air 11-inch (M4)", "iPad16,9", "1640x2360"),
+        "11-inch M4 iPad Air (shares 24B8117 runtime).",
     ),
-    NativeDevicePreset(
-        alias="ipad-mini",
-        model="iPad mini (A20 Pro)",
-        identifier="iPad19,2",
-        platform="ipados",
-        recommended_runtime=DEFAULT_IOS_RUNTIME_BUILD,
-        resolution="1512x2316",
-        scale=2,
-        notes="Compact A20 Pro iPad mini (shares 24B8117 runtime).",
+    _preset(
+        _IPADOS,
+        ("ipad-mini", "iPad mini (A20 Pro)", "iPad19,2", "1512x2316"),
+        "Compact A20 Pro iPad mini (shares 24B8117 runtime).",
     ),
-    NativeDevicePreset(
-        alias="watch-ultra-4",
-        model="Apple Watch Ultra 4 (49mm)",
-        identifier="Watch8,1",
-        platform="watchos",
-        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
-        resolution="422x514",
-        scale=2,
-        notes="49mm watchOS 27.2 flagship (Digital Crown, Action button, iPhone pairing).",
+    _preset(
+        _WATCHOS,
+        ("watch-ultra-4", "Apple Watch Ultra 4 (49mm)", "Watch8,1", "422x514"),
+        "49mm watchOS 27.2 flagship (Digital Crown, Action button, iPhone pairing).",
     ),
-    NativeDevicePreset(
-        alias="watch-12-46",
-        model="Apple Watch Series 12 (46mm)",
-        identifier="Watch8,3",
-        platform="watchos",
-        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
-        resolution="416x496",
-        scale=2,
-        notes="46mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    _preset(
+        _WATCHOS,
+        ("watch-12-46", "Apple Watch Series 12 (46mm)", "Watch8,3", "416x496"),
+        "46mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
     ),
-    NativeDevicePreset(
-        alias="watch-12-42",
-        model="Apple Watch Series 12 (42mm)",
-        identifier="Watch8,4",
-        platform="watchos",
-        recommended_runtime=DEFAULT_WATCHOS_RUNTIME_BUILD,
-        resolution="374x446",
-        scale=2,
-        notes="42mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
+    _preset(
+        _WATCHOS,
+        ("watch-12-42", "Apple Watch Series 12 (42mm)", "Watch8,4", "374x446"),
+        "42mm Apple Watch Series 12 (watchOS 27.2, 24S118).",
     ),
-    NativeDevicePreset(
-        alias="apple-tv-4k",
-        model="Apple TV 4K (4th generation)",
-        identifier="AppleTV18,1",
-        platform="tvos",
-        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
-        resolution="3840x2160",
-        scale=2,
-        notes="4K tvOS 27.2 flagship (Siri Remote buttons, 24K150).",
+    _preset(
+        _TVOS,
+        ("apple-tv-4k", "Apple TV 4K (4th generation)", "AppleTV18,1", "3840x2160"),
+        "4K tvOS 27.2 flagship (Siri Remote buttons, 24K150).",
     ),
-    NativeDevicePreset(
-        alias="apple-tv-4k-1080p",
-        model="Apple TV 4K (4th generation) (at 1080p)",
-        identifier="AppleTV18,1",
-        platform="tvos",
-        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
-        resolution="1920x1080",
+    _preset(
+        _TVOS,
+        (
+            "apple-tv-4k-1080p",
+            "Apple TV 4K (4th generation) (at 1080p)",
+            "AppleTV18,1",
+            "1920x1080",
+        ),
+        "1080p low-VRAM tvOS 27.2 preset (Siri Remote buttons, 24K150).",
         scale=1,
-        notes="1080p low-VRAM tvOS 27.2 preset (Siri Remote buttons, 24K150).",
     ),
-    NativeDevicePreset(
-        alias="apple-tv-4k-3rd",
-        model="Apple TV 4K (3rd generation)",
-        identifier="AppleTV14,1",
-        platform="tvos",
-        recommended_runtime=DEFAULT_TVOS_RUNTIME_BUILD,
-        resolution="3840x2160",
-        scale=2,
-        notes="3rd-gen 4K Apple TV (tvOS 27.2, 24K150).",
+    _preset(
+        _TVOS,
+        ("apple-tv-4k-3rd", "Apple TV 4K (3rd generation)", "AppleTV14,1", "3840x2160"),
+        "3rd-gen 4K Apple TV (tvOS 27.2, 24K150).",
     ),
-    NativeDevicePreset(
-        alias="vision-pro",
-        model="Apple Vision Pro",
-        identifier="RealityDevice14,1",
-        platform="visionos",
-        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
-        resolution="3840x2160",
-        scale=2,
-        notes="Full 4K visionOS 27.2 spatial simulator (pointer, Digital Crown, Optic ID, 24N120).",
+    _preset(
+        _VISIONOS,
+        ("vision-pro", "Apple Vision Pro", "RealityDevice14,1", "3840x2160"),
+        "Full 4K visionOS 27.2 spatial simulator (pointer, Digital Crown, Optic ID, 24N120).",
     ),
-    NativeDevicePreset(
-        alias="vision-pro-1080p",
-        model="Apple Vision Pro (at 1080p)",
-        identifier="RealityDevice14,1",
-        platform="visionos",
-        recommended_runtime=DEFAULT_VISIONOS_RUNTIME_BUILD,
-        resolution="1920x1080",
+    _preset(
+        _VISIONOS,
+        ("vision-pro-1080p", "Apple Vision Pro (at 1080p)", "RealityDevice14,1", "1920x1080"),
+        "1080p fast visionOS 27.2 spatial simulator (lower VRAM/GPU load, 24N120).",
         scale=1,
-        notes="1080p fast visionOS 27.2 spatial simulator (lower VRAM/GPU load, 24N120).",
     ),
 )
 
