@@ -2328,31 +2328,14 @@ impl AndroidDriver {
             "Android Keystore / Keychain hardware-backed credentials are excluded from app-container captures."
                 .to_owned(),
         ];
-        let stage_stats =
-            stage_container(&unpack_dir, &stage_dir, &mut manifest, store.copy_mode())?;
-        let metadata = manifest.metadata()?;
-        let (snap, mut copy_stats) =
-            store.snap_with_metadata_and_stats(&stage_dir, req.epoch_ms, metadata)?;
-        copy_stats.reflink_files += stage_stats.copy_stats.reflink_files;
-        copy_stats.copy_files += stage_stats.copy_stats.copy_files;
-        let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            Code::InvalidArtifact.err("WorldStore returned malformed snapshot digest")
-        })?;
-        Ok(CaptureOutcome {
-            snapshot_digest,
-            epoch_ms: req.epoch_ms,
-            manifest_entries: snap.manifest.entries.len(),
-            snapshot: Some(snap),
-            identity: dev.identity(),
-            consistency: ConsistencyBoundary::QuiescentAppContainer,
-            files_captured: stage_stats.files,
-            total_bytes: stage_stats.bytes,
-            copy_stats,
-            copy_strategy: copy_stats.strategy(),
-            excluded_paths: manifest.excluded_paths,
-            limitations: manifest.limitations,
-            warnings: vec![],
-        })
+        manifest.publish(
+            &unpack_dir,
+            &stage_dir,
+            store,
+            req.epoch_ms,
+            dev.identity(),
+            vec![],
+        )
     }
 
     fn capture_mode_b(
@@ -2536,31 +2519,14 @@ impl AndroidDriver {
         manifest.limitations =
             vec!["AVD Quick Boot snapshots are host/ABI/image-bound and non-portable.".to_owned()];
 
-        let stage_stats =
-            stage_container(&empty_src, &stage_dir, &mut manifest, store.copy_mode())?;
-        let metadata = manifest.metadata()?;
-        let (snap, mut copy_stats) =
-            store.snap_with_metadata_and_stats(&stage_dir, req.epoch_ms, metadata)?;
-        copy_stats.reflink_files += stage_stats.copy_stats.reflink_files;
-        copy_stats.copy_files += stage_stats.copy_stats.copy_files;
-        let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            Code::InvalidArtifact.err("WorldStore returned malformed snapshot digest")
-        })?;
-        Ok(CaptureOutcome {
-            snapshot_digest,
-            epoch_ms: req.epoch_ms,
-            manifest_entries: snap.manifest.entries.len(),
-            snapshot: Some(snap),
-            identity: dev.identity(),
-            consistency: ConsistencyBoundary::QuiescentDeviceSnapshot,
-            files_captured: stage_stats.files,
-            total_bytes: stage_stats.bytes,
-            copy_stats,
-            copy_strategy: copy_stats.strategy(),
-            excluded_paths: manifest.excluded_paths,
-            limitations: manifest.limitations,
-            warnings: vec![],
-        })
+        manifest.publish(
+            &empty_src,
+            &stage_dir,
+            store,
+            req.epoch_ms,
+            dev.identity(),
+            vec![],
+        )
     }
 
     fn restore_mode_b(

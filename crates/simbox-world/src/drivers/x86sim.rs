@@ -2223,58 +2223,39 @@ impl WorldDriver for X86SimDriver {
         let (quiesce_guard, mut warnings) = self.acquire_quiescence(&resolved, quiesce_budget)?;
 
         quiesce_guard.run(|| {
-        let mut limitations =
-            vec!["TCC privacy permissions are not enforced by linux-x86sim".into()];
-        if self.resolve_cgroup_user_root().is_none() {
-            limitations.push(
-                "delegated cgroup v2 freezer unavailable; used (pid, starttime_ticks) SIGSTOP fallback"
-                    .into(),
-            );
-        }
+            let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, &req.bundle_id);
+            manifest.limitations =
+                vec!["TCC privacy permissions are not enforced by linux-x86sim".into()];
+            if self.resolve_cgroup_user_root().is_none() {
+                manifest.limitations.push(
+                    "delegated cgroup v2 freezer unavailable; used (pid, starttime_ticks) SIGSTOP fallback"
+                        .into(),
+                );
+            }
 
-        let (defaults, plist_warnings) = read_preferences_defaults(&container_dir, &req.bundle_id)?;
-        warnings.extend(plist_warnings);
+            let (defaults, plist_warnings) =
+                read_preferences_defaults(&container_dir, &req.bundle_id)?;
+            manifest.defaults = defaults;
+            warnings.extend(plist_warnings);
 
-        let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, &req.bundle_id);
-        manifest.defaults = defaults;
-        manifest.limitations = limitations.clone();
+            let staging_parent = self.staging_parent_dir();
+            let staging_parent_fd = cow::directory(&staging_parent, true)?;
+            let stage_name = unique_token("x86sim-cap");
+            let stage_dir = staging_parent.join(&stage_name);
+            let _stage_cleanup = TempDirCleanup {
+                parent: staging_parent_fd,
+                name: OsString::from(&stage_name),
+                disarmed: false,
+            };
 
-        let staging_parent = self.staging_parent_dir();
-        let staging_parent_fd = cow::directory(&staging_parent, true)?;
-        let stage_name = unique_token("x86sim-cap");
-        let stage_dir = staging_parent.join(&stage_name);
-        let _stage_cleanup = TempDirCleanup {
-            parent: staging_parent_fd,
-            name: OsString::from(&stage_name),
-            disarmed: false,
-        };
-
-        let container_stats =
-            stage_container(&container_dir, &stage_dir, &mut manifest, store.copy_mode())?;
-        let metadata = manifest.metadata()?;
-        let (snap, mut copy_stats) =
-            store.snap_with_metadata_and_stats(&stage_dir, req.epoch_ms, metadata)?;
-        copy_stats.reflink_files += container_stats.copy_stats.reflink_files;
-        copy_stats.copy_files += container_stats.copy_stats.copy_files;
-        let snapshot_digest = snap.digest.parse().map_err(|_| {
-            Code::InvalidArtifact.err("WorldStore returned invalid snapshot digest")
-        })?;
-
-        Ok(CaptureOutcome {
-            snapshot_digest,
-            epoch_ms: req.epoch_ms,
-            manifest_entries: snap.manifest.entries.len(),
-            snapshot: Some(snap),
-            identity: resolved.identity,
-            consistency: ConsistencyBoundary::QuiescentAppContainer,
-            files_captured: container_stats.files,
-            total_bytes: container_stats.bytes,
-            copy_stats,
-            copy_strategy: copy_stats.strategy(),
-            excluded_paths: manifest.excluded_paths,
-            limitations,
-            warnings,
-        })
+            manifest.publish(
+                &container_dir,
+                &stage_dir,
+                store,
+                req.epoch_ms,
+                resolved.identity,
+                warnings,
+            )
         })
     }
 

@@ -1820,6 +1820,48 @@ mod container {
             }
         }
 
+        pub(super) fn publish(
+            mut self,
+            source: &Path,
+            stage: &Path,
+            store: &WorldStore,
+            epoch_ms: i64,
+            identity: DeviceIdentity,
+            warnings: Vec<String>,
+        ) -> DriverResult<CaptureOutcome> {
+            let staged = stage_container(source, stage, &mut self, store.copy_mode())?;
+            let (snapshot, mut copy_stats) =
+                store.snap_with_metadata_and_stats(stage, epoch_ms, self.metadata()?)?;
+            copy_stats.reflink_files += staged.copy_stats.reflink_files;
+            copy_stats.copy_files += staged.copy_stats.copy_files;
+            let snapshot_digest = snapshot.digest.parse().map_err(|_| {
+                Code::InvalidArtifact.err(match self.backend {
+                    BackendKind::Android => "WorldStore returned malformed snapshot digest",
+                    BackendKind::MacNative => "WorldStore returned an invalid snapshot digest",
+                    _ => "WorldStore returned invalid snapshot digest",
+                })
+            })?;
+            Ok(CaptureOutcome {
+                snapshot_digest,
+                epoch_ms,
+                manifest_entries: snapshot.manifest.entries.len(),
+                snapshot: Some(snapshot),
+                identity,
+                consistency: if self.quick_boot.is_some() {
+                    ConsistencyBoundary::QuiescentDeviceSnapshot
+                } else {
+                    ConsistencyBoundary::QuiescentAppContainer
+                },
+                files_captured: staged.files,
+                total_bytes: staged.bytes,
+                copy_stats,
+                copy_strategy: copy_stats.strategy(),
+                excluded_paths: self.excluded_paths,
+                limitations: self.limitations,
+                warnings,
+            })
+        }
+
         fn roots(&self) -> &'static [(&'static str, &'static str)] {
             if self.backend == BackendKind::Android {
                 ANDROID

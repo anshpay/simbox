@@ -24,7 +24,7 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 use simbox_kernel::{
-    MonotonicGen, SafeSegment, Sha256Digest,
+    MonotonicGen, SafeSegment,
     lease::{
         Cooling, Evidence, FileJournal, LeaseFencingTable, LeaseGrant, Observation, Released,
         SlotState,
@@ -41,7 +41,6 @@ use super::{
     DriverError, DriverReadiness, DriverResult, LeaseCoordinator, LifecycleTransition,
     PermissionsReport, RestoreOutcome, RestoreRequest, SlotBinding, TeardownLeaseError,
     TeardownMode, TeardownOutcome, TeardownRequest, ToolRunner, WorldDriver, restore_container,
-    stage_container,
 };
 
 const MAX_JSON_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -1106,7 +1105,6 @@ impl WorldDriver for MacNativeDriver {
             deadline,
         )?;
 
-        let mut warnings = Vec::new();
         let defaults = read_preferences_plist(
             &container.root,
             &req.bundle_id,
@@ -1124,43 +1122,21 @@ impl WorldDriver for MacNativeDriver {
         let stage_dir = staging_parent.join(format!("mac-capture-{:032x}", rand::random::<u128>()));
         let _stage_guard = TempDirGuard::new(stage_dir.clone());
 
-        let stage_stats = stage_container(
+        let mut outcome = manifest.publish(
             &container_path,
             &stage_dir,
-            &mut manifest,
-            store.copy_mode(),
+            store,
+            req.epoch_ms,
+            resolved.identity(&req.selector),
+            vec![],
         )?;
-        let metadata = manifest.metadata()?;
-        let (snap, mut copy_stats) =
-            store.snap_with_metadata_and_stats(&stage_dir, req.epoch_ms, metadata)?;
-        copy_stats.reflink_files += stage_stats.copy_stats.reflink_files;
-        copy_stats.copy_files += stage_stats.copy_stats.copy_files;
-
-        let snapshot_digest = snap.digest.parse::<Sha256Digest>().map_err(|_| {
-            Code::InvalidArtifact.err("WorldStore returned an invalid snapshot digest")
-        })?;
-        if !manifest.excluded_paths.is_empty() {
-            warnings.push(format!(
+        if !outcome.excluded_paths.is_empty() {
+            outcome.warnings.push(format!(
                 "excluded {} Keychain artifact(s) from capture",
-                manifest.excluded_paths.len()
+                outcome.excluded_paths.len()
             ));
         }
-
-        Ok(CaptureOutcome {
-            snapshot_digest,
-            epoch_ms: req.epoch_ms,
-            manifest_entries: snap.manifest.entries.len(),
-            snapshot: Some(snap),
-            identity: resolved.identity(&req.selector),
-            consistency: ConsistencyBoundary::QuiescentAppContainer,
-            files_captured: stage_stats.files,
-            total_bytes: stage_stats.bytes,
-            copy_stats,
-            copy_strategy: copy_stats.strategy(),
-            excluded_paths: manifest.excluded_paths,
-            limitations: manifest.limitations,
-            warnings,
-        })
+        Ok(outcome)
     }
 
     fn restore(&self, store: &WorldStore, req: &RestoreRequest) -> DriverResult<RestoreOutcome> {
