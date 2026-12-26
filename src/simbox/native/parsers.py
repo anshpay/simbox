@@ -452,7 +452,9 @@ def probe_darling_cli_tools(
     try:
         if darling_usr.is_dir():
             has_usr = True
-            found_tools = [t for t in _DARLING_TOOLS if (darling_usr / t).exists()]
+            for tool in _DARLING_TOOLS:
+                if (darling_usr / tool).exists():
+                    found_tools.append(tool)
     except OSError:
         has_usr = False
     lines = [line.strip() for line in dev_status_output.splitlines()]
