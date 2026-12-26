@@ -2676,10 +2676,6 @@ impl AndroidDriver {
         self.probe_run_as(adb, dev, pkg, deadline)?;
 
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
-        if tar_bytes.len() > TAR_STREAM_LIMIT {
-            return Err(Code::ContainerViolation
-                .err("Android restore tar stream exceeded the encoded archive limit"));
-        }
 
         let suffix = format!("{:016x}", rand::random::<u64>());
         let stage_name = format!(".simbox-stage-{suffix}");
@@ -4897,20 +4893,34 @@ fn tar_split_ustar_path(path: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn tar_append_header(
-    out: &mut Vec<u8>,
+fn tar_append_record<'a>(
+    out: &'a mut Vec<u8>,
     name: &str,
     prefix: &str,
     mode: u64,
-    size: u64,
     typeflag: u8,
-) -> DriverResult<()> {
-    let mut hdr = [0u8; 512];
+    data: impl Read,
+) -> DriverResult<&'a [u8]> {
+    // Fill the header from the bytes actually read. Reserve two final tar blocks.
+    let header = out.len();
+    let start = header + 512;
+    out.resize(start, 0);
+    let limit = TAR_STREAM_LIMIT - 1024;
+    let size = data
+        .take(limit.saturating_sub(start) as u64 + 1)
+        .read_to_end(out)?;
+    let end = out.len();
+    if end > limit {
+        return Err(violation(
+            "Android restore tar stream exceeded the encoded archive limit",
+        ));
+    }
+    let hdr = &mut out[header..start];
     hdr[..name.len()].copy_from_slice(name.as_bytes());
     tar_write_octal(&mut hdr[100..108], mode)?;
     tar_write_octal(&mut hdr[108..116], 0)?;
     tar_write_octal(&mut hdr[116..124], 0)?;
-    tar_write_octal(&mut hdr[124..136], size)?;
+    tar_write_octal(&mut hdr[124..136], size as u64)?;
     tar_write_octal(&mut hdr[136..148], 0)?;
     hdr[148..156].fill(b' ');
     hdr[156] = typeflag;
@@ -4922,63 +4932,38 @@ fn tar_append_header(
     let checksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
     let chk = format!("{checksum:06o}\0 ");
     hdr[148..156].copy_from_slice(chk.as_bytes());
-    out.extend_from_slice(&hdr);
-    Ok(())
+    out.resize(end.next_multiple_of(512), 0);
+    Ok(&out[start..end])
 }
 
-fn tar_append_pax_path(out: &mut Vec<u8>, full_path: &str) -> DriverResult<()> {
+fn tar_pax_path(full_path: &str) -> String {
     let body = format!("path={full_path}\n");
     let mut len = body.len() + 2;
     loop {
         let candidate = format!("{len} {body}");
         if candidate.len() == len {
-            tar_append_header(
-                out,
-                "PaxHeaders/entry",
-                "",
-                0o644,
-                candidate.len() as u64,
-                b'x',
-            )?;
-            out.extend_from_slice(candidate.as_bytes());
-            let rem = candidate.len() % 512;
-            if rem != 0 {
-                out.resize(out.len() + (512 - rem), 0);
-            }
-            return Ok(());
+            return candidate;
         }
         len = candidate.len();
     }
 }
 
-fn tar_append_entry(
-    out: &mut Vec<u8>,
+fn tar_append_entry<'a>(
+    out: &'a mut Vec<u8>,
     full_path: &str,
-    mode: u64,
-    typeflag: u8,
-    data: &[u8],
-) -> DriverResult<()> {
-    if let Some((prefix, name)) = tar_split_ustar_path(full_path) {
-        tar_append_header(out, name, prefix, mode, data.len() as u64, typeflag)?;
+    file: Option<File>,
+) -> DriverResult<&'a [u8]> {
+    let (prefix, name) = if let Some(parts) = tar_split_ustar_path(full_path) {
+        parts
     } else {
-        tar_append_pax_path(out, full_path)?;
-        tar_append_header(
-            out,
-            "PaxLongPath/entry",
-            "",
-            mode,
-            data.len() as u64,
-            typeflag,
-        )?;
+        let pax = tar_pax_path(full_path);
+        tar_append_record(out, "PaxHeaders/entry", "", 0o644, b'x', pax.as_bytes())?;
+        ("", "PaxLongPath/entry")
+    };
+    match file {
+        Some(file) => tar_append_record(out, name, prefix, 0o600, b'0', file),
+        None => tar_append_record(out, name, prefix, 0o700, b'5', io::empty()),
     }
-    if !data.is_empty() {
-        out.extend_from_slice(data);
-        let rem = data.len() % 512;
-        if rem != 0 {
-            out.resize(out.len() + (512 - rem), 0);
-        }
-    }
-    Ok(())
 }
 
 fn build_android_restore_tar(
@@ -4990,7 +4975,7 @@ fn build_android_restore_tar(
 
     for enrolled in ENROLLED_ROOTS {
         // Always include every enrolled root directory (empty 0700 if absent in snapshot).
-        tar_append_entry(&mut tar, &format!("{enrolled}/"), 0o700, b'5', &[])?;
+        tar_append_entry(&mut tar, &format!("{enrolled}/"), None)?;
         let Ok(sub_fd) = cow::subdir(&root_fd, OsStr::new(enrolled)) else {
             continue;
         };
@@ -5005,16 +4990,13 @@ fn build_android_restore_tar(
                 let child_rel = format!("{rel}/{leaf}");
                 match cow::kind(&dir, &child)? {
                     FileType::Directory => {
-                        tar_append_entry(&mut tar, &format!("{child_rel}/"), 0o700, b'5', &[])?;
+                        tar_append_entry(&mut tar, &format!("{child_rel}/"), None)?;
                         dirs_here.push((child_rel, cow::subdir(&dir, &child)?));
                     }
                     FileType::RegularFile => {
-                        let mut f = cow::regular(&dir, &child)?;
-                        let mut content = Vec::new();
-                        f.read_to_end(&mut content)?;
-                        let digest = Sha256Digest::of(&content).to_string();
-                        tar_append_entry(&mut tar, &child_rel, 0o600, b'0', &content)?;
-                        digests.insert(child_rel, digest);
+                        let file = cow::regular(&dir, &child)?;
+                        let content = tar_append_entry(&mut tar, &child_rel, Some(file))?;
+                        digests.insert(child_rel, Sha256Digest::of(content).to_string());
                     }
                     _ => {
                         return Err(violation(
