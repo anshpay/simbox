@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -607,10 +608,9 @@ class LinuxKvmVmDriver:
             _validate_kvm_runtime_matches_profile(spec.runtime, profile)
 
         started = time.monotonic()
+        result = partial(self._result, "ensure-device", spec.name)
         if dry_run:
-            return self._result(
-                "ensure-device",
-                spec.name,
+            return result(
                 True,
                 f"Dry-run: would ensure KVM VM {spec.name!r} "
                 f"(preset={profile.name!r}, platform={spec.platform!r})",
@@ -630,9 +630,7 @@ class LinuxKvmVmDriver:
             existing = next((vm for vm in mgr.list_vms() if vm.get("name") == spec.name), None)
             if existing is not None:
                 if _is_missing_engine_vm(existing):
-                    return self._result(
-                        "ensure-device",
-                        spec.name,
+                    return result(
                         False,
                         f"KVM VM {spec.name!r} is registered in Simbox state but missing from "
                         "reims-ctl. Remove the stale registration or recreate/re-register the "
@@ -668,9 +666,7 @@ class LinuxKvmVmDriver:
                         }
                         if actual != raw:
                             conflict_data["raw_profile"] = raw
-                        return self._result(
-                            "ensure-device",
-                            spec.name,
+                        return result(
                             False,
                             f"Existing KVM VM {spec.name!r} uses {description}, "
                             f"which conflicts with requested profile {profile.name!r}.",
@@ -683,9 +679,7 @@ class LinuxKvmVmDriver:
                     and existing_arch.strip()
                     and existing_arch.strip().lower() != profile.arch.value.lower()
                 ):
-                    return self._result(
-                        "ensure-device",
-                        spec.name,
+                    return result(
                         False,
                         f"Existing KVM VM {spec.name!r} has architecture {existing_arch!r}, "
                         f"which conflicts with profile {profile.name!r} "
@@ -708,9 +702,7 @@ class LinuxKvmVmDriver:
                     )
                     if mismatch:
                         return mismatch
-                return self._result(
-                    "ensure-device",
-                    spec.name,
+                return result(
                     True,
                     f"VM {spec.name!r} already exists (state={existing.get('state', 'unknown')})",
                     self._duration_ms(started),
@@ -738,9 +730,7 @@ class LinuxKvmVmDriver:
                     return mismatch
             else:
                 record = mgr.create_vm(spec.name, profile.name)
-            return self._result(
-                "ensure-device",
-                spec.name,
+            return result(
                 True,
                 f"Created KVM VM {spec.name!r} using profile {record.profile!r}",
                 self._duration_ms(started),
@@ -751,9 +741,7 @@ class LinuxKvmVmDriver:
                 vm=sanitize_action_field(record.to_dict()),
             )
         except (SimboxError, OSError) as exc:
-            return self._result(
-                "ensure-device",
-                spec.name,
+            return result(
                 False,
                 sanitize_detail(str(exc)),
                 self._duration_ms(started),
@@ -818,12 +806,11 @@ class LinuxKvmVmDriver:
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
 
         started = time.monotonic()
+        result = partial(self._result, "boot-device", clean_name)
         if dry_run:
             self._active_boot_ctx = None
             self._last_boot_transition = None
-            return self._result(
-                "boot-device",
-                clean_name,
+            return result(
                 True,
                 f"Dry-run: would wake or start KVM VM {clean_name!r}",
                 self._duration_ms(started),
@@ -851,9 +838,7 @@ class LinuxKvmVmDriver:
                     if clean_preset is not None
                     else f"simbox vm create {clean_name}"
                 )
-                return self._result(
-                    "boot-device",
-                    clean_name,
+                return result(
                     False,
                     f"KVM VM {clean_name!r} is registered in Simbox state but missing from "
                     f"reims-ctl. Recreate or re-register the VM before booting "
@@ -897,9 +882,7 @@ class LinuxKvmVmDriver:
                         boot_ctx.finalized = True
                         self._active_boot_ctx = None
                         elapsed_ms = self._duration_ms(started)
-                        return self._result(
-                            "boot-device",
-                            clean_name,
+                        return result(
                             True,
                             f"VM {clean_name!r} already_running in {elapsed_ms:.1f}ms",
                             elapsed_ms,
@@ -924,9 +907,7 @@ class LinuxKvmVmDriver:
                         boot_transition["did_transition"] = False
                         boot_ctx.finalized = True
                         self._active_boot_ctx = None
-                        return self._result(
-                            "boot-device",
-                            clean_name,
+                        return result(
                             False,
                             sanitize_detail(
                                 f"VM {clean_name!r} is in non-resumable QMP state "
@@ -947,9 +928,7 @@ class LinuxKvmVmDriver:
                     boot_transition["did_transition"] = False
                     boot_ctx.finalized = True
                     self._active_boot_ctx = None
-                    return self._result(
-                        "boot-device",
-                        clean_name,
+                    return result(
                         False,
                         sanitize_detail(str(err_exc)),
                         self._duration_ms(started),
@@ -1058,9 +1037,7 @@ class LinuxKvmVmDriver:
                     f"{wake_res.action} (status={wake_res.status})"
                 )
             )
-            return self._result(
-                "boot-device",
-                clean_name,
+            return result(
                 ok,
                 detail,
                 self._duration_ms(started),
@@ -1090,9 +1067,7 @@ class LinuxKvmVmDriver:
             partial_boot = did_transition
             boot_ctx.finalized = True
             self._active_boot_ctx = None
-            return self._result(
-                "boot-device",
-                clean_name,
+            return result(
                 False,
                 sanitize_detail(str(exc)),
                 self._duration_ms(started),
@@ -1132,11 +1107,10 @@ class LinuxKvmVmDriver:
 
         effective_standby = self._use_standby_on_stop if standby is None else standby
         started = time.monotonic()
+        result = partial(self._result, "stop-device", clean_name)
         if dry_run:
             verb = "place into QMP standby" if effective_standby else "stop"
-            return self._result(
-                "stop-device",
-                clean_name,
+            return result(
                 True,
                 f"Dry-run: would {verb} KVM VM {clean_name!r}",
                 self._duration_ms(started),
@@ -1172,11 +1146,9 @@ class LinuxKvmVmDriver:
             data["prior_state"] = prior_state
             if effective_standby and not already:
                 data["result"] = sanitize_action_field(res)
-            return self._result("stop-device", clean_name, True, detail, elapsed, **data)
+            return result(True, detail, elapsed, **data)
         except (SimboxError, OSError) as exc:
-            return self._result(
-                "stop-device",
-                clean_name,
+            return result(
                 False,
                 sanitize_detail(str(exc)),
                 self._duration_ms(started),
@@ -1244,6 +1216,7 @@ class LinuxKvmVmDriver:
         started = time.monotonic()
         quoted = _quote_cli_arg(operand)
         action = "screenshot" if verb == "screenshot" else f"{verb}-app"
+        result = partial(self._result, action, name)
         field = {"install": "app_path", "launch": "bundle_id", "screenshot": "output_path"}[verb]
         target: dict[str, Any] = {field: str(operand) if isinstance(operand, Path) else operand}
         if sim is None:
@@ -1263,9 +1236,7 @@ class LinuxKvmVmDriver:
                     f"'simbox iphone {verb} {name} <udid-or-name> "
                     f"{quoted}' or pass guest_simulator=<udid-or-name>."
                 )
-            return self._result(
-                action,
-                name,
+            return result(
                 False,
                 prefix + hint,
                 self._duration_ms(started),
@@ -1289,9 +1260,7 @@ class LinuxKvmVmDriver:
                     f"or {verb} over guest SSH using 'simbox iphone {verb} {name} "
                     f"{quoted_sim} {quoted}'."
                 )
-            return self._result(
-                action,
-                name,
+            return result(
                 False,
                 prefix + hint,
                 self._duration_ms(started),
@@ -1303,9 +1272,7 @@ class LinuxKvmVmDriver:
         try:
             if isinstance(operand, Path) and verb == "screenshot":
                 saved = str(bridge.screenshot(sim, operand, timeout=timeout))
-                return self._result(
-                    action,
-                    name,
+                return result(
                     True,
                     f"Captured guest simulator screenshot to {saved}",
                     self._duration_ms(started),
@@ -1317,9 +1284,7 @@ class LinuxKvmVmDriver:
                 path = operand
                 output = sanitize_detail(bridge.install_app(sim, path, timeout=timeout))
                 detail = output or f"Installed {path.name} on guest simulator {sim!r} in {name!r}"
-                return self._result(
-                    action,
-                    name,
+                return result(
                     True,
                     detail,
                     self._duration_ms(started),
@@ -1330,9 +1295,7 @@ class LinuxKvmVmDriver:
                 )
             output = sanitize_detail(bridge.launch_app(sim, operand, args=args, timeout=timeout))
             detail = output or f"Launched {operand} on guest simulator {sim!r} in {name!r}"
-            return self._result(
-                action,
-                name,
+            return result(
                 True,
                 detail,
                 self._duration_ms(started),
@@ -1342,9 +1305,7 @@ class LinuxKvmVmDriver:
                 output=output,
             )
         except (SimboxError, OSError) as exc:
-            return self._result(
-                action,
-                name,
+            return result(
                 False,
                 sanitize_detail(str(exc)),
                 self._duration_ms(started),
@@ -1377,11 +1338,10 @@ class LinuxKvmVmDriver:
             else None
         )
         started = time.monotonic()
+        result = partial(self._result, "configure-ui", clean_name)
 
         if clean_sim is None:
-            return self._result(
-                "configure-ui",
-                clean_name,
+            return result(
                 False,
                 f"KVM VM {clean_name!r} requires guest_simulator=<udid-or-name> to configure "
                 "guest simulator UI axes.",
@@ -1390,9 +1350,7 @@ class LinuxKvmVmDriver:
             )
         bridge = self._resolve_iphone_bridge(clean_name)
         if bridge is None:
-            return self._result(
-                "configure-ui",
-                clean_name,
+            return result(
                 False,
                 f"VM {clean_name!r} has no registered guest SSH bridge record; register it "
                 f"with 'simbox vm register {clean_name}' first.",
@@ -1410,9 +1368,7 @@ class LinuxKvmVmDriver:
                 try:
                     bridge.set_posture(clean_sim, clean_posture, timeout=clean_timeout)
                 except (SimboxError, OSError) as exc:
-                    return self._result(
-                        "configure-ui",
-                        clean_name,
+                    return result(
                         False,
                         sanitize_detail(str(exc)),
                         self._duration_ms(started),
@@ -1431,9 +1387,7 @@ class LinuxKvmVmDriver:
         ):
             if value is not None:
                 unsupported_axes[axis] = f"guest IphoneBridge does not toggle {axis} {value!r} yet"
-        return self._result(
-            "configure-ui",
-            clean_name,
+        return result(
             True,
             f"Configured guest simulator {clean_sim!r} in VM {clean_name!r}: "
             + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none"),
