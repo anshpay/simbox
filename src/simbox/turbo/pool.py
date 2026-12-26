@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import simbox.turbo.freeze as _fz
-from simbox.core.fs import fsync_dir, fsync_dir_strict
+from simbox.core.fs import fsync_dir, fsync_dir_strict, json_file_bytes
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native.client import NativeSimulatorClient
 from simbox.native.models import (
@@ -80,10 +80,6 @@ def _cg_id(rec: FrozenDeviceRecord) -> tuple[int, int] | None:
     return None
 
 
-def _to_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-
-
 def _decode_json_obj(raw: bytes) -> dict[str, Any] | None:
     doc = _fz.decode_freeze_json(raw)
     return doc if isinstance(doc, dict) else None
@@ -131,7 +127,7 @@ def _check_uuid(val: object, label: str) -> str:
 
 def _atomic_write_intent_file(target: Path, payload: Mapping[str, Any]) -> None:
     """Atomically and durably publish a 0o600 marker JSON file via temp + fsync + replace."""
-    data = _to_json_bytes(payload)
+    data = json_file_bytes(payload)
     tmp = target.parent / f".simbox-ti-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _fz.O_NOFOLLOW | _fz.O_CLOEXEC
     fd = -1
@@ -432,7 +428,7 @@ def _invalidate_freeze_state_file_in_place(
             os.ftruncate(fd, 0)
         except OSError as exc:
             return "intact", exc, None
-        payload = _to_json_bytes(
+        payload = json_file_bytes(
             {"device": clean_dev, "thawed": True, "thawed_at": datetime.now(UTC).isoformat()}
         )
         try:
@@ -1903,7 +1899,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         pre_guard_exc: BaseException | None = None
         if intent is None:
             pre_payload = record.to_dict()
-            sha = hash_freeze_record_bytes(_to_json_bytes(pre_payload))
+            sha = hash_freeze_record_bytes(json_file_bytes(pre_payload))
             fp = freeze_record_fingerprint(record)
             try:
                 intent = _write_guard(sha, fp, record.device_uuid)

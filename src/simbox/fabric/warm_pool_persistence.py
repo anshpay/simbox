@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import json
 import os
 import stat
 from collections.abc import Iterator, Mapping
@@ -13,8 +12,9 @@ from pathlib import Path
 
 from simbox.core.fs import (
     LockFileTypeError,
-    atomic_write_json,
+    atomic_write_bytes,
     fsync_dir,
+    json_file_bytes,
     open_locked,
     read_bounded_regular_bytes,
     unlock_and_close,
@@ -180,9 +180,7 @@ def save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot, *, max_
         )
     payload = snapshot.to_dict()
     try:
-        serialized_bytes = (
-            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        ).encode("utf-8")
+        serialized_bytes = json_file_bytes(payload)
     except (TypeError, ValueError) as exc:
         raise FabricError(
             f"Failed to serialize warm pool state {state_path}: {exc}",
@@ -195,7 +193,7 @@ def save_snapshot_locked(paths: SimboxPaths, snapshot: WarmPoolSnapshot, *, max_
             hint="Prune stale warm pool slots before persisting additional entries.",
         )
     try:
-        atomic_write_json(state_path, payload, mode=0o600)
+        atomic_write_bytes(state_path, serialized_bytes, mode=0o600)
         fsync_dir(fabric_dir)
     except (OSError, ValueError) as exc:
         raise FabricError(

@@ -148,6 +148,11 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int | None = None) -
                 tmp_path.unlink(missing_ok=True)
 
 
+def json_file_bytes(payload: object, *, indent: int | None = 2) -> bytes:
+    serialized = json.dumps(payload, indent=indent, sort_keys=True, allow_nan=False) + "\n"
+    return serialized.encode("utf-8")
+
+
 def atomic_write_json(
     path: Path,
     payload: Any,
@@ -156,8 +161,7 @@ def atomic_write_json(
     mode: int | None = None,
 ) -> None:
     """Atomically serialize payload as strict formatted JSON (allow_nan=False)."""
-    serialized = json.dumps(payload, indent=indent, sort_keys=True, allow_nan=False) + "\n"
-    atomic_write_text(path, serialized, mode=mode)
+    atomic_write_bytes(path, json_file_bytes(payload, indent=indent), mode=mode)
 
 
 def atomic_update_symlink(
