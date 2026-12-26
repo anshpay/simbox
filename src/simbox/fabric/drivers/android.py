@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -945,11 +945,11 @@ def _scan_system_images_with_status(
     ``(package_id, sdk_root)`` pair so callers can filter by per-root tool availability
     and host architecture compatibility before deduplicating across roots.
     """
-    candidates: list[tuple[int, AndroidSystemImage]] = []
+    candidates: list[AndroidSystemImage] = []
     seen_pkg_roots: set[tuple[str, str]] = set()
     truncated_roots: list[Path] = []
 
-    for root_idx, root in enumerate(sdk_roots):
+    for root in sdk_roots:
         _check_deadline(deadline)
         root_key = _canonical_path_key(root)
         sys_img_root = root / "system-images"
@@ -961,82 +961,57 @@ def _scan_system_images_with_status(
             continue
         remaining = _MAX_SYSTEM_IMAGE_SCAN_ENTRIES
         root_truncated = False
-        try:
-            api_entries, consumed, trunc = _bounded_scandir_sorted(
-                sys_img_root, remaining_budget=remaining, deadline=deadline
-            )
-            remaining -= consumed
-            root_truncated = root_truncated or trunc
-        except OSError:
-            continue
-        for api_entry in api_entries:
-            _check_deadline(deadline)
-            api_name = api_entry.name
-            if not _is_valid_android_runtime_token(api_name):
-                continue
+
+        def directories(
+            parent: Path | str, valid_name: Callable[[str], bool]
+        ) -> Iterator[os.DirEntry[str]]:
+            nonlocal remaining, root_truncated
             try:
-                if not api_entry.is_dir(follow_symlinks=False):
+                entries, consumed, truncated = _bounded_scandir_sorted(
+                    parent, remaining_budget=remaining, deadline=deadline
+                )
+            except OSError:
+                return
+            remaining -= consumed
+            root_truncated = root_truncated or truncated
+            for entry in entries:
+                _check_deadline(deadline)
+                if not valid_name(entry.name):
                     continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield entry
+                except OSError:
+                    continue
+
+        for api in directories(sys_img_root, _is_valid_android_runtime_token):
+            if remaining <= 0:
+                root_truncated = True
+                break
+            for tag in directories(api.path, _is_safe_sdk_segment):
                 if remaining <= 0:
                     root_truncated = True
                     break
-                tag_entries, consumed, trunc = _bounded_scandir_sorted(
-                    api_entry.path, remaining_budget=remaining, deadline=deadline
-                )
-                remaining -= consumed
-                root_truncated = root_truncated or trunc
-            except OSError:
-                continue
-            for tag_entry in tag_entries:
-                _check_deadline(deadline)
-                tag_name = tag_entry.name
-                if not _is_safe_sdk_segment(tag_name):
-                    continue
-                try:
-                    if not tag_entry.is_dir(follow_symlinks=False):
-                        continue
-                    if remaining <= 0:
-                        root_truncated = True
-                        break
-                    abi_entries, consumed, trunc = _bounded_scandir_sorted(
-                        tag_entry.path, remaining_budget=remaining, deadline=deadline
-                    )
-                    remaining -= consumed
-                    root_truncated = root_truncated or trunc
-                except OSError:
-                    continue
-                for abi_entry in abi_entries:
-                    _check_deadline(deadline)
-                    abi_name = abi_entry.name
-                    if not _is_safe_sdk_segment(abi_name):
-                        continue
-                    abi_path = Path(abi_entry.path)
-                    try:
-                        if not abi_entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
+                for abi in directories(tag.path, _is_safe_sdk_segment):
+                    abi_path = Path(abi.path)
                     if not _is_complete_system_image_dir(abi_path):
                         continue
-                    pkg_id = f"system-images;{api_name};{tag_name};{abi_name}"
+                    pkg_id = f"system-images;{api.name};{tag.name};{abi.name}"
                     pkg_root_key = (pkg_id.lower(), root_key)
                     if not _SYSTEM_IMAGE_PKG_RE.match(pkg_id) or pkg_root_key in seen_pkg_roots:
                         continue
                     seen_pkg_roots.add(pkg_root_key)
-                    api_major, api_minor = _extract_api_version(api_name)
+                    api_major, api_minor = _extract_api_version(api.name)
                     candidates.append(
-                        (
-                            root_idx,
-                            AndroidSystemImage(
-                                package_id=pkg_id,
-                                runtime=api_name,
-                                api_level=api_major,
-                                tag=tag_name,
-                                abi=abi_name,
-                                path=abi_path,
-                                sdk_root=root,
-                                api_minor=api_minor,
-                            ),
+                        AndroidSystemImage(
+                            package_id=pkg_id,
+                            runtime=api.name,
+                            api_level=api_major,
+                            tag=tag.name,
+                            abi=abi.name,
+                            path=abi_path,
+                            sdk_root=root,
+                            api_minor=api_minor,
                         )
                     )
             if remaining <= 0 and root_truncated:
@@ -1044,20 +1019,17 @@ def _scan_system_images_with_status(
         if root_truncated:
             truncated_roots.append(root)
 
+    # Stable sorting keeps SDK root priority for identical packages.
     candidates.sort(
-        key=lambda item: (
-            *_api_version_sort_key(item[1].api_level, item[1].api_minor),
-            _TAG_PRIORITY.get(item[1].tag.lower(), 99),
-            item[1].runtime,
-            item[1].tag,
-            item[1].abi,
-            item[0],
+        key=lambda img: (
+            *_api_version_sort_key(img.api_level, img.api_minor),
+            _TAG_PRIORITY.get(img.tag.lower(), 99),
+            img.runtime,
+            img.tag,
+            img.abi,
         )
     )
-    return _SystemImageScanResult(
-        images=[img for _idx, img in candidates],
-        truncated_roots=tuple(truncated_roots),
-    )
+    return _SystemImageScanResult(candidates, tuple(truncated_roots))
 
 
 def _is_abi_compatible_with_host(abi: str, host_arch: str) -> bool:
@@ -2385,23 +2357,19 @@ class AndroidDriver:
         image_sdk_root: Path,
     ) -> Path | None:
         """Return an ``avdmanager`` binary able to resolve packages under ``image_sdk_root``."""
-        if self._avdmanager_override is not None:
-            if not is_executable_file(self._avdmanager_override):
+        manager = self._avdmanager_override
+        if manager is None:
+            local = _find_avdmanager_in_sdk_root(image_sdk_root)
+            if local is not None:
+                return local
+            manager = tools.avdmanager
+            if manager is None:
                 return None
-            ov_root = _infer_avdmanager_sdk_root(self._avdmanager_override)
-            if ov_root is None or _paths_same_dir(ov_root, image_sdk_root):
-                return self._avdmanager_override
+        elif not is_executable_file(manager):
             return None
 
-        local_mgr = _find_avdmanager_in_sdk_root(image_sdk_root)
-        if local_mgr is not None:
-            return local_mgr
-
-        if tools.avdmanager is not None:
-            mgr_root = _infer_avdmanager_sdk_root(tools.avdmanager)
-            if mgr_root is None or _paths_same_dir(mgr_root, image_sdk_root):
-                return tools.avdmanager
-        return None
+        root = _infer_avdmanager_sdk_root(manager)
+        return manager if root is None or _paths_same_dir(root, image_sdk_root) else None
 
     def _resolve_creatable_system_images(
         self,
@@ -2419,39 +2387,30 @@ class AndroidDriver:
         ``avdmanager``.
         """
         scan_result = _scan_system_images_with_status(tools.sdk_roots, deadline=deadline)
-        all_candidates = scan_result.images
         _check_deadline(deadline)
         mgr_by_root: dict[str, Path | None] = {}
+
+        def manager_for(root: Path) -> Path | None:
+            key = _canonical_path_key(root)
+            if key not in mgr_by_root:
+                mgr_by_root[key] = self._resolve_avdmanager_for_sdk_root(tools, root)
+            return mgr_by_root[key]
+
         for root in tools.sdk_roots:
             _check_deadline(deadline)
-            rkey = _canonical_path_key(root)
-            if rkey not in mgr_by_root:
-                mgr_by_root[rkey] = self._resolve_avdmanager_for_sdk_root(tools, root)
+            manager_for(root)
 
-        creatable: list[AndroidSystemImage] = []
-        incompatible_abi: list[AndroidSystemImage] = []
-        seen_pkgs: set[str] = set()
-        seen_incompat_pkgs: set[str] = set()
-        for img in all_candidates:
-            rkey = _canonical_path_key(img.sdk_root)
-            if rkey not in mgr_by_root:
-                mgr_by_root[rkey] = self._resolve_avdmanager_for_sdk_root(tools, img.sdk_root)
-            if mgr_by_root[rkey] is None:
+        creatable: dict[str, AndroidSystemImage] = {}
+        incompatible: dict[str, AndroidSystemImage] = {}
+        for img in scan_result.images:
+            if manager_for(img.sdk_root) is None:
                 continue
-            pkg_lower = img.package_id.lower()
-            if not _is_abi_compatible_with_host(img.abi, host_arch):
-                if pkg_lower not in seen_incompat_pkgs:
-                    seen_incompat_pkgs.add(pkg_lower)
-                    incompatible_abi.append(img)
-                continue
-            if pkg_lower in seen_pkgs:
-                continue
-            seen_pkgs.add(pkg_lower)
-            creatable.append(img)
+            group = creatable if _is_abi_compatible_with_host(img.abi, host_arch) else incompatible
+            group.setdefault(img.package_id.lower(), img)
         return _CreatableImageInventory(
-            all_images=all_candidates,
-            creatable_images=creatable,
-            incompatible_abi_images=incompatible_abi,
+            all_images=scan_result.images,
+            creatable_images=list(creatable.values()),
+            incompatible_abi_images=list(incompatible.values()),
             mgr_by_root=mgr_by_root,
             truncated_roots=scan_result.truncated_roots,
         )
