@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import simbox.fabric.drivers.apple as apple
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import (
     MAX_PNG_FILE_BYTES,
@@ -30,10 +31,7 @@ from simbox.core.fs import (
     read_bounded_regular_bytes,
 )
 from simbox.core.subproc import c_locale_env, run_bounded
-from simbox.core.validate import (
-    strict_json_loads,
-    validate_positive_timeout,
-)
+from simbox.core.validate import strict_json_loads
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.darwin_host import probe_darwin_hardware_provenance
 from simbox.fabric.models import (
@@ -68,7 +66,6 @@ _DEFAULT_SIMCTL_TIMEOUT = 60.0
 _MIN_BOOTSTATUS_TIMEOUT = 180.0
 _PROBE_TIMEOUT_SECONDS = 15.0
 _SYSCTL_TIMEOUT_SECONDS = 5.0
-_MAX_TIMEOUT_SECONDS = 86400.0
 _MAX_SIMCTL_JSON_BYTES = 4 * 1024 * 1024
 _MAX_TOOL_OUTPUT_BYTES = 256 * 1024
 _MAX_XCTEST_CAPTURE_BYTES = 256 * 1024
@@ -107,10 +104,6 @@ _XCODE_NON_SIMCTL_STEPS: tuple[StepKind, ...] = (
     StepKind.RELEASE,
 )
 
-_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
-)
-_FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _ONLY_TESTING_RE = re.compile(
     r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9_][A-Za-z0-9._()-]{0,255}){0,2}\Z"
@@ -121,24 +114,7 @@ _LAUNCH_PID_RE = re.compile(r":[ \t]*([0-9]+)[ \t]*\Z")
 
 _APPLE_SILICON_ARCHES: frozenset[str] = frozenset({"arm64", "aarch64"})
 _PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {"ios": ("ios", "ipados"), "xros": ("visionos",)}
-_INVALID_TEXT = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 _INVALID_MULTILINE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
-
-
-def _validate_dry_run(dry_run: bool) -> None:
-    if not isinstance(dry_run, bool):
-        raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-
-
-def _timeout(timeout: float) -> float:
-    return validate_positive_timeout(
-        timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-    )
-
-
-def _elapsed(started: float, *, clamp: bool = False) -> float:
-    ms = (time.monotonic() - started) * 1000.0
-    return round(max(0.0, ms) if clamp else ms, 2)
 
 
 def _run(
@@ -187,28 +163,9 @@ def _sanitize_single_line(text: str, *, max_chars: int = 512) -> str:
     return single[: max_chars - 3] + "..."
 
 
-def _validate_device_identifier(value: object, field_name: str = "device_name") -> str:
-    """Validate a simulator device name or UDID against option injection and control chars."""
-    if not isinstance(value, str):
-        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not value:
-        raise FabricError(f"{field_name} must not be empty")
-    if _INVALID_TEXT.search(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
-    if value != value.strip():
-        raise FabricError(f"{field_name} must not have leading or trailing whitespace")
-    if value.startswith("-"):
-        raise FabricError(f"{field_name} must not start with '-'")
-    if ".." in value or "/" in value or "\\" in value:
-        raise FabricError(f"{field_name} must not contain path traversal or path separators")
-    if len(value) > 128:
-        raise FabricError(f"{field_name} exceeds maximum length of 128 characters")
-    return value
-
-
 def _validate_udid(value: object, field_name: str = "udid") -> str:
     """Validate a CoreSimulator UUID strictly."""
-    if not isinstance(value, str) or not _UUID_RE.match(value):
+    if not isinstance(value, str) or not apple.UUID_RE.match(value):
         raise FabricError(f"Invalid {field_name}: {value!r}")
     return value
 
@@ -217,7 +174,7 @@ def _validate_bundle_id(value: object) -> str:
     """Validate an Apple bundle identifier against option injection and control chars."""
     if not isinstance(value, str) or not value:
         raise FabricError("bundle_id must be a non-empty string")
-    if _INVALID_TEXT.search(value):
+    if apple.INVALID_TEXT.search(value):
         raise FabricError("bundle_id must not contain control or surrogate characters")
     if value.startswith("-") or ".." in value or "/" in value or "\\" in value:
         raise FabricError(f"Invalid bundle_id: {value!r}")
@@ -230,7 +187,7 @@ def _validate_preset_or_runtime(value: object, field_name: str) -> str:
     """Validate a simulator device-type preset or runtime token."""
     if not isinstance(value, str) or not value:
         raise FabricError(f"{field_name} must be a non-empty string")
-    if _INVALID_TEXT.search(value):
+    if apple.INVALID_TEXT.search(value):
         raise FabricError(f"{field_name} must not contain control or surrogate characters")
     if value != value.strip():
         raise FabricError(f"{field_name} must not have leading or trailing whitespace")
@@ -249,7 +206,7 @@ def _validate_launch_args(args: object) -> tuple[str, ...]:
     for idx, item in enumerate(args):
         if not isinstance(item, str):
             raise FabricError(f"args[{idx}] must be a string, got {type(item).__name__}")
-        if _INVALID_TEXT.search(item):
+        if apple.INVALID_TEXT.search(item):
             raise FabricError(f"args[{idx}] must not contain control or surrogate characters")
         if len(item) > 4096:
             raise FabricError(f"args[{idx}] exceeds maximum length of 4096 characters")
@@ -267,7 +224,7 @@ def _validate_only_testing(only_testing: object) -> tuple[str, ...]:
     for idx, target in enumerate(only_testing):
         if not isinstance(target, str) or not target:
             raise FabricError(f"only_testing[{idx}] must be a non-empty string")
-        if _INVALID_TEXT.search(target):
+        if apple.INVALID_TEXT.search(target):
             raise FabricError(
                 f"only_testing[{idx}] must not contain control or surrogate characters"
             )
@@ -283,55 +240,9 @@ def _validate_only_testing(only_testing: object) -> tuple[str, ...]:
     return tuple(validated)
 
 
-def _validate_raw_path(path: object, field_name: str) -> Path:
-    """Validate a local path for NUL/CR/LF/control chars/surrogates BEFORE resolve()."""
-    if not isinstance(path, (Path, str)):
-        raise FabricError(f"{field_name} must be a Path or str, got {type(path).__name__}")
-    raw = os.fspath(path)
-    if not raw or not raw.strip():
-        raise FabricError(f"{field_name} must not be empty")
-    if _INVALID_TEXT.search(raw):
-        raise FabricError(f"{field_name} must not contain NUL, newline, or control characters")
-    try:
-        expanded = Path(raw).expanduser()
-    except (RuntimeError, ValueError, OSError) as exc:
-        raise FabricError(f"Invalid {field_name} {raw!r}: {exc}") from exc
-    expanded_str = str(expanded)
-    if expanded_str.startswith("~"):
-        raise FabricError(f"Could not expand user home in {field_name}: {raw!r}")
-    if _INVALID_TEXT.search(expanded_str):
-        raise FabricError(f"Expanded {field_name} contains disallowed control characters")
-    return expanded
-
-
-def _resolve_path_safe(expanded: Path, field_name: str) -> Path:
-    """Resolve an already-validated expanded path safely into FabricError."""
-    try:
-        resolved = expanded.resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise FabricError(f"Failed to resolve {field_name} {expanded}: {exc}") from exc
-    resolved_str = str(resolved)
-    if resolved_str.startswith("-"):
-        raise FabricError(f"Resolved {field_name} must not start with '-': {resolved_str!r}")
-    return resolved
-
-
-def _to_result_device_slug(device_name: str, udid: str | None = None) -> str:
-    """Return a DriverActionResult-compliant fabric slug for a device identifier."""
-    if ".." not in device_name and _FABRIC_SLUG_RE.match(device_name):
-        return device_name
-    if udid is not None and _FABRIC_SLUG_RE.match(udid):
-        return udid
-    collapsed = re.sub(r"[^A-Za-z0-9._-]+", "-", device_name).strip(".-_")
-    collapsed = re.sub(r"\.\.+", ".", collapsed)[:128]
-    if collapsed and _FABRIC_SLUG_RE.match(collapsed):
-        return collapsed
-    return "mac-simulator"
-
-
 def _normalize_host_arch(raw_arch: str) -> str:
     cleaned = raw_arch.strip()
-    if cleaned and ".." not in cleaned and _FABRIC_SLUG_RE.match(cleaned):
+    if cleaned and ".." not in cleaned and apple.SLUG_RE.match(cleaned):
         return cleaned
     return "unknown"
 
@@ -353,16 +264,6 @@ def _parse_availability_flag(entry: dict[str, Any]) -> bool:
         if isinstance(raw_availability, str):
             return raw_availability.strip().lower() in {"(available)", "available"}
     return False
-
-
-def _is_safe_runtime_token(value: str) -> bool:
-    if not value or len(value) > 128:
-        return False
-    if value != value.strip():
-        return False
-    if _INVALID_TEXT.search(value):
-        return False
-    return not (value.startswith("-") or ".." in value or "/" in value or "\\" in value)
 
 
 def _is_stdout_truncated(proc: subprocess.CompletedProcess[str]) -> bool:
@@ -400,7 +301,7 @@ def _canonical_runtime_tokens(rt: dict[str, Any]) -> list[str]:
         record = version + suffix
     else:
         record = "" if identifier else build
-    return [t for t in dict.fromkeys((identifier, record)) if _is_safe_runtime_token(t)]
+    return [t for t in dict.fromkeys((identifier, record)) if apple.is_safe_token(t)]
 
 
 def _normalize_device_type_token(value: str) -> str:
@@ -511,9 +412,7 @@ def _inventory[T](raw: str, kind: str, expected: type[T]) -> T:
 
 
 def _field(item: dict[str, Any], key: str) -> str:
-    raw = item.get(key)
-    text = raw.strip() if isinstance(raw, str) else ""
-    return "" if _INVALID_TEXT.search(text) else text
+    return apple.clean_text(item.get(key))
 
 
 def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
@@ -522,7 +421,7 @@ def parse_simctl_devices_json(raw: str) -> list[dict[str, Any]]:
     groups = _inventory(raw, "devices", dict)
     for runtime in sorted(key for key in groups if isinstance(key, str)):
         rows = groups[runtime]
-        if _INVALID_TEXT.search(runtime) or not isinstance(rows, list):
+        if apple.INVALID_TEXT.search(runtime) or not isinstance(rows, list):
             continue
         for item in rows:
             if not isinstance(item, dict):
@@ -595,8 +494,8 @@ class _Simulator:
             failure=f"simctl get_app_container failed for {bundle!r} on {self.udid}",
             hint=hint,
         )
-        return _resolve_path_safe(
-            _validate_raw_path(proc.stdout.strip(), "app container"), "app container"
+        return apple.resolve_path(
+            apple.expand_path(proc.stdout.strip(), "app container"), "app container"
         )
 
     def ui(self, axis: str, value: str) -> None:
@@ -677,12 +576,7 @@ class MacNativeDriver:
     ) -> None:
         self._node_id = validate_fabric_slug(node_id, "node_id")
         self._paths = paths
-        self._simctl_timeout = validate_positive_timeout(
-            simctl_timeout,
-            "simctl_timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        self._simctl_timeout = apple.validate_timeout(simctl_timeout, "simctl_timeout")
         self._probed_provenance: HardwareProvenance | None = None
         self.last_boot_transition: dict[str, Any] | None = None
 
@@ -721,7 +615,7 @@ class MacNativeDriver:
             backend=self.backend,
             node_id=self._node_id,
             action=action,
-            device=_to_result_device_slug(name, data.get("udid")),
+            device=apple.device_slug(name, data.get("udid")),
             detail=detail,
             duration_ms=duration_ms,
             artifacts=artifacts,
@@ -928,7 +822,7 @@ class MacNativeDriver:
             for token in _canonical_runtime_tokens(rt):
                 runtime_tokens[token] = None
             key = str(rt.get("platform") or "").strip().lower()
-            if _FABRIC_SLUG_RE.match(key):
+            if apple.SLUG_RE.match(key):
                 platforms.update(_PLATFORM_ALIASES.get(key, (key,)))
         if xcode_version is not None:
             platforms.add("macos")
@@ -1008,12 +902,12 @@ class MacNativeDriver:
         runtime_name: str = "",
     ) -> dict[str, Any] | None:
         spec = selector if isinstance(selector, DeviceSpec) else None
-        name = spec.name if spec is not None else _validate_device_identifier(selector)
+        name = spec.name if spec is not None else apple.validate_device(selector)
         accepted = {runtime_id.lower()} if runtime_id is not None else set()
         if runtime_name:
             accepted.add(runtime_name.lower())
         devices = self.list_devices()
-        if _UUID_RE.match(name):
+        if apple.UUID_RE.match(name):
             device = _find_udid(devices, name)
             if spec is not None:
                 if device is None:
@@ -1064,7 +958,7 @@ class MacNativeDriver:
                 f"macOS simulator {name!r} not found",
                 hint=(
                     "List available simulators with 'xcrun simctl list devices'."
-                    if _UUID_RE.match(name)
+                    if apple.UUID_RE.match(name)
                     else "Create the device with ensure_device() or check "
                     "'xcrun simctl list devices'."
                 ),
@@ -1072,8 +966,8 @@ class MacNativeDriver:
         return found
 
     def _resolve_device_udid(self, device_name: str) -> str:
-        name = _validate_device_identifier(device_name)
-        if _UUID_RE.match(name):
+        name = apple.validate_device(device_name)
+        if apple.UUID_RE.match(name):
             return name
         return _validate_udid(self._require_device(name)["udid"])
 
@@ -1137,7 +1031,7 @@ class MacNativeDriver:
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
         if spec.platform.lower() == "macos":
             raise FabricError("mac-native cannot create macOS VMs with simctl")
-        _validate_dry_run(dry_run)
+        apple.validate_dry_run(dry_run)
 
         started = time.monotonic()
         if dry_run:
@@ -1146,7 +1040,7 @@ class MacNativeDriver:
                 spec.name,
                 f"[dry-run] Would ensure macOS simulator {spec.name!r} "
                 f"(preset={spec.preset!r}, runtime={spec.runtime!r})",
-                _elapsed(started, clamp=True),
+                apple.elapsed(started, clamp=True),
                 dry_run=True,
                 lifecycle_transition="noop",
                 prior_state="unknown",
@@ -1169,7 +1063,7 @@ class MacNativeDriver:
                 "ensure-device",
                 spec.name,
                 f"Simulator {spec.name!r} already exists ({udid})",
-                _elapsed(started, clamp=True),
+                apple.elapsed(started, clamp=True),
                 created=False,
                 lifecycle_transition="already_exists",
                 prior_state=prior_state,
@@ -1195,7 +1089,7 @@ class MacNativeDriver:
             "ensure-device",
             spec.name,
             f"Created simulator {spec.name!r} ({created_udid})",
-            _elapsed(started, clamp=True),
+            apple.elapsed(started, clamp=True),
             created=True,
             lifecycle_transition="created",
             prior_state="absent",
@@ -1309,12 +1203,12 @@ class MacNativeDriver:
             "cleanup_succeeded": None,
         }
         self.last_boot_transition = boot_transition
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         boot_transition["device"] = name
         preset = None if preset is None else _validate_preset_or_runtime(preset, "preset")
         pin = _validate_udid(expected_uuid, "expected_uuid") if expected_uuid is not None else None
-        _validate_dry_run(dry_run)
-        if pin is not None and _UUID_RE.match(name) and name.lower() != pin.lower():
+        apple.validate_dry_run(dry_run)
+        if pin is not None and apple.UUID_RE.match(name) and name.lower() != pin.lower():
             raise FabricError(
                 f"Requested macOS simulator {name!r} conflicts with expected_uuid {pin!r}"
             )
@@ -1327,7 +1221,7 @@ class MacNativeDriver:
                 name,
                 f"[dry-run] Would boot macOS simulator {name!r} "
                 "and wait for 'xcrun simctl bootstatus <udid> -b'",
-                _elapsed(started, clamp=True),
+                apple.elapsed(started, clamp=True),
                 dry_run=True,
                 lifecycle_transition="noop",
                 prior_state="unknown",
@@ -1344,7 +1238,7 @@ class MacNativeDriver:
                     f"Pinned macOS simulator {name!r} (expected_uuid={pin!r}) not found",
                     hint="Inspect available simulators with 'xcrun simctl list devices'.",
                 )
-            if preset is None or _UUID_RE.match(name):
+            if preset is None or apple.UUID_RE.match(name):
                 raise FabricError(
                     f"macOS simulator {name!r} not found",
                     hint="Create the device with ensure_device() or provide a valid preset.",
@@ -1456,7 +1350,7 @@ class MacNativeDriver:
             "boot-device",
             name,
             msg,
-            _elapsed(started, clamp=True),
+            apple.elapsed(started, clamp=True),
             ok=not partial,
             udid=udid,
             device_name=name,
@@ -1470,8 +1364,8 @@ class MacNativeDriver:
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
         """Shut down a macOS simulator device cleanly."""
-        name = _validate_device_identifier(device_name)
-        _validate_dry_run(dry_run)
+        name = apple.validate_device(device_name)
+        apple.validate_dry_run(dry_run)
 
         started = time.monotonic()
         if dry_run:
@@ -1479,7 +1373,7 @@ class MacNativeDriver:
                 "stop-device",
                 name,
                 f"[dry-run] Would shut down macOS simulator {name!r}",
-                _elapsed(started, clamp=True),
+                apple.elapsed(started, clamp=True),
                 dry_run=True,
                 lifecycle_transition="noop",
                 device_name=name,
@@ -1507,7 +1401,7 @@ class MacNativeDriver:
             "stop-device",
             name,
             detail,
-            _elapsed(started, clamp=True),
+            apple.elapsed(started, clamp=True),
             udid=udid,
             device_name=name,
             already_stopped=already_stopped,
@@ -1522,9 +1416,9 @@ class MacNativeDriver:
         timeout: float = 120.0,
     ) -> DriverActionResult:
         """Install an unpacked ``.app`` bundle onto a macOS simulator."""
-        name = _validate_device_identifier(device_name)
-        timeout = _timeout(timeout)
-        expanded_app = _validate_raw_path(app_path, "app_path")
+        name = apple.validate_device(device_name)
+        timeout = apple.validate_timeout(timeout)
+        expanded_app = apple.expand_path(app_path, "app_path")
 
         # Validate suffix before resolving top-level symlinks (COMMON_ISSUES §8 & §9).
         suffix = expanded_app.suffix.lower()
@@ -1543,7 +1437,7 @@ class MacNativeDriver:
                 hint="Build for an Apple simulator SDK and pass the resulting .app directory.",
             )
 
-        resolved_app = _resolve_path_safe(expanded_app, "app_path")
+        resolved_app = apple.resolve_path(expanded_app, "app_path")
         if not resolved_app.exists() or not resolved_app.is_dir():
             raise FabricError(
                 f"App bundle directory does not exist: {app_path}",
@@ -1563,7 +1457,7 @@ class MacNativeDriver:
             "install-app",
             name,
             f"Installed {resolved_app.name} on simulator {name!r} ({udid})",
-            _elapsed(started),
+            apple.elapsed(started),
             artifacts=(str(resolved_app),),
             udid=udid,
             device_name=name,
@@ -1579,10 +1473,10 @@ class MacNativeDriver:
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Launch an installed app bundle by bundle identifier on a macOS simulator."""
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         bundle = _validate_bundle_id(bundle_id)
         args = _validate_launch_args(args)
-        timeout = _timeout(timeout)
+        timeout = apple.validate_timeout(timeout)
 
         started = time.monotonic()
         sim = _Simulator(self, name, timeout)
@@ -1610,7 +1504,7 @@ class MacNativeDriver:
             "launch-app",
             name,
             detail_msg,
-            _elapsed(started),
+            apple.elapsed(started),
             udid=udid,
             device_name=name,
             bundle_id=bundle,
@@ -1626,16 +1520,16 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Capture, RFC 2083-validate, and atomically publish a simulator PNG screenshot."""
-        name = _validate_device_identifier(device_name)
-        timeout = _timeout(timeout)
+        name = apple.validate_device(device_name)
+        timeout = apple.validate_timeout(timeout)
         # Validate raw path for NUL/CR/LF BEFORE calling resolve() (COMMON_ISSUES §9).
-        expanded_out = _validate_raw_path(output_path, "output_path")
+        expanded_out = apple.expand_path(output_path, "output_path")
         if expanded_out.is_symlink():
             raise FabricError(
                 f"Refusing to overwrite symlink screenshot destination: {output_path}",
                 hint="Pass a regular file path inside a writable directory.",
             )
-        resolved_out = _resolve_path_safe(expanded_out, "output_path")
+        resolved_out = apple.resolve_path(expanded_out, "output_path")
         if resolved_out.is_dir():
             raise FabricError(
                 f"Screenshot output_path must be a file path, not a directory: {output_path}"
@@ -1711,7 +1605,7 @@ class MacNativeDriver:
             "screenshot",
             name,
             f"Captured {parsed.width}x{parsed.height} PNG screenshot to {resolved_out}",
-            _elapsed(started),
+            apple.elapsed(started),
             artifacts=(str(resolved_out),),
             udid=udid,
             device_name=name,
@@ -1730,16 +1624,16 @@ class MacNativeDriver:
         timeout: float = 600.0,
     ) -> DriverActionResult:
         """Execute ``xcodebuild test-without-building`` on a macOS simulator."""
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         targets = _validate_only_testing(only_testing)
-        timeout = _timeout(timeout)
-        expanded_xctestrun = _validate_raw_path(xctestrun_path, "xctestrun_path")
+        timeout = apple.validate_timeout(timeout)
+        expanded_xctestrun = apple.expand_path(xctestrun_path, "xctestrun_path")
         if expanded_xctestrun.suffix.lower() != ".xctestrun":
             raise FabricError(
                 f"Expected a .xctestrun file, got: {xctestrun_path}",
                 hint="Build tests with 'xcodebuild build-for-testing' to produce a .xctestrun.",
             )
-        resolved_xctestrun = _resolve_path_safe(expanded_xctestrun, "xctestrun_path")
+        resolved_xctestrun = apple.resolve_path(expanded_xctestrun, "xctestrun_path")
         if not resolved_xctestrun.is_file():
             raise FabricError(
                 f"xctestrun file does not exist: {xctestrun_path}",
@@ -1777,7 +1671,7 @@ class MacNativeDriver:
                 hint="Verify Xcode is installed and xcodebuild is executable.",
             ) from exc
 
-        elapsed_ms = _elapsed(started)
+        elapsed_ms = apple.elapsed(started)
         command = "xcodebuild test-without-building"
         if proc is None:
             detail = f"{command} timed out after {timeout:g}s"
@@ -1813,12 +1707,12 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Configure macOS Simulator UI appearance, Dynamic Type, and locale via ``simctl``."""
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         clean_app = validate_ui_appearance(appearance) if appearance is not None else None
         clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
         clean_loc = validate_ui_locale(locale) if locale is not None else None
         clean_posture = validate_ui_posture(posture) if posture is not None else None
-        timeout = _timeout(timeout)
+        timeout = apple.validate_timeout(timeout)
         started = time.monotonic()
         sim = _Simulator(self, name, timeout)
         udid = sim.udid
@@ -1857,7 +1751,7 @@ class MacNativeDriver:
             name,
             f"Configured UI axes on {name!r} ({udid}): "
             + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none"),
-            _elapsed(started),
+            apple.elapsed(started),
             udid=udid,
             device_name=name,
             applied=applied,
@@ -1871,15 +1765,15 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Report honest a11y capture capability on local macOS ``simctl``."""
-        name = _validate_device_identifier(device_name)
-        _timeout(timeout)
+        name = apple.validate_device(device_name)
+        apple.validate_timeout(timeout)
         started = time.monotonic()
         return self._result(
             "capture-a11y",
             name,
             "xcrun simctl does not provide a native accessibility tree dump CLI; use "
             "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture.",
-            _elapsed(started),
+            apple.elapsed(started),
             ok=False,
             supported=False,
             unsupported=True,
@@ -1895,11 +1789,11 @@ class MacNativeDriver:
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Capture app container files and ``UserDefaults`` from a macOS simulator."""
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         bundle = _validate_bundle_id(bundle_id)
-        timeout = _timeout(timeout)
-        stage_root = _resolve_path_safe(
-            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        timeout = apple.validate_timeout(timeout)
+        stage_root = apple.resolve_path(
+            apple.expand_path(staging_dir, "staging_dir"), "staging_dir"
         )
         started = time.monotonic()
         sim = _Simulator(self, name, timeout)
@@ -1924,7 +1818,7 @@ class MacNativeDriver:
             name,
             f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
             f"{len(defaults_map)} default key(s) for {bundle!r}",
-            _elapsed(started),
+            apple.elapsed(started),
             udid=udid,
             bundle_id=bundle,
             files=copied_files,
@@ -1942,9 +1836,9 @@ class MacNativeDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Terminate an app cleanly via ``xcrun simctl terminate`` without stopping the sim."""
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         bundle = _validate_bundle_id(bundle_id)
-        timeout = _timeout(timeout)
+        timeout = apple.validate_timeout(timeout)
         started = time.monotonic()
         sim = _Simulator(self, name, timeout)
         udid = sim.udid
@@ -1964,7 +1858,7 @@ class MacNativeDriver:
             "terminate-app",
             name,
             detail,
-            _elapsed(started),
+            apple.elapsed(started),
             ok=ok,
             udid=udid,
             bundle_id=bundle,
@@ -1989,14 +1883,14 @@ class MacNativeDriver:
         ``xcrun simctl privacy`` are non-transactional and reported per service in
         ``permissions_applied`` / ``permissions_failed``.
         """
-        name = _validate_device_identifier(device_name)
+        name = apple.validate_device(device_name)
         bundle = _validate_bundle_id(bundle_id)
-        timeout = _timeout(timeout)
+        timeout = apple.validate_timeout(timeout)
         if not isinstance(strict_permissions, bool):
             raise FabricError("strict_permissions must be a bool")
         clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
-        stage_root = _resolve_path_safe(
-            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        stage_root = apple.resolve_path(
+            apple.expand_path(staging_dir, "staging_dir"), "staging_dir"
         )
         started = time.monotonic()
 
@@ -2051,7 +1945,7 @@ class MacNativeDriver:
             f"and {len(applied_perms)}/{len(clean_perms)} permission(s) "
             f"for {bundle!r}"
             + (f"; failed permissions: {', '.join(sorted(failed_perms))}" if failed_perms else ""),
-            _elapsed(started),
+            apple.elapsed(started),
             ok=ok,
             udid=udid,
             bundle_id=bundle,

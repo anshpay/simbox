@@ -31,14 +31,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import simbox.fabric.drivers.apple as apple
 from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.subproc import c_locale_env, run_bounded
 from simbox.core.validate import (
-    has_control_chars,
-    has_surrogates,
     strict_json_loads,
     validate_finite_float,
-    validate_positive_timeout,
 )
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.darwin_host import (
@@ -73,7 +71,6 @@ from simbox.paths import SimboxPaths
 _DEFAULT_NODE_ID = "local-physical-ios"
 _DEFAULT_DEVICECTL_TIMEOUT = 30.0
 _SYSCTL_TIMEOUT_SECONDS = 5.0
-_MAX_TIMEOUT_SECONDS = 86400.0
 _MAX_DEVICECTL_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB cap for devicectl JSON reports
 _MAX_TOOL_OUTPUT_BYTES = 256 * 1024
 
@@ -107,112 +104,7 @@ _PLATFORM_DISPLAY_PREFIX: dict[str, str] = {
     "visionos": "visionOS",
 }
 
-_FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
-_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
-    re.ASCII,
-)
 _OS_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}\Z", re.ASCII)
-
-
-def _validate_device_identifier(value: object, field_name: str = "device_name") -> str:
-    """Validate a physical device name, CoreDevice UUID, or hardware UDID."""
-    if not isinstance(value, str):
-        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not value:
-        raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        raise FabricError(f"{field_name} must not contain control or surrogate characters")
-    if value != value.strip():
-        raise FabricError(f"{field_name} must not have leading or trailing whitespace")
-    if value.startswith("-"):
-        raise FabricError(f"{field_name} must not start with '-'")
-    if ".." in value or "/" in value or "\\" in value:
-        raise FabricError(f"{field_name} must not contain path traversal or path separators")
-    if len(value) > 128:
-        raise FabricError(f"{field_name} exceeds maximum length of 128 characters")
-    return value
-
-
-def _is_safe_coredevice_id(value: str) -> bool:
-    """Return True iff ``value`` is safe to pass to ``--device`` without option injection."""
-    if not value or len(value) > 128:
-        return False
-    if value != value.strip():
-        return False
-    if any(ch.isspace() for ch in value):
-        return False
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        return False
-    return not (value.startswith("-") or ".." in value or "/" in value or "\\" in value)
-
-
-def _is_safe_runtime_token(value: str) -> bool:
-    if not value or len(value) > 128 or value != value.strip():
-        return False
-    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-        return False
-    return not (value.startswith("-") or ".." in value or "/" in value or "\\" in value)
-
-
-def _validate_raw_path(path: object, field_name: str) -> Path:
-    """Validate a path against NUL/CR/LF/control/surrogate chars BEFORE resolve() or stat()."""
-    if not isinstance(path, (Path, str)):
-        raise FabricError(f"{field_name} must be a Path or str, got {type(path).__name__}")
-    raw = os.fspath(path)
-    if not raw or not raw.strip():
-        raise FabricError(f"{field_name} must not be empty")
-    if "\x00" in raw or "\r" in raw or "\n" in raw or has_control_chars(raw) or has_surrogates(raw):
-        raise FabricError(f"{field_name} must not contain NUL, newline, or control characters")
-    try:
-        expanded = Path(raw).expanduser()
-    except (RuntimeError, ValueError, OSError) as exc:
-        raise FabricError(f"Invalid {field_name} {raw!r}: {exc}") from exc
-    expanded_str = str(expanded)
-    if expanded_str.startswith("~"):
-        raise FabricError(f"Could not expand user home in {field_name}: {raw!r}")
-    if "\x00" in expanded_str or has_control_chars(expanded_str) or has_surrogates(expanded_str):
-        raise FabricError(f"Expanded {field_name} contains disallowed control characters")
-    return expanded
-
-
-def _resolve_path_safe(expanded: Path, field_name: str) -> Path:
-    """Resolve an already-validated expanded path safely into :class:`FabricError`."""
-    try:
-        resolved = expanded.resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise FabricError(f"Failed to resolve {field_name} {expanded}: {exc}") from exc
-    resolved_str = str(resolved)
-    if "\x00" in resolved_str or has_control_chars(resolved_str) or has_surrogates(resolved_str):
-        raise FabricError(f"Resolved {field_name} contains disallowed control characters")
-    return resolved
-
-
-def _to_result_device_slug(device_name: str, device_id: str | None = None) -> str:
-    """Return a DriverActionResult-compliant fabric slug for a physical device target."""
-    if ".." not in device_name and _FABRIC_SLUG_RE.match(device_name):
-        return device_name
-    if device_id is not None and ".." not in device_id and _FABRIC_SLUG_RE.match(device_id):
-        return device_id
-    collapsed = re.sub(r"[^A-Za-z0-9._-]+", "-", device_name).strip(".-_")
-    collapsed = re.sub(r"\.\.+", ".", collapsed)[:128]
-    if collapsed and _FABRIC_SLUG_RE.match(collapsed):
-        return collapsed
-    return "physical-ios-device"
-
-
-def _clean_optional_text(raw: object) -> str:
-    if not isinstance(raw, str):
-        return ""
-    stripped = raw.strip()
-    if (
-        not stripped
-        or "\x00" in stripped
-        or has_control_chars(stripped)
-        or has_surrogates(stripped)
-    ):
-        return ""
-    return stripped
 
 
 def _normalize_platform(
@@ -223,12 +115,12 @@ def _normalize_platform(
     product_type: object = None,
 ) -> str:
     """Normalize a CoreDevice platform field into canonical fabric platform slugs."""
-    dtype = _clean_optional_text(device_type).lower()
-    ptype = _clean_optional_text(product_type).lower()
+    dtype = apple.clean_text(device_type).lower()
+    ptype = apple.clean_text(product_type).lower()
     is_ipad_hw = "ipad" in dtype or (not dtype and ptype.startswith("ipad"))
 
     for candidate in (hw_platform, dev_platform):
-        text = _clean_optional_text(candidate).lower()
+        text = apple.clean_text(candidate).lower()
         if not text:
             continue
         mapped = _PLATFORM_NORMALIZATION.get(text)
@@ -236,7 +128,7 @@ def _normalize_platform(
             return "ipados"
         if mapped is not None:
             return mapped
-        if _FABRIC_SLUG_RE.match(text) and ".." not in text:
+        if apple.SLUG_RE.match(text) and ".." not in text:
             return text
 
     hint_text = dtype or ptype
@@ -256,7 +148,7 @@ def _normalize_platform(
 
 def _normalize_transport(raw_transport: object) -> tuple[str, str]:
     """Return ``(normalized_transport, raw_lower)`` for CoreDevice ``transportType``."""
-    raw = _clean_optional_text(raw_transport).lower()
+    raw = apple.clean_text(raw_transport).lower()
     if raw == "wired":
         return "usb", raw
     if raw == "localnetwork":
@@ -299,7 +191,7 @@ def _format_runtime_token(platform_slug: str, os_version: str) -> str:
     if not _OS_VERSION_RE.match(os_version):
         return ""
     token = f"{prefix}-{os_version}"
-    return token if _is_safe_runtime_token(token) else ""
+    return token if apple.is_safe_token(token) else ""
 
 
 def _extract_devicectl_error_detail(payload: Mapping[str, Any]) -> str:
@@ -370,20 +262,20 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
     for item in result["devices"]:
         if not isinstance(item, dict):
             continue
-        identifier = _clean_optional_text(item.get("identifier"))
-        if not _is_safe_coredevice_id(identifier):
+        identifier = apple.clean_text(item.get("identifier"))
+        if not apple.is_safe_token(identifier, allow_spaces=False):
             continue
 
         hw_props = _mapping(item.get("hardwareProperties"))
         dev_props = _mapping(item.get("deviceProperties"))
         conn_props = _mapping(item.get("connectionProperties"))
 
-        udid = _clean_optional_text(hw_props.get("udid"))
-        marketing_name = _clean_optional_text(hw_props.get("marketingName"))
-        product_type = _clean_optional_text(hw_props.get("productType"))
-        name = _clean_optional_text(dev_props.get("name")) or marketing_name or identifier
+        udid = apple.clean_text(hw_props.get("udid"))
+        marketing_name = apple.clean_text(hw_props.get("marketingName"))
+        product_type = apple.clean_text(hw_props.get("productType"))
+        name = apple.clean_text(dev_props.get("name")) or marketing_name or identifier
 
-        os_version = _clean_optional_text(dev_props.get("osVersionNumber"))
+        os_version = apple.clean_text(dev_props.get("osVersionNumber"))
         plat = _normalize_platform(
             hw_props.get("platform"),
             dev_props.get("platform"),
@@ -392,10 +284,10 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
         )
         runtime = _format_runtime_token(plat, os_version)
 
-        pairing_state = _clean_optional_text(conn_props.get("pairingState")).lower() or "unknown"
+        pairing_state = apple.clean_text(conn_props.get("pairingState")).lower() or "unknown"
         raw_tunnel_obj = conn_props.get("tunnelState")
         tunnel_absent = raw_tunnel_obj is None
-        raw_tunnel = _clean_optional_text(raw_tunnel_obj).lower()
+        raw_tunnel = apple.clean_text(raw_tunnel_obj).lower()
         tunnel_state = raw_tunnel or "unknown"
         transport, raw_transport_lower = _normalize_transport(conn_props.get("transportType"))
         state = _classify_device_state(
@@ -408,7 +300,7 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
         cpu_raw = hw_props.get("cpuType")
         if isinstance(cpu_raw, Mapping):
             cpu_raw = cpu_raw.get("name")
-        arch = _clean_optional_text(cpu_raw) or "arm64"
+        arch = apple.clean_text(cpu_raw) or "arm64"
 
         record: dict[str, Any] = {
             "name": name,
@@ -478,7 +370,7 @@ def _match_devices_by_explicit_id(
     if exact_id:
         return "device_id", exact_id
 
-    if _UUID_RE.match(target):
+    if apple.UUID_RE.match(target):
         target_lower = target.lower()
         uuid_ci = [d for d in devices if str(d.get("device_id") or "").lower() == target_lower]
         if uuid_ci:
@@ -593,12 +485,6 @@ def _ready_fields(dev: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _action_timeout(timeout: float) -> float:
-    return validate_positive_timeout(
-        timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
-    )
-
-
 def _remaining_timeout(default_timeout: float, deadline: float | None, *, operation: str) -> float:
     """Return remaining timeout strictly bounded by ``deadline`` with zero upward clamping."""
     if deadline is None:
@@ -623,12 +509,7 @@ class PhysicalIosDriver:
         if paths is not None and not isinstance(paths, SimboxPaths):
             raise FabricError(f"paths must be a SimboxPaths or None, got {type(paths).__name__}")
         self._paths = paths
-        self._devicectl_timeout = validate_positive_timeout(
-            devicectl_timeout,
-            "devicectl_timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        self._devicectl_timeout = apple.validate_timeout(devicectl_timeout, "devicectl_timeout")
         self._transition_lock = threading.Lock()
         self._last_boot_transition: dict[str, Any] | None = None
         self._host_check_lock = threading.Lock()
@@ -659,10 +540,6 @@ class PhysicalIosDriver:
     def last_boot_transition(self, value: dict[str, Any] | None) -> None:
         with self._transition_lock:
             self._last_boot_transition = None if value is None else dict(value)
-
-    @staticmethod
-    def _duration_ms(started: float) -> float:
-        return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
     def _run_tool(
         self,
@@ -1017,7 +894,7 @@ class PhysicalIosDriver:
 
         platforms = tuple(sorted({str(d["platform"]) for d in ready_devices}))
         runtimes = (str(dev.get("runtime") or "") for dev in ready_devices)
-        runtimes_ordered = dict.fromkeys(rt for rt in runtimes if rt and _is_safe_runtime_token(rt))
+        runtimes_ordered = dict.fromkeys(rt for rt in runtimes if rt and apple.is_safe_token(rt))
 
         detected_transports = {str(d.get("transport") or "") for d in ready_devices}
         transport_labels = tuple(t for t in ("usb", "wifi") if t in detected_transports)
@@ -1184,8 +1061,7 @@ class PhysicalIosDriver:
         """Verify an existing paired+available physical device matches ``spec`` (never mutates)."""
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        apple.validate_dry_run(dry_run)
         self._requested_platform(spec)
 
         started = time.monotonic()
@@ -1207,7 +1083,7 @@ class PhysicalIosDriver:
             spec.name,
             True,
             detail,
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             {
                 **({"dry_run": True} if dry_run else {}),
                 "action": "verified",
@@ -1228,18 +1104,17 @@ class PhysicalIosDriver:
     ) -> DriverActionResult:
         """Verify target physical device is paired+available without claiming boot ownership."""
         self._record_readiness(device_name if isinstance(device_name, str) else "", "unknown")
-        validated_name = _validate_device_identifier(device_name)
+        validated_name = apple.validate_device(device_name)
         with self._transition_lock:
             if self._last_boot_transition is not None:
                 self._last_boot_transition["device"] = validated_name
 
         validated_preset = None if preset is None else validate_driver_preset(preset)
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        apple.validate_dry_run(dry_run)
 
         started = time.monotonic()
         if dry_run:
-            slug = _to_result_device_slug(validated_name)
+            slug = apple.device_slug(validated_name, physical=True)
             detail = (
                 f"[dry-run] Would verify physical iOS device {validated_name!r} "
                 "is paired and reachable (non-destructive; no power/boot mutation)"
@@ -1248,7 +1123,7 @@ class PhysicalIosDriver:
         else:
             dev = _resolve_ready_device_from_list(validated_name, self.list_devices())
             self._record_readiness(dev["device_id"], "running")
-            slug = _to_result_device_slug(validated_name, dev["device_id"])
+            slug = apple.device_slug(validated_name, dev["device_id"], physical=True)
             detail = (
                 f"Physical {dev['platform']} device {dev['name']!r} ({dev['device_id']}) "
                 f"is paired and {dev['state']} (already running; non-destructive)"
@@ -1259,7 +1134,7 @@ class PhysicalIosDriver:
             slug,
             True,
             detail,
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             {
                 **({"dry_run": True} if dry_run else {}),
                 "action": "already_running",
@@ -1273,18 +1148,17 @@ class PhysicalIosDriver:
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
         """Fail closed: never stop, reboot, or power off an externally managed physical device."""
-        validated_name = _validate_device_identifier(device_name)
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        validated_name = apple.validate_device(device_name)
+        apple.validate_dry_run(dry_run)
 
         started = time.monotonic()
         return self._result(
             "stop-device",
-            _to_result_device_slug(validated_name),
+            apple.device_slug(validated_name, physical=True),
             False,
             f"Refusing to stop or power off physical iOS device {validated_name!r}: "
             "physical devices are non-destructive and externally managed",
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             {
                 "supported": False,
                 "non_destructive": True,
@@ -1301,9 +1175,9 @@ class PhysicalIosDriver:
         timeout: float = 120.0,
     ) -> DriverActionResult:
         """Install a signed ``.app`` directory or ``.ipa`` file via ``xcrun devicectl``."""
-        validated_name = _validate_device_identifier(device_name)
-        validated_timeout = _action_timeout(timeout)
-        expanded_app = _validate_raw_path(app_path, "app_path")
+        validated_name = apple.validate_device(device_name)
+        validated_timeout = apple.validate_timeout(timeout)
+        expanded_app = apple.expand_path(app_path, "app_path")
 
         # Validate suffix BEFORE resolving symlinks (COMMON_ISSUES §8 & §9).
         suffix = expanded_app.suffix.lower()
@@ -1313,7 +1187,7 @@ class PhysicalIosDriver:
                 hint="Pass a signed .app directory or .ipa file built for physical Apple devices.",
             )
 
-        resolved_app = _resolve_path_safe(expanded_app, "app_path")
+        resolved_app = apple.resolve_path(expanded_app, "app_path", physical=True)
         try:
             st = os.stat(resolved_app)
         except OSError as exc:
@@ -1347,17 +1221,17 @@ class PhysicalIosDriver:
         data["app_path"] = str(resolved_app)
         apps = result.get("installedApplications")
         if isinstance(apps, list) and apps and isinstance(apps[0], Mapping):
-            bundle_id = _clean_optional_text(apps[0].get("bundleID"))
+            bundle_id = apple.clean_text(apps[0].get("bundleID"))
             if bundle_id:
                 data["bundle_id"] = bundle_id
 
         return self._result(
             "install-app",
-            _to_result_device_slug(validated_name, identifier),
+            apple.device_slug(validated_name, identifier, physical=True),
             True,
             f"Installed {resolved_app.name} on physical {dev['platform']} device "
             f"{dev['name']!r} ({identifier})",
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             data,
             artifacts=(str(resolved_app),),
         )
@@ -1371,7 +1245,7 @@ class PhysicalIosDriver:
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Launch an installed app via ``xcrun devicectl device process launch``."""
-        validated_name = _validate_device_identifier(device_name)
+        validated_name = apple.validate_device(device_name)
         validated_bundle = validate_driver_bundle_id(bundle_id)
         if ".." in validated_bundle:
             raise FabricError(
@@ -1379,7 +1253,7 @@ class PhysicalIosDriver:
                 hint="Pass a valid bundle identifier such as com.example.app.",
             )
         validated_args = validate_driver_launch_args(args)
-        validated_timeout = _action_timeout(timeout)
+        validated_timeout = apple.validate_timeout(timeout)
 
         started = time.monotonic()
         tail = (validated_bundle, "--", *validated_args) if validated_args else (validated_bundle,)
@@ -1403,10 +1277,10 @@ class PhysicalIosDriver:
 
         return self._result(
             "launch-app",
-            _to_result_device_slug(validated_name, identifier),
+            apple.device_slug(validated_name, identifier, physical=True),
             True,
             detail,
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             {
                 **_identity(dev),
                 "bundle_id": validated_bundle,
@@ -1423,18 +1297,18 @@ class PhysicalIosDriver:
         timeout: float = 30.0,
     ) -> DriverActionResult:
         """Fail closed: direct host screenshot capture is unsupported via ``xcrun devicectl``."""
-        validated_name = _validate_device_identifier(device_name)
-        _validate_raw_path(output_path, "output_path")
-        _action_timeout(timeout)
+        validated_name = apple.validate_device(device_name)
+        apple.expand_path(output_path, "output_path")
+        apple.validate_timeout(timeout)
 
         started = time.monotonic()
         return self._result(
             "screenshot",
-            _to_result_device_slug(validated_name),
+            apple.device_slug(validated_name, physical=True),
             False,
             "Direct host screenshot capture is unsupported for physical iOS devices "
             "via xcrun devicectl",
-            self._duration_ms(started),
+            apple.elapsed(started, clamp=True),
             {
                 "supported": False,
                 "device_name": validated_name,
