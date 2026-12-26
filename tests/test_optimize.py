@@ -2849,12 +2849,11 @@ class TestMultiVendorGpuShaderCacheOptimize:
         monkeypatch.setattr("simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", pci_root)
         vm_dir = tmp_path / "vm"
         vm_dir.mkdir()
-        (vm_dir / "vm.toml").write_text(
-            'name = "mac26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.qcow2"\n'
-            '[q35]\ncpu_flags = "+ssse3,check"\n',
-            encoding="utf-8",
+        config = vm_dir / "vm.toml"
+        base = (
+            'name = "mac26"\nprofile = "q35-x86_64"\ncpus = 4\n[q35]\ncpu_flags = "+ssse3,check"\n'
         )
-        (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+        config.write_text(base, encoding="utf-8")
 
         recorded: dict[str, object] = {}
 
@@ -2882,11 +2881,8 @@ class TestMultiVendorGpuShaderCacheOptimize:
 
         # When MESA_SHADER_CACHE_MAX_SIZE is already 4G, report only the NVIDIA keys applied
         mesa_sz = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
-        (vm_dir / "vm.toml").write_text(
-            'name = "mac26"\nprofile = "q35-x86_64"\ncpus = 4\ndisk = "disk.qcow2"\n'
-            '[q35]\ncpu_flags = "+ssse3,check"\n'
-            f'[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "{mesa_sz}"\n',
-            encoding="utf-8",
+        config.write_text(
+            base + f'[extra_env]\nMESA_SHADER_CACHE_MAX_SIZE = "{mesa_sz}"\n', encoding="utf-8"
         )
         recorded.clear()
         rep_nv_only = optimize_vm(
