@@ -40,6 +40,7 @@ from simbox.fabric.cas_transfer import (
     validate_app_platform,
     validate_cas_artifact_id,
 )
+from simbox.fabric.device_selectors import android_boot_serial, resolve_workload_target
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
 from simbox.fabric.mesh_protocol import MeshOperationError, validate_mesh_timeout
 from simbox.fabric.models import (
@@ -1360,27 +1361,6 @@ def _elapsed_ms(start_monotonic: float) -> float:
     return max(0.0, (time.monotonic() - start_monotonic) * 1000.0)
 
 
-def _extract_android_boot_serial(
-    boot_res: DriverActionResult | None,
-    boot_exc: BaseException | None = None,
-) -> str | None:
-    candidates: list[Mapping[str, Any]] = []
-    if boot_res is not None:
-        candidates.append(boot_res.data)
-        nested = boot_res.data.get("boot_transition")
-        if isinstance(nested, Mapping):
-            candidates.append(nested)
-    if boot_exc is not None:
-        exc_trans = getattr(boot_exc, "boot_transition", None)
-        if isinstance(exc_trans, Mapping):
-            candidates.append(exc_trans)
-    for rec in candidates:
-        raw = rec.get("serial")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return None
-
-
 def _setup_device_group(
     *,
     plan: SweepPlan,
@@ -1442,7 +1422,7 @@ def _setup_device_group(
         )
         if started:
             stop_target = verified_uuid or dev_name
-            boot_serial = _extract_android_boot_serial(None, boot_exc)
+            boot_serial = android_boot_serial(boot_exc)
             booted_by_sweep[(node_id, dev_name)] = (
                 driver,
                 stop_target,
@@ -1470,7 +1450,7 @@ def _setup_device_group(
         )
     if started:
         stop_target = verified_uuid or dev_name
-        boot_serial = _extract_android_boot_serial(boot_res)
+        boot_serial = android_boot_serial(boot_res)
         booted_by_sweep[(node_id, dev_name)] = (
             driver,
             stop_target,
@@ -1482,11 +1462,8 @@ def _setup_device_group(
     if not boot_res.ok:
         return boot_res.detail or f"boot_device failed for {dev_name!r} on {node_id}"
 
-    workload_uuid = verified_uuid or ensured_uuid
-    workload_target = (
-        workload_uuid
-        if manifest.backend is BackendKind.MAC_NATIVE and workload_uuid is not None
-        else dev_name
+    workload_target = resolve_workload_target(
+        manifest.backend, dev_name, verified_uuid or ensured_uuid
     )
     if workload_targets is not None:
         workload_targets[(node_id, dev_name)] = workload_target
