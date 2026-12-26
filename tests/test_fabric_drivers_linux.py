@@ -1849,6 +1849,7 @@ class TestLinuxX86SimDriver:
         for pid, starttime in ((10001, 1111), (10002, 2222)):
             pid_dir = fake_proc / str(pid)
             pid_dir.mkdir(parents=True, exist_ok=True)
+            (pid_dir / "cmdline").write_bytes(b"x86sim\x00--device\x00device-a64-iphone-1\x00")
             (pid_dir / "status").write_text(
                 f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
                 encoding="utf-8",
