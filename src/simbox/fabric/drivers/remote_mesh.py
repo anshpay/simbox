@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from simbox.core.fs import atomic_write_bytes
-from simbox.core.net import read_bounded_stream
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import EngineInstallError, FabricError, SimboxError
 from simbox.fabric.artifacts import ArtifactStore
@@ -285,6 +284,8 @@ class RemoteMeshClient:
     ) -> dict[str, Any]:
         import http.client
 
+        from simbox.core.net import read_bounded_stream
+
         req_timeout = (
             self._timeout
             if timeout is None
@@ -554,6 +555,8 @@ class RemoteMeshClient:
         """Pack and stream-upload a verified local CAS entry via ``PUT /api/mesh/artifacts``."""
         import http.client
 
+        from simbox.core.net import read_bounded_stream
+
         aid = validate_cas_artifact_id(artifact_id)
         req_timeout = validate_mesh_timeout(timeout, field_name="timeout")
         store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -669,6 +672,8 @@ class RemoteMeshClient:
     ) -> ArtifactManifest:
         """Ensure ``artifact_id`` is present in local ``store``, downloading only on cache miss."""
         import http.client
+
+        from simbox.core.net import read_bounded_stream
 
         aid = validate_cas_artifact_id(artifact_id)
         if store.verify(aid):
