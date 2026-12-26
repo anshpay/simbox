@@ -85,7 +85,7 @@ def unfilter_scanline(
     bpp: int,
     zero_row: bytes,
     *,
-    zero_tail: bytes | None = None,
+    zero_tail: bytes | memoryview,
     prev_uniform_px: bytes | None = None,
     swar_masks: tuple[int, int] | None = None,
 ) -> bytes:
@@ -99,7 +99,7 @@ def unfilter_scanline(
     if filter_type == 1 or (filter_type == 4 and prev == zero_row):
         if length <= bpp:
             return raw
-        if zero_tail is not None and raw.endswith(zero_tail):
+        if raw.endswith(zero_tail):
             return raw[:bpp] * (length // bpp)
         out = bytearray(length)
         # Avoid a list of millions of samples for very wide screenshots.
@@ -124,7 +124,6 @@ def unfilter_scanline(
     if (
         filter_type == 3
         and prev_uniform_px is not None
-        and zero_tail is not None
         and raw.endswith(zero_tail)
         and bytes((raw[i] + (prev[i] >> 1)) & 0xFF for i in range(bpp)) == prev_uniform_px
     ):

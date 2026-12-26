@@ -312,7 +312,7 @@ def is_png_non_blank(png_path: Path) -> tuple[bool, dict[str, Any]]:
         stride = (pw * channels * bit_depth + 7) // 8
         row_step = 1 + stride
         zero_row = b"\x00" * stride
-        zero_tail = b"\x00" * (stride - bpp) if stride > bpp else b""
+        zero_tail = memoryview(zero_row)[bpp:]
         zero_alpha_row = b"\x00" * pw if (color_type == 6 and bit_depth == 8) else None
         swar_masks: tuple[int, int] | None = None
         prev_row = zero_row

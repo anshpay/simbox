@@ -170,14 +170,16 @@ def decode_parsed_png_rgba16(
         if pw <= 0:
             continue
         stride = (pw * bits_per_pixel + 7) // 8
-        masks = png_up_masks(stride)
+        masks = None
         bpp = max(1, bits_per_pixel // 8)
         row = zero_row = bytes(stride)
-        zero_tail = bytes(stride - bpp)
+        zero_tail = memoryview(zero_row)[bpp:]
         for y in range(y0, height, dy):
             filter_type = parsed.raw_pixels[cursor]
             raw = parsed.raw_pixels[cursor + 1 : cursor + 1 + stride]
             cursor += 1 + stride
+            if filter_type == 2 and masks is None:
+                masks = png_up_masks(stride)
             try:
                 row = unfilter_scanline(
                     filter_type, raw, row, bpp, zero_row, zero_tail=zero_tail, swar_masks=masks
