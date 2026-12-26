@@ -22,6 +22,7 @@ from simbox.errors import IphoneBridgeError, SimboxError
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.native.client import NativeSimulatorClient
     from simbox.paths import SimboxPaths
 
 
@@ -343,91 +344,67 @@ def _handle_runtime(client: Any, args: argparse.Namespace, formatting: Any) -> i
     return None
 
 
-# (method, positional_attrs, kw_attrs, text_template, use_output_fallback)
-_NATIVE_ACTIONS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...], str, bool]] = {
-    "fold": (
-        "fold",
-        ("name",),
-        ("posture", "angle", "ms"),
-        "Set {name} hinge angle to {res[angle]:g} deg over {res[ms]}ms",
-        False,
-    ),
-    "pair": (
-        "pair_devices",
-        ("watch", "phone"),
-        (),
-        "Paired {watch} <-> {phone}: {res[pair_id]}",
-        False,
-    ),
-    "unpair": ("unpair_devices", ("pair_id",), (), "Unpaired {pair_id}", False),
-    "pointer": (
-        "pointer",
-        ("name", "action"),
-        ("dx", "dy", "nx", "ny"),
-        "Pointer {action} sent to {name}",
-        True,
-    ),
-    "rotate": ("rotate", ("name", "direction"), (), "Rotated {name} {direction}", True),
-    "orientation": (
-        "orientation",
-        ("name", "value"),
-        (),
-        "{name} orientation: {res[orientation]}",
-        True,
-    ),
-    "crown": (
-        "crown",
-        ("name", "delta"),
-        ("steps",),
-        "Turned Digital Crown on {name} by {delta:g}",
-        True,
-    ),
-    "gesture": (
-        "gesture",
-        ("name", "gesture_name"),
-        (),
-        "Sent {gesture_name} gesture to {name}",
-        True,
-    ),
-    "button": ("button", ("name", "button_name"), ("ms",), "Pressed {button_name} on {name}", True),
-    "tap": ("tap", ("name", "target"), ("x", "y", "long_press_ms"), "Tapped {name}", True),
-    "type": (
-        "type_text",
-        ("name", "text"),
-        ("into", "clear", "submit", "keys"),
-        "Typed {res[length]} char(s) on {name}",
-        True,
-    ),
-    "biometric": (
-        "biometric",
-        ("name", "action"),
-        ("kind",),
-        "Biometric {action} on {name}",
-        True,
-    ),
-    "fidelity": ("fidelity", ("name", "mode"), (), "{name} fidelity: {res[mode]}", True),
-    "open": ("open_hub", ("target",), (), "Opened x86sim hub ({res[target]})", True),
-}
-
-
-def _dispatch_action(client: Any, args: argparse.Namespace) -> int | None:
-    cmd = args.native_cmd
-    spec = _NATIVE_ACTIONS.get(cmd)
-    if spec is not None:
-        method, pos_attrs, kw_attrs, template, use_output = spec
-        res: dict[str, Any] = getattr(client, method)(
-            *(getattr(args, attr) for attr in pos_attrs),
-            **{attr: getattr(args, attr) for attr in kw_attrs},
-        )
+def _dispatch_action(client: NativeSimulatorClient, args: argparse.Namespace) -> int:
+    def emit(res: dict[str, Any], template: str, *, output: bool = True) -> int:
         emit_result(
             args.json,
             {"ok": True, **res},
-            lambda: (
-                (res.get("output") if use_output else "") or template.format(res=res, **vars(args))
-            ),
-            output=use_output,
+            lambda: (res.get("output") if output else "") or template.format(res=res, **vars(args)),
+            output=output,
         )
         return 0
+
+    cmd = args.native_cmd
+    if cmd == "fold":
+        res = client.fold(args.name, posture=args.posture, angle=args.angle, ms=args.ms)
+        return emit(
+            res, "Set {name} hinge angle to {res[angle]:g} deg over {res[ms]}ms", output=False
+        )
+    if cmd == "pair":
+        res = client.pair_devices(args.watch, args.phone)
+        return emit(res, "Paired {watch} <-> {phone}: {res[pair_id]}", output=False)
+    if cmd == "unpair":
+        return emit(client.unpair_devices(args.pair_id), "Unpaired {pair_id}", output=False)
+    if cmd == "pointer":
+        res = client.pointer(args.name, args.action, dx=args.dx, dy=args.dy, nx=args.nx, ny=args.ny)
+        return emit(res, "Pointer {action} sent to {name}")
+    if cmd == "rotate":
+        return emit(client.rotate(args.name, args.direction), "Rotated {name} {direction}")
+    if cmd == "orientation":
+        return emit(
+            client.orientation(args.name, args.value), "{name} orientation: {res[orientation]}"
+        )
+    if cmd == "crown":
+        res = client.crown(args.name, args.delta, steps=args.steps)
+        return emit(res, "Turned Digital Crown on {name} by {delta:g}")
+    if cmd == "gesture":
+        res = client.gesture(args.name, args.gesture_name)
+        return emit(res, "Sent {gesture_name} gesture to {name}")
+    if cmd == "button":
+        res = client.button(args.name, args.button_name, ms=args.ms)
+        return emit(res, "Pressed {button_name} on {name}")
+    if cmd == "tap":
+        res = client.tap(
+            args.name, args.target, x=args.x, y=args.y, long_press_ms=args.long_press_ms
+        )
+        return emit(res, "Tapped {name}")
+    if cmd == "type":
+        res = client.type_text(
+            args.name,
+            args.text,
+            into=args.into,
+            clear=args.clear,
+            submit=args.submit,
+            keys=args.keys,
+        )
+        return emit(res, "Typed {res[length]} char(s) on {name}")
+    if cmd == "biometric":
+        res = client.biometric(args.name, args.action, kind=args.kind)
+        return emit(res, "Biometric {action} on {name}")
+    if cmd == "fidelity":
+        return emit(client.fidelity(args.name, args.mode), "{name} fidelity: {res[mode]}")
+    if cmd == "open":
+        return emit(client.open_hub(args.target), "Opened x86sim hub ({res[target]})")
     if cmd == "trackpad":
         res = client.trackpad(args.name, enabled=(args.state == "on"))
         fallback = f"Trackpad {args.state} on {args.name}"
@@ -456,7 +433,7 @@ def _dispatch_action(client: Any, args: argparse.Namespace) -> int | None:
         )
         fallback = f"serve {args.action}: ok"
     else:
-        return None
+        raise SimboxError(f"Unhandled native subcommand: {cmd!r}")
     emit_result(args.json, {"ok": True, **res}, res.get("output") or fallback, output=True)
     return 0
 
@@ -689,8 +666,4 @@ def handle_native_command(
             print_output(snap_res.get("text", ""))
         return 0
 
-    action_rc = _dispatch_action(client, args)
-    if action_rc is not None:
-        return action_rc
-
-    raise SimboxError(f"Unhandled native subcommand: {cmd!r}")
+    return _dispatch_action(client, args)
