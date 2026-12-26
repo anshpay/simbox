@@ -103,6 +103,7 @@ from simbox.fabric.warm_pool_identity import (
 from simbox.fabric.warm_pool_identity import (
     slot_aliases_uniquely_identify_uuid as _slot_aliases_uniquely_identify_uuid,
 )
+from simbox.fabric.warm_pool_identity import uuids_in as _uuids
 from simbox.fabric.warm_pool_index import FreezeDirSig as _FreezeDirSig
 from simbox.fabric.warm_pool_index import X86SimFreezeIndex as _X86SimFreezeIndex
 from simbox.fabric.warm_pool_index import (
@@ -1697,10 +1698,6 @@ def _check_x86sim_post_warm_freeze_locked(
     return check_prior_freeze(paths, names, frozenset(uuids), prior)
 
 
-def _uuids(aliases: Iterable[str]) -> set[str]:
-    return {uid for alias in aliases if (uid := _extract_uuid(alias)) is not None}
-
-
 @dataclass(frozen=True)
 class _Admitted:
     """Nothing stands in the way: probe live inventory next, or reserve this slot."""
@@ -1753,8 +1750,6 @@ class _Admission:
         self.matched = matched
         self.primary = self.matched[0] if self.matched else None
         self.reply = request.reply(self.primary)
-        self.leased = [slot for slot in self.matched if slot.is_actively_leased(now=self.now)]
-        self.renewable: list[WarmPoolSlot] = []
         self.needs_inventory = False
         self.fresh = lookup is None or all(
             lookup.versions.get(slot.slot_id) == (slot.revision, slot.inventory_generation)
@@ -1789,23 +1784,27 @@ class _Admission:
         self.live_state = live_state
         self.stopped_state = live_state if not_warm else None
 
-        self.unresolved = any(
-            slot.identity_unresolved
-            or (
-                slot not in self.leased
-                and _slot_aliases_have_multiple_uuids(backend, slot.all_aliases())
-            )
-            for slot in self.matched
-        )
-        # Never prune candidate UUIDs of an ambiguous row while it is leased or still cooling.
-        keep_candidates = not self.is_android and any(
-            (slot in self.leased or slot.cooling_pending or slot.late_cool_eligible)
-            and (slot.identity_unresolved or len(_uuids(slot.all_aliases())) > 1)
-            for slot in self.matched
-        )
+        stored = []
+        self.leased: list[WarmPoolSlot] = []
+        self.unresolved = keep_candidates = False
+        for slot in matched:
+            names = slot.all_aliases()
+            stored.append(names)
+            leased = slot.is_actively_leased(now=self.now)
+            if leased:
+                self.leased.append(slot)
+            multiple = _slot_aliases_have_multiple_uuids(backend, names)
+            if slot.identity_unresolved or (multiple and not leased):
+                self.unresolved = True
+            # Preserve every candidate of an ambiguous lease or unfinished cooldown.
+            if (
+                not self.is_android
+                and (slot.identity_unresolved or multiple)
+                and (leased or slot.cooling_pending or slot.late_cool_eligible)
+            ):
+                keep_candidates = True
         # A name without a UUID that matches several rows must not blend their aliases.
         one_device = uuid is not None or len(self.matched) <= 1
-        stored = [slot.all_aliases() for slot in self.matched]
         self.guards = _merge_aliases(
             guards,
             aliases,
@@ -1924,7 +1923,7 @@ class _Admission:
         )
 
     def _refuse_leased(self, owner: str) -> WarmPoolActionResult | None:
-        """Check every matching lease before renewing any, and collect the renewable ones."""
+        """Every matching lease must be renewable before any can be renewed."""
         request = self.request
         for slot in self.leased:
             lease = {"lease_owner": slot.lease_owner, "lease_id": slot.lease_id}
@@ -1949,7 +1948,6 @@ class _Admission:
                     "pass reentrant=True to renew.",
                     data=lease,
                 )
-            self.renewable.append(slot)
         if not self.final:
             return None
         # A lease that stores no UUID may be this device under an older name.
@@ -2085,7 +2083,7 @@ class _Admission:
                     "and cannot be leased until live inventory establishes its canonical UUID.",
                     data={"identity_unresolved": True},
                 )
-        for slot in self.renewable:
+        for slot in self.leased:
             if self._renewal_is_ambiguous(slot):
                 return request.reply(slot)(
                     "identity_unresolved",
@@ -2144,7 +2142,7 @@ class _Admission:
             or backend not in {BackendKind.ANDROID, BackendKind.LINUX_X86SIM}
         ):
             return None
-        slot = (self.renewable or self.matched)[0]
+        slot = self.leased[0] if self.request.owner is not None and self.leased else self.matched[0]
         revision, generation = lookup.versions.get(slot.slot_id, (None, None))
         return self.request.reply(slot)(
             "stale_inventory",
@@ -2166,15 +2164,15 @@ class _Admission:
 
     def _use_cached(self, owner: str) -> WarmPoolActionResult | _Admitted:
         """Renew or grant a warm row, or name the row to boot. Conflicts are already excluded."""
-        target = self.renewable[0] if self.renewable else self.primary
+        target = self.leased[0] if self.leased else self.primary
         if self.request.action != "acquire":
             return self._admit(target)
         if self.stopped_state is None:
-            if self.renewable:
+            if self.leased:
                 warm = next(
                     (
                         slot
-                        for slot in self.renewable
+                        for slot in self.leased
                         if slot.state in {"leased", "warm"} or self.android_confirmed
                     ),
                     None,
@@ -2195,7 +2193,7 @@ class _Admission:
         """Say whether the coming probe could still match this device to a warm row."""
         if self.final:
             return False
-        if self.renewable:
+        if self.leased:
             return self.is_android
         if self.request.backend not in _ALIAS_CAPABLE_BACKENDS:
             return False
@@ -2210,7 +2208,7 @@ class _Admission:
         )
 
     def _use_warm(self, slot: WarmPoolSlot, owner: str) -> WarmPoolActionResult | _Admitted:
-        request, renewing = self.request, bool(self.renewable)
+        request, renewing = self.request, bool(self.leased)
         ambiguous = not renewing and self._cached_identity_is_ambiguous(slot, is_renewal=False)
         if self.needs_inventory and (self.has_driver or not ambiguous):
             return self._admit(slot)
@@ -2253,7 +2251,7 @@ class _Admission:
         data: dict[str, Any] = {"auto_warm": False}
         if live_state is not None:
             data["live_state"] = live_state
-        if slot is not None and self.renewable:
+        if slot is not None and self.leased:
             data.update(lease_id=slot.lease_id, lease_owner=slot.lease_owner)
             detail = (
                 f"Active leased slot {slot.slot_id!r} (lease_id={slot.lease_id!r}) "
