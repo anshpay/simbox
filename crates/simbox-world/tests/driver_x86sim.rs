@@ -2856,19 +2856,22 @@ fn plist_typed_values_round_trip_and_deep_arrays_are_rejected() {
         .unwrap();
     assert!(!restored.defaults_written);
     assert_eq!(fs::read_to_string(&path).unwrap(), xml);
-    fs::write(
-        path,
-        format!(
-            "<plist><dict><key>a</key>{}<true/>{}</dict></plist>",
-            "<array>".repeat(64),
-            "</array>".repeat(64)
-        ),
-    )
-    .unwrap();
-    assert_eq!(
-        f.driver.capture(&f.store, &f.request).unwrap_err().code,
-        DriverErrorCode::ContainerViolation
-    );
+    for value in [
+        format!("{}<true/>{}", "<array>".repeat(64), "</array>".repeat(64)),
+        "<string>&#0;</string>".into(),
+        "<string>&#x1;</string>".into(),
+        "<string>&#+65;</string>".into(),
+        "<string>&#x+41;</string>".into(),
+        "<dict><key>\u{ffff}</key><true/></dict>".into(),
+    ] {
+        let xml = format!("<plist><dict><key>a</key>{value}</dict></plist>");
+        fs::write(&path, &xml).unwrap();
+        assert_eq!(
+            f.driver.capture(&f.store, &f.request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    }
 }
 
 #[test]

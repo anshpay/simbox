@@ -4319,7 +4319,7 @@ fn write_xml_dict(
     out.push_str("<dict>\n");
     for (k, v) in entries {
         out.push_str("<key>");
-        xml_escape_into(out, &k);
+        xml_escape_into(out, &k)?;
         out.push_str("</key>\n");
         write_xml_value(out, v, depth + 1)?;
     }
@@ -4355,7 +4355,7 @@ fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<(
         }
         Value::String(s) => {
             out.push_str("<string>");
-            xml_escape_into(out, &s);
+            xml_escape_into(out, &s)?;
             out.push_str("</string>\n");
         }
         Value::Array(items) => {
@@ -4381,7 +4381,11 @@ fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<(
     Ok(())
 }
 
-fn xml_escape_into(out: &mut String, s: &str) {
+fn xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..)
+}
+
+fn xml_escape_into(out: &mut String, s: &str) -> DriverResult<()> {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -4389,9 +4393,11 @@ fn xml_escape_into(out: &mut String, s: &str) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            other => out.push(other),
+            other if xml_char(other) => out.push(other),
+            _ => return Err(Code::ContainerViolation.err("invalid XML character in plist")),
         }
     }
+    Ok(())
 }
 
 struct XmlCursor<'a> {
@@ -4513,7 +4519,7 @@ impl<'a> XmlCursor<'a> {
                 Ok(Value::Bool(tag == "true"))
             }
             "date" | "data" => {
-                // Preserve raw preferences and never authenticate these as Info.plist strings.
+                // Skip defaults serialization and restore the original file for these types.
                 self.requires_raw = true;
                 if !is_self_closing {
                     self.read_text_until_close(tag)?;
@@ -4634,15 +4640,17 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with('#') => {
-                let code = if num.starts_with("#x") || num.starts_with("#X") {
-                    u32::from_str_radix(&num[2..], 16).map_err(|_| {
-                        Code::ContainerViolation.err("invalid hex XML entity in plist")
-                    })?
+                let (digits, radix, kind) = if num.starts_with("#x") || num.starts_with("#X") {
+                    (&num[2..], 16, "hex")
                 } else {
-                    num[1..].parse().map_err(|_| {
-                        Code::ContainerViolation.err("invalid decimal XML entity in plist")
-                    })?
+                    (&num[1..], 10, "decimal")
                 };
+                let invalid =
+                    || Code::ContainerViolation.err(format!("invalid {kind} XML entity in plist"));
+                if digits.starts_with('+') {
+                    return Err(invalid());
+                }
+                let code = u32::from_str_radix(digits, radix).map_err(|_| invalid())?;
                 let ch = char::from_u32(code).ok_or_else(|| {
                     Code::ContainerViolation.err("invalid Unicode code point in XML entity")
                 })?;
@@ -4656,6 +4664,9 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
+    if !out.chars().all(xml_char) {
+        return Err(Code::ContainerViolation.err("invalid XML character in plist"));
+    }
     Ok(out)
 }
 
