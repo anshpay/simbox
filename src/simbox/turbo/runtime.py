@@ -97,57 +97,48 @@ def parse_aot_features_list(text: str) -> tuple[str, list[AotFeatureToggle]]:
     return preset, toggles
 
 
-def _json_output_snippet(raw: str) -> str:
+def _json_failure_detail(raw: str, exc: RecursionError | ValueError) -> str:
+    if isinstance(exc, RecursionError):
+        return "excessively nested JSON"
     text = raw.strip()
-    if not text:
-        return ""
-    if len(text) <= _MAX_JSON_SNIPPET_CHARS:
-        return repr(text)
-    return repr("..." + text[-(_MAX_JSON_SNIPPET_CHARS - 3) :])
-
-
-def _looks_like_truncated_json(raw: str) -> bool:
-    text = raw.strip()
-    return (text.startswith("{") and not text.endswith("}")) or (
+    if (text.startswith("{") and not text.endswith("}")) or (
         text.startswith("[") and not text.endswith("]")
-    )
+    ):
+        return f"truncated JSON document: {exc}"
+    return f"invalid JSON: {exc}"
 
 
 def parse_x86sim_json_output(raw: str, *, label: str, command: str) -> dict[str, Any]:
     """Parse an x86sim JSON document defensively, bounding size, nesting, and diagnostics."""
-    snippet = _json_output_snippet(raw)
     hint = (
         f"Run `{command}` directly to inspect x86sim's full output, and verify the "
         "installed x86sim version supports this command."
     )
-    if not raw.strip():
+    snippet = raw.strip()
+    if not snippet:
         raise HostCheckError(
             f"x86sim {label} produced no output (expected JSON from `{command}`)", hint=hint
         )
+    if len(snippet) > _MAX_JSON_SNIPPET_CHARS:
+        snippet = "..." + snippet[-(_MAX_JSON_SNIPPET_CHARS - 3) :]
     if len(raw) > _MAX_JSON_OUTPUT_CHARS:
         raise HostCheckError(
             f"x86sim {label} JSON output exceeded {_MAX_JSON_OUTPUT_CHARS} characters "
-            f"(got {len(raw)}); tail: {snippet}",
+            f"(got {len(raw)}); tail: {snippet!r}",
             hint=hint,
         )
     try:
         doc = _strict_json_loads(raw)
-    except RecursionError as exc:
+    except (RecursionError, ValueError) as exc:
         raise HostCheckError(
-            f"Failed to parse x86sim {label} JSON (excessively nested JSON); "
-            f"x86sim printed: {snippet}",
-            hint=hint,
-        ) from exc
-    except (json.JSONDecodeError, ValueError) as exc:
-        detail = "truncated JSON document" if _looks_like_truncated_json(raw) else "invalid JSON"
-        raise HostCheckError(
-            f"Failed to parse x86sim {label} JSON ({detail}: {exc}); x86sim printed: {snippet}",
+            f"Failed to parse x86sim {label} JSON ({_json_failure_detail(raw, exc)}); "
+            f"x86sim printed: {snippet!r}",
             hint=hint,
         ) from exc
     if not isinstance(doc, dict):
         raise HostCheckError(
             f"x86sim {label} JSON root must be an object, got {type(doc).__name__}; "
-            f"x86sim printed: {snippet}",
+            f"x86sim printed: {snippet!r}",
             hint=hint,
         )
     return doc

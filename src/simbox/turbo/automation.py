@@ -198,6 +198,28 @@ class TurboAutomationMixin(TurboRuntimeBase):
         )
         return proc.returncode == 0, (proc.stdout.strip() or proc.stderr.strip())
 
+    def _run_json_check(self, args: list[str], timeout: float) -> tuple[bool, str]:
+        args.append("--json")
+        resolved = self.binary
+        proc = _run_x86sim(
+            resolved,
+            args,
+            timeout=timeout,
+            env_overrides=self._effective_env(),
+            allowed_returncodes=frozenset({0, 1}),
+        )
+        if not proc.stdout or proc.stdout.isspace():
+            stderr_snippet = proc.stderr.strip()[:500]
+            raise SubprocessError(
+                f"x86sim {args[0]} failed (exit code {proc.returncode})"
+                + (f": {stderr_snippet}" if stderr_snippet else ""),
+                cmd=build_x86sim_argv(resolved, args),
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        return proc.returncode == 0, proc.stdout
+
     def ax_audit(
         self,
         device: str,
@@ -212,32 +234,14 @@ class TurboAutomationMixin(TurboRuntimeBase):
             args.append("--dynamic-type")
         if all_rules:
             args.append("--all")
-        args.append("--json")
-        resolved = self.binary
-        proc = _run_x86sim(
-            resolved,
-            args,
-            timeout=timeout,
-            env_overrides=self._effective_env(),
-            allowed_returncodes=frozenset({0, 1}),
-        )
-        if not proc.stdout.strip():
-            stderr_snippet = proc.stderr.strip()[:500]
-            raise SubprocessError(
-                f"x86sim ax-audit failed (exit code {proc.returncode})"
-                + (f": {stderr_snippet}" if stderr_snippet else ""),
-                cmd=build_x86sim_argv(resolved, args),
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
-            )
+        passed, stdout = self._run_json_check(args, timeout)
         try:
-            doc = _strict_json_loads(proc.stdout)
+            doc = _strict_json_loads(stdout)
             if not isinstance(doc, dict):
                 raise ValueError("expected JSON object")
         except (json.JSONDecodeError, ValueError) as exc:
             raise HostCheckError(f"Failed to parse x86sim ax-audit JSON: {exc}") from exc
-        return proc.returncode == 0, doc
+        return passed, doc
 
     def ps(
         self,
@@ -319,32 +323,14 @@ class TurboAutomationMixin(TurboRuntimeBase):
             args.extend(["--diff", _validate_abs_path_arg(diff_out, "diff PNG")])
         if record_missing:
             args.append("--record-missing")
-        args.append("--json")
-        resolved = self.binary
-        proc = _run_x86sim(
-            resolved,
-            args,
-            timeout=timeout,
-            env_overrides=self._effective_env(),
-            allowed_returncodes=frozenset({0, 1}),
-        )
-        if not proc.stdout.strip():
-            stderr_snippet = proc.stderr.strip()[:500]
-            raise SubprocessError(
-                f"x86sim compare failed (exit code {proc.returncode})"
-                + (f": {stderr_snippet}" if stderr_snippet else ""),
-                cmd=build_x86sim_argv(resolved, args),
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
-            )
+        passed, stdout = self._run_json_check(args, timeout)
         try:
-            doc = _strict_json_loads(proc.stdout)
+            doc = _strict_json_loads(stdout)
             if not isinstance(doc, dict):
                 raise ValueError("expected JSON object")
         except (json.JSONDecodeError, ValueError) as exc:
             raise HostCheckError(f"Failed to parse x86sim compare JSON: {exc}") from exc
-        return proc.returncode == 0, doc
+        return passed, doc
 
     def record_start(
         self,
