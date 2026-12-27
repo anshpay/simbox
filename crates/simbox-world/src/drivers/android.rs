@@ -11,6 +11,7 @@
 )]
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -687,6 +688,31 @@ fn parse_ini_kv(raw: &str) -> Option<BTreeMap<&str, &str>> {
 
 const KERNELS: [&str; 3] = ["kernel-ranchu-64", "kernel-ranchu", "kernel-qemu"];
 
+fn image_subdirs<'a>(
+    parent: &'a File,
+    remaining: &'a Cell<usize>,
+    valid: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = (String, File)> + 'a {
+    let names = if remaining.get() == 0 {
+        Vec::new()
+    } else {
+        cow::names(parent).unwrap_or_default()
+    };
+    names
+        .into_iter()
+        .take_while(move |_| remaining.get() > 0)
+        .filter_map(move |name| {
+            // All three levels share the budget, including rejected entries.
+            remaining.set(remaining.get() - 1);
+            let name = name.into_string().ok()?;
+            if !valid(&name) {
+                return None;
+            }
+            let dir = cow::subdir(parent, name.as_ref()).ok()?;
+            Some((name, dir))
+        })
+}
+
 fn has_boot_files(dir: &File) -> bool {
     let present = |name: &str| {
         cow::regular(dir, name.as_ref())
@@ -1219,64 +1245,20 @@ impl AndroidDriver {
 
     fn scan_compatible_system_images(&self) -> Vec<String> {
         let mut runtimes = BTreeSet::new();
-        let mut scanned = 0usize;
-        for sdk_root in self.configured_sdk_roots() {
-            let sys_dir = sdk_root.join("system-images");
-            let Ok(root_fd) = cow::directory(&sys_dir, false) else {
+        let remaining = Cell::new(MAX_SCAN_ENTRIES);
+        let segment = |name: &str| SafeSegment::new(name).is_ok();
+        let compatible = |abi: &str| abi_compatible_with_host(abi, &self.config.host_arch);
+        for sdk in self.configured_sdk_roots() {
+            if remaining.get() == 0 {
+                break;
+            }
+            let Ok(root) = cow::directory(&sdk.join("system-images"), false) else {
                 continue;
             };
-            let Ok(apis) = cow::names(&root_fd) else {
-                continue;
-            };
-            for api_os in apis {
-                if scanned >= MAX_SCAN_ENTRIES {
-                    break;
-                }
-                scanned += 1;
-                let Some(api) = api_os.to_str() else {
-                    continue;
-                };
-                if SafeSegment::new(api).is_err() {
-                    continue;
-                }
-                let Ok(api_fd) = cow::subdir(&root_fd, &api_os) else {
-                    continue;
-                };
-                let Ok(tags) = cow::names(&api_fd) else {
-                    continue;
-                };
-                for tag_os in tags {
-                    if scanned >= MAX_SCAN_ENTRIES {
-                        break;
-                    }
-                    scanned += 1;
-                    let Some(tag) = tag_os.to_str() else {
-                        continue;
-                    };
-                    if SafeSegment::new(tag).is_err() {
-                        continue;
-                    }
-                    let Ok(tag_fd) = cow::subdir(&api_fd, &tag_os) else {
-                        continue;
-                    };
-                    let Ok(abis) = cow::names(&tag_fd) else {
-                        continue;
-                    };
-                    for abi_os in abis {
-                        if scanned >= MAX_SCAN_ENTRIES {
-                            break;
-                        }
-                        scanned += 1;
-                        let Some(abi) = abi_os.to_str() else {
-                            continue;
-                        };
-                        if !abi_compatible_with_host(abi, &self.config.host_arch) {
-                            continue;
-                        }
-                        let Ok(abi_fd) = cow::subdir(&tag_fd, &abi_os) else {
-                            continue;
-                        };
-                        if has_boot_files(&abi_fd) {
+            for (api, api_dir) in image_subdirs(&root, &remaining, segment) {
+                for (tag, tag_dir) in image_subdirs(&api_dir, &remaining, segment) {
+                    for (abi, dir) in image_subdirs(&tag_dir, &remaining, compatible) {
+                        if has_boot_files(&dir) {
                             runtimes.insert(format!("system-images;{api};{tag};{abi}"));
                         }
                     }
@@ -3156,12 +3138,10 @@ impl WorldDriver for AndroidDriver {
             .unwrap_or_default();
 
         let mut supported_runtimes = self.scan_compatible_system_images();
-        for avd in &avds {
-            if self.avd_is_compatible_on_disk(avd) {
-                let entry = format!("avd:{avd}");
-                if !supported_runtimes.contains(&entry) {
-                    supported_runtimes.push(entry);
-                }
+        let image_count = supported_runtimes.len();
+        for avd in avds {
+            if self.avd_is_compatible_on_disk(&avd) {
+                supported_runtimes.push(format!("avd:{avd}"));
             }
         }
 
@@ -3175,7 +3155,7 @@ impl WorldDriver for AndroidDriver {
             warnings.push(msg);
         }
 
-        let has_avd = supported_runtimes.iter().any(|r| r.starts_with("avd:"));
+        let has_avd = supported_runtimes.len() > image_count;
         if !has_avd {
             let mut warning =
                 "No compatible AVD with verified local boot files was found.".to_owned();
