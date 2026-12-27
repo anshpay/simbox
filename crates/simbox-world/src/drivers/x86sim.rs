@@ -2314,7 +2314,7 @@ impl WorldDriver for X86SimDriver {
 
         // Pre-serialize `Library/Preferences/<bundle_id>.plist` BEFORE touching live container.
         let mut defaults_written = false;
-        if let Some(defaults) = &manifest.defaults {
+        if let Some(defaults) = manifest.defaults {
             let plist_bytes = serialize_xml_plist(defaults)?;
             write_staged_preferences_plist(
                 &app_state_fd,
@@ -4173,7 +4173,7 @@ fn atomic_swap_container(
 // Preferences plist scanning & pure-Rust bounded Apple XML plist 1.0 codec
 // ---------------------------------------------------------------------------
 
-type PlistDefaultsMap = BTreeMap<String, serde_json::Value>;
+type PlistDefaultsMap = BTreeMap<String, Value>;
 
 fn read_preferences_defaults(
     container_dir: &Path,
@@ -4293,33 +4293,33 @@ fn write_staged_preferences_plist(
     atomic_write_private(&prefs_fd, &canonical_name, plist_bytes)
 }
 
-fn serialize_xml_plist(defaults: &BTreeMap<String, serde_json::Value>) -> DriverResult<Vec<u8>> {
+fn serialize_xml_plist(defaults: PlistDefaultsMap) -> DriverResult<Vec<u8>> {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n",
     );
-    write_xml_dict(&mut out, defaults, 0)?;
+    write_xml_dict(&mut out, defaults.into_iter(), 0)?;
     out.push_str("</plist>\n");
     Ok(out.into_bytes())
 }
 
 fn write_xml_dict(
     out: &mut String,
-    map: &BTreeMap<String, serde_json::Value>,
+    entries: impl ExactSizeIterator<Item = (String, Value)>,
     depth: usize,
 ) -> DriverResult<()> {
     if depth > MAX_PLIST_DEPTH {
         return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
-    if map.is_empty() {
+    if entries.len() == 0 {
         out.push_str("<dict/>\n");
         return Ok(());
     }
     out.push_str("<dict>\n");
-    for (k, v) in map {
+    for (k, v) in entries {
         out.push_str("<key>");
-        xml_escape_into(out, k);
+        xml_escape_into(out, &k);
         out.push_str("</key>\n");
         write_xml_value(out, v, depth + 1)?;
     }
@@ -4327,14 +4327,14 @@ fn write_xml_dict(
     Ok(())
 }
 
-fn write_xml_value(out: &mut String, val: &serde_json::Value, depth: usize) -> DriverResult<()> {
+fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<()> {
     if depth > MAX_PLIST_DEPTH {
         return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
     match val {
-        serde_json::Value::Bool(true) => out.push_str("<true/>\n"),
-        serde_json::Value::Bool(false) => out.push_str("<false/>\n"),
-        serde_json::Value::Number(n) => {
+        Value::Bool(true) => out.push_str("<true/>\n"),
+        Value::Bool(false) => out.push_str("<false/>\n"),
+        Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 out.push_str("<integer>");
                 out.push_str(&i.to_string());
@@ -4353,12 +4353,12 @@ fn write_xml_value(out: &mut String, val: &serde_json::Value, depth: usize) -> D
                 );
             }
         }
-        serde_json::Value::String(s) => {
+        Value::String(s) => {
             out.push_str("<string>");
-            xml_escape_into(out, s);
+            xml_escape_into(out, &s);
             out.push_str("</string>\n");
         }
-        serde_json::Value::Array(items) => {
+        Value::Array(items) => {
             if items.is_empty() {
                 out.push_str("<array/>\n");
             } else {
@@ -4369,12 +4369,12 @@ fn write_xml_value(out: &mut String, val: &serde_json::Value, depth: usize) -> D
                 out.push_str("</array>\n");
             }
         }
-        serde_json::Value::Object(obj) => {
-            let sorted: BTreeMap<String, serde_json::Value> =
-                obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            write_xml_dict(out, &sorted, depth + 1)?;
+        Value::Object(mut obj) => {
+            // A no-op unless another crate enables serde_json's preserve_order.
+            obj.sort_keys();
+            write_xml_dict(out, obj.into_iter(), depth + 1)?;
         }
-        serde_json::Value::Null => {
+        Value::Null => {
             out.push_str("<string></string>\n");
         }
     }
@@ -4486,7 +4486,7 @@ impl<'a> XmlCursor<'a> {
         xml_unescape(raw_text)
     }
 
-    fn parse_value(&mut self, depth: usize) -> DriverResult<serde_json::Value> {
+    fn parse_value(&mut self, depth: usize) -> DriverResult<Value> {
         let (tag, is_closing, is_self_closing) = self.read_tag()?;
         if is_closing {
             return Err(
@@ -4501,39 +4501,27 @@ impl<'a> XmlCursor<'a> {
         tag: &str,
         is_self_closing: bool,
         depth: usize,
-    ) -> DriverResult<serde_json::Value> {
+    ) -> DriverResult<Value> {
         if depth > MAX_PLIST_DEPTH {
             return Err(Code::ContainerViolation.err("XML plist nesting exceeds maximum depth"));
         }
         match tag {
-            "true" => {
+            "true" | "false" => {
                 if !is_self_closing {
-                    let _ = self.read_text_until_close("true")?;
+                    self.read_text_until_close(tag)?;
                 }
-                Ok(serde_json::Value::Bool(true))
-            }
-            "false" => {
-                if !is_self_closing {
-                    let _ = self.read_text_until_close("false")?;
-                }
-                Ok(serde_json::Value::Bool(false))
+                Ok(Value::Bool(tag == "true"))
             }
             "date" | "data" => {
-                // These types require raw preservation for preferences and
-                // must never authenticate as strings in an Info.plist.
+                // Preserve raw preferences and never authenticate these as Info.plist strings.
                 self.requires_raw = true;
                 if !is_self_closing {
                     self.read_text_until_close(tag)?;
                 }
-                Ok(serde_json::Value::Null)
+                Ok(Value::Null)
             }
-            "string" => {
-                if is_self_closing {
-                    Ok(serde_json::Value::String(String::new()))
-                } else {
-                    Ok(serde_json::Value::String(self.read_text_until_close(tag)?))
-                }
-            }
+            "string" if is_self_closing => Ok(Value::String(String::new())),
+            "string" => self.read_text_until_close(tag).map(Value::String),
             "integer" => {
                 if is_self_closing {
                     return Err(Code::ContainerViolation.err("empty <integer/> in plist"));
@@ -4541,9 +4529,9 @@ impl<'a> XmlCursor<'a> {
                 let text = self.read_text_until_close("integer")?;
                 let trimmed = text.trim();
                 if let Ok(i) = trimmed.parse::<i64>() {
-                    Ok(serde_json::Value::Number(i.into()))
+                    Ok(Value::Number(i.into()))
                 } else if let Ok(u) = trimmed.parse::<u64>() {
-                    Ok(serde_json::Value::Number(u.into()))
+                    Ok(Value::Number(u.into()))
                 } else {
                     Err(Code::ContainerViolation.err("invalid <integer> value in plist"))
                 }
@@ -4560,18 +4548,18 @@ impl<'a> XmlCursor<'a> {
                 let num = serde_json::Number::from_f64(f).ok_or_else(|| {
                     Code::ContainerViolation.err("non-finite <real> value in plist")
                 })?;
-                Ok(serde_json::Value::Number(num))
+                Ok(Value::Number(num))
             }
             "array" => {
                 if is_self_closing {
-                    return Ok(serde_json::Value::Array(Vec::new()));
+                    return Ok(Value::Array(Vec::new()));
                 }
                 let mut items = Vec::new();
                 loop {
                     let (next_tag, next_closing, next_self) = self.read_tag()?;
                     if next_closing {
                         if next_tag == "array" {
-                            return Ok(serde_json::Value::Array(items));
+                            return Ok(Value::Array(items));
                         }
                         return Err(
                             Code::ContainerViolation.err("mismatched closing tag inside <array>")
@@ -4582,11 +4570,7 @@ impl<'a> XmlCursor<'a> {
             }
             "dict" => {
                 let map = self.parse_dict_body(is_self_closing, depth + 1)?;
-                let mut obj = serde_json::Map::new();
-                for (k, v) in map {
-                    obj.insert(k, v);
-                }
-                Ok(serde_json::Value::Object(obj))
+                Ok(Value::Object(map.into_iter().collect()))
             }
             other => {
                 Err(Code::ContainerViolation
@@ -4599,7 +4583,7 @@ impl<'a> XmlCursor<'a> {
         &mut self,
         is_self_closing: bool,
         depth: usize,
-    ) -> DriverResult<BTreeMap<String, serde_json::Value>> {
+    ) -> DriverResult<PlistDefaultsMap> {
         if depth > MAX_PLIST_DEPTH {
             return Err(Code::ContainerViolation.err("XML plist nesting exceeds maximum depth"));
         }
@@ -4649,18 +4633,16 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
             "gt" => out.push('>'),
             "quot" => out.push('"'),
             "apos" => out.push('\''),
-            num if num.starts_with("#x") || num.starts_with("#X") => {
-                let code = u32::from_str_radix(&num[2..], 16)
-                    .map_err(|_| Code::ContainerViolation.err("invalid hex XML entity in plist"))?;
-                let ch = char::from_u32(code).ok_or_else(|| {
-                    Code::ContainerViolation.err("invalid Unicode code point in XML entity")
-                })?;
-                out.push(ch);
-            }
             num if num.starts_with('#') => {
-                let code: u32 = num[1..].parse().map_err(|_| {
-                    Code::ContainerViolation.err("invalid decimal XML entity in plist")
-                })?;
+                let code = if num.starts_with("#x") || num.starts_with("#X") {
+                    u32::from_str_radix(&num[2..], 16).map_err(|_| {
+                        Code::ContainerViolation.err("invalid hex XML entity in plist")
+                    })?
+                } else {
+                    num[1..].parse().map_err(|_| {
+                        Code::ContainerViolation.err("invalid decimal XML entity in plist")
+                    })?
+                };
                 let ch = char::from_u32(code).ok_or_else(|| {
                     Code::ContainerViolation.err("invalid Unicode code point in XML entity")
                 })?;
