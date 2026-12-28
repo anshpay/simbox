@@ -2848,34 +2848,75 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     fs::create_dir_all(&prefs).unwrap();
     let raw_name = "Com.Example.Demo.PLIST";
     let path = prefs.join(raw_name);
-    let xml = "<plist><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data></array></dict></plist>";
-    fs::write(&path, xml).unwrap();
-    let mut request = f.restore_request();
-    fs::remove_file(&path).unwrap();
-    let restored = f.driver.restore(&f.store, &request).unwrap();
-    assert!(!restored.defaults_written);
-    assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes'?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data>
+<string>&#x41;]]&gt;<!-- valid -->&amp;<![CDATA[<]]></string></array></dict></plist>"#;
+    let reserved = "<plist><dict><key>items</key><array><dict><key>$serde_json::private::Number</key><string>7</string></dict></array></dict></plist>";
+    for raw in [
+        "bplist00\0binary",
+        reserved,
+        &reserved.replace(">7<", ">abc<"),
+        xml,
+    ] {
+        fs::write(&path, raw).unwrap();
+        let request = f.restore_request();
+        fs::remove_file(&path).unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(!restored.defaults_written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
 
-    // Older captures preserved invalid XML verbatim when date or data required raw storage.
     let capture = f.driver.capture(&f.store, &f.request).unwrap();
     let snapshot = capture.snapshot.unwrap();
     let fork = f.store.fork_world(&snapshot.digest, "legacy").unwrap();
-    fs::write(
-        fork.path().join("state/preferences").join(raw_name),
+    let staged = fork.path().join("state/preferences").join(raw_name);
+    let mut request = f.restore_request();
+    for bad in [
         xml.replace("values", "&#0;"),
-    )
-    .unwrap();
-    let legacy = f
-        .store
-        .snap_fork_with_metadata(&fork, 2, snapshot.manifest.metadata)
-        .unwrap();
-    request.snapshot_digest = legacy.digest.parse().unwrap();
-    assert_eq!(
-        f.driver.restore(&f.store, &request).unwrap_err().code,
-        DriverErrorCode::ContainerViolation
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+        xml.replace("&#x41;", "&#X41;"),
+        xml.replace("]]&gt;", "]]>"),
+        xml.replace("valid", "\0"),
+        xml.replace("valid", "bad--comment"),
+        xml.replace("<data>", "<data broken>"),
+        xml.replace("<date>", "<!DOCTYPE plist><date>"),
+        xml.replace("<dict>", "<?xml version='1.0'?><dict>"),
+    ] {
+        fs::write(&staged, &bad).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 2, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        assert_eq!(
+            f.driver.restore(&f.store, &request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    }
 
+    // Old snapshots also recorded this dictionary in defaults. Under the CLI's
+    // arbitrary_precision feature it decodes as a number.
+    let manifest = fork.path().join("driver_manifest.json");
+    let original = fs::read_to_string(&manifest).unwrap();
+    for value in ["7", "abc"] {
+        let raw = reserved.replace(">7<", &format!(">{value}<"));
+        fs::write(&staged, &raw).unwrap();
+        let defaults =
+            format!(r#""defaults":{{"items":[{{"$serde_json::private::Number":"{value}"}}]}}"#);
+        let json = original.replace(r#""defaults":null"#, &defaults);
+        assert_ne!(json, original);
+        fs::write(&manifest, json).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        fs::write(&path, "live").unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(!restored.defaults_written);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
     fs::remove_file(&path).unwrap();
     let path = prefs.join(format!("{BUNDLE_ID}.plist"));
     let capture = |text: &str| {

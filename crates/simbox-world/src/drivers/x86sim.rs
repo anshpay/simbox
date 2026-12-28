@@ -2235,9 +2235,16 @@ impl WorldDriver for X86SimDriver {
 
             let root = cow::directory(&container_dir, false)
                 .map_err(|e| container_violation_with_source("unreadable app container", e))?;
-            let (defaults, plist_warnings) = read_preferences_defaults(&root, &req.bundle_id)?;
-            manifest.defaults = defaults;
-            warnings.extend(plist_warnings);
+            match read_preferences(&root, &req.bundle_id)? {
+                Preferences::Defaults(map) => manifest.defaults = Some(map),
+                Preferences::RawXml(_) => warnings.push(
+                    "preserved raw preferences plist containing data, dates or reserved JSON keys".into(),
+                ),
+                Preferences::Binary => warnings.push(
+                    "binary plist encountered in Library/Preferences; preserved raw file without XML defaults decode".into(),
+                ),
+                Preferences::Absent => {}
+            }
 
             let staging_parent = self.staging_parent_dir();
             let staging_parent_fd = cow::directory(&staging_parent, true)?;
@@ -2314,14 +2321,21 @@ impl WorldDriver for X86SimDriver {
         }
 
         let staged_fd = cow::subdir(&app_state_fd, stage_name.as_ref())?;
-        let defaults_written = manifest.defaults.is_some();
-        if let Some(defaults) = manifest.defaults {
+        // Validate the staged file even for older captures whose manifest could
+        // misread a dictionary as a number. Keep raw-only preferences intact.
+        let keep_raw = matches!(
+            read_preferences(&staged_fd, &req.bundle_id)?,
+            Preferences::RawXml(_) | Preferences::Binary
+        );
+        let defaults_written = if let Some(defaults) = manifest.defaults
+            && !keep_raw
+        {
             let plist_bytes = serialize_xml_plist(defaults)?;
             write_staged_preferences_plist(&staged_fd, &req.bundle_id, &plist_bytes)?;
+            true
         } else {
-            // Older snapshots can contain raw preferences that capture would now reject.
-            read_preferences_defaults(&staged_fd, &req.bundle_id)?;
-        }
+            false
+        };
         // Defaults are added after `restore_container` publishes the stage,
         // so sync the complete tree again. This covers newly-created nested
         // `Library/Preferences` directories before the live replacement is
@@ -4172,13 +4186,54 @@ fn atomic_swap_container(
 
 type PlistDefaultsMap = BTreeMap<String, Value>;
 
-fn read_preferences_defaults(
+enum Preferences {
+    Absent,
+    Binary,
+    RawXml(PlistDefaultsMap),
+    Defaults(PlistDefaultsMap),
+}
+
+// Older manifests with a nonnumeric value under serde_json's number tag can
+// fail decoding altogether. Defer just defaults until the file is staged.
+pub(super) fn legacy_manifest(bytes: &[u8]) -> DriverResult<DriverCaptureManifest> {
+    #[derive(Deserialize)]
+    struct Legacy {
+        #[serde(rename = "defaults")]
+        _defaults: serde::de::IgnoredAny,
+        #[serde(flatten)]
+        manifest: DriverCaptureManifest,
+    }
+    if !std::str::from_utf8(bytes).is_ok_and(|s| s.contains(r#""$serde_json::private::Number":"#)) {
+        return Err(Code::ContainerViolation.err("invalid driver manifest"));
+    }
+    serde_json::from_slice::<Legacy>(bytes)
+        .map(|legacy| legacy.manifest)
+        .map_err(|_| Code::ContainerViolation.err("invalid driver manifest"))
+}
+
+pub(super) fn recover_defaults(
     root: &File,
-    bundle_id: &str,
-) -> DriverResult<(Option<PlistDefaultsMap>, Vec<String>)> {
+    manifest: &mut DriverCaptureManifest,
+    original: &[u8],
+) -> DriverResult<()> {
+    let invalid = || Code::ContainerViolation.err("invalid driver manifest");
+    let Preferences::RawXml(defaults) = read_preferences(root, &manifest.bundle_id)? else {
+        return Err(invalid());
+    };
+    manifest.defaults = Some(defaults);
+    // Only accept an exact reconstruction of the original capture, including every other field.
+    let mut encoded = vec![0; original.len()];
+    serde_json::to_writer(encoded.as_mut_slice(), manifest).map_err(|_| invalid())?;
+    if encoded != original {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn read_preferences(root: &File, bundle_id: &str) -> DriverResult<Preferences> {
     let prefs_dir = match cow::descend(root, Path::new("Library/Preferences")) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, Vec::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Preferences::Absent),
         Err(e) => {
             return Err(container_violation_with_source(
                 "unsafe or symlinked Library/Preferences directory",
@@ -4213,7 +4268,7 @@ fn read_preferences_defaults(
             .hint("Remove duplicate case-colliding .plist files before capture."));
     }
     let Some(matched_name) = matches.pop() else {
-        return Ok((None, Vec::new()));
+        return Ok(Preferences::Absent);
     };
 
     let mut file = cow::regular(&prefs_dir, &matched_name)
@@ -4233,25 +4288,14 @@ fn read_preferences_defaults(
     }
 
     if bytes.starts_with(b"bplist00") {
-        // Binary plist raw bytes are still preserved inside `state/preferences/` by
-        // `stage_container`; surface an honest warning rather than corrupting defaults.
-        return Ok((
-            None,
-            vec![
-                "binary plist encountered in Library/Preferences; preserved raw file without XML defaults decode"
-                    .into(),
-            ],
-        ));
+        return Ok(Preferences::Binary);
     }
 
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| Code::ContainerViolation.err("preferences plist is not valid UTF-8 XML"))?;
     match parse_xml_plist(text)? {
-        (map, false) => Ok((Some(map), Vec::new())),
-        (_, true) => Ok((
-            None,
-            vec!["preserved raw preferences plist containing data or date values".into()],
-        )),
+        (map, false) => Ok(Preferences::Defaults(map)),
+        (map, true) => Ok(Preferences::RawXml(map)),
     }
 }
 
@@ -4417,6 +4461,10 @@ fn xml_escape_into(out: &mut PlistXml, s: &str) -> DriverResult<()> {
     out.push(&s[start..])
 }
 
+fn invalid_xml() -> DriverError {
+    Code::ContainerViolation.err("malformed or unsupported XML in plist")
+}
+
 struct XmlCursor<'a> {
     src: &'a str,
     pos: usize,
@@ -4436,77 +4484,181 @@ impl<'a> XmlCursor<'a> {
         &self.src[self.pos..]
     }
 
-    fn skip_ws_and_prolog(&mut self) -> DriverResult<()> {
-        loop {
-            while let Some(b) = self.rest().as_bytes().first() {
-                if b.is_ascii_whitespace() {
-                    self.pos += 1;
-                } else {
-                    break;
+    fn take(&mut self, token: &str) -> bool {
+        if self.rest().starts_with(token) {
+            self.pos += token.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn space(&mut self) -> bool {
+        let start = self.pos;
+        self.pos = self.src.len() - self.rest().trim_ascii_start().len();
+        self.pos != start
+    }
+
+    fn until(&mut self, token: &str) -> DriverResult<&'a str> {
+        let (text, _) = self.rest().split_once(token).ok_or_else(invalid_xml)?;
+        self.pos += text.len() + token.len();
+        Ok(text)
+    }
+
+    fn quoted(&mut self) -> DriverResult<&'a str> {
+        if self.take("\"") {
+            self.until("\"")
+        } else if self.take("'") {
+            self.until("'")
+        } else {
+            Err(invalid_xml())
+        }
+    }
+
+    fn attribute(&mut self, name: &str) -> DriverResult<&'a str> {
+        if !self.take(name) {
+            return Err(invalid_xml());
+        }
+        self.space();
+        if !self.take("=") {
+            return Err(invalid_xml());
+        }
+        self.space();
+        self.quoted()
+    }
+
+    // Accept the Apple prolog without loading a DTD or allowing internal entity declarations.
+    fn prolog(&mut self) -> DriverResult<()> {
+        self.take("\u{feff}");
+        if self
+            .rest()
+            .strip_prefix("<?xml")
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            self.pos += "<?xml".len();
+            self.space();
+            if self.attribute("version")? != "1.0" {
+                return Err(invalid_xml());
+            }
+            let mut space = self.space();
+            if space && self.rest().starts_with("encoding") {
+                if !self.attribute("encoding")?.eq_ignore_ascii_case("UTF-8") {
+                    return Err(invalid_xml());
                 }
+                space = self.space();
             }
-            if self.rest().starts_with("<!--") {
-                let end = self.rest().find("-->").ok_or_else(|| {
-                    Code::ContainerViolation.err("unterminated XML comment in plist")
-                })?;
-                self.pos += end + 3;
-                continue;
+            if space && self.rest().starts_with("standalone") {
+                if !matches!(self.attribute("standalone")?, "yes" | "no") {
+                    return Err(invalid_xml());
+                }
+                self.space();
             }
-            if self.rest().starts_with("<?") {
-                let end = self.rest().find("?>").ok_or_else(|| {
-                    Code::ContainerViolation.err("unterminated XML processing instruction in plist")
-                })?;
-                self.pos += end + 2;
-                continue;
+            if !self.take("?>") {
+                return Err(invalid_xml());
             }
-            if self.rest().starts_with("<!DOCTYPE") {
-                let end = self
-                    .rest()
-                    .find('>')
-                    .ok_or_else(|| Code::ContainerViolation.err("unterminated DOCTYPE in plist"))?;
-                self.pos += end + 1;
-                continue;
+        }
+        self.skip_misc()?;
+        if self.take("<!DOCTYPE") {
+            if !self.space() || !self.take("plist") {
+                return Err(invalid_xml());
             }
-            break;
+            if self.space() && self.take("PUBLIC") {
+                if !self.space()
+                    || !matches!(
+                        self.quoted()?,
+                        "-//Apple//DTD PLIST 1.0//EN" | "-//Apple Computer//DTD PLIST 1.0//EN"
+                    )
+                    || !self.space()
+                {
+                    return Err(invalid_xml());
+                }
+                self.quoted()?;
+                self.space();
+            }
+            if !self.take(">") {
+                return Err(invalid_xml());
+            }
+        }
+        Ok(())
+    }
+
+    fn misc(&mut self) -> DriverResult<bool> {
+        if self.take("<!--") {
+            self.until("--")?;
+            if !self.take(">") {
+                return Err(invalid_xml());
+            }
+        } else if self.take("<?") {
+            let pi = self.until("?>")?;
+            let target = pi.split_ascii_whitespace().next().ok_or_else(invalid_xml)?;
+            if !pi.starts_with(target)
+                || target.eq_ignore_ascii_case("xml")
+                || !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return Err(invalid_xml());
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn skip_misc(&mut self) -> DriverResult<()> {
+        self.space();
+        while self.misc()? {
+            self.space();
         }
         Ok(())
     }
 
     fn read_tag(&mut self) -> DriverResult<(&'a str, bool, bool)> {
-        self.skip_ws_and_prolog()?;
-        if !self.rest().starts_with('<') {
-            return Err(Code::ContainerViolation.err("expected XML tag in plist"));
+        self.skip_misc()?;
+        if !self.take("<") {
+            return Err(invalid_xml());
         }
-        let close = self
+        let closing = self.take("/");
+        let end = self
             .rest()
-            .find('>')
-            .ok_or_else(|| Code::ContainerViolation.err("unterminated XML tag in plist"))?;
-        let inner = &self.rest()[1..close];
-        self.pos += close + 1;
-        let trimmed = inner.trim();
-        let is_closing = trimmed.starts_with('/');
-        let is_self_closing = !is_closing && trimmed.ends_with('/');
-        let core = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
-        let name = core.split_ascii_whitespace().next().unwrap_or_default();
-        if name.is_empty() {
-            return Err(Code::ContainerViolation.err("empty XML tag name in plist"));
+            .find([' ', '\t', '\n', '\r', '/', '>'])
+            .ok_or_else(invalid_xml)?;
+        let name = &self.rest()[..end];
+        self.pos += name.len();
+        if self.space() && !closing && name == "plist" && self.rest().starts_with("version") {
+            if self.attribute("version")? != "1.0" {
+                return Err(invalid_xml());
+            }
+            self.space();
         }
-        Ok((name, is_closing, is_self_closing))
+        let empty = !closing && self.take("/");
+        if name.is_empty() || !self.take(">") {
+            return Err(invalid_xml());
+        }
+        Ok((name, closing, empty))
     }
 
     fn read_text_until_close(&mut self, expected_tag: &str) -> DriverResult<String> {
-        let lt = self.rest().find('<').ok_or_else(|| {
-            Code::ContainerViolation.err(format!("missing closing tag </{expected_tag}> in plist"))
-        })?;
-        let raw_text = &self.rest()[..lt];
-        self.pos += lt;
-        let (tag, is_closing, _) = self.read_tag()?;
-        if !is_closing || tag != expected_tag {
-            return Err(Code::ContainerViolation.err(format!(
-                "mismatched closing tag </{tag}>, expected </{expected_tag}>"
-            )));
+        let mut text = String::new();
+        loop {
+            let lt = self.rest().find('<').ok_or_else(invalid_xml)?;
+            let raw = &self.rest()[..lt];
+            if raw.contains("]]>") {
+                return Err(invalid_xml());
+            }
+            xml_unescape_into(&mut text, raw)?;
+            self.pos += lt;
+            if self.take("<![CDATA[") {
+                let data = self.until("]]>")?;
+                text.push_str(&data.replace("\r\n", "\n").replace('\r', "\n"));
+            } else if !self.misc()? {
+                if self.read_tag()? != (expected_tag, true, false) {
+                    return Err(invalid_xml());
+                }
+                return Ok(text);
+            }
         }
-        xml_unescape(raw_text)
     }
 
     fn parse_value(&mut self, depth: usize) -> DriverResult<Value> {
@@ -4632,6 +4784,10 @@ impl<'a> XmlCursor<'a> {
             } else {
                 self.read_text_until_close("key")?
             };
+            // With arbitrary_precision, serde_json reads this object key as a number tag.
+            if depth > 0 && key == "$serde_json::private::Number" {
+                self.requires_raw = true;
+            }
             let value = self.parse_value(depth + 1)?;
             if map.insert(key, value).is_some() {
                 return Err(Code::ContainerViolation.err("duplicate dictionary key in XML plist"));
@@ -4640,8 +4796,7 @@ impl<'a> XmlCursor<'a> {
     }
 }
 
-fn xml_unescape(raw: &str) -> DriverResult<String> {
-    let mut out = String::with_capacity(raw.len());
+fn xml_unescape_into(out: &mut String, raw: &str) -> DriverResult<()> {
     let mut rest = raw;
     while let Some(pos) = rest.find(['&', '\r']) {
         out.push_str(&rest[..pos]);
@@ -4663,8 +4818,8 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with('#') => {
-                let (digits, radix, kind) = if num.starts_with("#x") || num.starts_with("#X") {
-                    (&num[2..], 16, "hex")
+                let (digits, radix, kind) = if let Some(digits) = num.strip_prefix("#x") {
+                    (digits, 16, "hex")
                 } else {
                     (&num[1..], 10, "decimal")
                 };
@@ -4674,9 +4829,11 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
                     return Err(invalid());
                 }
                 let code = u32::from_str_radix(digits, radix).map_err(|_| invalid())?;
-                let ch = char::from_u32(code).ok_or_else(|| {
-                    Code::ContainerViolation.err("invalid Unicode code point in XML entity")
-                })?;
+                let ch = char::from_u32(code)
+                    .filter(|&ch| xml_char(ch))
+                    .ok_or_else(|| {
+                        Code::ContainerViolation.err("invalid Unicode code point in XML entity")
+                    })?;
                 out.push(ch);
             }
             _ => {
@@ -4687,14 +4844,15 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    if !out.chars().all(xml_char) {
-        return Err(Code::ContainerViolation.err("invalid XML character in plist"));
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
+    if !raw.chars().all(xml_char) {
+        return Err(invalid_xml());
+    }
     let mut cursor = XmlCursor::new(raw);
+    cursor.prolog()?;
     let (root_tag, is_closing, is_self) = cursor.read_tag()?;
     if root_tag != "plist" || is_closing || is_self {
         return Err(Code::ContainerViolation.err("XML plist missing opening <plist> root element"));
@@ -4708,7 +4866,7 @@ fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
     if end_tag != "plist" || !end_closing {
         return Err(Code::ContainerViolation.err("XML plist missing closing </plist> tag"));
     }
-    cursor.skip_ws_and_prolog()?;
+    cursor.skip_misc()?;
     if !cursor.rest().is_empty() {
         return Err(Code::ContainerViolation.err("unexpected trailing content after </plist>"));
     }

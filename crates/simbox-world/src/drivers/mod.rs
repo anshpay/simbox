@@ -2114,8 +2114,13 @@ mod container {
         if bytes.len() as u64 > MAX_SIMSTATE_JSON_BYTES {
             return Err(violation("oversized driver manifest"));
         }
-        let manifest: DriverCaptureManifest =
-            serde_json::from_slice(&bytes).map_err(|_| violation("invalid driver manifest"))?;
+        let (mut manifest, recover_defaults) = match serde_json::from_slice(&bytes) {
+            Ok(manifest) => (manifest, false),
+            Err(_) if backend == BackendKind::LinuxX86Sim => {
+                (x86sim::legacy_manifest(&bytes)?, true)
+            }
+            Err(_) => return Err(violation("invalid driver manifest")),
+        };
         if manifest.backend != backend
             || manifest.bundle_id != bundle_id
             || manifest.metadata()? != image.manifest.metadata
@@ -2150,6 +2155,9 @@ mod container {
         }
         if escaped != manifest.escaped_paths.len() {
             return Err(violation("unexpected escaped path entries"));
+        }
+        if recover_defaults {
+            x86sim::recover_defaults(&stage.dir, &mut manifest, &bytes)?;
         }
         cow::sync_tree(&stage.dir)?;
         stage.publish(name)?;
