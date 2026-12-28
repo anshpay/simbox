@@ -30,8 +30,8 @@ use simbox_world::{
     drivers::{
         BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
         DeviceIdentity, DeviceSelector, DriverCaptureManifest, DriverErrorCode, DriverReadiness,
-        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
-        TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
+        DriverRegistry, LeaseCoordinator, LifecycleTransition, MAX_SIMSTATE_JSON_BYTES,
+        RestoreRequest, SlotBinding, TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
         x86sim::{
             ContainerIo, PinnedProcess, ProcessSignal, ProcessSignaler, X86SimConfig, X86SimDriver,
         },
@@ -1113,6 +1113,11 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
 <dict>
   <key>enabled</key>
   <true/>
+  <key>items</key>
+  <array><dict>
+    <key>a&#13;b</key><string>x&#xD;&#10;y</string>
+    <key>a&#10;b</key><string>second</string>
+  </dict></array>
   <key>retries</key>
   <integer>7</integer>
   <key>title</key>
@@ -1282,6 +1287,12 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
     assert!(restored_plist.contains("<string>Hello &amp; Welcome &lt;v1&gt;</string>"));
     assert!(restored_plist.contains("<integer>7</integer>"));
     assert!(restored_plist.contains("<true/>"));
+    assert!(restored_plist.contains(
+        "<key>items</key>\n<array>\n<dict>\n\
+         <key>a\nb</key>\n<string>second</string>\n\
+         <key>a&#13;b</key>\n<string>x&#13;\ny</string>\n\
+         </dict>\n</array>"
+    ));
 
     drop(controller);
 }
@@ -2826,7 +2837,7 @@ fn inventory_failure_truncates_multibyte_stderr_safely() {
 }
 
 #[test]
-fn plist_typed_values_round_trip_and_deep_arrays_are_rejected() {
+fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let f = Fixture::new("stopped");
     let prefs = f
         .env
@@ -2838,24 +2849,45 @@ fn plist_typed_values_round_trip_and_deep_arrays_are_rejected() {
     let path = prefs.join(format!("{BUNDLE_ID}.plist"));
     let xml = "<plist><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data></array></dict></plist>";
     fs::write(&path, xml).unwrap();
-    let snap = f.driver.capture(&f.store, &f.request).unwrap();
+    let request = f.restore_request();
     fs::remove_file(&path).unwrap();
-    let restored = f
-        .driver
-        .restore(
-            &f.store,
-            &RestoreRequest {
-                selector: f.request.selector.clone(),
-                bundle_id: BUNDLE_ID.into(),
-                snapshot_digest: snap.snapshot_digest,
-                strict_permissions: false,
-                quiesce_timeout: f.request.quiesce_timeout,
-                timeout: TIMEOUT,
-            },
-        )
-        .unwrap();
+    let restored = f.driver.restore(&f.store, &request).unwrap();
     assert!(!restored.defaults_written);
     assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+
+    let capture = |text: &str| {
+        let xml =
+            format!("<plist><dict><key>k\r\ny</key><string>x\ry{text}</string></dict></plist>");
+        fs::write(&path, xml).unwrap();
+        f.restore_request()
+    };
+    let mut text = "'".repeat(700_000);
+    let request = capture(&text);
+    let restored = f.driver.restore(&f.store, &request).unwrap();
+    assert!(restored.defaults_written);
+    f.driver.capture(&f.store, &f.request).unwrap();
+    let restored = fs::read_to_string(&path).unwrap();
+    assert!(restored.contains("<key>k\ny</key>\n<string>x\ny"));
+    assert!(restored.contains(&text));
+
+    // Entity text leaves room in the JSON manifest for its own metadata.
+    let remaining = MAX_SIMSTATE_JSON_BYTES as usize - restored.len();
+    text.push_str(&"&amp;".repeat(remaining / 5));
+    text.push_str(&"x".repeat(remaining % 5));
+    let exact = capture(&text);
+    f.driver.restore(&f.store, &exact).unwrap();
+    assert_eq!(path.metadata().unwrap().len(), MAX_SIMSTATE_JSON_BYTES);
+    f.driver.capture(&f.store, &f.request).unwrap();
+
+    text.push('x');
+    let oversized = capture(&text);
+    fs::write(&path, "live").unwrap();
+    assert_eq!(
+        f.driver.restore(&f.store, &oversized).unwrap_err().code,
+        DriverErrorCode::ContainerViolation
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+
     for value in [
         format!("{}<true/>{}", "<array>".repeat(64), "</array>".repeat(64)),
         "<string>&#0;</string>".into(),

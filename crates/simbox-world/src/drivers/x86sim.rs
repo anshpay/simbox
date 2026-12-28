@@ -4293,19 +4293,40 @@ fn write_staged_preferences_plist(
     atomic_write_private(&prefs_fd, &canonical_name, plist_bytes)
 }
 
+struct PlistXml(String);
+
+impl PlistXml {
+    fn push(&mut self, text: &str) -> DriverResult<()> {
+        let limit = MAX_SIMSTATE_JSON_BYTES as usize;
+        let len = self.0.len().saturating_add(text.len());
+        if len > limit {
+            return Err(
+                Code::ContainerViolation.err("serialized preferences plist exceeds size cap")
+            );
+        }
+        if len > self.0.capacity() {
+            let capacity = len.next_power_of_two().min(limit);
+            self.0.reserve_exact(capacity - self.0.len());
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
 fn serialize_xml_plist(defaults: PlistDefaultsMap) -> DriverResult<Vec<u8>> {
-    let mut out = String::from(
+    let mut out = PlistXml(String::new());
+    out.push(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n",
-    );
+    )?;
     write_xml_dict(&mut out, defaults.into_iter(), 0)?;
-    out.push_str("</plist>\n");
-    Ok(out.into_bytes())
+    out.push("</plist>\n")?;
+    Ok(out.0.into_bytes())
 }
 
 fn write_xml_dict(
-    out: &mut String,
+    out: &mut PlistXml,
     entries: impl ExactSizeIterator<Item = (String, Value)>,
     depth: usize,
 ) -> DriverResult<()> {
@@ -4313,40 +4334,40 @@ fn write_xml_dict(
         return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
     if entries.len() == 0 {
-        out.push_str("<dict/>\n");
+        out.push("<dict/>\n")?;
         return Ok(());
     }
-    out.push_str("<dict>\n");
+    out.push("<dict>\n")?;
     for (k, v) in entries {
-        out.push_str("<key>");
+        out.push("<key>")?;
         xml_escape_into(out, &k)?;
-        out.push_str("</key>\n");
+        out.push("</key>\n")?;
         write_xml_value(out, v, depth + 1)?;
     }
-    out.push_str("</dict>\n");
+    out.push("</dict>\n")?;
     Ok(())
 }
 
-fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<()> {
+fn write_xml_value(out: &mut PlistXml, val: Value, depth: usize) -> DriverResult<()> {
     if depth > MAX_PLIST_DEPTH {
         return Err(Code::ContainerViolation.err("plist nesting exceeds maximum depth"));
     }
     match val {
-        Value::Bool(true) => out.push_str("<true/>\n"),
-        Value::Bool(false) => out.push_str("<false/>\n"),
+        Value::Bool(true) => out.push("<true/>\n")?,
+        Value::Bool(false) => out.push("<false/>\n")?,
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                out.push_str("<integer>");
-                out.push_str(&i.to_string());
-                out.push_str("</integer>\n");
+                out.push("<integer>")?;
+                out.push(&i.to_string())?;
+                out.push("</integer>\n")?;
             } else if let Some(u) = n.as_u64() {
-                out.push_str("<integer>");
-                out.push_str(&u.to_string());
-                out.push_str("</integer>\n");
+                out.push("<integer>")?;
+                out.push(&u.to_string())?;
+                out.push("</integer>\n")?;
             } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
-                out.push_str("<real>");
-                out.push_str(&f.to_string());
-                out.push_str("</real>\n");
+                out.push("<real>")?;
+                out.push(&f.to_string())?;
+                out.push("</real>\n")?;
             } else {
                 return Err(
                     Code::ContainerViolation.err("non-finite numeric value in plist defaults")
@@ -4354,19 +4375,19 @@ fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<(
             }
         }
         Value::String(s) => {
-            out.push_str("<string>");
+            out.push("<string>")?;
             xml_escape_into(out, &s)?;
-            out.push_str("</string>\n");
+            out.push("</string>\n")?;
         }
         Value::Array(items) => {
             if items.is_empty() {
-                out.push_str("<array/>\n");
+                out.push("<array/>\n")?;
             } else {
-                out.push_str("<array>\n");
+                out.push("<array>\n")?;
                 for item in items {
                     write_xml_value(out, item, depth + 1)?;
                 }
-                out.push_str("</array>\n");
+                out.push("</array>\n")?;
             }
         }
         Value::Object(mut obj) => {
@@ -4375,7 +4396,7 @@ fn write_xml_value(out: &mut String, val: Value, depth: usize) -> DriverResult<(
             write_xml_dict(out, obj.into_iter(), depth + 1)?;
         }
         Value::Null => {
-            out.push_str("<string></string>\n");
+            out.push("<string></string>\n")?;
         }
     }
     Ok(())
@@ -4385,19 +4406,22 @@ fn xml_char(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..)
 }
 
-fn xml_escape_into(out: &mut String, s: &str) -> DriverResult<()> {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other if xml_char(other) => out.push(other),
+fn xml_escape_into(out: &mut PlistXml, s: &str) -> DriverResult<()> {
+    let mut start = 0;
+    for (pos, ch) in s.char_indices() {
+        let entity = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '\r' => "&#13;",
+            other if xml_char(other) => continue,
             _ => return Err(Code::ContainerViolation.err("invalid XML character in plist")),
-        }
+        };
+        out.push(&s[start..pos])?;
+        out.push(entity)?;
+        start = pos + ch.len_utf8();
     }
-    Ok(())
+    out.push(&s[start..])
 }
 
 struct XmlCursor<'a> {
@@ -4626,9 +4650,15 @@ impl<'a> XmlCursor<'a> {
 fn xml_unescape(raw: &str) -> DriverResult<String> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
+    while let Some(pos) = rest.find(['&', '\r']) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        // XML normalizes literal CR and CRLF before resolving character references.
+        if rest.as_bytes()[pos] == b'\r' {
+            out.push('\n');
+            rest = after.strip_prefix('\n').unwrap_or(after);
+            continue;
+        }
         let semi = after
             .find(';')
             .ok_or_else(|| Code::ContainerViolation.err("unterminated XML entity in plist"))?;
