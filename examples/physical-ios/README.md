@@ -7,13 +7,18 @@ falls outside the standard Apple grants on non-Apple hardware. No backend here
 can substitute for an authorized Mac for signing or distribution.
 
 Set `SIMBOX_HOME` to a private absolute directory and `REV` to the full output
-of `git rev-parse HEAD`. Keep all outputs outside the checkout. The probe reads
-the revision from the build and paints its hex digits as four rows of red and
-blue cells. The harness checks each bit in the screenshot. Use a full-screen
-portrait phone with no overlays. The physical phone uses an app challenge
-instead of screen capture.
+of `git rev-parse HEAD`. Keep all outputs outside the checkout.
 
-The [Offstage CI build](../../docs/PARITY.md#offstage-mac-build) checked the executable and embedded revision. The run below checks what a device actually displays. To compare app data and sensor recordings, use the separate [parity probe](../parity-probe/README.md).
+- **Simulators and Android emulators.** The probe displays the revision as four
+  rows of red and blue cells. The harness checks each bit in a screenshot.
+  Use a full-screen portrait device with no overlays.
+- **Physical iPhone.** Simbox checks the embedded revision in the signed IPA
+  before installation. At launch, it checks the app’s response for the challenge
+  token, bundle ID and build number. It takes no screenshot.
+
+The [Offstage CI build](../../docs/PARITY.md#offstage-mac-build) checked the
+executable and embedded revision without launching the app. To compare app data
+and sensor recordings, use the separate [parity probe](../parity-probe/README.md).
 
 ## Build
 
