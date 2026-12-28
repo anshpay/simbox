@@ -505,7 +505,7 @@ See [`deploy/README.md`](https://github.com/anshpay/simbox/blob/main/deploy/READ
 
 [Offstage](https://offstage.cloud/oss) granted Simbox **$10,000 in CI credits** for testing on Apple silicon. Our [first Mac build](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#offstage-mac-build) checked the executable and its embedded Git revision.
 
-[IronBee](https://ironbee.ai/code-review) reviews Simbox pull requests. Its Open Source Program provides **1,000 credits per month** once a project is approved.
+[IronBee](https://ironbee.ai/code-review) reviews Simbox pull requests. Through its Open Source Program, IronBee offered Simbox **1,000 credits per month** starting on approval.
 
 Simbox also builds on these open-source projects:
 
