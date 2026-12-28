@@ -2233,8 +2233,9 @@ impl WorldDriver for X86SimDriver {
                 );
             }
 
-            let (defaults, plist_warnings) =
-                read_preferences_defaults(&container_dir, &req.bundle_id)?;
+            let root = cow::directory(&container_dir, false)
+                .map_err(|e| container_violation_with_source("unreadable app container", e))?;
+            let (defaults, plist_warnings) = read_preferences_defaults(&root, &req.bundle_id)?;
             manifest.defaults = defaults;
             warnings.extend(plist_warnings);
 
@@ -2312,23 +2313,19 @@ impl WorldDriver for X86SimDriver {
             );
         }
 
-        // Pre-serialize `Library/Preferences/<bundle_id>.plist` BEFORE touching live container.
-        let mut defaults_written = false;
+        let staged_fd = cow::subdir(&app_state_fd, stage_name.as_ref())?;
+        let defaults_written = manifest.defaults.is_some();
         if let Some(defaults) = manifest.defaults {
             let plist_bytes = serialize_xml_plist(defaults)?;
-            write_staged_preferences_plist(
-                &app_state_fd,
-                &stage_name,
-                &req.bundle_id,
-                &plist_bytes,
-            )?;
-            defaults_written = true;
+            write_staged_preferences_plist(&staged_fd, &req.bundle_id, &plist_bytes)?;
+        } else {
+            // Older snapshots can contain raw preferences that capture would now reject.
+            read_preferences_defaults(&staged_fd, &req.bundle_id)?;
         }
         // Defaults are added after `restore_container` publishes the stage,
         // so sync the complete tree again. This covers newly-created nested
         // `Library/Preferences` directories before the live replacement is
         // committed and the restore fence can be cleared.
-        let staged_fd = cow::subdir(&app_state_fd, stage_name.as_ref())?;
         cow::sync_tree(&staged_fd)?;
 
         // x86sim has no standalone app termination command. Recheck the bound
@@ -4176,12 +4173,10 @@ fn atomic_swap_container(
 type PlistDefaultsMap = BTreeMap<String, Value>;
 
 fn read_preferences_defaults(
-    container_dir: &Path,
+    root: &File,
     bundle_id: &str,
 ) -> DriverResult<(Option<PlistDefaultsMap>, Vec<String>)> {
-    let root = cow::directory(container_dir, false)
-        .map_err(|e| container_violation_with_source("unreadable app container", e))?;
-    let prefs_dir = match cow::descend(&root, Path::new("Library/Preferences")) {
+    let prefs_dir = match cow::descend(root, Path::new("Library/Preferences")) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, Vec::new())),
         Err(e) => {
@@ -4261,16 +4256,14 @@ fn read_preferences_defaults(
 }
 
 fn write_staged_preferences_plist(
-    app_state_fd: &File,
-    staged_name: &str,
+    staged_fd: &File,
     bundle_id: &str,
     plist_bytes: &[u8],
 ) -> DriverResult<()> {
-    let staged_fd = cow::subdir(app_state_fd, staged_name.as_ref())?;
-    let lib_fd = match cow::subdir(&staged_fd, OsStr::new("Library")) {
+    let lib_fd = match cow::subdir(staged_fd, OsStr::new("Library")) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            cow::mkdir(&staged_fd, OsStr::new("Library"))?
+            cow::mkdir(staged_fd, OsStr::new("Library"))?
         }
         Err(e) => return Err(e.into()),
     };

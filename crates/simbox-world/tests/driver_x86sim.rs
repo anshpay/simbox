@@ -2846,15 +2846,38 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
         .join(BUNDLE_ID)
         .join("Library/Preferences");
     fs::create_dir_all(&prefs).unwrap();
-    let path = prefs.join(format!("{BUNDLE_ID}.plist"));
+    let raw_name = "Com.Example.Demo.PLIST";
+    let path = prefs.join(raw_name);
     let xml = "<plist><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data></array></dict></plist>";
     fs::write(&path, xml).unwrap();
-    let request = f.restore_request();
+    let mut request = f.restore_request();
     fs::remove_file(&path).unwrap();
     let restored = f.driver.restore(&f.store, &request).unwrap();
     assert!(!restored.defaults_written);
     assert_eq!(fs::read_to_string(&path).unwrap(), xml);
 
+    // Older captures preserved invalid XML verbatim when date or data required raw storage.
+    let capture = f.driver.capture(&f.store, &f.request).unwrap();
+    let snapshot = capture.snapshot.unwrap();
+    let fork = f.store.fork_world(&snapshot.digest, "legacy").unwrap();
+    fs::write(
+        fork.path().join("state/preferences").join(raw_name),
+        xml.replace("values", "&#0;"),
+    )
+    .unwrap();
+    let legacy = f
+        .store
+        .snap_fork_with_metadata(&fork, 2, snapshot.manifest.metadata)
+        .unwrap();
+    request.snapshot_digest = legacy.digest.parse().unwrap();
+    assert_eq!(
+        f.driver.restore(&f.store, &request).unwrap_err().code,
+        DriverErrorCode::ContainerViolation
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+
+    fs::remove_file(&path).unwrap();
+    let path = prefs.join(format!("{BUNDLE_ID}.plist"));
     let capture = |text: &str| {
         let xml =
             format!("<plist><dict><key>k\r\ny</key><string>x\ry{text}</string></dict></plist>");
