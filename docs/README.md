@@ -2,6 +2,8 @@
 
 New to Simbox? Start with [Getting started](getting-started.md) — you can paste one prompt into your AI coding agent and have Simbox installed and wired into MCP in under a minute.
 
+**Project status** · [Currently working](../ROADMAP.md#currently-working) · [Experimental](../ROADMAP.md#experimental) · [Coming soon](../ROADMAP.md#coming-soon)
+
 ## Core guides
 
 | Guide | What you'll learn |
@@ -18,7 +20,8 @@ New to Simbox? Start with [Getting started](getting-started.md) — you can past
 | --- | --- |
 | [Offline expense demo](../examples/offline-expense/README.md) | Catch a real SQLite migration + HTTP retry bug with `chaos`, `diff`, `shrink`, `bisect`, and MCP. |
 | [Build on Mac, compare on Linux](../examples/linux-mac/README.md) | Build once on a paired Mac, compare pixels on Linux, and replay without rebuilding. |
-| [Compare a real phone with a simulator](../examples/parity-probe/README.md) | Run one small app on both and see what matched, differed or was not tested. Early: tilting and walking are not recorded yet. |
+| [Compare a real phone with a simulator](../examples/parity-probe/README.md) | Run one small app on both and see what matched, differed or was not tested. The probe saves tilt and walk recordings but still marks those comparisons as untested. |
+| [Check a build on a Mac](../examples/physical-ios/README.md) | Build SimboxProbe with an embedded revision and see [what the Offstage build verified](PARITY.md#offstage-mac-build). |
 | [Fork and checkpoint app files](state-fork.md) | Branch writable `.simstate` app-data copies while keeping the original intact. |
 | [Compare saved app data in CI](state-diff.md) | Fail CI automatically when saved app files change. |
 | [Cloud and self-hosting](../deploy/README.md) | Run the authenticated web console and pair outbound workers. |

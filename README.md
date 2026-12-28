@@ -9,11 +9,22 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
 
+[![Sponsored by IronBee](https://console.ironbee.ai/badges/sponsored-by-ironbee.svg)](https://ironbee.ai/?utm_source=github&utm_medium=badge&utm_campaign=opensource&utm_content=anshpay/simbox)
+[![Offstage granted Simbox $10,000 in CI credits](https://img.shields.io/badge/Offstage-%2410%2C000%20in%20CI%20credits-2454d6?style=flat)](https://offstage.cloud/oss)
+
 </div>
+
+## Project status
+
+| Status | Simbox capabilities |
+| --- | --- |
+| [Currently working](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#currently-working) | [Reproduce a duplicate charge](https://github.com/anshpay/simbox/blob/main/examples/offline-expense/README.md) and verify the fix in SQLite. [Capture and restore app data](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#android-lifecycle-and-state) on an Android emulator. |
+| [Experimental](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#experimental) | The [parity probe](https://github.com/anshpay/simbox/blob/main/examples/parity-probe/README.md) compared one Android phone with an emulator. iPhone, tilt and walk comparisons are still open. |
+| [Coming soon](https://github.com/anshpay/simbox/blob/main/ROADMAP.md#coming-soon) | Run the same save task with ARTEMIS on Android and XCUITest on iOS Simulator. See what each app stored and replay the first failure. |
 
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.5.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The commands below install [Simbox v0.5.0 from PyPI](https://pypi.org/project/simbox/0.5.0/).
 
 Using **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent? Paste this prompt and let your agent set up Simbox for you:
 
@@ -492,7 +503,11 @@ See [`deploy/README.md`](https://github.com/anshpay/simbox/blob/main/deploy/READ
 
 ## Credits & Built On
 
-Simbox builds on outstanding open-source systems work:
+[Offstage](https://offstage.cloud/oss) granted Simbox **$10,000 in CI credits** for testing on Apple silicon. Our [first Mac build](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md#offstage-mac-build) checked the executable and its embedded Git revision.
+
+[IronBee](https://ironbee.ai/code-review) reviews Simbox pull requests. Its Open Source Program provides **1,000 credits per month** once a project is approved.
+
+Simbox also builds on these open-source projects:
 
 - **[`x86Sim`](https://github.com/x86sim/x86sim)** — ARM64 binary translation, Metal-over-Vulkan runtime, Hub UI, and zero-VM Apple 27.2 simulators powering `linux-x86sim`, `simbox native`, `simbox turbo`, and `simbox dev`.
 - **[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu)** (by `@steelbrain`) — paravirtualized Vulkan Metal GPU, `reims-ctl`, and Ambrosia `vmapple` / QEMU integration powering `linux-kvm-vm` and `simbox vm`.

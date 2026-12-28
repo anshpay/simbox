@@ -4,7 +4,7 @@ Read [the repository rules](../../AGENTS.md), [past failures](../../COMMON_ISSUE
 
 ## Integration baseline
 
-Named command steps, deterministic test sharding through the Python API and distributed topology use the fabric’s policy and worker capabilities. Android supports APK verification and sweeps. Offline HTML reports, redacted trace diagnostics and synthetic state fixtures extend the evidence formats. Check the [capability matrix](../PARITY.md) for driver limits and live evidence.
+Named command steps, deterministic test sharding through the Python API and distributed topology use the fabric’s policy and worker capabilities. The [native Android driver](../PARITY.md#android-lifecycle-and-state) has live evidence for emulator recovery. Python APK checks and sweeps still need a live run. The [Offstage Mac build](../PARITY.md#offstage-mac-build) verified the embedded revision without launching the app. Simulator acceptance remains open. Offline HTML reports, redacted trace diagnostics and synthetic state fixtures extend the evidence formats. Check the [capability matrix](../PARITY.md) for driver limits and live evidence.
 
 The [deployment guide](../../deploy/README.md) covers multi-architecture GHCR images, Coolify, Helm and standalone Kubernetes. Keep a single console writer. The Railway nonroot profile is experimental.
 

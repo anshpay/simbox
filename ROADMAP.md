@@ -1,19 +1,45 @@
 # Roadmap
 
-This is the only roadmap. It covers the Python and Rust code. [CHANGELOG.md](CHANGELOG.md) lists what has shipped, and [docs/PARITY.md](docs/PARITY.md) lists what each backend can do and how it was tested.
+An app says “Saved.” Did it actually store the data? Our next milestone is to run that check on Android and iOS, show the first difference, and let a developer repeat just the failing case.
 
-The goal: test an app on a simulator or emulator and know how far to trust the result, because the same app was compared with a real phone.
+See the [release history](CHANGELOG.md) for shipped changes and the [backend matrix](docs/PARITY.md) for the evidence behind each capability.
 
-## Now
+## Currently working
 
-- **Real movement on Android.** Record a tilt and a walk on a real phone, play them into an emulator with `simbox play`, and show the comparison.
-- **Real movement on iPhone.** A tilt and a walk have been recorded on a real iPhone. Play them into an iPhone simulator and show the comparison. With x86Sim 0.18, apps that read the raw gyroscope get a turning speed about 57 times too small. Find out which readings are affected and what can be done.
-- **The comparison app on a real iPhone.** The app in [examples/parity-probe](examples/parity-probe) has run on one real iPhone and recorded it lying still, a tilt, a walk, and leaving the app and coming back. Still to do: the side-by-side comparison of that phone and a simulator.
+- **Local verification.** The [offline expense example](examples/offline-expense/README.md) shows how a retry can charge a customer twice. Reduce and replay the failure with the CLI, then verify the fix against SQLite with the CLI or MCP.
+- **Android emulator recovery.** The [native Android driver](docs/PARITY.md#android-lifecycle-and-state) passed live lifecycle and state checks on v0.3.0. Live APK verification and sweeps with the Python driver [remain open](#still-to-prove).
+- **Apple silicon CI.** Offstage granted Simbox [$10,000 in CI credits](https://offstage.cloud/oss). A [manual Mac build](docs/PARITY.md#offstage-mac-build) compiled SimboxProbe for iOS Simulator and checked the embedded source revision.
+
+## Experimental
+
+The [parity probe](examples/parity-probe/README.md) compares a phone with a simulator on the **same platform and build**. It reports each observation as matched, different or untested.
+
+- **Android.** The probe compared recordings from one Android 17 phone and one Android 15 emulator. The OS versions differ. Repeat on matched versions before attributing a difference to emulation.
+- **iPhone.** One iPhone recorded stillness, tilt, walking and leaving and returning to the app. The app also runs under x86Sim. The paired comparison is still open.
+- **Motion replay.** Try the [synthetic tilt recording](examples/motion/README.md). The comparison tool still marks tilting and walking as untested on both platforms. On x86Sim 0.18, raw gyroscope readings can be about 57 times too small. We need to identify which readings are affected.
+
+## Coming soon
+
+The first test uses the same three controls in both [parity apps](examples/parity-probe/README.md). Start over, hold still for ten seconds, then save.
+
+1. **Verify a fresh save.** Check the build, recording ID, file contents, database round trip and record count. Accept the fresh recording, then substitute an old one. The same “Saved” screenshot must never make the old recording pass.
+2. **Run on Apple's simulator.** Boot a disposable simulator on an Offstage Mac, launch [SimboxProbe](examples/physical-ios/README.md), verify the revision on screen and reject a wrong revision. Test state restore, then drive the parity app with XCUITest. Remove only the simulator created for the run.
+3. **Drive Android with [Google ARTEMIS](https://github.com/google/artemis).** Preview the target and data sent to the model. Limit the task to one app on one reserved emulator. Refuse a second writer, stop on timeout or disconnect and confirm cleanup before reuse. Verify the recording independently of the agent's answer.
+4. **Show the first difference in a PR.** Build both apps from the same revision. Check each platform’s recording separately, then compare the save results. Include the first failed check and rerun instructions in a private offline report. Missing evidence makes the result inconclusive and blocks a required check.
+5. **Measure reliability and speed.** Once the acceptance checks pass, compare base and candidate on the same Mac, runtime and app fixture. Record failures, cleanup, launch time and memory use alongside [existing benchmarks](docs/benchmarks.md). Keep model latency separate from simulator timing.
+
+Use the same run ID in the CLI, Python API, MCP, CI and offline report. Show the agent’s answer, app checks and cleanup separately. Keep screenshots and logs private by default.
 
 ## Next
 
-- **Low memory.** Show how an app behaves when a phone runs short of memory, on the phone and on the emulator.
-- **Less code.** Remove unused code, break up the longest functions, and stop keeping the same driver logic in both Python and Rust.
+- Check toolchains, build targets and worker availability before reserving a device. Show which steps a project supports in a dry run.
+- Let observers follow an agent session while only one person or agent controls the device. Reject stale screen references after a restore and let the owner cancel the task.
+- Replay real tilt and walk recordings on both platforms and compare the results with the original phones. Compare Apple's simulator with x86Sim separately.
+- Exercise low-memory recovery on phones and emulators. Expand to authorized physical Android devices after cancellation and safe reuse work on disposable emulators.
+- Turn reviewed agent actions into editable Maestro tests, import Detox results and show skipped steps. Link actions to screenshots, errors and changes in app state on a redacted timeline.
+- Add a browser view for reviewing recordings side by side. Let the device owner grant and revoke control, and delete recordings. Keep private reports usable offline.
+- Test device settings and accessibility changes on supported backends. Check that each setting took effect and restore the original values after the run.
+- Simplify duplicated driver logic as we work on it. Preserve behavior and measure the effect on speed and reliability.
 
 ## Still to prove
 

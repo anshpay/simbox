@@ -13,6 +13,8 @@ blue cells. The harness checks each bit in the screenshot. Use a full-screen
 portrait phone with no overlays. The physical phone uses an app challenge
 instead of screen capture.
 
+The [Offstage CI build](../../docs/PARITY.md#offstage-mac-build) checked the executable and embedded revision. The run below checks what a device actually displays. To compare app data and sensor recordings, use the separate [parity probe](../parity-probe/README.md).
+
 ## Build
 
 On the authorized Mac, run from the repository root with Xcode selected.

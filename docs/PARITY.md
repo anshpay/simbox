@@ -194,6 +194,12 @@ pin is separate from the hardware receipt and payload pins.
 - Kernel (`LiveHardware`) `5d1e3e8b8a6ff5d20d791cc2b2b2453f2aa14afb294b2819538e2cb4aa9e64c3`
 - Quick Boot payload aggregate `a0168fa945fd80e46d8a41443a288ecf0dfdd00af2157999ad6061f0dd1de080`
 
+## Offstage Mac build
+
+On 28 December 2026, a manually triggered GitHub Actions job on an [Offstage](https://offstage.cloud/oss) Mac built [SimboxProbe](../examples/physical-ios/README.md) from [`c6ad78ec`](https://github.com/anshpay/simbox/commit/c6ad78ec554689f4bf45cbef69f59fcad4abd0ac). The runner used macOS 27.2.1, Xcode 27.2 (27B48) and the iOS 27.2 Simulator SDK.
+
+The job checked that the app contained an executable and that `SimboxRevision` in its built `Info.plist` matched the full Git commit. It used a generic simulator destination. It did not boot a simulator, run the app, compare phone recordings or exercise the `mac-native` driver. Those [acceptance checks](../ROADMAP.md#coming-soon) remain open.
+
 ## Backend Status Overview
 
 The following tables describe the Python execution fabric. Earlier host measurements

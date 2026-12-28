@@ -9,6 +9,8 @@ The two benchmark tables below were **live-verified** on an everyday `x86_64` Li
 - **Linux simulator speeds & RAM:** Measured on upstream [`x86Sim`](https://github.com/x86sim/x86sim) while orchestrated through `simbox native` and `simbox turbo`.
 - **Orchestration & VM speeds:** Measured across Simbox's QMP zero-CPU standby (`46.9 ms` pause, `0.00% CPU`), sub-second VM wake to live SSH (`316 ms` median on `reims-vgpu` KVM), `simbox dev` SwiftUI/XCTest loops, and RFC 2083 validated screenshot/accessibility captures.
 
+The [first Offstage Mac build](PARITY.md#offstage-mac-build) checked compilation and the app revision. We’ll [measure launch time and memory on Apple silicon](../ROADMAP.md#coming-soon) after the simulator passes the live checks.
+
 ## Boot, wake, and memory across platforms
 
 | Platform / Device | Engine | Warm Boot / Wake | RAM / Idle CPU | Verified Capabilities |

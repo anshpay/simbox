@@ -2,9 +2,11 @@
 
 You can start using Simbox in under a minute — no Mac, no VM, no cloud account, and no Apple downloads needed for offline verification and workflows.
 
+See the [roadmap](../ROADMAP.md) for what works today, what’s experimental and what’s coming soon.
+
 ## Give your agent this prompt to set up Simbox
 
-The install commands below target v0.5.0 once its wheels are available on [PyPI](https://pypi.org/project/simbox/).
+The commands below install [Simbox v0.5.0 from PyPI](https://pypi.org/project/simbox/0.5.0/).
 
 If you use **Claude Code, Codex, Cursor, Windsurf, Gemini**, or any MCP-capable coding agent, paste this prompt:
 

@@ -9,6 +9,8 @@ matched, differed or were not tested.
 The iPhone app has made a recording on one real iPhone (iOS 27.2.1) and runs on the iPhone simulator
 under x86Sim. The two have not been compared yet, and the app has not been tried on an iPad.
 
+For the planned Android and iOS save check, see [Coming soon](../../ROADMAP.md#coming-soon). The current comparison tool pairs a phone with a simulator on the same platform. To verify which revision appears on screen, use [SimboxProbe](../physical-ios/README.md).
+
 ## What it checks
 
 - **Must match exactly:** the system version, processor, screen and sensor list, saving a file,
