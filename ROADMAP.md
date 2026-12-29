@@ -8,6 +8,7 @@ See the [release history](CHANGELOG.md) for shipped changes and the [backend mat
 
 - **Local verification.** The [offline expense example](examples/offline-expense/README.md) shows how a retry can charge a customer twice. Reduce and replay the failure with the CLI, then verify the fix against SQLite with the CLI or MCP.
 - **[Check saves offline](examples/parity-probe/README.md#check-android-and-ios-together).** Verify each recording against its expected build, launch ID and optional SHA-256 kept at collection. The Android and iOS report shows the first difference in storage or digest checks. With [pinned worker receipts](examples/parity-probe/README.md#require-automatic-worker-receipts), it also checks the pair ID and revision and shows what each worker reported about interaction and cleanup. Live Android and iOS runs remain open.
+- **[Check hold-still recordings](examples/parity-probe/README.md#check-hold-still-results-on-both-platforms).** Bind the first manual reset to a preselected launch ID. Use `verify-still` for one recording or `still-report` for both. Missing readings are inconclusive. Readings outside the provisional limits fail.
 - **Android emulator recovery.** The [native Android driver](docs/PARITY.md#android-lifecycle-and-state) passed live lifecycle and state checks on v0.3.0. Live APK verification and sweeps with the Python driver [remain open](#still-to-prove).
 - **Apple silicon CI.** Offstage granted Simbox [$10,000 in CI credits](https://offstage.cloud/oss). A [manual Mac build](docs/PARITY.md#offstage-mac-build) compiled SimboxProbe for iOS Simulator and checked the embedded source revision.
 
@@ -23,7 +24,7 @@ The [parity probe](examples/parity-probe/README.md) compares a phone with a simu
 
 The first test uses the same three controls in both [parity apps](examples/parity-probe/README.md). Start over, hold still for ten seconds, then save.
 
-1. **Verify a fresh save on each platform.** Supply an independent launch ID for the three controls. Accept the fresh recording, then substitute an old one. The same “Saved” screenshot must never make the old recording pass.
+1. **Verify a fresh save on each platform.** Run the [manual launch](examples/parity-probe/README.md#launch-a-manual-run) on both live targets at the same revision. Accept the fresh recording, then substitute an old one. The same “Saved” screenshot must never make the old recording pass.
 2. **Run on Apple's simulator.** Boot a disposable simulator on an Offstage Mac, launch [SimboxProbe](examples/physical-ios/README.md), verify the revision on screen and reject a wrong revision. Test state restore, then drive the parity app with XCUITest. Remove only the simulator created for the run.
 3. **Drive Android with [Google ARTEMIS](https://github.com/google/artemis).** Preview the target and data sent to the model. Limit the task to one app on one reserved emulator. Refuse a second writer, stop on timeout or disconnect and confirm cleanup before reuse. Verify the recording independently of the agent's answer.
 4. **Show the first difference in a PR.** Build both apps from the same revision. Check each platform’s recording separately, then compare the save results. Include the first failed check and rerun instructions in a private offline report. Missing evidence makes the result inconclusive and blocks a required check.

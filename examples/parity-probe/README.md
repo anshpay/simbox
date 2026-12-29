@@ -9,7 +9,7 @@ matched, differed or were not tested.
 The iPhone app has made a recording on one real iPhone (iOS 27.2.1) and runs on the iPhone simulator
 under x86Sim. The two have not been compared yet, and the app has not been tried on an iPad.
 
-You can [verify one save](#verify-one-save-offline) or [check Android and iOS saves together](#check-android-and-ios-together) offline. The comparison tool pairs a phone with a simulator on the same platform. To verify which revision appears on screen, use [SimboxProbe](../physical-ios/README.md).
+You can [verify one save](#verify-one-save-offline) or [check Android and iOS saves together](#check-android-and-ios-together) offline. To include both motion sensors, [launch a manual run](#launch-a-manual-run) and [check the readings](#check-a-hold-still-recording). The comparison tool pairs a phone with a simulator on the same platform. To verify which revision appears on screen, use [SimboxProbe](../physical-ios/README.md).
 
 ## What it checks
 
@@ -110,11 +110,82 @@ the collector or protect against replacement of both the file and the trusted ha
 The app checks storage at **Start over**. **Save** writes those observations. A pass says
 nothing about sensors, UI actions or who operated the app. It assumes a trusted launcher,
 build and collection path. Anyone able to rewrite the evidence can forge an ID. Never
-reuse an ID or copy it from the file under test. Manual `save --json` returns the digest
-and a null `run_id` because the app chooses its own ID after **Start over**. A changed ID
+reuse an ID or copy it from the file under test. Android `save --json` returns the digest
+and a null `run_id` because it only fetches an existing file. A changed ID
 alone cannot establish freshness. Without independent run context, omit `--run-id`.
 Then the save check is inconclusive, but a digest mismatch still makes the command
 fail with exit 1.
+
+### Launch a manual run
+
+Use a freshly launched probe on each disposable target. Generate a different ID for
+each launch and keep it with the trusted build fingerprint outside the app. Supply
+exactly one manual ID, 32 lowercase hex digits, without the automatic option.
+For an installed Android probe, use the string extra `manual`.
+
+```bash
+ANDROID_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+adb -s "$SERIAL" shell am start --user 0 -S -W -n org.example.simboxparity/.Probe \
+  --es manual "$ANDROID_RUN_ID"
+```
+
+On a Mac with the iOS probe installed on the selected simulator, pass `--manual`
+and the ID as separate launch arguments.
+
+```bash
+IOS_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+xcrun simctl launch --terminate-running-process "$UDID" org.example.simboxparity --manual "$IOS_RUN_ID"
+```
+
+Tap **Start over** once, tap **2. Hold still**, wait for the countdown and ten
+seconds of recording to finish, then tap **5. Save**. Nothing advances automatically.
+Only the first reset uses the supplied ID. A save before that reset or after
+another reset has a different ID. If the app restarts, start a new run with a new ID.
+Without a manual launch, each reset generates its own ID.
+
+Fetch Android `files/recording.jsonl` into a new private directory.
+
+```bash
+python3 examples/parity-probe/parity.py save "$RUN_DIR/android.jsonl" --serial "$SERIAL" --json
+```
+
+Copy iOS
+`Documents/recording.jsonl` from the app's data container to `$RUN_DIR/ios.jsonl`.
+Keep the original collection digests separately. Use the launch variables above
+for [paired verification](#check-hold-still-results-on-both-platforms).
+The automatic workflow still writes `auto.jsonl`.
+
+### Check a hold-still recording
+
+A save can pass even if a sensor was unavailable or the step ended early.
+Use the same trusted launch ID, build and optional recording hash to check
+the **Hold still** step too.
+
+```bash
+python3 "$probe" verify-still "$RUN_DIR/auto.jsonl" --platform android --source simulator \
+  --build "$build" --run-id "$run_id" --sha256 "$digest" --json
+```
+
+Exit 0 requires a verified save, both tracks within the provisional limits below
+and a matching digest if supplied. A failed check gives exit 1. Missing or unusable
+evidence gives exit 2 unless another check failed. Omit `--json` for a short verdict.
+JSON keeps `save`, `sensors` and any requested `digest` separate. If the recording
+cannot be matched to this launch, source, platform and build, `sensors` is empty.
+An absent step, an unavailable sensor or too few readings is inconclusive.
+Usable readings outside the limits fail, even if the other track is missing.
+
+Each track needs at least 50 distinct timestamps in order spanning at least five
+seconds. The reader converts Apple acceleration to m/s². It reports the magnitude
+of the mean vector (`average`), the root mean square distance from it (`noise`)
+and the number of distinct timestamp intervals per second (`rate`).
+
+| Sensor | Mean magnitude | Maximum noise |
+| --- | --- | --- |
+| Accelerometer | Within 5% of 9.80665 m/s² | 0.1 m/s² |
+| Gyroscope | At most 0.1 rad/s | 0.025 rad/s |
+
+All limits are inclusive. A frozen sensor can pass. The readings cannot prove
+physical stillness, ten seconds of uninterrupted sampling or a button tap.
 
 ## Check Android and iOS together
 
@@ -214,6 +285,31 @@ then use a new pair ID, launch IDs, directory and hashes.
 This offline check cannot authenticate workers, prove execution or physical storage,
 or establish that a device is safe to reuse. Replacing both the receipt and the
 job's trusted hash can defeat the check.
+
+### Check hold-still results on both platforms
+
+Use `still-report` with the same inputs as `save-report` to require both runs to
+pass [the hold-still check](#check-a-hold-still-recording).
+
+```bash
+umask 077
+python3 examples/parity-probe/parity.py still-report \
+  --android "$RUN_DIR/android.jsonl" simulator "$ANDROID_BUILD" "$ANDROID_RUN_ID" \
+  --ios "$RUN_DIR/ios.jsonl" simulator "$IOS_BUILD" "$IOS_RUN_ID" \
+  --sha256 "$ANDROID_SHA256" "$IOS_SHA256" --json >"$RUN_DIR/still.json"
+```
+
+Omit `--sha256` to skip both digest checks or replace it with the
+[worker receipt options](#require-automatic-worker-receipts) above.
+The format 3 JSON shows each platform's `save`, `sensors` and ordered `checkpoints`.
+The accelerometer and gyroscope follow the save and any digest check, before
+reported cleanup. `first_difference` compares outcomes and reasons in that order,
+so different readings within the limits can both pass. Measurements describe
+the local bytes. Check the digest before attributing them to a worker.
+
+Two passes give exit 0. Any failure gives exit 1, even when both sides fail
+identically. Incomplete evidence alone gives exit 2. Omit `--json` to read the
+checkpoints in the terminal. Use `verify-still` to recheck one recording.
 
 ## iPhone and iPad
 

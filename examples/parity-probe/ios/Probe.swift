@@ -13,6 +13,8 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
     private let manager = CMMotionManager()
     private var recording: Recording?
     private var automatic = false
+    private var firstResetID: String?
+    private static var manualLaunchAvailable = true
     private var watching = false
     private var motion: Recording.Motion?
     private var timer: Task<Void, Never>?
@@ -29,14 +31,30 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         UIApplication.shared.isIdleTimerDisabled = true
 
         let args = CommandLine.arguments
-        if let index = args.firstIndex(of: "--auto") {
-            guard index + 1 < args.count, isHex(args[index + 1], length: 32) else {
-                show("Invalid automatic recording ID.")
-                return
-            }
-            startOver(id: args[index + 1].lowercased())
-        } else {
+        let modes = args.indices.filter { index in
+            let option = args[index].prefix { $0 != "=" }
+            return option == "--auto" || option == "--manual"
+        }
+        guard let index = modes.first else {
             startOver()
+            return
+        }
+        let manual = args[index] == "--manual"
+        let rest = args.dropFirst(index + 1)
+        guard modes.count == 1, manual || args[index] == "--auto",
+              let id = rest.first, isHex(id, length: 32), !manual || id == id.lowercased(),
+              rest.count == 1 || args[index + 2].hasPrefix("-") else {
+            show("Invalid or conflicting recording IDs.")
+            return
+        }
+        if manual {
+            // A replacement scene sees the same process arguments.
+            firstResetID = Self.manualLaunchAvailable ? id : nil
+            Self.manualLaunchAvailable = false
+            startOver()
+        } else {
+            automatic = true
+            startOver(id: id.lowercased())
         }
     }
 
@@ -70,7 +88,11 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
         button("3. Tilt (10 seconds)") { $0.countDown("tilt", seconds: 10) }
         button("4. Walk (20 seconds)") { $0.countDown("walk", seconds: 20) }
         button("5. Save") { $0.save() }
-        button("Start over") { $0.startOver() }
+        button("Start over") {
+            $0.automatic = false
+            $0.startOver(id: $0.firstResetID)
+            $0.firstResetID = nil
+        }
 
         view.addSubview(scroll)
         scroll.addSubview(stack)
@@ -99,7 +121,6 @@ final class Probe: UIResponder, UIWindowSceneDelegate {
 
     private func startOver(id: String? = nil) {
         watching = false
-        automatic = id != nil
         guard let url = Bundle.main.url(forResource: "build", withExtension: "txt"),
               let build = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .newlines),
               isHex(build, length: 64), let screen = window?.windowScene?.screen,

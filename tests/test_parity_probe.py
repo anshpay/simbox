@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -551,6 +552,73 @@ def test_verify_save_requires_this_runs_storage_results(
     assert report["reason"] == reason
 
 
+def test_verify_still_requires_fresh_sensor_evidence_beyond_a_save(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    path = _save(tmp_path, "phone", platform="ios", facts=facts, motion=[])
+    args = ["verify-still", path, "--json", "--platform", "ios", "--source", "phone"]
+    args += ["--build", "a" * 64, "--run-id", "1" * 32]
+    assert main(args) == 2
+    missing = json.loads(capsys.readouterr().out)
+    assert missing["save"]["status"] == "passed"
+    assert missing["sensors"]["gyroscope"]["status"] == "inconclusive"
+
+    android = _save(tmp_path, "simulator", facts=facts)
+    pair = ["still-report", "--json", "--android", android, "simulator", "a" * 64, "2" * 32]
+    pair += ["--ios", path, "phone", "a" * 64, "1" * 32]
+    for gravity, speed, exit_code in [(1, 0.2, 1), (0.95, 0, 0), (1.05, 0.1, 0)]:
+        samples = _still(count=53, gravity=-gravity, noise=0, steady=speed, turning=0)
+        samples[1]["v"][0], samples[3]["v"][0] = -0.001, 0.001
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        tracks = json.loads(capsys.readouterr().out)["sensors"]
+        assert tracks["accelerometer"]["average"] == pytest.approx(gravity * 9.80665)
+        assert tracks["gyroscope"]["status"] == ("failed" if exit_code else "passed")
+        assert main(pair) == exit_code
+        report = json.loads(capsys.readouterr().out)
+        assert report["platforms"]["ios"]["sensors"] == tracks
+        assert report["first_difference"] == (
+            {"checkpoint": "gyroscope", "android": "passed", "ios": "failed"} if exit_code else None
+        )
+
+    # Each direction has length 499. Put the rounding remainder in the last
+    # reading so the mean vector has exactly the requested magnitude.
+    for speed, direction, exit_code in [
+        (0.1, (15, 330, 374), 0),
+        (math.nextafter(0.1, math.inf), (78, 321, 374), 1),
+    ]:
+        samples = _still(count=499, gravity=-1, noise=0)
+        for axis, component in enumerate(direction):
+            total = Fraction(speed) * component
+            value = float(total / 499)
+            for sample in samples[1::2]:
+                sample["v"][axis] = value
+            samples[-1]["v"][axis] = float(total - 498 * Fraction(value))
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        assert json.loads(capsys.readouterr().out)["sensors"]["gyroscope"]["average"] == speed
+
+    above = math.nextafter(0.025, math.inf)
+    for count, split, noise, exit_code in [
+        (440, 440, 0.025, 0),
+        (440, 440, above, 1),
+        (442, 174, 0.025, 0),
+        (442, 92, above, 1),
+    ]:
+        samples = _still(count=count, gravity=-1, noise=0, turning=noise)
+        for sample in samples[2 * split + 1 :: 2]:
+            sample["v"][0], sample["v"][2] = sample["v"][2], 0.0
+        _save(tmp_path, "phone", platform="ios", facts=facts, motion=_step("still", samples, "g"))
+        assert main(args) == exit_code
+        assert json.loads(capsys.readouterr().out)["sensors"]["gyroscope"]["noise"] == noise
+
+    assert main([*args[:-1], "2" * 32]) == 1
+    assert json.loads(capsys.readouterr().out)["sensors"] == {}
+    assert main([*args[:-1], "2" * 32, "--run-id", "1" * 32]) == 2
+    assert "supply --run-id only once" in capsys.readouterr().err
+
+
 def test_save_report_keeps_both_verdicts_and_finds_the_first_difference(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -656,6 +724,11 @@ def test_worker_receipts_cannot_hide_failed_cleanup_or_authorize_replaced_claims
     phone.write_bytes(recording)
     assert main([*args, *job, *pins]) == 0
     assert json.loads(capsys.readouterr().out)["checkpoint_counts"]["passed"] == 10
+    assert main(["still-report", *args[1:], *job, *pins]) == 2
+    still = json.loads(capsys.readouterr().out)
+    assert still["checkpoint_counts"]["passed"] == 10
+    assert still["checkpoint_counts"]["inconclusive"] == 4
+    assert still["first_difference"] is None
     assert main([*args, *job]) == 2
     assert json.loads(capsys.readouterr().out)["counts"]["inconclusive"] == 2
 

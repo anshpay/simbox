@@ -48,6 +48,7 @@ public final class Probe extends Activity implements SensorEventListener {
     private Recording.Motion motion;
     /** Set when run by the computer instead of by hand. */
     private boolean automatic;
+    private String firstResetId;
     private boolean watchingLifecycle;
     private boolean leftApp;
 
@@ -64,9 +65,15 @@ public final class Probe extends Activity implements SensorEventListener {
         boolean fromRecents =
                 (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         // Android hands the first intent back later, when the automatic run may be long over.
-        automatic = token != null && token.matches("[0-9a-f]{32}")
+        automatic = !getIntent().hasExtra("manual") && token != null && token.matches("[0-9a-f]{32}")
                 && (state == null ? !fromRecents : state.getBoolean("automatic"));
-        startOver(automatic ? token : UUID.randomUUID().toString().replace("-", ""));
+        startOver(automatic ? token : null);
+        if (state == null && !fromRecents && !getIntent().hasExtra("auto")) {
+            String manual = getIntent().getStringExtra("manual");
+            if (manual != null && manual.matches("[0-9a-f]{32}")) {
+                firstResetId = manual;
+            }
+        }
         if (automatic && getSystemService(KeyguardManager.class).isKeyguardLocked()) {
             // The lock screen covers the app, which would add events that nobody caused.
             show("Unlock the phone, then start the run again from the computer.");
@@ -98,7 +105,8 @@ public final class Probe extends Activity implements SensorEventListener {
         addButton(column, "Start over",
                 () -> {
                     automatic = false;
-                    startOver(UUID.randomUUID().toString().replace("-", ""));
+                    startOver(firstResetId);
+                    firstResetId = null;
                 });
         scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
@@ -134,6 +142,9 @@ public final class Probe extends Activity implements SensorEventListener {
 
     private void startOver(String id) {
         watchingLifecycle = false;
+        if (id == null) {
+            id = UUID.randomUUID().toString().replace("-", "");
+        }
         recording = new Recording("android", isSimulator() ? "simulator" : "phone",
                 readBuild(), id, model());
         recordFacts();
