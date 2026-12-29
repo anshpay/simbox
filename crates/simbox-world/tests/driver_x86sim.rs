@@ -2441,7 +2441,7 @@ impl Fixture {
         let snap = self.driver.capture(&self.store, &self.request).unwrap();
         RestoreRequest {
             selector: self.request.selector.clone(),
-            bundle_id: BUNDLE_ID.into(),
+            bundle_id: self.request.bundle_id.clone(),
             snapshot_digest: snap.snapshot_digest,
             strict_permissions: false,
             quiesce_timeout: self.request.quiesce_timeout,
@@ -2839,6 +2839,94 @@ fn inventory_failure_truncates_multibyte_stderr_safely() {
 }
 
 #[test]
+fn keychain_filter_cannot_silently_drop_the_only_preferences_copy() {
+    let mut f = Fixture::new("stopped");
+    let bundle = "com.keychain.demo";
+    f.request.bundle_id = bundle.into();
+    let app = f.env.device_dir("phone").join("app-state").join(bundle);
+    let prefs = app.join("Library/Preferences");
+    fs::create_dir_all(&prefs).unwrap();
+    fs::create_dir_all(app.join("Documents")).unwrap();
+    let doc = app.join("Documents/file");
+    fs::write(&doc, "saved").unwrap();
+    let path = prefs.join("Com.KeyChain.Demo.PLIST");
+    for raw in [
+        "<plist><dict><key>d</key><data/></dict></plist>",
+        "<plist><dict><key>x</key><dict><key>$serde_json::private::Number</key><string>7</string></dict></dict></plist>",
+        "<plist><dict><key>x</key><string>&#13;</string></dict></plist>",
+        "bplist00binary",
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert_eq!(
+            f.driver.capture(&f.store, &f.request).unwrap_err().code,
+            DriverErrorCode::ContainerViolation
+        );
+    }
+    let snapshots = f.env.store_dir.join("snapshots");
+    assert_eq!(fs::read_dir(snapshots).unwrap().count(), 0);
+
+    let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, bundle);
+    let stage = f.env.simbox_home.join("old");
+    simbox_world::drivers::stage_container(&app, &stage, &mut manifest, CopyMode::ForceCopy)
+        .unwrap();
+    let old = f
+        .store
+        .snap_with_metadata(&stage, 1, manifest.metadata().unwrap())
+        .unwrap();
+
+    fs::write(&path, "<plist><dict/></plist>").unwrap();
+    let good = f.restore_request();
+    let request = RestoreRequest {
+        snapshot_digest: old.digest.parse().unwrap(),
+        ..good.clone()
+    };
+    fs::write(&path, "live").unwrap();
+    fs::write(&doc, "live").unwrap();
+    assert_eq!(
+        f.driver.restore(&f.store, &request).unwrap_err().code,
+        DriverErrorCode::ContainerViolation
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "live");
+    // With arbitrary_precision this legacy dictionary decodes successfully as 7.
+    manifest.defaults = Some(BTreeMap::from([(
+        "x".into(),
+        json!({"$serde_json::private::Number": "7"}),
+    )]));
+    fs::write(
+        stage.join("driver_manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let tagged = f
+        .store
+        .snap_with_metadata(&stage, 2, manifest.metadata().unwrap())
+        .unwrap();
+    let request = RestoreRequest {
+        snapshot_digest: tagged.digest.parse().unwrap(),
+        ..request
+    };
+    let canonical = prefs.join(format!("{bundle}.plist"));
+    match f.driver.restore(&f.store, &request) {
+        Ok(_) => assert!(
+            fs::read_to_string(&canonical)
+                .unwrap()
+                .contains("<key>$serde_json::private::Number</key>")
+        ),
+        Err(err) => {
+            assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "live");
+            assert_eq!(fs::read_to_string(&doc).unwrap(), "live");
+        }
+    }
+
+    let restored = f.driver.restore(&f.store, &good).unwrap();
+    assert!(restored.defaults_written);
+    assert!(fs::read_to_string(canonical).unwrap().contains("<dict/>"));
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "saved");
+}
+
+#[test]
 fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let f = Fixture::new("stopped");
     let prefs = f
@@ -2910,6 +2998,25 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     fs::write(&manifest, forbidden).unwrap();
     reject_restore("<plist><dict/></plist>");
 
+    let lines = r#""defaults":{"items":[{"a\rb":"c\r\nd\re"}]}"#;
+    fs::write(&manifest, original.replace(r#""defaults":null"#, lines)).unwrap();
+    reject_restore("<plist><dict><key>unrelated</key><string>x\ry</string></dict></plist>");
+    fs::write(&staged, "<plist><dict><key>items</key><array><dict><key>a\rb</key><string>c\r\nd&#13;e</string></dict></array></dict></plist>").unwrap();
+    let legacy = f
+        .store
+        .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
+        .unwrap();
+    request.snapshot_digest = legacy.digest.parse().unwrap();
+    let restored = f.driver.restore(&f.store, &request).unwrap();
+    assert!(restored.defaults_written);
+    let canonical = prefs.join(format!("{BUNDLE_ID}.plist"));
+    assert!(
+        fs::read_to_string(&canonical)
+            .unwrap()
+            .contains("<key>a\nb</key>\n<string>c\nd&#13;e</string>")
+    );
+    fs::remove_file(canonical).unwrap();
+
     // Old snapshots also recorded this dictionary in defaults. Under the CLI's
     // arbitrary_precision feature it decodes as a number.
     for (value, suffix) in [
@@ -2917,11 +3024,13 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
         ("abc", ""),
         ("7", "<!-- c --> "),
         ("abc", "<?pi?> "),
+        ("a\rb", ""),
     ] {
         let raw = reserved.replace("</key><string>7", &format!("{suffix}</key><string>{value}"));
         fs::write(&staged, &raw).unwrap();
+        let value = serde_json::to_string(value).unwrap();
         let defaults =
-            format!(r#""defaults":{{"items":[{{"$serde_json::private::Number":"{value}"}}]}}"#);
+            format!(r#""defaults":{{"items":[{{"$serde_json::private::Number":{value}}}]}}"#);
         let json = original.replace(r#""defaults":null"#, &defaults);
         assert_ne!(json, original);
         fs::write(&manifest, json).unwrap();

@@ -1777,6 +1777,9 @@ mod container {
             warnings: Vec<String>,
         ) -> DriverResult<CaptureOutcome> {
             let staged = stage_container(source, stage, &mut self, store.copy_mode())?;
+            if self.backend == BackendKind::LinuxX86Sim {
+                x86sim::validate_exclusions(&self, None)?;
+            }
             let (snapshot, mut copy_stats) =
                 store.snap_with_metadata_and_stats(stage, epoch_ms, self.metadata()?)?;
             copy_stats.reflink_files += staged.copy_stats.reflink_files;
@@ -2126,6 +2129,9 @@ mod container {
             || manifest.metadata()? != image.manifest.metadata
         {
             return Err(violation("driver metadata mismatch"));
+        }
+        if backend == BackendKind::LinuxX86Sim {
+            x86sim::validate_exclusions(&manifest, Some(&bytes))?;
         }
         let (mut stage, name) = stage_at(dest)?;
         let mut stats = ContainerStats::default();

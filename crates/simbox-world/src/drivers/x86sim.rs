@@ -2235,7 +2235,8 @@ impl WorldDriver for X86SimDriver {
 
             let root = cow::directory(&container_dir, false)
                 .map_err(|e| container_violation_with_source("unreadable app container", e))?;
-            match read_preferences(&root, &req.bundle_id, PlistMode::Current)? {
+            let bytes = read_preferences(&root, &req.bundle_id)?;
+            match parse_preferences(bytes.as_deref(), PlistMode::Current)? {
                 Preferences::Defaults(map) => manifest.defaults = Some(map),
                 Preferences::RawXml(_) => warnings.push(
                     "preserved raw preferences plist containing data, dates or reserved JSON keys".into(),
@@ -2321,15 +2322,7 @@ impl WorldDriver for X86SimDriver {
         }
 
         let staged_fd = cow::subdir(&app_state_fd, stage_name.as_ref())?;
-        // Validate the staged file even for older captures whose manifest could
-        // misread a dictionary as a number. Keep raw-only preferences intact.
-        let keep_raw = matches!(
-            read_preferences(&staged_fd, &req.bundle_id, PlistMode::Restore)?,
-            Preferences::RawXml(_) | Preferences::Binary
-        );
-        let defaults_written = if let Some(defaults) = manifest.defaults
-            && !keep_raw
-        {
+        let defaults_written = if let Some(defaults) = restore_defaults(&staged_fd, manifest)? {
             let plist_bytes = serialize_xml_plist(defaults)?;
             write_staged_preferences_plist(&staged_fd, &req.bundle_id, &plist_bytes)?;
             true
@@ -4186,11 +4179,82 @@ fn atomic_swap_container(
 
 type PlistDefaultsMap = BTreeMap<String, Value>;
 
+fn ambiguous_cr() -> DriverError {
+    Code::ContainerViolation
+        .err("cannot distinguish literal and referenced CR without matching preferences XML")
+}
+
+fn has_cr(map: &PlistDefaultsMap) -> bool {
+    fn contains_cr(value: &Value) -> bool {
+        match value {
+            Value::String(s) => s.contains('\r'),
+            Value::Array(items) => items.iter().any(contains_cr),
+            Value::Object(obj) => obj.iter().any(|(k, v)| k.contains('\r') || contains_cr(v)),
+            _ => false,
+        }
+    }
+    map.iter().any(|(k, v)| k.contains('\r') || contains_cr(v))
+}
+
 enum Preferences {
     Absent,
     Binary,
     RawXml(PlistDefaultsMap),
     Defaults(PlistDefaultsMap),
+}
+
+fn matches_manifest(manifest: &DriverCaptureManifest, original: &[u8]) -> bool {
+    let mut encoded = vec![0; original.len()];
+    serde_json::to_writer(encoded.as_mut_slice(), manifest).is_ok() && encoded == original
+}
+
+pub(super) fn validate_exclusions(
+    manifest: &DriverCaptureManifest,
+    original: Option<&[u8]>,
+) -> DriverResult<()> {
+    let target = format!("Library/Preferences/{}.plist", manifest.bundle_id);
+    if manifest
+        .excluded_paths
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&target))
+    {
+        let Some(map) = &manifest.defaults else {
+            return Err(Code::ContainerViolation
+                .err("Keychain exclusion removed the only preferences plist"));
+        };
+        if has_cr(map) {
+            return Err(ambiguous_cr());
+        }
+        // A legacy number tag can decode successfully as a different value.
+        if original.is_some_and(|bytes| !matches_manifest(manifest, bytes)) {
+            return Err(Code::ContainerViolation.err("lossy defaults without preferences XML"));
+        }
+    }
+    Ok(())
+}
+
+fn restore_defaults(
+    root: &File,
+    manifest: DriverCaptureManifest,
+) -> DriverResult<Option<PlistDefaultsMap>> {
+    let bytes = read_preferences(root, &manifest.bundle_id)?;
+    let parse = |mode| parse_preferences(bytes.as_deref(), mode);
+    let literal_cr = bytes.as_deref().is_some_and(|b| b.contains(&b'\r'));
+    // Validate even when defaults are absent or a legacy dictionary decoded as a number.
+    let (xml, map) = match (parse(PlistMode::Restore)?, manifest.defaults) {
+        (Preferences::RawXml(_) | Preferences::Binary, _) | (_, None) => return Ok(None),
+        (Preferences::Defaults(xml), Some(map)) if xml == map => return Ok(Some(map)),
+        (_, Some(map)) if !literal_cr && !has_cr(&map) => return Ok(Some(map)),
+        (Preferences::Defaults(xml), Some(map)) => (xml, map),
+        (Preferences::Absent, Some(_)) => return Err(ambiguous_cr()),
+    };
+    // Only trust the XML line endings if the old reader reproduces the recorded defaults.
+    for mode in [PlistMode::LegacyLiteral, PlistMode::LegacyNormalized] {
+        if matches!(parse(mode)?, Preferences::Defaults(old) if old == map) {
+            return Ok(Some(xml));
+        }
+    }
+    Err(ambiguous_cr())
 }
 
 // Older manifests with a nonnumeric value under serde_json's number tag can
@@ -4217,32 +4281,32 @@ pub(super) fn recover_defaults(
     original: &[u8],
 ) -> DriverResult<()> {
     let invalid = || Code::ContainerViolation.err("invalid driver manifest");
-    let Preferences::RawXml(defaults) =
-        read_preferences(root, &manifest.bundle_id, PlistMode::LegacyManifest)?
-    else {
-        return Err(invalid());
-    };
-    manifest.defaults = Some(defaults);
-    // Only accept an exact reconstruction of the original capture, including every other field.
-    let mut encoded = vec![0; original.len()];
-    serde_json::to_writer(encoded.as_mut_slice(), manifest).map_err(|_| invalid())?;
-    if encoded != original {
-        return Err(invalid());
+    let bytes = read_preferences(root, &manifest.bundle_id)?;
+    // Only accept an exact reconstruction, including every other field.
+    for mode in [PlistMode::LegacyNormalized, PlistMode::LegacyLiteral] {
+        let Preferences::RawXml(defaults) = parse_preferences(bytes.as_deref(), mode)? else {
+            return Err(invalid());
+        };
+        manifest.defaults = Some(defaults);
+        if matches_manifest(manifest, original) {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(invalid())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlistMode {
     Current,
     Restore,
-    LegacyManifest,
+    LegacyNormalized,
+    LegacyLiteral,
 }
 
-fn read_preferences(root: &File, bundle_id: &str, mode: PlistMode) -> DriverResult<Preferences> {
+fn read_preferences(root: &File, bundle_id: &str) -> DriverResult<Option<Vec<u8>>> {
     let prefs_dir = match cow::descend(root, Path::new("Library/Preferences")) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Preferences::Absent),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(container_violation_with_source(
                 "unsafe or symlinked Library/Preferences directory",
@@ -4277,7 +4341,7 @@ fn read_preferences(root: &File, bundle_id: &str, mode: PlistMode) -> DriverResu
             .hint("Remove duplicate case-colliding .plist files before capture."));
     }
     let Some(matched_name) = matches.pop() else {
-        return Ok(Preferences::Absent);
+        return Ok(None);
     };
 
     let mut file = cow::regular(&prefs_dir, &matched_name)
@@ -4296,11 +4360,18 @@ fn read_preferences(root: &File, bundle_id: &str, mode: PlistMode) -> DriverResu
         return Err(Code::ContainerViolation.err("preferences plist exceeds size cap"));
     }
 
+    Ok(Some(bytes))
+}
+
+fn parse_preferences(bytes: Option<&[u8]>, mode: PlistMode) -> DriverResult<Preferences> {
+    let Some(bytes) = bytes else {
+        return Ok(Preferences::Absent);
+    };
     if bytes.starts_with(b"bplist00") {
         return Ok(Preferences::Binary);
     }
 
-    let text = std::str::from_utf8(&bytes)
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| Code::ContainerViolation.err("preferences plist is not valid UTF-8 XML"))?;
     match parse_xml_plist(text, mode)? {
         (map, false) => Ok(Preferences::Defaults(map)),
@@ -4661,13 +4732,12 @@ impl<'a> XmlCursor<'a> {
             return Err(invalid_xml());
         }
         let mut text = String::with_capacity(raw.len());
-        xml_unescape_into(&mut text, raw)?;
-        // Only the byte-for-byte legacy manifest check uses the old whitespace loss.
+        xml_unescape_into(&mut text, raw, self.mode)?;
         let prefix_len = text.len();
-        while self.mode != PlistMode::LegacyManifest && self.misc()? {
+        while matches!(self.mode, PlistMode::Current | PlistMode::Restore) && self.misc()? {
             let start = self.pos;
             self.space();
-            xml_unescape_into(&mut text, &self.src[start..self.pos])?;
+            xml_unescape_into(&mut text, &self.src[start..self.pos], self.mode)?;
         }
         if self.read_tag()? != (expected_tag, true, false) {
             return Err(invalid_xml());
@@ -4816,9 +4886,11 @@ impl<'a> XmlCursor<'a> {
     }
 }
 
-fn xml_unescape_into(out: &mut String, raw: &str) -> DriverResult<()> {
+fn xml_unescape_into(out: &mut String, raw: &str, mode: PlistMode) -> DriverResult<()> {
     let mut rest = raw;
-    while let Some(pos) = rest.find(['&', '\r']) {
+    while let Some(pos) =
+        rest.find(|ch| ch == '&' || (ch == '\r' && mode != PlistMode::LegacyLiteral))
+    {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
         // XML normalizes literal CR and CRLF before resolving character references.
