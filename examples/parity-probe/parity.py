@@ -821,17 +821,30 @@ def _sqrt(value: Fraction) -> float:
     return root / scale
 
 
-def _measure(readings: list[Reading]) -> Stats | str:
-    """Returns the reason as text when the readings cannot support a comparison."""
+@dataclass(frozen=True)
+class MeasurementIssue:
+    reason: str
+    detail: str | None = None
+
+    def __str__(self) -> str:
+        return self.detail or self.reason
+
+
+def _measure(readings: list[Reading]) -> Stats | MeasurementIssue:
     times = [reading[0] for reading in readings]
     moments = len(set(times))
     if moments < MIN_SAMPLES:
-        return f"readings arrived at only {moments} moments"
+        return MeasurementIssue(
+            "too few distinct timestamps", f"readings arrived at only {moments} moments"
+        )
     if any(later < earlier for earlier, later in pairwise(times)):
-        return "the readings are out of order"
+        return MeasurementIssue("the readings are out of order")
     seconds = (times[-1] - times[0]) / 1e9
     if seconds < MIN_SECONDS:
-        return f"the readings cover {seconds} seconds, below the {MIN_SECONDS:g}-second minimum"
+        return MeasurementIssue(
+            "recording too short",
+            f"the readings cover {seconds} seconds, below the {MIN_SECONDS:g}-second minimum",
+        )
     rate = (moments - 1) / seconds
     # Rounding any axis before combining them can flip an inclusive limit.
     mean_squared = variance = Fraction()
@@ -859,8 +872,8 @@ def _still_result(recording: Recording, sensor: str) -> dict[str, Any]:
         return {"status": "inconclusive", "reason": "sensor unavailable"}
     readings = motion.readings[sensor]
     stats = _measure(readings)
-    if isinstance(stats, str):
-        return {"status": "inconclusive", "reason": stats}
+    if isinstance(stats, MeasurementIssue):
+        return {"status": "inconclusive", **asdict(stats)}
     result = {
         **asdict(stats),
         "samples": len(readings),
@@ -919,13 +932,13 @@ def _compare_sensor(sensor: str, device: Motion | None, simulator: Motion | None
         yield from untested([rate, *others], note)
         return
     one, two = _measure(device.readings[sensor]), _measure(simulator.readings[sensor])
-    if isinstance(one, str):
+    if isinstance(one, MeasurementIssue):
         yield from untested([rate, *others], f"real device: {one}")
         return
     speed = _speed(one.rate)
-    if isinstance(two, str):
+    if isinstance(two, MeasurementIssue):
         # The step always runs to the end, so missing readings are the simulator's own behaviour.
-        yield Row("close", rate, DIFFERED, speed, two)
+        yield Row("close", rate, DIFFERED, speed, str(two))
         yield from untested(others, f"simulator: {two}")
         return
     result = _within(one.rate, two.rate, RATE_TOLERANCE)

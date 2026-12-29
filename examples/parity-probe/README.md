@@ -303,9 +303,11 @@ Omit `--sha256` to skip both digest checks or replace it with the
 [worker receipt options](#require-automatic-worker-receipts) above.
 The format 3 JSON shows each platform's `save`, `sensors` and ordered `checkpoints`.
 The accelerometer and gyroscope follow the save and any digest check, before
-reported cleanup. `first_difference` compares outcomes and reasons in that order,
-so different readings within the limits can both pass. Measurements describe
-the local bytes. Check the digest before attributing them to a worker.
+reported cleanup. `first_difference` compares outcomes and reasons in that order.
+For example, two tracks with too few timestamps share a reason even when their
+counts differ. A track that ends too soon has a different reason. Each sensor’s
+`detail` gives the count or duration when it explains an inconclusive result.
+Check the digest before attributing local measurements to a worker.
 
 Two passes give exit 0. Any failure gives exit 1, even when both sides fail
 identically. Incomplete evidence alone gives exit 2. Omit `--json` to read the

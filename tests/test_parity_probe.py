@@ -582,6 +582,20 @@ def test_verify_still_requires_fresh_sensor_evidence_beyond_a_save(
             {"checkpoint": "gyroscope", "android": "passed", "ios": "failed"} if exit_code else None
         )
 
+    for source, platform, count in [("simulator", "android", 41), ("phone", "ios", 49)]:
+        samples = _still(count=51, steady=0.2 if platform == "ios" else 0)
+        acceleration = samples[::2]
+        for sample in acceleration[count:]:
+            sample["t"] = acceleration[count - 1]["t"]
+        motion = _step("still", samples, "g" if platform == "ios" else "m/s2")
+        _save(tmp_path, source, platform=platform, facts=facts, motion=motion)
+    assert main(pair) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "gyroscope",
+        "android": "passed",
+        "ios": "failed",
+    }
+
     # Each direction has length 499. Put the rounding remainder in the last
     # reading so the mean vector has exactly the requested magnitude.
     for speed, direction, exit_code in [
