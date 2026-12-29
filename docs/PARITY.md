@@ -211,8 +211,8 @@ do not qualify the Rust drivers for 0.3.0.
 | `linux-kvm-vm` | reims-vgpu and QEMU KVM/TCG | Unit tests and [live macOS 26 KVM measurements](benchmarks.md) | `linux-kvm` |
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `physical-ios` | Paired iOS device with Mac devicectl or the separate Linux USB controller | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
-| `android` | Android SDK, Emulator and ADB | The Python fabric adapter has mock unit tests and awaits live sign-off. The [Tier 1 Rust driver](#android-lifecycle-and-state) is live-verified on v0.3.0 for emulator lifecycle and state. | `android-host` |
-| `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests only. Check the installed peer tool separately. | `external-provider` |
+| `android` | Android SDK, Emulator and ADB | Python [Maestro routing](#external-maestro-on-android) ran on an emulator. APK verification and sweeps still need live checks. The [Tier 1 Rust driver](#android-lifecycle-and-state) is live-verified on v0.3.0 for emulator lifecycle and state. | `android-host` |
+| `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests and a [live Android Maestro run](#external-maestro-on-android). Check other installed tools separately. | `external-provider` |
 
 Live measurements cover the specific host and operation tested — they do not guarantee end-to-end mesh or warm-pool latency across every commit.
 
@@ -231,12 +231,30 @@ Live measurements cover the specific host and operation tested — they do not g
 | `android` | ADB + Android Emulator with Quick Boot, APK install, activity launch, and PNG capture. | Supports `boot`, `dev-run`, `verify`, and `sweep` (validating APK package ID against `AndroidManifest.xml`). No device `state` capture/restore yet. |
 | `external-interop` | Depends on the installed peer tool. | CLI adapters for `simlock`, `agent-device`, `Maestro`, and `xtool`. No standalone `SimboxDriver` lifecycle. |
 
+### External Maestro on Android
+
 With `maestro` on PATH, `simbox interop maestro run flow.yaml --platform android --device Pixel_8`
 uses a local Android driver with `android-host` provenance and `dev-run` capability.
 Both `test` and `dev-run` policies must allow that host. The driver still cannot run
 ordinary `simbox test` jobs. A dry run checks the flow and placement. Execution also
 requires one running emulator matching the name or serial. Simbox passes its serial
-to Maestro and reports the planned step count. Live adapter verification remains open.
+to Maestro. For external runs, `steps_executed` counts planned top-level steps even
+on failure. Simbox reports the overall outcome and leaves `step_results` empty.
+
+On an Android 15 emulator with Maestro 2.14.0, the installed Simbox CLI at
+`69471ca6` returned `steps_executed: 7` for both runs below. Maestro’s own
+command records showed how far each run got.
+
+- Only launch completed on the failed run. A System UI alert was visible when the
+  Ready check failed. The cause is unknown. Maestro never reached the last five
+  commands and only an older recording remained.
+- On the successful run, Maestro completed all seven commands. Both `verify-save`
+  and `verify-still` accepted the fresh 1,014-record save, rejected a stale recording
+  with its own valid digest and rejected a wrong digest for the fresh save. The
+  simulated accelerometer and gyroscope passed the stillness checks. Both temporary
+  helpers were gone afterward, port mappings were unchanged and the emulator stopped.
+
+This checks one emulator flow. Physical sensors and cross-platform parity remain unverified.
 
 ### Cross-backend acceptance & USB iPhone notes
 

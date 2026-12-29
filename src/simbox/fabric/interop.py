@@ -3392,7 +3392,12 @@ class MaestroRunStepResult:
 
 @dataclass(frozen=True)
 class MaestroRunResult:
-    """Outcome of running or dry-running a Maestro flow through Simbox."""
+    """Outcome of running or dry-running a Maestro flow through Simbox.
+
+    For external runs, ``steps_executed`` counts planned top-level steps even if
+    Maestro fails. Only the overall outcome is available and ``step_results`` is
+    empty. Native runs count entries in ``step_results``. Dry runs report zero.
+    """
 
     ok: bool
     mode: str
@@ -4638,7 +4643,15 @@ def run_maestro_flow(
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         count = len(flow.steps)
         external = partial(report, steps_executed=count, step_results=())
-        return _report_command(external, proc, "External maestro flow", f" ({count} steps)")
+        outcome = _report_command(external, proc, "External Maestro flow")
+        steps = "step" if count == 1 else "steps"
+        return replace(
+            outcome,
+            detail=(
+                f"{outcome.detail} {count} top-level {steps} planned. "
+                "Simbox has no per-step results."
+            ),
+        )
 
     step_results: list[MaestroRunStepResult] = []
     for step in flow.steps:
