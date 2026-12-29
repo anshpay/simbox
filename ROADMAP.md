@@ -7,7 +7,7 @@ See the [release history](CHANGELOG.md) for shipped changes and the [backend mat
 ## Currently working
 
 - **Local verification.** The [offline expense example](examples/offline-expense/README.md) shows how a retry can charge a customer twice. Reduce and replay the failure with the CLI, then verify the fix against SQLite with the CLI or MCP.
-- **[Check saves offline](examples/parity-probe/README.md#check-android-and-ios-together).** Verify each recording against its expected build, launch ID and optional SHA-256 kept at collection. The Android and iOS report shows the first difference in storage or digest checks. Live Android and iOS runs remain open.
+- **[Check saves offline](examples/parity-probe/README.md#check-android-and-ios-together).** Verify each recording against its expected build, launch ID and optional SHA-256 kept at collection. The Android and iOS report shows the first difference in storage or digest checks. With [pinned worker receipts](examples/parity-probe/README.md#require-automatic-worker-receipts), it also checks the pair ID and revision and shows what each worker reported about interaction and cleanup. Live Android and iOS runs remain open.
 - **Android emulator recovery.** The [native Android driver](docs/PARITY.md#android-lifecycle-and-state) passed live lifecycle and state checks on v0.3.0. Live APK verification and sweeps with the Python driver [remain open](#still-to-prove).
 - **Apple silicon CI.** Offstage granted Simbox [$10,000 in CI credits](https://offstage.cloud/oss). A [manual Mac build](docs/PARITY.md#offstage-mac-build) compiled SimboxProbe for iOS Simulator and checked the embedded source revision.
 

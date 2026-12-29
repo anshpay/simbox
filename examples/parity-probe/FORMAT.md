@@ -47,3 +47,31 @@ lifecycle events and a text value 1 to 200 printable characters. A sensor value 
 -1,000,000 and 1,000,000. The reader refuses anything else and does not guess.
 
 A change to these rules needs a new `format` number.
+
+## Automatic worker receipt
+
+For [paired save reports](README.md#require-automatic-worker-receipts), each worker
+supplies one ASCII JSON object of at most 4096 bytes. Include exactly these fields
+once each. This synthetic example shows a worker that lost the recording and
+reported failed cleanup.
+
+```json
+{
+  "format": 1,
+  "run_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "revision": "ffffffffffffffffffffffffffffffffffffffff",
+  "platform": "android",
+  "recording": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "sha256": null,
+  "interaction": "inconclusive",
+  "cleanup": "failed"
+}
+```
+
+Use integer format 1, the scheduled pair ID for `run_id`, the exact Simbox commit
+for `revision`, `android` or `ios` for `platform`, and the app's preselected launch
+ID for `recording`. IDs have 32 lowercase hex digits and the commit has 40.
+`sha256` is the original recording's 64 lowercase hex digits or `null` if unavailable.
+Report `interaction` and `cleanup` independently as `passed`, `failed` or
+`inconclusive`. Only `interaction` can also be `unsupported`. A null hash leaves
+the digest inconclusive even if a recording appears afterward.

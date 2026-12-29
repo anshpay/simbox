@@ -2674,7 +2674,9 @@ class TestFeatureGatingAndRemoteExec:
         key_path = tmp_path / "loopback.key"
         openssl_cnf = tmp_path / "openssl.cnf"
         openssl_cnf.write_text(
-            "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = 127.0.0.1\n",
+            "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = tls\n"
+            "[dn]\nCN = 127.0.0.1\n[tls]\nbasicConstraints = critical,CA:FALSE\n"
+            "subjectAltName = IP:127.0.0.1\n",
             encoding="utf-8",
         )
         subprocess.run(

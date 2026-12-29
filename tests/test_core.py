@@ -557,9 +557,6 @@ class TestCoreNetAndArchive:
                 url=url,
             )
 
-        # Real HTTPResponse with repeated Content-Length ("9, 9") leaves resp.length=None;
-        # read_bounded_stream must apply the normalized length before the first read so a
-        # keep-alive peer that does not signal EOF after byte 9 still completes cleanly.
         class _KeepAliveStream(io.RawIOBase):
             def __init__(self, wire: bytes) -> None:
                 self._buf = wire
@@ -583,22 +580,26 @@ class TestCoreNetAndArchive:
             def makefile(self, _mode: str, _buffering: int = -1) -> io.BufferedReader:
                 return io.BufferedReader(_KeepAliveStream(self._wire), buffer_size=1)
 
-        keepalive_resp = http.client.HTTPResponse(
-            _KeepAliveSocket(  # type: ignore[arg-type]
-                b"HTTP/1.1 200 OK\r\nContent-Length: 9, 9\r\n\r\nfull-body"
+        # Some HTTPResponse versions normalize "9, 9". Also exercise Simbox's
+        # fallback with the length unset so neither read can wait for EOF.
+        for force_fallback in (False, True):
+            keepalive_resp = http.client.HTTPResponse(
+                _KeepAliveSocket(  # type: ignore[arg-type]
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9, 9\r\n\r\nfull-body"
+                )
             )
-        )
-        keepalive_resp.begin()
-        assert keepalive_resp.length is None
-        assert (
-            read_bounded_stream(
-                keepalive_resp,
-                max_bytes=1024,
-                deadline=time.monotonic() + 10.0,
-                url=url,
+            keepalive_resp.begin()
+            if force_fallback:
+                keepalive_resp.length = None
+            assert (
+                read_bounded_stream(
+                    keepalive_resp,
+                    max_bytes=1024,
+                    deadline=time.monotonic() + 10.0,
+                    url=url,
+                )
+                == b"full-body"
             )
-            == b"full-body"
-        )
 
         # Real HTTPResponse leading-zero padding: supported length (65 digits) succeeds;
         # padding beyond CPython's 4300-digit int-str limit fails closed as EngineInstallError.

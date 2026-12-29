@@ -153,6 +153,68 @@ This checks the app's storage results. It cannot establish a shared revision, wo
 identity, interaction or cleanup. Use `compare` to compare a phone and simulator on
 the same platform and build.
 
+### Require automatic worker receipts
+
+Two files can pass even when a worker failed cleanup. For a scheduled pair, assign a
+random 32-digit lowercase hex `PAIR_ID` before dispatch and pin `REVISION` to the full
+40-digit lowercase hex Simbox commit. Keep both, each trusted build fingerprint,
+source and fresh launch ID with the job. The two launch IDs are separate from the pair ID.
+
+Have each trusted worker retain the SHA-256 of the recording at collection and
+write a [worker receipt](FORMAT.md#automatic-worker-receipt). The short output from
+`run --json` supplies the Android launch ID and recording hash only. Your harness
+must supply the other fields, including the interaction and cleanup it observed.
+Keep each **receipt's own SHA-256** with the job before transfer, including any final
+newline in the hash. Never derive these trusted inputs from the files under review.
+
+Use the following command in place of the recording-only `--sha256` check.
+Supply receipt paths and hashes in Android, iOS order. Keep all files private in
+trusted directories. Use regular files and a fresh output path.
+
+```bash
+umask 077
+python3 examples/parity-probe/parity.py save-report \
+  --android "$RUN_DIR/android.jsonl" simulator "$ANDROID_BUILD" "$ANDROID_RUN_ID" \
+  --ios "$RUN_DIR/ios.jsonl" simulator "$IOS_BUILD" "$IOS_RUN_ID" \
+  --receipts "$PAIR_ID" "$REVISION" "$RUN_DIR/android.json" "$RUN_DIR/ios.json" \
+  --receipt-sha256 "$ANDROID_RECEIPT_SHA256" "$IOS_RECEIPT_SHA256" \
+  --json >"$RUN_DIR/checked.json"
+```
+
+For a lost worker, leave its file absent and supply `-` for an unavailable receipt
+hash. Missing or malformed hashes leave that side's claims inconclusive. Omitting
+`--receipt-sha256` leaves **both** untrusted. A hash or identity mismatch fails.
+Only a matching receipt can supply interaction, recording hash or cleanup.
+The report checks both recordings independently, even when neither receipt matches.
+
+Omit `--json` to read the checkpoints in the terminal. The format 2 report keeps
+each platform's `save`, any matching `receipt` and five ordered `checkpoints`.
+
+| Checkpoint | What the report checks |
+| --- | --- |
+| `identity` | Exact receipt bytes against the job hash, then pair ID, revision, platform and launch ID. |
+| `interaction` | What the worker reported about the automatic interaction. |
+| `save` | The recording against the launch, source, build and storage checks. |
+| `digest` | Recording bytes against the receipt's SHA-256, even for malformed recordings within 16 MiB. |
+| `cleanup` | What the worker reported about cleanup. |
+
+`counts` covers two platforms and `checkpoint_counts` covers ten checks.
+`first_difference` compares statuses, then reasons when statuses agree. When both
+saves reach storage it compares file, case, accent and database outcomes in order.
+A shared file failure can still expose `save.database_round_trip` as the first
+difference. A null difference can mean two identical failures.
+
+Any failure gives exit 1, including reported cleanup failure with a missing recording
+or null recording hash. Missing evidence and unsupported interaction give exit 2
+unless a check failed. Only two complete passes give exit 0. Review every checkpoint
+before retrying. To recheck the same evidence, restore the original files and use
+the same trusted job inputs. For a new run, first reconcile any uncertain cleanup,
+then use a new pair ID, launch IDs, directory and hashes.
+
+This offline check cannot authenticate workers, prove execution or physical storage,
+or establish that a device is safe to reuse. Replacing both the receipt and the
+job's trusted hash can defeat the check.
+
 ## iPhone and iPad
 
 The app builds on Linux with a Swift toolchain, GNU coreutils and an installed Darwin SDK bundle.

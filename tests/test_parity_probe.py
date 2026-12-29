@@ -617,6 +617,78 @@ def test_save_report_keeps_both_verdicts_and_finds_the_first_difference(
     assert failed["platforms"]["android"]["reason"] == "recording_mismatch"
 
 
+def test_worker_receipts_cannot_hide_failed_cleanup_or_authorize_replaced_claims(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["save-report", "--json"]
+    job = ["--receipts", "3" * 32, "f" * 40]
+    pins = ["--receipt-sha256"]
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    for platform, source, launch in (
+        ("android", "simulator", "2" * 32),
+        ("ios", "phone", "1" * 32),
+    ):
+        path = _save(tmp_path, source, platform=platform, facts=facts, motion=[])
+        args += [f"--{platform}", path, source, "a" * 64, launch]
+        receipt = tmp_path / f"{platform}.json"
+        worker = {
+            "format": 1,
+            "run_id": job[1],
+            "revision": job[2],
+            "platform": platform,
+            "recording": launch,
+            "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            "interaction": "passed",
+            "cleanup": "passed",
+        }
+        receipt.write_text(json.dumps(worker))
+        job.append(str(receipt))
+        pins.append(hashlib.sha256(receipt.read_bytes()).hexdigest())
+
+    phone = tmp_path / "phone.jsonl"
+    recording = phone.read_bytes()
+    phone.write_bytes(recording.replace(b"Test phone", b"Other phone"))
+    assert main([*args, *job, *pins]) == 1
+    checks = json.loads(capsys.readouterr().out)["platforms"]["ios"]["checkpoints"]
+    assert checks["save"]["status"] == "passed"
+    assert checks["digest"] == {"status": "failed", "reason": "digest_mismatch"}
+
+    phone.write_bytes(recording)
+    assert main([*args, *job, *pins]) == 0
+    assert json.loads(capsys.readouterr().out)["checkpoint_counts"]["passed"] == 10
+    assert main([*args, *job]) == 2
+    assert json.loads(capsys.readouterr().out)["counts"]["inconclusive"] == 2
+
+    wrong_pair = ["--receipts", "4" * 32, *job[2:]]
+    assert main([*args, *wrong_pair, *pins]) == 1
+    results = json.loads(capsys.readouterr().out)["platforms"]
+    for platform in ("android", "ios"):
+        result = results[platform]
+        checks = result["checkpoints"]
+        assert checks["identity"] == {"status": "failed", "reason": "run_id_mismatch"}
+        assert "receipt" not in result
+        for check in ("interaction", "digest", "cleanup"):
+            assert checks[check]["status"] == "inconclusive"
+
+    ios = tmp_path / "ios.json"
+    original = ios.read_bytes()
+    ios.write_text(json.dumps(json.loads(original) | {"cleanup": "failed", "sha256": None}))
+    pins[2] = hashlib.sha256(ios.read_bytes()).hexdigest()
+    phone.unlink()
+    assert main([*args, *job, *pins]) == 1
+    result = json.loads(capsys.readouterr().out)["platforms"]["ios"]
+    assert result["reason"] == "cleanup_failed"
+    assert result["save"]["reason"] == "missing_recording"
+    assert result["checkpoints"]["digest"]["reason"] == "missing_digest"
+
+    ios.write_bytes(original)
+    assert main([*args, *job, *pins]) == 1
+    rejected = json.loads(capsys.readouterr().out)["platforms"]["ios"]
+    assert rejected["reason"] == "receipt_sha256_mismatch"
+    assert "receipt" not in rejected
+    assert rejected["checkpoints"]["cleanup"]["status"] == "inconclusive"
+
+
 def test_a_stale_recording_is_not_accepted(phone: Path) -> None:
     (phone / "auto.jsonl").write_bytes(_encode(_lines()))
     with pytest.raises(ParityError, match="did not finish; unlock the device"):

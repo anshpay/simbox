@@ -310,13 +310,13 @@ def parse(data: bytes) -> Recording:
     return parser.recording
 
 
-def _read(path: Path, flags: int = 0) -> bytes:
+def _read(path: Path, flags: int = 0, *, limit: int = MAX_BYTES) -> bytes:
     # O_NONBLOCK keeps a named pipe from blocking before the regular-file check.
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | flags)
     with os.fdopen(descriptor, "rb") as file:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ParityError("this is not a regular file")
-        return file.read(MAX_BYTES + 1)
+        return file.read(limit + 1)
 
 
 def load(path: Path) -> Recording:
@@ -441,7 +441,10 @@ def verify_save(
 
 def _worst(*checks: dict[str, Any]) -> dict[str, Any]:
     return min(
-        checks, key=lambda check: ("failed", "inconclusive", "passed").index(check["status"])
+        checks,
+        key=lambda check: ("failed", "inconclusive", "unsupported", "passed").index(
+            check["status"]
+        ),
     )
 
 
@@ -492,53 +495,217 @@ def verify_save_command(args: argparse.Namespace) -> int:
     return SAVE_EXIT[report["status"]]
 
 
+def _report_argument(value: str) -> str:
+    if value.startswith("--") or value == "-h":
+        raise argparse.ArgumentTypeError("missing report argument")
+    return value
+
+
+def _worker_receipt(raw: bytes) -> dict[str, Any]:
+    item = json.loads(
+        raw.decode("ascii"), object_pairs_hook=_unique, parse_constant=_reject_constant
+    )
+    fields = {
+        "format",
+        "run_id",
+        "revision",
+        "platform",
+        "recording",
+        "sha256",
+        "interaction",
+        "cleanup",
+    }
+    if not isinstance(item, dict) or item.keys() != fields or _integer(item["format"]) != 1:
+        raise ParityError("invalid worker receipt")
+    _hexadecimal(item["run_id"], 32)
+    _hexadecimal(item["revision"], 40)
+    _choice(item["platform"], EVENTS)
+    _hexadecimal(item["recording"], 32)
+    if item["sha256"] is not None:
+        _hexadecimal(item["sha256"], 64)
+    _choice(item["interaction"], (*SAVE_EXIT, "unsupported"))
+    _choice(item["cleanup"], SAVE_EXIT)
+    return item
+
+
+def _match_receipt(
+    path: Path, pin: str, expected: dict[str, str]
+) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    unknown = {"status": "inconclusive"}
+    if pin in ("", "-"):
+        return None, unknown | {"reason": "missing_receipt_sha256"}
+    try:
+        _hexadecimal(pin, 64)
+    except ParityError:
+        return None, unknown | {"reason": "invalid_receipt_sha256"}
+    try:
+        raw = _read(path, os.O_NOFOLLOW, limit=MAX_LINE)
+        if len(raw) > MAX_LINE:
+            return None, unknown | {"reason": "oversized_receipt"}
+        if hashlib.sha256(raw).hexdigest() != pin:
+            return None, {"status": "failed", "reason": "receipt_sha256_mismatch"}
+        receipt = _worker_receipt(raw)
+    except FileNotFoundError:
+        return None, unknown | {"reason": "missing_receipt"}
+    except OSError:
+        return None, unknown | {"reason": "unreadable_receipt"}
+    except (ParityError, ValueError, RecursionError):
+        return None, unknown | {"reason": "invalid_receipt"}
+    for key, value in expected.items():
+        if key == "recording":
+            try:
+                _hexadecimal(value, 32)
+            except ParityError:
+                return None, unknown | {"reason": "invalid_or_missing_context"}
+        if receipt[key] != value:
+            return None, {"status": "failed", "reason": f"{key}_mismatch"}
+    return receipt, {"status": "passed", "reason": "identity_matched"}
+
+
+def _worker_report(
+    save: dict[str, Any], path: Path, pin: str, expected: dict[str, str]
+) -> dict[str, Any]:
+    receipt, identity = _match_receipt(path, pin, expected)
+    unknown = {"status": "inconclusive", "reason": "no_matching_receipt"}
+    checks = {
+        "identity": identity,
+        "interaction": unknown,
+        "save": {"status": save["status"], "reason": save["reason"]},
+        "digest": unknown,
+        "cleanup": unknown,
+    }
+    result: dict[str, Any] = {"save": save, "checkpoints": checks}
+    if receipt is not None:
+        result["receipt"] = receipt
+        for name in ("interaction", "cleanup"):
+            status = receipt[name]
+            checks[name] = {"status": status, "reason": f"{name}_{status}"}
+        checks["digest"] = _digest_check(receipt["sha256"] or "", save.get("sha256"))
+    verdict = _worst(*checks.values())
+    return result | {
+        "status": verdict["status"],
+        "reason": "verified" if verdict["status"] == "passed" else verdict["reason"],
+    }
+
+
+def _checkpoints(result: dict[str, Any]) -> dict[str, Any]:
+    if "checkpoints" in result:
+        return dict(result["checkpoints"])
+    # Format 1 compares save reasons directly, even when statuses differ.
+    save = result.get("save", result)
+    checks = {"save": {"reason": save["reason"]}}
+    if "digest" in result:
+        checks["digest"] = result["digest"]
+    return checks
+
+
 def _first_difference(android: dict[str, Any], ios: dict[str, Any]) -> dict[str, str] | None:
-    if "digest" in android:
-        difference = _first_difference(android["save"], ios["save"])
-        if difference:
-            return difference
-        left, right = android["digest"], ios["digest"]
-        for key in ("status", "reason"):
+    other = _checkpoints(ios)
+    for name, left in _checkpoints(android).items():
+        right = other[name]
+        if name == "save":
+            a, b = android.get("save", android), ios.get("save", ios)
+            if "checks" in a and "checks" in b:
+                for check in CHECKS:
+                    x, y = a["checks"][check], b["checks"][check]
+                    if x != y:
+                        return {"checkpoint": f"save.{check}", "android": x, "ios": y}
+        for key in left:
             if left[key] != right[key]:
-                return {"checkpoint": "digest", "android": left[key], "ios": right[key]}
-        return None
-    if "checks" in android and "checks" in ios:
-        for name in CHECKS:
-            left, right = android["checks"][name], ios["checks"][name]
-            if left != right:
-                return {"checkpoint": f"save.{name}", "android": left, "ios": right}
-    elif android["reason"] != ios["reason"]:
-        return {"checkpoint": "save", "android": android["reason"], "ios": ios["reason"]}
+                return {"checkpoint": name, "android": left[key], "ios": right[key]}
     return None
 
 
+def _worker_summary(result: dict[str, Any]) -> str:
+    lines = [f"{result['status']}  {result['reason']}"]
+    for name, check in result["checkpoints"].items():
+        if name == "save":
+            lines.append(_save_summary(result["save"]))
+        else:
+            prefix = "Reported " if name in ("interaction", "cleanup") else ""
+            detail = check["reason"]
+            if detail == f"{name}_{check['status']}" or check["status"] == "passed":
+                detail = ""
+            lines.append(f"{prefix}{name} {check['status']} {detail}".rstrip())
+    return "\n  ".join(lines)
+
+
 def save_report_command(args: argparse.Namespace) -> int:
-    results = {}
-    for index, platform in enumerate(("android", "ios")):
-        path, source, build, run_id = getattr(args, platform)
-        results[platform] = verify_save(
-            Path(path),
-            platform=platform,
-            source=source,
-            build=build,
-            run_id=run_id,
-            sha256=_pin(args, index),
+    for name in ("android", "ios", "receipts", "receipt_sha256"):
+        if len(getattr(args, name) or []) > 1:
+            raise ParityError(f"supply --{name.replace('_', '-')} only once")
+    if args.receipt_sha256 and not args.receipts:
+        raise ParityError("--receipt-sha256 requires --receipts")
+
+    platforms = ("android", "ios")
+    context: dict[str, Any] = {"format": 1}
+    if args.receipts:
+        pair_id, revision, *paths = args.receipts[0]
+        pins = args.receipt_sha256[0] if args.receipt_sha256 else ["-", "-"]
+        context.update(
+            format=2,
+            run_id=_hexadecimal(pair_id, 32),
+            revision=_hexadecimal(revision, 40),
+            receipt_sha256={
+                platform: pin if re.fullmatch("[0-9a-f]{64}", pin) else None
+                for platform, pin in zip(platforms, pins, strict=True)
+            },
         )
+
+    results = {}
+    for index, platform in enumerate(platforms):
+        path, source, build, run_id = getattr(args, platform)[0]
+        if args.receipts:
+            save = _read_save(
+                Path(path),
+                platform=platform,
+                source=source,
+                build=build,
+                run_id=run_id,
+                pinned=True,
+            )
+            expected = {
+                "run_id": pair_id,
+                "revision": revision,
+                "platform": platform,
+                "recording": run_id,
+            }
+            results[platform] = _worker_report(save, Path(paths[index]), pins[index], expected)
+        else:
+            results[platform] = verify_save(
+                Path(path),
+                platform=platform,
+                source=source,
+                build=build,
+                run_id=run_id,
+                sha256=_pin(args, index),
+            )
     counts = Counter(item["status"] for item in results.values())
     status = _worst(*results.values())["status"]
+    if status == "unsupported":
+        status = "inconclusive"
     difference = _first_difference(results["android"], results["ios"])
     if args.json:
+        outcomes = (*SAVE_EXIT, "unsupported") if args.receipts else tuple(SAVE_EXIT)
+        if args.receipts:
+            totals = Counter(
+                check["status"]
+                for result in results.values()
+                for check in result["checkpoints"].values()
+            )
+            context["checkpoint_counts"] = {key: totals[key] for key in outcomes}
         report = {
-            "format": 1,
+            **context,
             "status": status,
             "first_difference": difference,
-            "counts": {key: counts[key] for key in SAVE_EXIT},
+            "counts": {key: counts[key] for key in outcomes},
             "platforms": results,
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
+        summary = _worker_summary if args.receipts else _save_summary
         for platform, result in results.items():
-            sys.stdout.write(f"{platform}  {_save_summary(result)}\n")
+            sys.stdout.write(f"{platform}  {summary(result)}\n")
         if difference:
             sys.stdout.write(
                 f"First difference at {difference['checkpoint']} "
@@ -1075,24 +1242,46 @@ def _parser() -> argparse.ArgumentParser:
         "save-report",
         help="verify Android and iOS saves together offline",
         description="Check each save against its own trusted build and ID chosen before launch. "
-        "Show the first difference. Both must pass. No sensor or UI checks are performed.",
+        "Both saves and all requested checks must pass. Worker interaction and cleanup "
+        "are reported claims. No sensor or UI checks are performed.",
     )
     for platform in ("android", "ios"):
         report.add_argument(
             f"--{platform}",
             nargs=4,
+            type=_report_argument,
+            action="append",
             required=True,
             metavar=("FILE", "SOURCE", "BUILD", "RUN_ID"),
             help="recording, phone or simulator, trusted build fingerprint (64 lowercase hex "
             "digits) and launch ID (32 lowercase hex digits)",
         )
-    report.add_argument(
+    evidence = report.add_mutually_exclusive_group()
+    evidence.add_argument(
         "--sha256",
         type=_digest_argument,
         nargs=2,
         action="append",
         metavar=("ANDROID", "IOS"),
         help="require both SHA-256 values kept at collection (64 lowercase hex digits each)",
+    )
+    evidence.add_argument(
+        "--receipts",
+        type=_report_argument,
+        nargs=4,
+        action="append",
+        metavar=("PAIR_ID", "REVISION", "ANDROID_FILE", "IOS_FILE"),
+        help="check automatic worker receipts against the scheduled pair and full Git revision "
+        "(32 and 40 lowercase hex digits). Missing receipt hashes leave claims inconclusive",
+    )
+    report.add_argument(
+        "--receipt-sha256",
+        type=_report_argument,
+        nargs=2,
+        action="append",
+        metavar=("ANDROID", "IOS"),
+        help="with --receipts, supply the independently retained receipt hashes "
+        "(64 lowercase hex digits each, or - if unavailable)",
     )
     report.add_argument("--json", action="store_true", help="print the full report as JSON")
     report.set_defaults(action=save_report_command)
