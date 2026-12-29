@@ -11,6 +11,10 @@ under x86Sim. The two have not been compared yet, and the app has not been tried
 
 You can [verify one save](#verify-one-save-offline) or [check Android and iOS saves together](#check-android-and-ios-together) offline. To include both motion sensors, [launch a manual run](#launch-a-manual-run) and [check the readings](#check-a-hold-still-recording). The comparison tool pairs a phone with a simulator on the same platform. To verify which revision appears on screen, use [SimboxProbe](../physical-ios/README.md).
 
+Use a [Simbox checkout](https://github.com/anshpay/simbox) or unpacked source
+distribution from the same revision as the probe apps. Run these commands from its
+root with Python 3.12+. The wheel omits the standalone `examples/parity-probe/parity.py`.
+
 ## What it checks
 
 - **Must match exactly:** the system version, processor, screen and sensor list, saving a file,
@@ -30,7 +34,7 @@ An Android emulator on an Intel or AMD computer always differs from a phone in p
 The build has only been tested on Linux. It needs a Java development kit (JDK), not just Java, and
 GNU coreutils.
 
-You need Python 3.12+, `adb`, Java, `zip` and an Android SDK with `platforms;android-35` and
+You need Python 3.12+, `adb`, Java, `zip`, `unzip` and an Android SDK with `platforms;android-35` and
 `build-tools;35.0.0`. The phone needs Android 8 or later, USB debugging on and its screen unlocked.
 If it has several users, switch to the main one.
 
@@ -63,9 +67,11 @@ Use `verify-save` to check a local recording without connecting to a device. You
 expected platform, device type, source fingerprint from the trusted build and the random ID
 chosen **before launch** for this run. Keep those inputs separately from the recording.
 
+For a [manual run](#launch-a-manual-run), use the [manual checks](#check-a-hold-still-recording) below.
 For an automatic Android run, add `--json` to `run`. On success it prints the `run_id` it
 sent to the app and the SHA-256 of the recording. With a new private directory in
 `RUN_DIR`, an installed probe on the selected emulator and its original APK in `APK`, run the following commands from the repository root.
+Use a separate Bash session for this automatic example. The shell exits on error.
 
 ```bash
 set -eu
@@ -121,20 +127,43 @@ fail with exit 1.
 Use a freshly launched probe on each disposable target. Generate a different ID for
 each launch and keep it with the trusted build fingerprint outside the app. Supply
 exactly one manual ID, 32 lowercase hex digits, without the automatic option.
-For an installed Android probe, use the string extra `manual`.
+
+In Bash, set `RUN_DIR` and `TRUSTED` to two new paths under your home directory.
+Create these private directories once per run or pair. Keep trusted inputs separate
+from recordings. If any step fails, stop and start again with new paths.
 
 ```bash
-ANDROID_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-adb -s "$SERIAL" shell am start --user 0 -S -W -n org.example.simboxparity/.Probe \
-  --es manual "$ANDROID_RUN_ID"
+mkdir -m 700 "$RUN_DIR" "$TRUSTED"
 ```
 
-On a Mac with the iOS probe installed on the selected simulator, pass `--manual`
-and the ID as separate launch arguments.
+For Android, set `SERIAL` to the emulator serial and `APK` to the path printed by
+`examples/parity-probe/android/build.sh` for the installed build. Pass the ID as
+the string extra `manual`.
 
 ```bash
-IOS_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-xcrun simctl launch --terminate-running-process "$UDID" org.example.simboxparity --manual "$IOS_RUN_ID"
+(
+  set -euC
+  umask 077
+  unzip -p "$APK" assets/build.txt >"$TRUSTED/android.build"
+  ANDROID_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+  printf '%s\n' "$ANDROID_RUN_ID" >"$TRUSTED/android.id"
+  adb -s "$SERIAL" shell am start --user 0 -S -W -n org.example.simboxparity/.Probe \
+    --es manual "$ANDROID_RUN_ID"
+)
+```
+
+On a Mac, set `UDID` to the simulator ID and `IOS_APP` to the trusted `.app` bundle
+you installed. Pass `--manual` and the ID as separate launch arguments.
+
+```bash
+(
+  set -euC
+  umask 077
+  cat "$IOS_APP/build.txt" >"$TRUSTED/ios.build"
+  IOS_RUN_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+  printf '%s\n' "$IOS_RUN_ID" >"$TRUSTED/ios.id"
+  xcrun simctl launch --terminate-running-process "$UDID" org.example.simboxparity --manual "$IOS_RUN_ID"
+)
 ```
 
 Tap **Start over** once, tap **2. Hold still**, wait for the countdown and ten
@@ -143,32 +172,61 @@ Only the first reset uses the supplied ID. A save before that reset or after
 another reset has a different ID. If the app restarts, start a new run with a new ID.
 Without a manual launch, each reset generates its own ID.
 
-Fetch Android `files/recording.jsonl` into a new private directory.
+Fetch Android `files/recording.jsonl` and keep the successful collection receipt.
+Its `run_id` is null. The ID saved before launch is the one to check.
 
 ```bash
-python3 examples/parity-probe/parity.py save "$RUN_DIR/android.jsonl" --serial "$SERIAL" --json
+(
+  set -euC
+  umask 077
+  python3 examples/parity-probe/parity.py save "$RUN_DIR/android.jsonl" --serial "$SERIAL" \
+    --json >"$TRUSTED/android.json"
+)
 ```
 
-Copy iOS
-`Documents/recording.jsonl` from the app's data container to `$RUN_DIR/ios.jsonl`.
-Keep the original collection digests separately. Use the launch variables above
-for [paired verification](#check-hold-still-results-on-both-platforms).
-The automatic workflow still writes `auto.jsonl`.
+For iOS, have your trusted collector copy `Documents/recording.jsonl` from the app's
+data container to `$RUN_DIR/ios.jsonl` and write the original bytes' SHA-256 at
+collection (64 lowercase hex digits only) to `$TRUSTED/ios.sha256`.
 
 ### Check a hold-still recording
 
 A save can pass even if a sensor was unavailable or the step ended early.
-Use the same trusted launch ID, build and optional recording hash to check
-the **Hold still** step too.
+For a manual run, set `RUN_DIR` and `TRUSTED` to the directories you kept.
+Run the Bash block for your platform offline. Never take expected values from the
+recording under test. For a real device, change `--source simulator` to `--source phone`.
+Keep the inputs and JSON results private.
+
+**Android emulator**
 
 ```bash
-python3 "$probe" verify-still "$RUN_DIR/auto.jsonl" --platform android --source simulator \
-  --build "$build" --run-id "$run_id" --sha256 "$digest" --json
+ANDROID_BUILD=$(cat "$TRUSTED/android.build")
+ANDROID_RUN_ID=$(cat "$TRUSTED/android.id")
+ANDROID_SHA256=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["sha256"])' <"$TRUSTED/android.json")
+android=("$RUN_DIR/android.jsonl" --platform android --source simulator
+         --build "$ANDROID_BUILD" --run-id "$ANDROID_RUN_ID" --sha256 "$ANDROID_SHA256")
+python3 examples/parity-probe/parity.py verify-save "${android[@]}" --json
+python3 examples/parity-probe/parity.py verify-still "${android[@]}" --json
 ```
 
-Exit 0 requires a verified save, both tracks within the provisional limits below
-and a matching digest if supplied. A failed check gives exit 1. Missing or unusable
-evidence gives exit 2 unless another check failed. Omit `--json` for a short verdict.
+**iOS Simulator**
+
+```bash
+IOS_BUILD=$(cat "$TRUSTED/ios.build")
+IOS_RUN_ID=$(cat "$TRUSTED/ios.id")
+IOS_SHA256=$(cat "$TRUSTED/ios.sha256")
+ios=("$RUN_DIR/ios.jsonl" --platform ios --source simulator
+     --build "$IOS_BUILD" --run-id "$IOS_RUN_ID" --sha256 "$IOS_SHA256")
+python3 examples/parity-probe/parity.py verify-save "${ios[@]}" --json
+python3 examples/parity-probe/parity.py verify-still "${ios[@]}" --json
+```
+
+The platform variables also work for [paired verification](#check-hold-still-results-on-both-platforms).
+For an automatic run, replace `verify-save` with `verify-still` in the
+[automatic command](#verify-one-save-offline) and keep its `auto.jsonl` and inputs.
+
+For `verify-still`, exit 0 requires a verified save, both tracks within the provisional
+limits below and a matching digest if supplied. A failed check gives exit 1. Missing
+or unusable evidence gives exit 2 unless another check failed. Omit `--json` for a short verdict.
 JSON keeps `save`, `sensors` and any requested `digest` separate. If the recording
 cannot be matched to this launch, source, platform and build, `sensors` is empty.
 An absent step, an unavailable sensor or too few readings is inconclusive.
