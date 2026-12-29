@@ -7199,8 +7199,6 @@ def test_round80_protected_drain_fallback_pidfd_acq_defer_and_rollback_cancel(
     )
 
     real_close = os.close
-    real_kill = os.kill
-    real_pid = os.getpid()
     my_uid = os.geteuid()
     udid_a = "33333333-aaaa-4bbb-8ccc-333333333333"
 
@@ -7341,8 +7339,8 @@ def test_round80_protected_drain_fallback_pidfd_acq_defer_and_rollback_cancel(
                 fd = os.open(os.devnull, os.O_RDONLY)
                 _opened.append(fd)
                 _live.add(fd)
-                # Queue a real SIGINT while inside defer_sigint(): must wait until fd is registered.
-                real_kill(real_pid, signal_mod.SIGINT)
+                # Target this masked thread so a pytest helper cannot take SIGINT instead.
+                signal_mod.raise_signal(signal_mod.SIGINT)
                 return fd
 
             def _track_close(
@@ -7567,12 +7565,10 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
     from simbox.turbo.freeze import drain_retained_unclosed_fds, thaw_intent_paths
 
     real_close = os.close
-    real_kill = os.kill
-    real_pid = os.getpid()
     my_uid = os.geteuid()
     udid_a = "55555555-aaaa-4bbb-8ccc-555555555555"
 
-    # Isolate synthetic PIDs from runner PID/PPID (real_pid captured above for real SIGINT).
+    # Isolate synthetic PIDs from runner PID/PPID.
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
 
@@ -7674,7 +7670,7 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
                 pid = _m[fd]
                 _sigs.append((pid, int(sig)))
                 if _stage == "during_sigstop" and pid == 83002 and sig == signal_mod.SIGSTOP:
-                    real_kill(real_pid, signal_mod.SIGINT)
+                    signal_mod.raise_signal(signal_mod.SIGINT)
 
             @contextlib.contextmanager
             def _st_defer(
