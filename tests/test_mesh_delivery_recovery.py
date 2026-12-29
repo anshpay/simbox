@@ -11,6 +11,7 @@ import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -89,7 +90,6 @@ class _PhysicalFakeDriver:
         platforms: tuple[str, ...] = ("ios", "ipados"),
         runtimes: tuple[str, ...] = ("iOS 27.2 (24B8117)",),
         physical_state: dict[str, str] | None = None,
-        boot_delay_s: float = 0.0,
         partial_boot_fail: bool = False,
         on_boot: Any = None,
     ) -> None:
@@ -99,7 +99,6 @@ class _PhysicalFakeDriver:
         self._platforms = platforms
         self._runtimes = runtimes
         self.physical_state: dict[str, str] = physical_state if physical_state is not None else {}
-        self.boot_delay_s = boot_delay_s
         self.partial_boot_fail = partial_boot_fail
         self.on_boot = on_boot
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -163,8 +162,6 @@ class _PhysicalFakeDriver:
         )
         if self.on_boot is not None:
             self.on_boot(device_name)
-        if self.boot_delay_s > 0.0:
-            time.sleep(self.boot_delay_s)
         prior = self.physical_state.get(device_name, "stopped")
         already = prior == "running"
         if self.partial_boot_fail:
@@ -1633,46 +1630,44 @@ def test_slow_boot_heartbeat_keeps_worker_online_and_measures_independent_phase_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Slow boot emits heartbeats staying online past offline threshold with phase timings."""
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(mesh_mod, "time", clock)
+    monkeypatch.setattr(worker_mod, "time", clock)
     monkeypatch.setattr(mesh_mod, "MESH_OFFLINE_SECONDS", 0.35)
-    monkeypatch.setattr(mesh_mod, "MESH_POLL_SECONDS", 0.2)
     broker = MeshBroker(tmp_path / "broker")
-    worker_paths = SimboxPaths(home=tmp_path / "worker")
-    driver = _PhysicalFakeDriver(node_id="slow-worker", boot_delay_s=0.55)
-    worker = _pair_and_establish(broker, driver, session_id="sess-slow-1")
+    heartbeat = threading.Condition()
 
-    heartbeats: list[dict[str, Any]] = []
+    def _boot(_device_name: str) -> None:
+        nonlocal now
+        with heartbeat:
+            for _ in range(2):
+                now += 0.25
+                assert broker.list_nodes()[0]["online"] is True
+                assert heartbeat.wait_for(
+                    lambda: broker.list_nodes()[0]["last_seen_age_seconds"] == 0.0,
+                    timeout=2.0,
+                )
+
+    driver = _PhysicalFakeDriver(node_id="slow-worker", on_boot=_boot)
+    worker = _pair_and_establish(broker, driver, session_id="sess-slow-1")
 
     def _wire(
         _origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
     ) -> dict[str, Any]:
-        if payload.get("action") == "heartbeat":
-            heartbeats.append(payload)
-        resp = broker.poll(token, payload)
-        assert resp is not None
-        return resp
+        nonlocal now
+        with heartbeat:
+            if payload["action"] == "complete":
+                now += 0.0625
+            resp = broker.poll(token, payload)
+            assert resp is not None
+            if payload["action"] == "heartbeat":
+                heartbeat.notify()
+            return resp
 
     monkeypatch.setattr(worker_mod, "mesh_exchange", _wire)
-    stop_event = threading.Event()
-    worker_thread = threading.Thread(
-        target=serve_mesh_worker,
-        kwargs={
-            "paths": worker_paths,
-            "origin": "http://127.0.0.1:8080",
-            "key": worker["key"],
-            "node_id": "slow-worker",
-            "driver": driver,
-            "initial_manifest": driver.probe_capabilities(),
-            "enrollment_id": worker["enrollment_id"],
-            "session_id": "sess-slow-1",
-            "stop_event": stop_event,
-            "once": True,
-            "execution_heartbeat_seconds": 0.1,
-        },
-        daemon=True,
-    )
-    try:
-        # Queue job slightly BEFORE starting worker to create measurable non-zero queue_ms.
-        with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
             fut = pool.submit(
                 broker.submit_job,
                 {
@@ -1682,25 +1677,35 @@ def test_slow_boot_heartbeat_keeps_worker_online_and_measures_independent_phase_
                     "timeout_seconds": 5.0,
                 },
             )
-            time.sleep(0.08)
-            worker_thread.start()
-            # Mid-execution (after MESH_OFFLINE_SECONDS has elapsed), worker is STILL online!
-            time.sleep(0.42)
-            assert broker.list_nodes()[0]["online"] is True
-
+            with broker._cond:
+                assert broker._cond.wait_for(
+                    lambda: broker.list_nodes()[0]["active_jobs"] == 1, timeout=2.0
+                )
+                now += 0.125
+            serve_mesh_worker(
+                paths=SimboxPaths(home=tmp_path / "worker"),
+                origin="http://127.0.0.1:8080",
+                key=worker["key"],
+                node_id="slow-worker",
+                driver=driver,
+                initial_manifest=driver.probe_capabilities(),
+                enrollment_id=worker["enrollment_id"],
+                session_id="sess-slow-1",
+                once=True,
+                execution_heartbeat_seconds=0.1,
+            )
             result = fut.result(timeout=5.0)
-            worker_thread.join(timeout=3.0)
             assert result["ok"] is True
-            assert len(heartbeats) >= 2
-            timings = result["timings_ms"]
-            assert timings["queue_ms"] >= 50.0
-            assert timings["exec_ms"] >= 450.0
-            assert timings["total_ms"] >= timings["queue_ms"] + timings["exec_ms"]
-            assert timings["ack_ms"] is not None and timings["ack_ms"] >= 0.0
-    finally:
-        stop_event.set()
-        broker.close()
-        worker_thread.join(timeout=2.0)
+            assert result["timings_ms"] == {
+                "queue_ms": 125.0,
+                "exec_ms": 500.0,
+                "ack_ms": 62.5,
+                "total_ms": 687.5,
+            }
+            now += 0.5
+            assert broker.list_nodes()[0]["online"] is False
+        finally:
+            broker.close()
 
 
 def test_astra_p1_and_p2_regressions_tombstones_locks_timings_retired_sessions_and_frames(
