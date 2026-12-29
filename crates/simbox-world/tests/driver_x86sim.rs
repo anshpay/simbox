@@ -1117,6 +1117,7 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
   <array><dict>
     <key>a&#13;b</key><string>x&#xD;&#10;y</string>
     <key>a&#10;b</key><string>second</string>
+    <key>a&#10;b<!-- suffix --> </key><string>third<?pi?> </string>
   </dict></array>
   <key>retries</key>
   <integer>7</integer>
@@ -1290,6 +1291,7 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
     assert!(restored_plist.contains(
         "<key>items</key>\n<array>\n<dict>\n\
          <key>a\nb</key>\n<string>second</string>\n\
+         <key>a\nb </key>\n<string>third </string>\n\
          <key>a&#13;b</key>\n<string>x&#13;\ny</string>\n\
          </dict>\n</array>"
     ));
@@ -2910,8 +2912,13 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
 
     // Old snapshots also recorded this dictionary in defaults. Under the CLI's
     // arbitrary_precision feature it decodes as a number.
-    for value in ["7", "abc"] {
-        let raw = reserved.replace(">7<", &format!(">{value}<"));
+    for (value, suffix) in [
+        ("7", ""),
+        ("abc", ""),
+        ("7", "<!-- c --> "),
+        ("abc", "<?pi?> "),
+    ] {
+        let raw = reserved.replace("</key><string>7", &format!("{suffix}</key><string>{value}"));
         fs::write(&staged, &raw).unwrap();
         let defaults =
             format!(r#""defaults":{{"items":[{{"$serde_json::private::Number":"{value}"}}]}}"#);

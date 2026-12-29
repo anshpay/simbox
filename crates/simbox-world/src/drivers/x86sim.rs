@@ -2235,7 +2235,7 @@ impl WorldDriver for X86SimDriver {
 
             let root = cow::directory(&container_dir, false)
                 .map_err(|e| container_violation_with_source("unreadable app container", e))?;
-            match read_preferences(&root, &req.bundle_id)? {
+            match read_preferences(&root, &req.bundle_id, PlistMode::Current)? {
                 Preferences::Defaults(map) => manifest.defaults = Some(map),
                 Preferences::RawXml(_) => warnings.push(
                     "preserved raw preferences plist containing data, dates or reserved JSON keys".into(),
@@ -2324,7 +2324,7 @@ impl WorldDriver for X86SimDriver {
         // Validate the staged file even for older captures whose manifest could
         // misread a dictionary as a number. Keep raw-only preferences intact.
         let keep_raw = matches!(
-            read_preferences(&staged_fd, &req.bundle_id)?,
+            read_preferences(&staged_fd, &req.bundle_id, PlistMode::Restore)?,
             Preferences::RawXml(_) | Preferences::Binary
         );
         let defaults_written = if let Some(defaults) = manifest.defaults
@@ -3983,7 +3983,7 @@ fn validate_app_bundle_tree(app_dir: &File, expected_bundle_id: Option<&str>) ->
         }
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| Code::InvalidArtifact.err("Info.plist is not valid UTF-8 XML"))?;
-        let (map, _) = parse_xml_plist(text)
+        let (map, _) = parse_xml_plist(text, PlistMode::Current)
             .map_err(|_| Code::InvalidArtifact.err("malformed XML Info.plist in .app bundle"))?;
         let actual_bid = map
             .get("CFBundleIdentifier")
@@ -4217,7 +4217,9 @@ pub(super) fn recover_defaults(
     original: &[u8],
 ) -> DriverResult<()> {
     let invalid = || Code::ContainerViolation.err("invalid driver manifest");
-    let Preferences::RawXml(defaults) = read_preferences(root, &manifest.bundle_id)? else {
+    let Preferences::RawXml(defaults) =
+        read_preferences(root, &manifest.bundle_id, PlistMode::LegacyManifest)?
+    else {
         return Err(invalid());
     };
     manifest.defaults = Some(defaults);
@@ -4230,7 +4232,14 @@ pub(super) fn recover_defaults(
     Ok(())
 }
 
-fn read_preferences(root: &File, bundle_id: &str) -> DriverResult<Preferences> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlistMode {
+    Current,
+    Restore,
+    LegacyManifest,
+}
+
+fn read_preferences(root: &File, bundle_id: &str, mode: PlistMode) -> DriverResult<Preferences> {
     let prefs_dir = match cow::descend(root, Path::new("Library/Preferences")) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Preferences::Absent),
@@ -4293,7 +4302,7 @@ fn read_preferences(root: &File, bundle_id: &str) -> DriverResult<Preferences> {
 
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| Code::ContainerViolation.err("preferences plist is not valid UTF-8 XML"))?;
-    match parse_xml_plist(text)? {
+    match parse_xml_plist(text, mode)? {
         (map, false) => Ok(Preferences::Defaults(map)),
         (map, true) => Ok(Preferences::RawXml(map)),
     }
@@ -4469,14 +4478,16 @@ struct XmlCursor<'a> {
     src: &'a str,
     pos: usize,
     requires_raw: bool,
+    mode: PlistMode,
 }
 
 impl<'a> XmlCursor<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, mode: PlistMode) -> Self {
         Self {
             src,
             pos: 0,
             requires_raw: false,
+            mode,
         }
     }
 
@@ -4581,30 +4592,36 @@ impl<'a> XmlCursor<'a> {
         Ok(())
     }
 
-    fn skip_misc(&mut self) -> DriverResult<()> {
-        loop {
-            self.space();
-            if self.take("<!--") {
-                self.until("--")?;
-                if !self.take(">") {
-                    return Err(invalid_xml());
-                }
-            } else if self.take("<?") {
-                let pi = self.until("?>")?;
-                let target = pi.split_ascii_whitespace().next().ok_or_else(invalid_xml)?;
-                if !pi.starts_with(target)
-                    || target.eq_ignore_ascii_case("xml")
-                    || !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    || !target
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                {
-                    return Err(invalid_xml());
-                }
-            } else {
-                return Ok(());
+    fn misc(&mut self) -> DriverResult<bool> {
+        if self.take("<!--") {
+            self.until("--")?;
+            if !self.take(">") {
+                return Err(invalid_xml());
             }
+        } else if self.take("<?") {
+            let pi = self.until("?>")?;
+            let target = pi.split_ascii_whitespace().next().ok_or_else(invalid_xml)?;
+            if !pi.starts_with(target)
+                || target.eq_ignore_ascii_case("xml")
+                || !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return Err(invalid_xml());
+            }
+        } else {
+            return Ok(false);
         }
+        Ok(true)
+    }
+
+    fn skip_misc(&mut self) -> DriverResult<()> {
+        self.space();
+        while self.misc()? {
+            self.space();
+        }
+        Ok(())
     }
 
     fn read_tag(&mut self) -> DriverResult<(&'a str, bool, bool)> {
@@ -4633,13 +4650,29 @@ impl<'a> XmlCursor<'a> {
     }
 
     fn read_text_until_close(&mut self, expected_tag: &str) -> DriverResult<String> {
+        self.read_text_parts(expected_tag).map(|(text, _)| text)
+    }
+
+    fn read_text_parts(&mut self, expected_tag: &str) -> DriverResult<(String, usize)> {
         let lt = self.rest().find('<').ok_or_else(invalid_xml)?;
         let raw = &self.rest()[..lt];
         self.pos += lt;
-        if raw.contains("]]>") || self.read_tag()? != (expected_tag, true, false) {
+        if raw.contains("]]>") {
             return Err(invalid_xml());
         }
-        xml_unescape(raw)
+        let mut text = String::with_capacity(raw.len());
+        xml_unescape_into(&mut text, raw)?;
+        // Only the byte-for-byte legacy manifest check uses the old whitespace loss.
+        let prefix_len = text.len();
+        while self.mode != PlistMode::LegacyManifest && self.misc()? {
+            let start = self.pos;
+            self.space();
+            xml_unescape_into(&mut text, &self.src[start..self.pos])?;
+        }
+        if self.read_tag()? != (expected_tag, true, false) {
+            return Err(invalid_xml());
+        }
+        Ok((text, prefix_len))
     }
 
     fn parse_value(&mut self, depth: usize) -> DriverResult<Value> {
@@ -4763,12 +4796,18 @@ impl<'a> XmlCursor<'a> {
             let key = if is_self {
                 String::new()
             } else {
-                self.read_text_until_close("key")?
+                let (key, prefix_len) = self.read_text_parts("key")?;
+                // Older captures could shorten this key to serde_json's number tag.
+                // Keep the staged dictionary instead of restoring it as a number.
+                let manifest_key = match self.mode {
+                    PlistMode::Restore => &key[..prefix_len],
+                    _ => &key,
+                };
+                if depth > 0 && manifest_key == "$serde_json::private::Number" {
+                    self.requires_raw = true;
+                }
+                key
             };
-            // With arbitrary_precision, serde_json reads this object key as a number tag.
-            if depth > 0 && key == "$serde_json::private::Number" {
-                self.requires_raw = true;
-            }
             let value = self.parse_value(depth + 1)?;
             if map.insert(key, value).is_some() {
                 return Err(Code::ContainerViolation.err("duplicate dictionary key in XML plist"));
@@ -4777,8 +4816,7 @@ impl<'a> XmlCursor<'a> {
     }
 }
 
-fn xml_unescape(raw: &str) -> DriverResult<String> {
-    let mut out = String::with_capacity(raw.len());
+fn xml_unescape_into(out: &mut String, raw: &str) -> DriverResult<()> {
     let mut rest = raw;
     while let Some(pos) = rest.find(['&', '\r']) {
         out.push_str(&rest[..pos]);
@@ -4826,14 +4864,14 @@ fn xml_unescape(raw: &str) -> DriverResult<String> {
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(())
 }
 
-fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
+fn parse_xml_plist(raw: &str, mode: PlistMode) -> DriverResult<(PlistDefaultsMap, bool)> {
     if !raw.chars().all(xml_char) {
         return Err(invalid_xml());
     }
-    let mut cursor = XmlCursor::new(raw);
+    let mut cursor = XmlCursor::new(raw, mode);
     cursor.prolog()?;
     let (root_tag, is_closing, is_self) = cursor.read_tag()?;
     if root_tag != "plist" || is_closing || is_self {
