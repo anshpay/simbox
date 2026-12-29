@@ -7,6 +7,7 @@ See the [release history](CHANGELOG.md) for shipped changes and the [backend mat
 ## Currently working
 
 - **Local verification.** The [offline expense example](examples/offline-expense/README.md) shows how a retry can charge a customer twice. Reduce and replay the failure with the CLI, then verify the fix against SQLite with the CLI or MCP.
+- **[Check saves offline](examples/parity-probe/README.md#check-android-and-ios-together).** Verify each recording against its expected build, launch ID and optional SHA-256 kept at collection. The Android and iOS report shows the first difference in storage or digest checks. Live Android and iOS runs remain open.
 - **Android emulator recovery.** The [native Android driver](docs/PARITY.md#android-lifecycle-and-state) passed live lifecycle and state checks on v0.3.0. Live APK verification and sweeps with the Python driver [remain open](#still-to-prove).
 - **Apple silicon CI.** Offstage granted Simbox [$10,000 in CI credits](https://offstage.cloud/oss). A [manual Mac build](docs/PARITY.md#offstage-mac-build) compiled SimboxProbe for iOS Simulator and checked the embedded source revision.
 
@@ -22,7 +23,7 @@ The [parity probe](examples/parity-probe/README.md) compares a phone with a simu
 
 The first test uses the same three controls in both [parity apps](examples/parity-probe/README.md). Start over, hold still for ten seconds, then save.
 
-1. **Verify a fresh save.** Check the build, recording ID, file contents, database round trip and record count. Accept the fresh recording, then substitute an old one. The same “Saved” screenshot must never make the old recording pass.
+1. **Verify a fresh save on each platform.** Supply an independent launch ID for the three controls. Accept the fresh recording, then substitute an old one. The same “Saved” screenshot must never make the old recording pass.
 2. **Run on Apple's simulator.** Boot a disposable simulator on an Offstage Mac, launch [SimboxProbe](examples/physical-ios/README.md), verify the revision on screen and reject a wrong revision. Test state restore, then drive the parity app with XCUITest. Remove only the simulator created for the run.
 3. **Drive Android with [Google ARTEMIS](https://github.com/google/artemis).** Preview the target and data sent to the model. Limit the task to one app on one reserved emulator. Refuse a second writer, stop on timeout or disconnect and confirm cleanup before reuse. Verify the recording independently of the agent's answer.
 4. **Show the first difference in a PR.** Build both apps from the same revision. Check each platform’s recording separately, then compare the save results. Include the first failed check and rerun instructions in a private offline report. Missing evidence makes the result inconclusive and blocks a required check.

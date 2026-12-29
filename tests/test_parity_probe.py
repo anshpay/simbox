@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -377,6 +378,7 @@ def _broken() -> list[tuple[bytes, str]]:
         (good + fact, "after the end"),
         (b"".join(lines[1:]), "out of place"),
         (good.replace(sample, b"", 1), "sensor readings are missing"),
+        (good.replace(b'"t": 0,', b'"t": 1,'), "earliest reading"),
         (good.replace(fact, b"", 1), "records are missing"),
         (good.replace(fact, fact + fact, 1), "repeated"),
         (good.replace(sample, sample + fact, 1), "out of place"),
@@ -484,17 +486,135 @@ def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-def test_automatic_run_saves_its_own_recording(phone: Path, tmp_path: Path) -> None:
-    (phone / "template").write_bytes(_encode(_lines(id="TOKEN")))
+def test_automatic_run_saves_its_own_recording(
+    phone: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    (phone / "template").write_bytes(_encode(_lines(id="TOKEN", facts=facts)))
     (phone / "running").touch()
     output = tmp_path / "phone.jsonl"
-    assert main(["run", str(output), "--serial", "phone-1"]) == 0
+    assert main(["run", str(output), "--serial", "phone-1", "--json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    run_id = receipt["run_id"]
+    assert run_id == (phone / "left").read_text().strip()
     assert output.read_bytes() == (phone / "auto.jsonl").read_bytes()
+    assert receipt["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
     log = (phone / "log").read_text().splitlines()
     assert "input keyevent KEYCODE_HOME" in log[4]
     assert all("--user 0" in line for line in log if "am start" in line or "run-as" in line)
     assert all(line.startswith("-s phone-1 ") for line in log)
     assert not list(tmp_path.glob(".parity-*"))
+    verify = ["verify-save", str(output), "--platform", "android", "--source", "phone"]
+    verify += ["--build", "a" * 64, "--run-id", run_id, "--sha256", receipt["sha256"]]
+    assert main(verify) == 0
+    assert "digest matched" in capsys.readouterr().out
+
+    output.write_bytes(output.read_bytes().replace(b"Test phone", b"Other phone"))
+    assert main([*verify, "--json"]) == 1
+    changed = json.loads(capsys.readouterr().out)
+    assert changed["save"]["status"] == "passed"
+    assert changed["reason"] == "digest_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("change", "code", "reason"),
+    [
+        ("none", 0, "save_verified"),
+        ("no_id", 2, "invalid_or_missing_context"),
+        ("old", 1, "recording_mismatch"),
+        ("wrong_build", 1, "build_mismatch"),
+        ("missing", 2, "database_round_trip_missing"),
+        ("failed", 1, "file_round_trip_failed"),
+        ("cut", 2, "invalid_recording"),
+    ],
+)
+def test_verify_save_requires_this_runs_storage_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str, code: int, reason: str
+) -> None:
+    facts = {"accent_names": "same file"}
+    if change != "missing":
+        facts["database_round_trip"] = "ok"
+    if change == "failed":
+        facts["file_round_trip"] = "failed: private diagnostic"
+    lines = _lines(platform="ios", facts=facts, events=[], motion=[])
+    path = tmp_path / "private.jsonl"
+    path.write_bytes(_encode(lines[:-1] if change == "cut" else lines))
+    args = ["verify-save", str(path), "--json", "--platform", "ios", "--source", "phone"]
+    args += ["--build", ("b" if change == "wrong_build" else "a") * 64]
+    if change != "no_id":
+        args += ["--run-id", ("2" if change == "old" else "1") * 32]
+    assert main(args) == code
+    output = capsys.readouterr()
+    assert not output.err and "private" not in output.out
+    report = json.loads(output.out)
+    assert report["status"] == ("passed", "failed", "inconclusive")[code]
+    assert report["reason"] == reason
+
+
+def test_save_report_keeps_both_verdicts_and_finds_the_first_difference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    facts = {"accent_names": "same file", "database_round_trip": "ok"}
+    ios = _save(tmp_path, "phone", platform="ios", facts=facts, events=[], motion=[])
+    android = str(tmp_path / "simulator.jsonl")
+    args = ["save-report", "--json", "--android", android, "simulator", "b" * 64, "2" * 32]
+    args += ["--ios", ios, "phone", "a" * 64, "1" * 32]
+    assert main(args) == 2
+    incomplete = json.loads(capsys.readouterr().out)
+    assert incomplete["platforms"]["android"]["reason"] == "missing_recording"
+    assert incomplete["platforms"]["ios"]["status"] == "passed"
+
+    _save(tmp_path, "simulator", build="b" * 64, facts=facts, events=[], motion=[])
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["counts"]["passed"] == 2
+
+    pins = [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (android, ios)]
+    with pytest.raises(SystemExit) as error:
+        main(["save-report", *args[2:], "--sha256", pins[0], "--json"])
+    assert error.value.code == 2
+    assert not capsys.readouterr().out
+
+    pinned = [*args, "--sha256", *pins]
+    assert main(pinned) == 0
+    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+    assert main([*args, "--sha256", pins[0], ""]) == 2
+    assert json.loads(capsys.readouterr().out)["platforms"]["ios"]["reason"] == "missing_digest"
+
+    Path(android).write_bytes(Path(android).read_bytes()[:-1])
+    assert main(pinned) == 1
+    result = json.loads(capsys.readouterr().out)["platforms"]["android"]
+    assert result["save"]["reason"] == "invalid_recording"
+    assert result["reason"] == "digest_mismatch"
+
+    facts["file_round_trip"] = "failed: disk full"
+    for source, platform, build in (("phone", "ios", "a"), ("simulator", "android", "b")):
+        _save(tmp_path, source, platform=platform, build=build * 64, facts=facts, motion=[])
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+
+    ios_pin = hashlib.sha256(Path(ios).read_bytes()).hexdigest()
+    assert main([*args, "--sha256", pins[0], ios_pin]) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "digest",
+        "android": "failed",
+        "ios": "passed",
+    }
+
+    facts["database_round_trip"] = "failed: disk full"
+    _save(tmp_path, "simulator", build="b" * 64, facts=facts, motion=[])
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["first_difference"] == {
+        "checkpoint": "save.database_round_trip",
+        "android": "failed",
+        "ios": "passed",
+    }
+
+    Path(ios).unlink()
+    _save(tmp_path, "simulator", build="b" * 64, id="3" * 32, facts=facts, motion=[])
+    assert main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["counts"] == {"passed": 0, "failed": 1, "inconclusive": 1}
+    assert failed["platforms"]["android"]["reason"] == "recording_mismatch"
 
 
 def test_a_stale_recording_is_not_accepted(phone: Path) -> None:
@@ -565,6 +685,11 @@ def test_save_never_replaces_a_file(
         TOOL["publish"](b"new", output)
     assert output.read_bytes() == saved
 
+    assert main(["save", str(tmp_path / "manual.jsonl"), "--serial", "phone-1", "--json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["run_id"] is None
+    assert receipt["sha256"] == hashlib.sha256(saved).hexdigest()
+
     (phone / "recording.jsonl").write_bytes(saved[:-20])
     assert main(["save", str(tmp_path / "cut.jsonl"), "--serial", "phone-1"]) == 2
     assert not (tmp_path / "cut.jsonl").exists()
@@ -596,7 +721,6 @@ def test_phone_problems_are_explained(
 
     run = ["run", str(tmp_path / "out.jsonl"), "--serial"]
     monkeypatch.setenv("FAKE_START", "Error: Activity class does not exist.")
-    monkeypatch.setattr(TOOL["Android"], "record", lambda self: self.open_app())
     assert main([*run, "phone-1"]) == 2
     assert "install it first" in capsys.readouterr().err
     monkeypatch.delenv("FAKE_START")

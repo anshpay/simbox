@@ -1,9 +1,10 @@
-"""Record the parity probe on a real device and a simulator, then compare the two."""
+"""Record the parity probe, verify saves offline or compare a phone and a simulator."""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -277,6 +278,8 @@ class _Parser:
         if kind == "motion_end":
             if _integer(record["samples"]) != total:
                 raise ParityError("some sensor readings are missing")
+            if total and not any(r[0] == 0 for track in step.readings.values() for r in track):
+                raise ParityError("the earliest reading of a step must be at time 0")
             self.step = None
             return
         if kind != "sample":
@@ -307,18 +310,242 @@ def parse(data: bytes) -> Recording:
     return parser.recording
 
 
+def _read(path: Path, flags: int = 0) -> bytes:
+    # O_NONBLOCK keeps a named pipe from blocking before the regular-file check.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | flags)
+    with os.fdopen(descriptor, "rb") as file:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ParityError("this is not a regular file")
+        return file.read(MAX_BYTES + 1)
+
+
 def load(path: Path) -> Recording:
     try:
-        # O_NONBLOCK keeps a named pipe from blocking before the regular-file check.
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-        with open(descriptor, "rb") as file:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ParityError("this is not a regular file")
-            return parse(file.read(MAX_BYTES + 1))
+        return parse(_read(path))
     except ParityError as error:
         raise ParityError(f"{path}: {error}") from None
     except OSError as error:
         raise ParityError(f"{path}: {error.strerror}") from None
+
+
+# Verifying one save
+
+
+def _read_save(
+    path: Path, *, platform: str, source: str, build: str, run_id: str | None, pinned: bool
+) -> dict[str, Any]:
+    report: dict[str, Any] = {"format": 1, "status": "inconclusive"}
+    try:
+        _choice(platform, EVENTS)
+        _choice(source, ("phone", "simulator"))
+        _hexadecimal(build, 64)
+        _hexadecimal(run_id, 32)
+        report["expected"] = {
+            "platform": platform,
+            "source": source,
+            "build": build,
+            "recording": run_id,
+        }
+    except ParityError:
+        if not pinned:
+            return report | {"reason": "invalid_or_missing_context"}
+    try:
+        data = _read(path, os.O_NOFOLLOW)
+        if len(data) > MAX_BYTES:
+            return report | {"reason": "invalid_recording"}
+        digest = hashlib.sha256(data).hexdigest()
+        if pinned:
+            report["sha256"] = digest
+        if "expected" not in report:
+            return report | {"reason": "invalid_or_missing_context"}
+        recording = parse(data)
+    except FileNotFoundError:
+        return report | {"reason": "missing_recording"}
+    except OSError:
+        return report | {"reason": "unreadable_recording"}
+    except ParityError:
+        return report | {"reason": "invalid_recording"}
+
+    observed = {
+        "platform": recording.platform,
+        "source": recording.source,
+        "build": recording.build,
+        "recording": recording.id,
+    }
+    report.update(observed=observed, sha256=digest, records=data.count(b"\n"))
+    for name, value in report["expected"].items():
+        if observed[name] != value:
+            return report | {"status": "failed", "reason": f"{name}_mismatch"}
+
+    checks: dict[str, str] = {}
+    for name, allowed in CHECKS.items():
+        result = recording.facts.get(name)
+        if result is None:
+            checks[name] = "missing"
+        else:
+            checks[name] = "passed" if result in allowed else "failed"
+    report["checks"] = checks
+    for name, outcome in checks.items():
+        if outcome == "failed":
+            return report | {"status": "failed", "reason": f"{name}_failed"}
+    for name, outcome in checks.items():
+        if outcome == "missing":
+            return report | {"reason": f"{name}_missing"}
+    return report | {"status": "passed", "reason": "save_verified"}
+
+
+def _digest_check(expected: str, observed: str | None) -> dict[str, str]:
+    try:
+        _hexadecimal(expected, 64)
+    except ParityError:
+        return {
+            "status": "inconclusive",
+            "reason": "invalid_digest" if expected else "missing_digest",
+        }
+    if observed is None:
+        return {"status": "inconclusive", "reason": "recording_digest_unavailable"}
+    if observed != expected:
+        return {"status": "failed", "reason": "digest_mismatch"}
+    return {"status": "passed", "reason": "digest_matched"}
+
+
+def verify_save(
+    path: Path,
+    *,
+    platform: str,
+    source: str,
+    build: str,
+    run_id: str | None,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    save = _read_save(
+        path,
+        platform=platform,
+        source=source,
+        build=build,
+        run_id=run_id,
+        pinned=sha256 is not None,
+    )
+    if sha256 is None:
+        return save
+    digest = _digest_check(sha256, save.get("sha256"))
+    verdict = _worst(save, digest)
+    return {
+        "format": 1,
+        "status": verdict["status"],
+        "reason": verdict["reason"],
+        "save": save,
+        "digest": digest,
+    }
+
+
+def _worst(*checks: dict[str, Any]) -> dict[str, Any]:
+    return min(
+        checks, key=lambda check: ("failed", "inconclusive", "passed").index(check["status"])
+    )
+
+
+def _save_summary(report: dict[str, Any]) -> str:
+    status = report["status"]
+    if "digest" in report:
+        detail = report["digest"]["reason"].replace("_", " ")
+        return f"Result {status}. {_save_summary(report['save'])} SHA-256 {detail}."
+    detail = report["reason"].replace("_", " ")
+    if status == "passed":
+        detail = f"{report['records']} records, all file and database checks passed"
+    elif report["reason"] == "recording_mismatch":
+        detail = "stale recording or wrong run ID"
+    return f"Save {status}: {detail}."
+
+
+SAVE_EXIT = {"passed": 0, "failed": 1, "inconclusive": 2}
+
+
+def _digest_argument(value: str) -> str:
+    # With integer nargs, argparse can consume the next option as a missing digest.
+    if value.startswith("-"):
+        raise argparse.ArgumentTypeError("expected a SHA-256 value")
+    return value
+
+
+def _pin(args: argparse.Namespace, index: int) -> str | None:
+    if args.sha256 is None:
+        return None
+    if len(args.sha256) != 1:
+        raise ParityError("supply --sha256 only once")
+    return args.sha256[0][index]
+
+
+def verify_save_command(args: argparse.Namespace) -> int:
+    report = verify_save(
+        args.file,
+        platform=args.platform,
+        source=args.source,
+        build=args.build,
+        run_id=args.run_id,
+        sha256=_pin(args, 0),
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(_save_summary(report) + "\n")
+    return SAVE_EXIT[report["status"]]
+
+
+def _first_difference(android: dict[str, Any], ios: dict[str, Any]) -> dict[str, str] | None:
+    if "digest" in android:
+        difference = _first_difference(android["save"], ios["save"])
+        if difference:
+            return difference
+        left, right = android["digest"], ios["digest"]
+        for key in ("status", "reason"):
+            if left[key] != right[key]:
+                return {"checkpoint": "digest", "android": left[key], "ios": right[key]}
+        return None
+    if "checks" in android and "checks" in ios:
+        for name in CHECKS:
+            left, right = android["checks"][name], ios["checks"][name]
+            if left != right:
+                return {"checkpoint": f"save.{name}", "android": left, "ios": right}
+    elif android["reason"] != ios["reason"]:
+        return {"checkpoint": "save", "android": android["reason"], "ios": ios["reason"]}
+    return None
+
+
+def save_report_command(args: argparse.Namespace) -> int:
+    results = {}
+    for index, platform in enumerate(("android", "ios")):
+        path, source, build, run_id = getattr(args, platform)
+        results[platform] = verify_save(
+            Path(path),
+            platform=platform,
+            source=source,
+            build=build,
+            run_id=run_id,
+            sha256=_pin(args, index),
+        )
+    counts = Counter(item["status"] for item in results.values())
+    status = _worst(*results.values())["status"]
+    difference = _first_difference(results["android"], results["ios"])
+    if args.json:
+        report = {
+            "format": 1,
+            "status": status,
+            "first_difference": difference,
+            "counts": {key: counts[key] for key in SAVE_EXIT},
+            "platforms": results,
+        }
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        for platform, result in results.items():
+            sys.stdout.write(f"{platform}  {_save_summary(result)}\n")
+        if difference:
+            sys.stdout.write(
+                f"First difference at {difference['checkpoint']} "
+                f"(Android {difference['android']}, iOS {difference['ios']}).\n"
+            )
+        sys.stdout.write(f"Overall: {status}.\n")
+    return SAVE_EXIT[status]
 
 
 # Comparing
@@ -711,8 +938,8 @@ class Android:
                 raise ParityError("the app has not saved a recording yet") from None
             raise
 
-    def record(self, wait: float = 40, pause: float = 2) -> bytes:
-        token = secrets.token_hex(16)
+    def record(self, wait: float = 40, pause: float = 2, *, token: str | None = None) -> bytes:
+        token = secrets.token_hex(16) if token is None else _hexadecimal(token, 32)
         self.shell("am", "force-stop", *MAIN_USER, PACKAGE)
         self.open_app("--es", "auto", token)
         time.sleep(pause)
@@ -781,9 +1008,14 @@ def install_command(args: argparse.Namespace) -> int:
 def record_command(args: argparse.Namespace) -> int:
     _check_free(args.output)
     device = Android(args.serial)
-    data = device.record() if args.command == "run" else device.fetch("recording.jsonl")
+    run_id = secrets.token_hex(16) if args.command == "run" else None
+    data = device.record(token=run_id) if run_id else device.fetch("recording.jsonl")
     recording = parse(data)
     publish(data, args.output)
+    if args.json:
+        receipt = {"format": 1, "run_id": run_id, "sha256": hashlib.sha256(data).hexdigest()}
+        sys.stdout.write(json.dumps(receipt) + "\n")
+        return 0
     source = "real device" if recording.source == "phone" else "simulator"
     sys.stdout.write(f"Saved {_printable(args.output)} from {recording.model} ({source}).\n")
     return 0
@@ -801,12 +1033,69 @@ def _parser() -> argparse.ArgumentParser:
     install.set_defaults(action=install_command)
 
     run = commands.add_parser("run", help="run the automatic checks and save the recording")
+    run.add_argument(
+        "--json", action="store_true", help="return the launch ID and recording SHA-256"
+    )
     save = commands.add_parser("save", help="save a recording made by hand in the app")
+    save.add_argument(
+        "--json", action="store_true", help="return the recording SHA-256 without a launch ID"
+    )
     for command in (run, save):
         command.add_argument("output", type=Path)
         command.set_defaults(action=record_command)
     for command in (install, run, save):
         command.add_argument("--serial", required=True, help="which device, from `adb devices`")
+
+    verify = commands.add_parser(
+        "verify-save",
+        help="check one recording against a trusted run and build offline",
+        description="Check file and database results. Use the ID chosen before launch, "
+        "never an ID copied from the file. Without --run-id, the save check is inconclusive. "
+        "A digest mismatch still makes the command fail (exit 1).",
+    )
+    verify.add_argument("file", type=Path, help="local format 1 recording")
+    verify.add_argument("--platform", choices=EVENTS, required=True, help="expected app platform")
+    verify.add_argument(
+        "--source", choices=("phone", "simulator"), required=True, help="expected target"
+    )
+    verify.add_argument("--build", required=True, help="64 lowercase hex digits from build.txt")
+    verify.add_argument("--run-id", help="32 lowercase hex digits from the trusted launcher")
+    verify.add_argument(
+        "--sha256",
+        type=_digest_argument,
+        nargs=1,
+        action="append",
+        metavar="DIGEST",
+        help="require the SHA-256 kept at collection (64 lowercase hex digits)",
+    )
+    verify.add_argument("--json", action="store_true", help="print the save verdict as JSON")
+    verify.set_defaults(action=verify_save_command)
+
+    report = commands.add_parser(
+        "save-report",
+        help="verify Android and iOS saves together offline",
+        description="Check each save against its own trusted build and ID chosen before launch. "
+        "Show the first difference. Both must pass. No sensor or UI checks are performed.",
+    )
+    for platform in ("android", "ios"):
+        report.add_argument(
+            f"--{platform}",
+            nargs=4,
+            required=True,
+            metavar=("FILE", "SOURCE", "BUILD", "RUN_ID"),
+            help="recording, phone or simulator, trusted build fingerprint (64 lowercase hex "
+            "digits) and launch ID (32 lowercase hex digits)",
+        )
+    report.add_argument(
+        "--sha256",
+        type=_digest_argument,
+        nargs=2,
+        action="append",
+        metavar=("ANDROID", "IOS"),
+        help="require both SHA-256 values kept at collection (64 lowercase hex digits each)",
+    )
+    report.add_argument("--json", action="store_true", help="print the full report as JSON")
+    report.set_defaults(action=save_report_command)
 
     comparison = commands.add_parser("compare", help="compare a real device with a simulator")
     comparison.add_argument("one", type=Path)

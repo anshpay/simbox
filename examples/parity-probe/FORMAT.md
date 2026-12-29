@@ -20,7 +20,7 @@ steps, one `end`. Every field is required, once, and no others are allowed.
 
 | Record | Fields |
 | --- | --- |
-| `start` | `platform` is `android` or `ios`. `source` is `phone` for any real device, or `simulator`. `build` is the SHA-256 that the app's `build.sh` makes from its source files, as 64 lowercase hexadecimal digits. Two recordings can only be compared if it is the same. `recording` is a new random id each time, as 32 lowercase hexadecimal digits without dashes. |
+| `start` | `platform` is `android` or `ios`. `source` is `phone` for any real device, or `simulator`. `build` is the SHA-256 that the app's `build.sh` makes from its source files, as 64 lowercase hexadecimal digits. `compare` requires the same build on both devices. `save-report` checks each platform against its own expected build. `recording` is a new random id each time, as 32 lowercase hexadecimal digits without dashes. |
 | `fact` | One check and its result, at most once each. The names are listed in `FACTS` in `parity.py`, and `CHECKS` there lists the only good results of the four file and database checks. A check that did not work starts with `failed: `. |
 | `lifecycle` | One system event, in the order it arrived. Android: `pause`, `stop`, `save`, `restart`, `start`, `resume`. Apple: `resign`, `background`, `foreground`, `active`. |
 | `motion` | Starts a step: `still`, `tilt` or `walk`, at most once each. Each sensor has its unit, or `null` if the device does not have it, and then the step has no readings from it. |
@@ -30,7 +30,8 @@ steps, one `end`. Every field is required, once, and no others are allowed.
 
 ## Sensor readings
 
-- `t` is whole nanoseconds, never negative, since the earliest reading in that step. Both sensors share this clock.
+- `t` is whole nanoseconds, never negative, since the earliest reading in that step.
+  Every step with samples has at least one reading at zero. Either sensor can supply it.
   Lines are in the order the app received them, so `t` can go backwards between the two sensors.
 - `v` is x, y, z, exactly as the system gave them, with gravity included. Android values are the
   shortest text that gives back the same 32-bit number. Apple values are 64-bit.
