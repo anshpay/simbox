@@ -2851,7 +2851,7 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes'?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>values</key><array><date>2026-01-01T00:00:00Z</date><data>YQ==</data>
-<string>&#x41;]]&gt;<!-- valid -->&amp;<![CDATA[<]]></string></array></dict></plist>"#;
+<string>&#x41;]]&gt;&amp;&lt;![CDATA[&lt;]]&gt;<!-- valid --></string></array></dict></plist>"#;
     let reserved = "<plist><dict><key>items</key><array><dict><key>$serde_json::private::Number</key><string>7</string></dict></array></dict></plist>";
     for raw in [
         "bplist00\0binary",
@@ -2872,17 +2872,8 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let fork = f.store.fork_world(&snapshot.digest, "legacy").unwrap();
     let staged = fork.path().join("state/preferences").join(raw_name);
     let mut request = f.restore_request();
-    for bad in [
-        xml.replace("values", "&#0;"),
-        xml.replace("&#x41;", "&#X41;"),
-        xml.replace("]]&gt;", "]]>"),
-        xml.replace("valid", "\0"),
-        xml.replace("valid", "bad--comment"),
-        xml.replace("<data>", "<data broken>"),
-        xml.replace("<date>", "<!DOCTYPE plist><date>"),
-        xml.replace("<dict>", "<?xml version='1.0'?><dict>"),
-    ] {
-        fs::write(&staged, &bad).unwrap();
+    let mut reject_restore = |bad: &str| {
+        fs::write(&staged, bad).unwrap();
         let legacy = f
             .store
             .snap_fork_with_metadata(&fork, 2, snapshot.manifest.metadata.clone())
@@ -2893,12 +2884,32 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
             DriverErrorCode::ContainerViolation
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), xml);
+    };
+    for bad in [
+        format!("\u{feff}{xml}"),
+        xml.replace("PropertyList", "Property>List"),
+        xml.replace("&#x41;", "<![CDATA[A]]>"),
+        xml.replace("<!-- valid -->", "<!-- valid -->more"),
+        xml.replace("values", "&#0;"),
+        xml.replace("&#x41;", "&#X41;"),
+        xml.replace("]]&gt;", "]]>"),
+        xml.replace("valid", "\0"),
+        xml.replace("valid", "bad--comment"),
+        xml.replace("<data>", "<data broken>"),
+        xml.replace("<date>", "<!DOCTYPE plist><date>"),
+        xml.replace("<dict>", "<?xml version='1.0'?><dict>"),
+    ] {
+        reject_restore(&bad);
     }
+
+    let manifest = fork.path().join("driver_manifest.json");
+    let original = fs::read_to_string(&manifest).unwrap();
+    let forbidden = original.replace(r#""defaults":null"#, r#""defaults":{"key":"\u0000"}"#);
+    fs::write(&manifest, forbidden).unwrap();
+    reject_restore("<plist><dict/></plist>");
 
     // Old snapshots also recorded this dictionary in defaults. Under the CLI's
     // arbitrary_precision feature it decodes as a number.
-    let manifest = fork.path().join("driver_manifest.json");
-    let original = fs::read_to_string(&manifest).unwrap();
     for value in ["7", "abc"] {
         let raw = reserved.replace(">7<", &format!(">{value}<"));
         fs::write(&staged, &raw).unwrap();

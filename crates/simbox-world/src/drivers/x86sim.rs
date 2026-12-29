@@ -4529,7 +4529,6 @@ impl<'a> XmlCursor<'a> {
 
     // Accept the Apple prolog without loading a DTD or allowing internal entity declarations.
     fn prolog(&mut self) -> DriverResult<()> {
-        self.take("\u{feff}");
         if self
             .rest()
             .strip_prefix("<?xml")
@@ -4569,10 +4568,10 @@ impl<'a> XmlCursor<'a> {
                         "-//Apple//DTD PLIST 1.0//EN" | "-//Apple Computer//DTD PLIST 1.0//EN"
                     )
                     || !self.space()
+                    || self.quoted()?.contains('>')
                 {
                     return Err(invalid_xml());
                 }
-                self.quoted()?;
                 self.space();
             }
             if !self.take(">") {
@@ -4582,36 +4581,30 @@ impl<'a> XmlCursor<'a> {
         Ok(())
     }
 
-    fn misc(&mut self) -> DriverResult<bool> {
-        if self.take("<!--") {
-            self.until("--")?;
-            if !self.take(">") {
-                return Err(invalid_xml());
-            }
-        } else if self.take("<?") {
-            let pi = self.until("?>")?;
-            let target = pi.split_ascii_whitespace().next().ok_or_else(invalid_xml)?;
-            if !pi.starts_with(target)
-                || target.eq_ignore_ascii_case("xml")
-                || !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                || !target
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            {
-                return Err(invalid_xml());
-            }
-        } else {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
     fn skip_misc(&mut self) -> DriverResult<()> {
-        self.space();
-        while self.misc()? {
+        loop {
             self.space();
+            if self.take("<!--") {
+                self.until("--")?;
+                if !self.take(">") {
+                    return Err(invalid_xml());
+                }
+            } else if self.take("<?") {
+                let pi = self.until("?>")?;
+                let target = pi.split_ascii_whitespace().next().ok_or_else(invalid_xml)?;
+                if !pi.starts_with(target)
+                    || target.eq_ignore_ascii_case("xml")
+                    || !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    || !target
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                {
+                    return Err(invalid_xml());
+                }
+            } else {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     fn read_tag(&mut self) -> DriverResult<(&'a str, bool, bool)> {
@@ -4640,25 +4633,13 @@ impl<'a> XmlCursor<'a> {
     }
 
     fn read_text_until_close(&mut self, expected_tag: &str) -> DriverResult<String> {
-        let mut text = String::new();
-        loop {
-            let lt = self.rest().find('<').ok_or_else(invalid_xml)?;
-            let raw = &self.rest()[..lt];
-            if raw.contains("]]>") {
-                return Err(invalid_xml());
-            }
-            xml_unescape_into(&mut text, raw)?;
-            self.pos += lt;
-            if self.take("<![CDATA[") {
-                let data = self.until("]]>")?;
-                text.push_str(&data.replace("\r\n", "\n").replace('\r', "\n"));
-            } else if !self.misc()? {
-                if self.read_tag()? != (expected_tag, true, false) {
-                    return Err(invalid_xml());
-                }
-                return Ok(text);
-            }
+        let lt = self.rest().find('<').ok_or_else(invalid_xml)?;
+        let raw = &self.rest()[..lt];
+        self.pos += lt;
+        if raw.contains("]]>") || self.read_tag()? != (expected_tag, true, false) {
+            return Err(invalid_xml());
         }
+        xml_unescape(raw)
     }
 
     fn parse_value(&mut self, depth: usize) -> DriverResult<Value> {
@@ -4796,7 +4777,8 @@ impl<'a> XmlCursor<'a> {
     }
 }
 
-fn xml_unescape_into(out: &mut String, raw: &str) -> DriverResult<()> {
+fn xml_unescape(raw: &str) -> DriverResult<String> {
+    let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(pos) = rest.find(['&', '\r']) {
         out.push_str(&rest[..pos]);
@@ -4844,7 +4826,7 @@ fn xml_unescape_into(out: &mut String, raw: &str) -> DriverResult<()> {
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    Ok(())
+    Ok(out)
 }
 
 fn parse_xml_plist(raw: &str) -> DriverResult<(PlistDefaultsMap, bool)> {
