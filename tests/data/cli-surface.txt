@@ -3808,10 +3808,10 @@ simbox interop maestro run: --json {"action": "StoreTrue", "dest": "json", "cons
 simbox interop maestro run: flow_file {"action": "Store", "dest": "flow_file", "default": "None", "required": true, "help": "Path to Maestro YAML flow file."}
 simbox interop maestro run: --device {"action": "Store", "dest": "device", "default": "None", "required": true, "help": "Target simulator/device name."}
 simbox interop maestro run: --bundle-id {"action": "Store", "dest": "bundle_id", "default": "None", "help": "Override flow appId."}
-simbox interop maestro run: --platform {"action": "Store", "dest": "platform", "default": "'ios'", "help": "Target platform (default: ios)."}
+simbox interop maestro run: --platform {"action": "Store", "dest": "platform", "default": "'ios'", "help": "Target platform (default: ios). External Maestro on Android requires a local Android host with dev-run capability and permission for both test and dev-run."}
 simbox interop maestro run: --allow-run-script {"action": "StoreTrue", "dest": "allow_run_script", "const": "True", "default": "False", "help": "Permit runScript commands in trusted flows."}
 simbox interop maestro run: --native {"action": "StoreTrue", "dest": "native", "const": "True", "default": "False", "help": "Force built-in portable subset runner even if Maestro CLI is installed."}
-simbox interop maestro run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False", "help": "Validate flow and routing only."}
+simbox interop maestro run: --dry-run {"action": "StoreTrue", "dest": "dry_run", "const": "True", "default": "False", "help": "Validate flow and routing without checking for a running device."}
 simbox interop maestro run: --screenshot-dir {"action": "Store", "dest": "screenshot_dir", "default": "None", "metavar": "DIR", "help": "Directory for takeScreenshot outputs in native mode."}
 simbox interop maestro run: --timeout {"action": "Store", "dest": "timeout", "default": "120.0", "type": "float", "help": "Run timeout in seconds."}
 simbox interop maestro run: --spec {"action": "Store", "dest": "spec", "default": "None", "metavar": "PATH", "help": "Path to simbox.toml."}

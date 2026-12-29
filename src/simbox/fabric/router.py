@@ -590,18 +590,9 @@ class PolicyRouter:
             return True
         return explicit_rule is None and self._policy.default_rule is PolicyRule.LOCAL_ONLY
 
-    def _evaluate_node_detailed(
-        self,
-        node: NodeCapabilityManifest,
-        requirements: RouteRequirements,
-    ) -> _NodeEvaluation:
-        if not isinstance(node, NodeCapabilityManifest):
-            raise FabricError(f"node must be a NodeCapabilityManifest, got {type(node).__name__}")
-        if not isinstance(requirements, RouteRequirements):
-            raise FabricError(
-                f"requirements must be a RouteRequirements, got {type(requirements).__name__}"
-            )
-
+    def _placement_rejection(
+        self, node: NodeCapabilityManifest, requirements: RouteRequirements
+    ) -> _NodeEvaluation | None:
         policy_rule = self.effective_policy_rule(requirements.step)
 
         if policy_rule is PolicyRule.DENY:
@@ -667,6 +658,24 @@ class PolicyRouter:
                 f"(allow_linux_kvm=false) for node '{node.node_id}'",
                 policy_kind="linux_kvm_disabled",
             )
+
+        return None
+
+    def _evaluate_node_detailed(
+        self,
+        node: NodeCapabilityManifest,
+        requirements: RouteRequirements,
+    ) -> _NodeEvaluation:
+        if not isinstance(node, NodeCapabilityManifest):
+            raise FabricError(f"node must be a NodeCapabilityManifest, got {type(node).__name__}")
+        if not isinstance(requirements, RouteRequirements):
+            raise FabricError(
+                f"requirements must be a RouteRequirements, got {type(requirements).__name__}"
+            )
+
+        rejection = self._placement_rejection(node, requirements)
+        if rejection is not None:
+            return rejection
 
         if requirements.required_backends and node.backend not in requirements.required_backends:
             allowed = ", ".join(b.value for b in requirements.required_backends)
@@ -821,6 +830,24 @@ class PolicyRouter:
         eligible, _ = self._rank(nodes, requirements)
         return tuple(node for node, _evaluation in eligible)
 
+    def rank_android_maestro_nodes(
+        self, nodes: Sequence[NodeCapabilityManifest]
+    ) -> tuple[NodeCapabilityManifest, ...]:
+        """External Maestro runs the test. The same local Android host must allow both steps."""
+        local = [
+            node
+            for node in nodes
+            if node.backend is BackendKind.ANDROID
+            and node.provenance is HardwareProvenance.ANDROID_HOST
+            and _is_local_node(node)
+        ]
+        eligible, _ = self._rank(
+            local,
+            RouteRequirements(step=StepKind.DEV_RUN, platform="android"),
+            additional_placement=RouteRequirements(step=StepKind.TEST),
+        )
+        return tuple(node for node, _ in eligible)
+
     def select_node(
         self,
         nodes: Sequence[NodeCapabilityManifest],
@@ -864,22 +891,30 @@ class PolicyRouter:
             provenance=provenance,
         )
 
+    def _permitted_rule(self, step: StepKind) -> PolicyRule:
+        rule = self.effective_policy_rule(step)
+        if rule is PolicyRule.DENY:
+            raise PolicyViolationError(
+                f"Step '{step.value}' is denied by policy.",
+                hint="Update [policy] in simbox.toml to permit this step if execution is intended.",
+            )
+        return rule
+
     def _rank(
         self,
         nodes: Sequence[NodeCapabilityManifest],
         requirements: RouteRequirements,
+        *,
+        additional_placement: RouteRequirements | None = None,
     ) -> tuple[list[tuple[NodeCapabilityManifest, _NodeEvaluation]], list[tuple[str, str]]]:
         if not isinstance(requirements, RouteRequirements):
             raise FabricError(
                 f"requirements must be a RouteRequirements, got {type(requirements).__name__}"
             )
 
-        policy_rule = self.effective_policy_rule(requirements.step)
-        if policy_rule is PolicyRule.DENY:
-            raise PolicyViolationError(
-                f"Step '{requirements.step.value}' is denied by policy.",
-                hint="Update [policy] in simbox.toml to permit this step if execution is intended.",
-            )
+        policy_rule = self._permitted_rule(requirements.step)
+        if additional_placement is not None:
+            self._permitted_rule(additional_placement.step)
 
         eligible: list[tuple[NodeCapabilityManifest, _NodeEvaluation]] = []
         rejected_nodes: list[tuple[str, str]] = []
@@ -887,6 +922,8 @@ class PolicyRouter:
 
         for node in nodes:
             evaluation = self._evaluate_node_detailed(node, requirements)
+            if evaluation.eligible and additional_placement is not None:
+                evaluation = self._placement_rejection(node, additional_placement) or evaluation
             if evaluation.eligible:
                 eligible.append((node, evaluation))
             else:

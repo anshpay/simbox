@@ -87,10 +87,11 @@ interop maestro run +child_json | Run (or dry-run) a Maestro YAML flow against a
   flow_file | Path to Maestro YAML flow file.
   --device* | Target simulator/device name.
   --bundle-id | Override flow appId.
-  --platform=ios | Target platform (default: ios).
+  --platform=ios | Target platform (default: ios). External Maestro on Android requires a local
+    | Android host with dev-run capability and permission for both test and dev-run.
   --allow-run-script! | Permit runScript commands in trusted flows.
   --native! | Force built-in portable subset runner even if Maestro CLI is installed.
-  --dry-run! | Validate flow and routing only.
+  --dry-run! | Validate flow and routing without checking for a running device.
   --screenshot-dir <DIR> | Directory for takeScreenshot outputs in native mode.
   --timeout:float=120.0 | Run timeout in seconds.
   +remote

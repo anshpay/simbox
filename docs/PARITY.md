@@ -231,6 +231,13 @@ Live measurements cover the specific host and operation tested — they do not g
 | `android` | ADB + Android Emulator with Quick Boot, APK install, activity launch, and PNG capture. | Supports `boot`, `dev-run`, `verify`, and `sweep` (validating APK package ID against `AndroidManifest.xml`). No device `state` capture/restore yet. |
 | `external-interop` | Depends on the installed peer tool. | CLI adapters for `simlock`, `agent-device`, `Maestro`, and `xtool`. No standalone `SimboxDriver` lifecycle. |
 
+With `maestro` on PATH, `simbox interop maestro run flow.yaml --platform android --device Pixel_8`
+uses a local Android driver with `android-host` provenance and `dev-run` capability.
+Both `test` and `dev-run` policies must allow that host. The driver still cannot run
+ordinary `simbox test` jobs. A dry run checks the flow and placement. Execution also
+requires one running emulator matching the name or serial. Simbox passes its serial
+to Maestro and reports the planned step count. Live adapter verification remains open.
+
 ### Cross-backend acceptance & USB iPhone notes
 
 - **SimboxProbe acceptance:** The [SimboxProbe guide](../examples/physical-ios/README.md) checks simulator screenshots, explicit SSH sessions into running KVM guests, Android APKs, and physical iPhone challenge responses. Missing hosts, incomplete probes, or mocks never count as live sign-off.

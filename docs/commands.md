@@ -2435,10 +2435,10 @@ Run (or dry-run) a Maestro YAML flow against a fabric simulator/device.
 - `flow_file`: Path to Maestro YAML flow file.
 - `--device` `DEVICE` (required): Target simulator/device name.
 - `--bundle-id` `BUNDLE_ID`: Override flow appId.
-- `--platform` `PLATFORM`: Target platform (default: ios).
+- `--platform` `PLATFORM`: Target platform (default: ios). External Maestro on Android requires a local Android host with dev-run capability and permission for both test and dev-run.
 - `--allow-run-script`: Permit runScript commands in trusted flows.
 - `--native`: Force built-in portable subset runner even if Maestro CLI is installed.
-- `--dry-run`: Validate flow and routing only.
+- `--dry-run`: Validate flow and routing without checking for a running device.
 - `--screenshot-dir` `DIR`: Directory for takeScreenshot outputs in native mode.
 - `--timeout` `TIMEOUT`: Run timeout in seconds.
 - `--spec` `PATH`: Path to simbox.toml.

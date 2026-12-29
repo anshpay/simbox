@@ -18,6 +18,8 @@ import threading
 import time
 import zlib
 from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,7 @@ import pytest
 
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.host import HostVulkanGpuProbe
-from simbox.errors import FabricError
+from simbox.errors import FabricError, PolicyViolationError
 from simbox.fabric.drivers import android as android_mod
 from simbox.fabric.drivers.android import (
     ANDROID_SUPPORTED_PLATFORMS,
@@ -33,12 +35,14 @@ from simbox.fabric.drivers.android import (
     AndroidDriver,
     validate_android_launch_target,
 )
+from simbox.fabric.interop import run_maestro_flow
 from simbox.fabric.models import (
     BackendKind,
     DeviceSpec,
     HardwareProvenance,
     NodeStatus,
     PolicyConfig,
+    PolicyRule,
     RouteRequirements,
     StepKind,
 )
@@ -536,6 +540,91 @@ def test_probe_ready_with_kvm_and_swiftshader_fallback(
             [manifest],
             RouteRequirements(step=StepKind.BOOT, platform="ios", runtime="iOS 27.2"),
         )
+
+
+def test_external_maestro_on_probed_android_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk = tmp_path / "sdk"
+    kvm = tmp_path / "kvm"
+    kvm.touch()
+    _make_sdk_layout(
+        sdk,
+        system_images=(("android-35", "google_apis", "x86_64"),),
+        adb_script="""
+            import sys
+            if sys.argv[1:] == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+            elif sys.argv[3:] == ["emu", "avd", "name"]:
+                print("Pixel\\nOK")
+            elif sys.argv[3:] == ["shell", "getprop", "sys.boot_completed"]:
+                print("1")
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=kvm)
+    host = driver.probe_capabilities()
+    assert host.status is NodeStatus.READY
+    with pytest.raises(FabricError, match="does not support step 'test'"):
+        PolicyRouter().select_node(
+            [host], RouteRequirements(step=StepKind.TEST, platform="android")
+        )
+
+    flow = tmp_path / "flow.yaml"
+    flow.write_text("appId: com.example.demo\n---\n- launchApp\n", encoding="utf-8")
+    peer = _write_exec_script(
+        tmp_path / "maestro",
+        """
+            import sys
+            from pathlib import Path
+            assert sys.argv[1:-1] == ["test", "--no-ansi", "--device", "emulator-5554"]
+            snapshot = Path(sys.argv[-1])
+            assert snapshot.read_bytes() == Path(__file__).with_name("flow.yaml").read_bytes()
+            print(snapshot)
+        """,
+    )
+    monkeypatch.setattr(
+        android_mod.shutil, "which", lambda name: str(peer) if name == "maestro" else None
+    )
+    run = partial(
+        run_maestro_flow,
+        paths,
+        flow,
+        platform="android",
+        device_name="Pixel",
+        executors={host.node_id: (host, driver)},
+    )
+    assert run(dry_run=True).steps_executed == 0
+    result = run()
+    assert result.ok and result.mode == "external"
+    snapshot = Path(result.stdout.strip())
+    assert snapshot.is_relative_to(paths.home / "interop" / "maestro-snapshots")
+    assert not snapshot.exists()
+    with pytest.raises(FabricError, match="one running Android emulator"):
+        run(device_name="Missing")
+    with pytest.raises(FabricError, match="does not support step 'test'"):
+        run(prefer_native=True)
+
+    for step in (StepKind.TEST, StepKind.DEV_RUN):
+        for rule in (PolicyRule.DENY, PolicyRule.APPLE_HARDWARE_ONLY):
+            with pytest.raises(PolicyViolationError, match=step.value):
+                run(policy=PolicyConfig(step_rules=((step, rule),)), dry_run=True)
+    with pytest.raises(PolicyViolationError):
+        run(policy=PolicyConfig(default_rule=PolicyRule.DENY))
+    with pytest.raises(FabricError):
+        run(target_node_id="elsewhere", dry_run=True)
+    for invalid in (
+        replace(host, labels=("local", "REMOTE")),
+        replace(host, backend=BackendKind.MAC_NATIVE),
+        replace(host, provenance=HardwareProvenance.APPLE_HARDWARE),
+        replace(host, supported_platforms=("ios",)),
+        replace(host, supported_steps=(StepKind.TEST,)),
+    ):
+        with pytest.raises(FabricError):
+            run(nodes=[invalid], dry_run=True)
+    with pytest.raises(FabricError):
+        run(nodes=[host], executors={host.node_id: (replace(host, supported_steps=()), driver)})
 
 
 def test_probe_separates_cpu_accel_from_hardware_gpu(
