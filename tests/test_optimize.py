@@ -2539,6 +2539,8 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
     def test_update_vm_toml_extra_env_preserves_comments_keys_and_validates(
         self, tmp_path: Path
     ) -> None:
+        from enum import Enum
+
         from simbox.optimize import update_vm_toml_extra_env
 
         vm_dir = tmp_path / "vm_env"
@@ -2583,6 +2585,11 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
         assert doc2["extra_env"]["LD_PRELOAD"] == "/usr/lib/libjemalloc.so.2"
         assert doc2["extra_env"]["REIMS_NO_LEGACY_HDA"] == "0"
         assert doc2["extra_env"]["NEW_KEY"] == "val"
+
+        REIMS = Enum("REIMS", {"NO_LEGACY_HDA": "REIMS_NO_LEGACY_HDA"}, type=str)
+        update_vm_toml_extra_env(vm_dir, {REIMS.NO_LEGACY_HDA: "1"})
+        saved = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+        assert saved["extra_env"]["REIMS_NO_LEGACY_HDA"] == "1"
 
         # Non-BMP Unicode values (e.g., emoji paths) serialize as valid TOML 1.0 UTF-8
         # both on insert and in-place replacement.
