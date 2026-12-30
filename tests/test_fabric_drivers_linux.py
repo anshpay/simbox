@@ -7006,8 +7006,8 @@ class TestLinuxKvmVmDriver:
         spec = _kvm_project("kvm-qmp-send-boundary", "macos-paused")
 
         for marker, expect_sent, label in (
-            ("resume_bytes.append(sock.send(", False, "pre-send-cont"),
-            ("sent = resume_bytes[-1]", True, "post-send-cont"),
+            ("sent := sock.send(", False, "pre-send-cont"),
+            ("if sent <= 0", True, "post-send-cont"),
         ):
             client_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             received_cmds: list[str] = []
@@ -7073,7 +7073,7 @@ class TestLinuxKvmVmDriver:
                 nonlocal fired
                 if event == "line" and frame.f_code is QmpClient._send_json.__code__:
                     src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-                    if _marker in src_line:
+                    if _marker in src_line and frame.f_locals["is_resume"]:
                         fired += 1
                         sys.settrace(None)
                         raise KeyboardInterrupt(_label)
