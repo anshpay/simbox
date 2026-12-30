@@ -666,6 +666,36 @@ def _platform_summary(result: dict[str, Any]) -> str:
     return "\n  ".join(lines)
 
 
+def _offline_recheck(args: argparse.Namespace, results: dict[str, Any]) -> dict[str, Any]:
+    issues = {}
+    for platform, result in results.items():
+        if result["status"] == "passed":
+            continue
+        for name, check in _checkpoints(result).items():
+            if check["reason"] == result["reason"]:
+                issues[platform] = {"checkpoint": name, "reason": check["reason"]}
+                break
+    if args.receipts:
+        instruction = (
+            f"Repeat {args.command} with both original recordings, trusted launch inputs "
+            "and --receipts (pair ID, revision and both receipts). "
+            "Keep the original --receipt-sha256 values if supplied."
+        )
+    else:
+        verify = "verify-still" if args.command == "still-report" else "verify-save"
+        trusted = "original recording and trusted launch inputs"
+        options = "--source SOURCE --build BUILD --run-id RUN_ID"
+        if args.sha256:
+            trusted += " plus the hash kept at collection"
+            options += " --sha256 DIGEST"
+        platform = next(iter(issues)) if len(issues) == 1 else "PLATFORM"
+        instruction = (
+            f"For each affected platform, use its {trusted} with {verify} FILE "
+            f"--platform {platform} {options}"
+        )
+    return {"issues": issues, "instruction": instruction}
+
+
 def save_report_command(args: argparse.Namespace) -> int:
     for name in ("android", "ios", "receipts", "receipt_sha256"):
         if len(getattr(args, name) or []) > 1:
@@ -720,6 +750,7 @@ def save_report_command(args: argparse.Namespace) -> int:
     if status == "unsupported":
         status = "inconclusive"
     difference = _first_difference(results["android"], results["ios"])
+    recheck = _offline_recheck(args, results) if status != "passed" else None
     if args.json:
         outcomes = (*SAVE_EXIT, "unsupported") if args.receipts else tuple(SAVE_EXIT)
         if detailed:
@@ -736,6 +767,8 @@ def save_report_command(args: argparse.Namespace) -> int:
             "counts": {key: counts[key] for key in outcomes},
             "platforms": results,
         }
+        if recheck:
+            report["recheck"] = recheck
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
         summary = _platform_summary if detailed else _save_summary
@@ -746,6 +779,11 @@ def save_report_command(args: argparse.Namespace) -> int:
                 f"First difference at {difference['checkpoint']} "
                 f"(Android {difference['android']}, iOS {difference['ios']}).\n"
             )
+        if recheck:
+            sys.stdout.write("Recheck offline\n")
+            for platform, issue in recheck["issues"].items():
+                sys.stdout.write(f"  {platform}  {issue['checkpoint']} ({issue['reason']})\n")
+            sys.stdout.write(f"{recheck['instruction']}\n")
         sys.stdout.write(f"Overall: {status}.\n")
     return SAVE_EXIT[status]
 
@@ -1361,6 +1399,10 @@ def _parser() -> argparse.ArgumentParser:
         "claims. Readings cannot prove physical stillness.",
     )
     for command in (report, still_report):
+        command.epilog = (
+            "Failed and incomplete reports include offline recheck instructions in text "
+            "and JSON. With --receipts, recheck the full pair."
+        )
         for platform in ("android", "ios"):
             command.add_argument(
                 f"--{platform}",

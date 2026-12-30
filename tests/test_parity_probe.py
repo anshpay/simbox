@@ -581,6 +581,13 @@ def test_verify_still_requires_fresh_sensor_evidence_beyond_a_save(
         assert report["first_difference"] == (
             {"checkpoint": "gyroscope", "android": "passed", "ios": "failed"} if exit_code else None
         )
+        if exit_code:
+            assert report["recheck"]["issues"] == {
+                "ios": {"checkpoint": "gyroscope", "reason": "movement above limit"}
+            }
+            assert "verify-still" in report["recheck"]["instruction"]
+        else:
+            assert "recheck" not in report
 
     for source, platform, count in [("simulator", "android", 41), ("phone", "ios", 49)]:
         samples = _still(count=51, steady=0.2 if platform == "ios" else 0)
@@ -664,15 +671,28 @@ def test_save_report_keeps_both_verdicts_and_finds_the_first_difference(
 
     Path(android).write_bytes(Path(android).read_bytes()[:-1])
     assert main(pinned) == 1
-    result = json.loads(capsys.readouterr().out)["platforms"]["android"]
+    report = json.loads(capsys.readouterr().out)
+    result = report["platforms"]["android"]
     assert result["save"]["reason"] == "invalid_recording"
     assert result["reason"] == "digest_mismatch"
+    recheck = report["recheck"]
+    assert recheck["issues"] == {"android": {"checkpoint": "digest", "reason": "digest_mismatch"}}
+    assert "verify-save" in recheck["instruction"] and "--sha256" in recheck["instruction"]
+    assert main([pinned[0], *pinned[2:]]) == 1
+    text = capsys.readouterr().out
+    assert recheck["instruction"] in text and android not in text
 
     facts["file_round_trip"] = "failed: disk full"
     for source, platform, build in (("phone", "ios", "a"), ("simulator", "android", "b")):
         _save(tmp_path, source, platform=platform, build=build * 64, facts=facts, motion=[])
     assert main(args) == 1
-    assert json.loads(capsys.readouterr().out)["first_difference"] is None
+    shared = json.loads(capsys.readouterr().out)
+    assert shared["first_difference"] is None
+    assert shared["recheck"]["issues"] == {
+        platform: {"checkpoint": "save", "reason": "file_round_trip_failed"}
+        for platform in ("android", "ios")
+    }
+    assert "--sha256" not in shared["recheck"]["instruction"]
 
     ios_pin = hashlib.sha256(Path(ios).read_bytes()).hexdigest()
     assert main([*args, "--sha256", pins[0], ios_pin]) == 1
@@ -743,6 +763,9 @@ def test_worker_receipts_cannot_hide_failed_cleanup_or_authorize_replaced_claims
     assert still["checkpoint_counts"]["passed"] == 10
     assert still["checkpoint_counts"]["inconclusive"] == 4
     assert still["first_difference"] is None
+    instruction = still["recheck"]["instruction"]
+    assert "still-report" in instruction and "verify-still" not in instruction
+    assert "--receipts" in instruction and "--receipt-sha256" in instruction
     assert main([*args, *job]) == 2
     assert json.loads(capsys.readouterr().out)["counts"]["inconclusive"] == 2
 
@@ -763,7 +786,12 @@ def test_worker_receipts_cannot_hide_failed_cleanup_or_authorize_replaced_claims
     pins[2] = hashlib.sha256(ios.read_bytes()).hexdigest()
     phone.unlink()
     assert main([*args, *job, *pins]) == 1
-    result = json.loads(capsys.readouterr().out)["platforms"]["ios"]
+    report = json.loads(capsys.readouterr().out)
+    assert report["recheck"]["issues"] == {
+        "ios": {"checkpoint": "cleanup", "reason": "cleanup_failed"}
+    }
+    assert "save-report" in report["recheck"]["instruction"]
+    result = report["platforms"]["ios"]
     assert result["reason"] == "cleanup_failed"
     assert result["save"]["reason"] == "missing_recording"
     assert result["checkpoints"]["digest"]["reason"] == "missing_digest"

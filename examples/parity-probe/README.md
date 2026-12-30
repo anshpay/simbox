@@ -274,13 +274,28 @@ outcomes agree, the report compares digest verdicts and reasons when requested.
 Each file is checked against its own hash. A shared failure still fails the report.
 If all outcomes agree, `first_difference` is null.
 
-Use [`verify-save`](#verify-one-save-offline) with that platform's inputs and
-`--sha256` value to recheck just one side.
-To repeat a launch, choose a new ID and output path.
-
 This checks the app's storage results. It cannot establish a shared revision, worker
 identity, interaction or cleanup. Use `compare` to compare a phone and simulator on
 the same platform and build.
+
+### Recheck a failed or incomplete report offline
+
+Both `save-report` and `still-report` list the affected platforms under **Recheck
+offline**. In JSON, `recheck.issues` gives the checkpoint and reason that determined
+each affected platform’s verdict. Look here even when `first_difference` is null.
+For example, both saves can fail the same file check. Passing reports omit `recheck`.
+
+Follow `recheck.instruction` with the original files and trusted inputs. For a
+recording-only report, use [`verify-save`](#verify-one-save-offline) or
+[`verify-still`](#check-a-hold-still-recording) once per listed platform. Replace
+the uppercase placeholders with that side’s values, including its hash kept at
+collection if you requested `--sha256`. Never copy expected values from the recording.
+
+With `--receipts`, repeat the **paired report** with the same job inputs and
+original receipt hashes. A single-recording check skips worker identity,
+interaction and cleanup. Use a fresh output path if saving the new report.
+These commands read local evidence and never repeat a launch or device action.
+For a new launch, choose a new ID and output path.
 
 ### Require automatic worker receipts
 
@@ -369,7 +384,8 @@ Check the digest before attributing local measurements to a worker.
 
 Two passes give exit 0. Any failure gives exit 1, even when both sides fail
 identically. Incomplete evidence alone gives exit 2. Omit `--json` to read the
-checkpoints in the terminal. Use `verify-still` to recheck one recording.
+checkpoints in the terminal. Follow the [offline recheck instructions](#recheck-a-failed-or-incomplete-report-offline)
+to keep any requested digest or worker checks.
 
 ## iPhone and iPad
 
