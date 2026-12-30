@@ -4244,14 +4244,18 @@ fn restore_defaults(
     let (xml, map) = match (parse(PlistMode::Restore)?, manifest.defaults) {
         (Preferences::RawXml(_) | Preferences::Binary, _) | (_, None) => return Ok(None),
         (Preferences::Defaults(xml), Some(map)) if xml == map => return Ok(Some(map)),
-        (_, Some(map)) if !literal_cr && !has_cr(&map) => return Ok(Some(map)),
+        (Preferences::Absent, Some(map)) if !has_cr(&map) => return Ok(Some(map)),
         (Preferences::Defaults(xml), Some(map)) => (xml, map),
         (Preferences::Absent, Some(_)) => return Err(ambiguous_cr()),
     };
-    // Only trust the XML line endings if the old reader reproduces the recorded defaults.
+    // Legacy readers also dropped whitespace after comments and processing instructions.
+    let require_match = literal_cr || has_cr(&map);
     for mode in [PlistMode::LegacyLiteral, PlistMode::LegacyNormalized] {
-        if matches!(parse(mode)?, Preferences::Defaults(old) if old == map) {
-            return Ok(Some(xml));
+        match parse(mode) {
+            Ok(Preferences::Defaults(old)) if old == map => return Ok(Some(xml)),
+            _ if !require_match => return Ok(Some(map)),
+            Err(err) => return Err(err),
+            _ => {}
         }
     }
     Err(ambiguous_cr())

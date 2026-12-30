@@ -3001,21 +3001,40 @@ fn plist_round_trip_preserves_raw_types_and_enforces_xml_limits() {
     let lines = r#""defaults":{"items":[{"a\rb":"c\r\nd\re"}]}"#;
     fs::write(&manifest, original.replace(r#""defaults":null"#, lines)).unwrap();
     reject_restore("<plist><dict><key>unrelated</key><string>x\ry</string></dict></plist>");
-    fs::write(&staged, "<plist><dict><key>items</key><array><dict><key>a\rb</key><string>c\r\nd&#13;e</string></dict></array></dict></plist>").unwrap();
-    let legacy = f
-        .store
-        .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
-        .unwrap();
-    request.snapshot_digest = legacy.digest.parse().unwrap();
-    let restored = f.driver.restore(&f.store, &request).unwrap();
-    assert!(restored.defaults_written);
-    let canonical = prefs.join(format!("{BUNDLE_ID}.plist"));
-    assert!(
-        fs::read_to_string(&canonical)
-            .unwrap()
-            .contains("<key>a\nb</key>\n<string>c\nd&#13;e</string>")
-    );
-    fs::remove_file(canonical).unwrap();
+    let lf = "<key>k<!--c-->\n</key><string>v<?pi?>\n</string>";
+    for (defaults, body, expected) in [
+        (
+            lines,
+            "<key>a\rb</key><string>c\r\nd&#13;e</string>",
+            "<key>a\nb</key>\n<string>c\nd&#13;e</string>",
+        ),
+        (
+            r#""defaults":{"items":[{"k":"v"}]}"#,
+            lf,
+            "<key>k\n</key>\n<string>v\n</string>",
+        ),
+        (
+            r#""defaults":{"items":[{"k":"edited"}]}"#,
+            lf,
+            "<key>k</key>\n<string>edited</string>",
+        ),
+    ] {
+        fs::write(&manifest, original.replace(r#""defaults":null"#, defaults)).unwrap();
+        let xml = format!(
+            "<plist><dict><key>items</key><array><dict>{body}</dict></array></dict></plist>"
+        );
+        fs::write(&staged, xml).unwrap();
+        let legacy = f
+            .store
+            .snap_fork_with_metadata(&fork, 3, snapshot.manifest.metadata.clone())
+            .unwrap();
+        request.snapshot_digest = legacy.digest.parse().unwrap();
+        let restored = f.driver.restore(&f.store, &request).unwrap();
+        assert!(restored.defaults_written);
+        let canonical = prefs.join(format!("{BUNDLE_ID}.plist"));
+        assert!(fs::read_to_string(&canonical).unwrap().contains(expected));
+        fs::remove_file(canonical).unwrap();
+    }
 
     // Old snapshots also recorded this dictionary in defaults. Under the CLI's
     // arbitrary_precision feature it decodes as a number.
