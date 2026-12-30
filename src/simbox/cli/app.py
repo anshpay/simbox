@@ -60,7 +60,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("fabric", "workflow", "build", "test", "verify", "replay", "sweep", "state", "up", "down"),
     ),
     ("Everyday commands", EVERYDAY_COMMANDS),
-    ("Simulators and apps, in full", ("native", "dev", "turbo")),
+    ("Simulators and apps, in full", ("native", "dev", "turbo", "carplay")),
     ("macOS virtual machines", ("vm", "snapshot", "iphone", "profiles", "drivers")),
     (
         "Other machines and tools",
@@ -278,6 +278,7 @@ _REGISTRATIONS: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
     (("physical-ios",), "physical_ios", "register_physical_ios_parsers", ""),
     (("acceptance",), "acceptance", "register_acceptance", ""),
     (("native",), "native", "register_native_parsers", "handle_native_command"),
+    (("carplay",), "carplay", "register_carplay_parsers", "handle_carplay_command"),
     (("host", "turbo"), "turbo", "register_turbo_parsers", "handle_turbo_command"),
     (("dev",), "dev", "register_dev_parsers", "handle_dev_command"),
     (("drivers",), "drivers", "register_drivers_parsers", "handle_drivers_command"),
@@ -308,6 +309,7 @@ _STRUCTURED_EXIT: dict[str, ExitCode] = {
     "doctor": ExitCode.HOST_UNREADY,
     "engine": ExitCode.MISSING_ENGINE,
     "iphone": ExitCode.GUEST_ERROR,
+    "carplay": ExitCode.GUEST_ERROR,
 }
 
 

@@ -121,6 +121,10 @@ class IphoneBridgeError(SimboxError):
     """Raised when macOS guest iOS Simulator (simctl) bridge operations fail."""
 
 
+class CarPlayError(SimboxError):
+    """Raised when a CarPlay session, profile, or backend operation fails."""
+
+
 class DriverError(SimboxError):
     """Raised when inspecting, validating, or staging guest driver overlays fails."""
 
@@ -143,7 +147,7 @@ def classify_error_exit_code(exc: BaseException) -> ExitCode:
         return ExitCode.HOST_UNREADY
     if isinstance(exc, EngineInstallError):
         return ExitCode.MISSING_ENGINE
-    if isinstance(exc, (IphoneBridgeError, SshError, QmpError, DriverError)):
+    if isinstance(exc, (IphoneBridgeError, CarPlayError, SshError, QmpError, DriverError)):
         return ExitCode.GUEST_ERROR
     if isinstance(exc, (SimboxError, OSError)):
         return ExitCode.GENERAL_ERROR

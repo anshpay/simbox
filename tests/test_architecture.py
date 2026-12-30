@@ -34,6 +34,7 @@ _PACKAGE_LAYERS: dict[str, int] = {
     "simbox.native": 4,
     "simbox.x86sim": 4,
     "simbox.iphone": 4,
+    "simbox.carplay": 4,
     "simbox.optimize": 4,
     "simbox.vm": 4,
     "simbox.turbo": 4,

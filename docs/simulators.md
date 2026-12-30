@@ -6,6 +6,8 @@ Finish [Getting started](getting-started.md) first if you haven't set up a simul
 
 Simbox runs simulators on one fixed version of the x86Sim engine. See [Simulator engine version](configuration.md#simulator-engine-version).
 
+CarPlay is a separate external display. Session commands, profiles, and the current engine gap are in [CarPlay sessions](carplay.md).
+
 ## Add another device
 
 ```bash
