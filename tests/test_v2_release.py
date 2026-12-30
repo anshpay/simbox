@@ -377,7 +377,11 @@ def test_promote_verified_nightly(tmp_path: Path, fault: str) -> None:
     (dist / "simbox-0.2.0.tar.gz").write_bytes(b"sdist")
     (dist / "simbox-0.2.0-py3-none-any.whl").write_bytes(b"pure")
     workflow = jobs("v2-nightly.yml")
-    matrix = workflow["native"]["strategy"]["matrix"]["include"]
+    matrix = [
+        row
+        for job in ("native", "native-apple-chip")
+        for row in workflow[job]["strategy"]["matrix"]["include"]
+    ]
     assert {row["target"] for row in matrix} == set(TARGETS)
     for target in TARGETS:
         (nightly / f"simbox-{target}").write_bytes(target.encode())

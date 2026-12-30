@@ -10,9 +10,10 @@ permissions:
   contents: read
 
 jobs:
-  # GitHub has few Mac machines, so a pull request that only touches files the
-  # Rust code never reads runs the Rust checks on Linux alone. A path that is not
-  # listed here, any other event or a failure of this job means every system.
+  # GitHub often has no Apple-chip Mac free, so a pull request runs its Mac checks
+  # on Intel and the push to main adds the Apple chip. A pull request that only
+  # touches files the Rust code never reads runs the Rust checks on Linux alone.
+  # Any other event or a failure of this job means every system.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -34,7 +35,8 @@ jobs:
           guides=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
             docs/commands.md docs/getting-started.md docs/.gitattributes)
           printf '%s\n' "$rust" "$guides"
-          if [[ -z "$rust$guides" ]]; then echo 'os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"; fi
+          if [[ -z "$rust$guides" ]]; then os='["ubuntu-latest"]'; else os='["ubuntu-latest","macos-15-intel"]'; fi
+          echo "os=$os" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: scope
